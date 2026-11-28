@@ -1893,11 +1893,49 @@ pub fn write_plain_new_note_if(draft: &Note, content: &str, is_current: impl Fn(
     write_plain_new_note_with_publish(draft, content, is_current, publish_note_cache)
 }
 
+/// Save a pathless editor draft and publish the resolved identity to its owner
+/// immediately before attempting to create the file. The reservation callback
+/// runs under the note mutation lock and may be called again when a filename
+/// collision selects a numeric suffix.
+pub fn write_plain_new_note_if_with_reservation(
+    draft: &Note,
+    content: &str,
+    is_current: impl Fn() -> bool,
+    before_publish: impl FnMut(&str, &std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<QuickNoteWrite> {
+    write_plain_new_note_with_publish_and_reservation(
+        draft,
+        content,
+        is_current,
+        publish_note_cache,
+        true,
+        before_publish,
+    )
+}
+
 fn write_plain_new_note_with_publish(
     draft: &Note,
     content: &str,
     is_current: impl Fn() -> bool,
     publish: impl FnOnce(Vec<Note>) -> anyhow::Result<bool>,
+) -> anyhow::Result<QuickNoteWrite> {
+    write_plain_new_note_with_publish_and_reservation(
+        draft,
+        content,
+        is_current,
+        publish,
+        false,
+        |_, _| Ok(()),
+    )
+}
+
+fn write_plain_new_note_with_publish_and_reservation(
+    draft: &Note,
+    content: &str,
+    is_current: impl Fn() -> bool,
+    publish: impl FnOnce(Vec<Note>) -> anyhow::Result<bool>,
+    check_after_reservation: bool,
+    mut before_publish: impl FnMut(&str, &std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<QuickNoteWrite> {
     anyhow::ensure!(draft.path.as_os_str().is_empty() && draft.slug.is_empty(), "Note draft already has an identity");
     let _mutation = NOTE_MUTATION_LOCK.lock().map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
@@ -1910,7 +1948,14 @@ fn write_plain_new_note_with_publish(
     }
     anyhow::ensure!(!slugify(&note.title).is_empty(), "Note title must produce a file name");
     let persisted = note_content_for_persistence(&note);
-    let (path, slug) = create_note_noclobber(&notes, &note.title, &persisted, &is_current)?;
+    let (path, slug) = create_note_noclobber_with_reservation(
+        &notes,
+        &note.title,
+        &persisted,
+        &is_current,
+        check_after_reservation,
+        &mut before_publish,
+    )?;
     let note = note_from_persisted_content(path, slug, persisted);
     let notes = match reload_after_create(&note) {
         Ok(notes) => notes,
@@ -1929,6 +1974,24 @@ fn reload_after_create(note: &Note) -> anyhow::Result<Vec<Note>> {
 }
 
 fn create_note_noclobber(notes: &[Note], title: &str, content: &str, is_current: &dyn Fn() -> bool) -> anyhow::Result<(PathBuf, String)> {
+    create_note_noclobber_with_reservation(
+        notes,
+        title,
+        content,
+        is_current,
+        false,
+        &mut |_, _| Ok(()),
+    )
+}
+
+fn create_note_noclobber_with_reservation(
+    notes: &[Note],
+    title: &str,
+    content: &str,
+    is_current: &dyn Fn() -> bool,
+    check_after_reservation: bool,
+    before_publish: &mut dyn FnMut(&str, &std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<(PathBuf, String)> {
     anyhow::ensure!(!slugify(title).is_empty(), "Note title must produce a file name");
     reset_slug_lookup();
     for existing in notes { register_slug(&existing.slug); }
@@ -1941,6 +2004,10 @@ fn create_note_noclobber(notes: &[Note], title: &str, content: &str, is_current:
         let slug = unique_slug(title);
         let path = dir.join(format!("{slug}.md"));
         anyhow::ensure!(is_current(), "Note write superseded");
+        before_publish(&slug, &path)?;
+        if check_after_reservation {
+            anyhow::ensure!(is_current(), "Note write superseded");
+        }
         match staged.persist_noclobber(&path) {
             Ok(_) => return Ok((path, slug)),
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => staged = error.file,
@@ -6395,6 +6462,81 @@ Body",
         };
         assert_eq!(updated.path, saved.path);
         assert_eq!(std::fs::read(&updated.path).unwrap(), b"# Renamed\n\nupdated");
+    }
+
+    #[test]
+    fn checked_plain_new_reserves_the_actual_unique_path_before_publication() {
+        use std::cell::{Cell, RefCell};
+
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let draft = match resolve_plain_new_note_if("initial", || true).unwrap() {
+            CheckedNewNote::Draft(note) => note,
+            CheckedNewNote::Existing(_) => panic!("expected a draft"),
+        };
+        let collision = dir.path().join("renamed.md");
+        let checks = Cell::new(0);
+        let reservations = RefCell::new(Vec::<(String, PathBuf, bool)>::new());
+        let saved = match write_plain_new_note_if_with_reservation(
+            &draft,
+            "# Renamed\n\ncontent",
+            || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                if next == 2 {
+                    std::fs::write(&collision, b"# Competing note\n\noriginal").unwrap();
+                }
+                true
+            },
+            |slug, path| {
+                reservations
+                    .borrow_mut()
+                    .push((slug.to_owned(), path.to_owned(), path.exists()));
+                Ok(())
+            },
+        )
+        .unwrap()
+        {
+            QuickNoteWrite::Published(note) | QuickNoteWrite::Committed { note, .. } => note,
+        };
+
+        let reservations = reservations.into_inner();
+        assert_eq!(reservations.len(), 2);
+        assert_eq!(reservations[0], ("renamed".into(), collision.clone(), true));
+        assert_eq!(reservations[1], (saved.slug.clone(), saved.path.clone(), false));
+        assert_eq!(saved.slug, "renamed-1");
+        assert!(saved.path.exists());
+        assert_eq!(std::fs::read(&collision).unwrap(), b"# Competing note\n\noriginal");
+    }
+
+    #[test]
+    fn checked_plain_new_reservation_rejection_leaves_retargeted_slug_unpublished() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let draft = match resolve_plain_new_note_if("alpha", || true).unwrap() {
+            CheckedNewNote::Draft(note) => note,
+            CheckedNewNote::Existing(_) => panic!("expected an Alpha draft"),
+        };
+
+        let beta_path = dir.path().join("beta.md");
+        let result = write_plain_new_note_if_with_reservation(
+            &draft,
+            "# Beta\n\nretitled Alpha draft",
+            || true,
+            |slug, path| {
+                assert_eq!(slug, "beta");
+                assert_eq!(path, beta_path.as_path());
+                anyhow::bail!("Beta is still owned by an open editor")
+            },
+        );
+
+        assert!(result.is_err());
+        assert!(!beta_path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -454,11 +454,6 @@ impl RootWindow {
                     .is_some_and(|v| v.read(cx).open),
             )
             + usize::from(
-                self.note_editor_view
-                    .as_ref()
-                    .is_some_and(|v| v.read(cx).open),
-            )
-            + usize::from(
                 self.multi_manager_view
                     .as_ref()
                     .is_some_and(|v| v.read(cx).open),

@@ -52,20 +52,13 @@ impl FindOwner {
     }
 }
 impl NoteEditor {
-    pub(super) fn reset_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find.epoch = self.find.epoch.wrapping_add(1);
-        self.find.model.reset_for_new_note();
-        self.find.query.update(cx, |input, cx| input.set_value("", window, cx));
-        self.find.replacement.update(cx, |input, cx| input.set_value("", window, cx));
-        self.body.update(cx, |body, cx| body.set_selection_focus(None, cx));
-    }
     pub(super) fn suspend_find(&mut self, cx: &mut Context<Self>) {
         self.find.epoch = self.find.epoch.wrapping_add(1);
         self.find.model.close();
         self.body.update(cx, |body, cx| body.set_selection_focus(None, cx));
     }
     fn find_available(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) && !self.pending && !self.switch_pending && self.decision.is_none()
+        matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) && !self.pending && self.decision.is_none()
             && self.focus.contains_focused(window, cx) && self.current(window, cx)
     }
     pub(super) fn find_composing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -155,7 +148,7 @@ impl NoteEditor {
         let count = self.find.model.results(source.as_str()).len();
         let current = self.find.model.current_index(source.as_str()).map_or(0, |index| index + 1);
         let receipt = self.find_receipt(cx);
-        let blocked = self.pending || self.switch_pending || self.decision.is_some();
+        let blocked = self.pending || self.decision.is_some();
         let mut first = div().flex().gap_2().items_center().child(Input::new(&self.find.query).readonly(blocked).aria_label("Find note text")).child(Label::new(format!("{current} / {count}")));
         let mut second = div().flex().gap_2().items_center().child(Input::new(&self.find.replacement).readonly(blocked).aria_label("Replace note text"));
         for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find")] {

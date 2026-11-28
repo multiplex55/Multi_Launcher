@@ -2559,10 +2559,6 @@ impl RootWindow {
             .quick_notes_view
             .as_ref()
             .is_some_and(|view| view.read(cx).open);
-        let editor = self
-            .note_editor_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
         self.clipboard_scroll_item(id, cx)
                 + usize::from(history)
                 + usize::from(modify)
@@ -2573,7 +2569,6 @@ impl RootWindow {
                 + usize::from(lock)
                 + usize::from(duplicates)
                 + usize::from(notes)
-                + usize::from(editor)
     }
 
     fn retire_clean_multi_manager_paths(&mut self, cx: &mut Context<Self>) -> bool {

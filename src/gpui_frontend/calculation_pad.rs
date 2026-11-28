@@ -1011,7 +1011,6 @@ impl RootWindow {
             + usize::from(self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
             + usize::from(self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).open))
             + usize::from(self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.note_editor_view.as_ref().is_some_and(|view| view.read(cx).open))
             + usize::from(self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).open))
             + usize::from(self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).open));
         self.root_scroll.scroll_to_top_of_item(index);

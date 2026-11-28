@@ -291,7 +291,6 @@ impl RootWindow {
         if !self.search_catalog.providers.omni.apply_categories(categories) { return; }
         self.ensure_notes_owner(cx);
         let query = self.query.read(cx).value().to_string();
-        if let Some(view) = &self.note_editor_view { view.update(cx, |view, cx| view.revoke_omni_switch(cx)); }
         if is_omni_query(&query) || had_replacement {
             self.refresh_launcher_results_preserving_entered_omni(query, cx);
         }

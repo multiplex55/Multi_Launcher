@@ -44,8 +44,8 @@ fn direct_remove_query(query: &str) -> bool {
         .is_some_and(|command| command.eq_ignore_ascii_case("rm"))
 }
 
-fn target_owned_by_draft(slug: &str, editor_slug: Option<&str>, quick_notes_slug: Option<&str>) -> bool {
-    editor_slug == Some(slug) || quick_notes_slug == Some(slug)
+fn target_owned_by_draft(slug: &str, editor_slugs: &[String], quick_notes_slug: Option<&str>) -> bool {
+    editor_slugs.iter().any(|owned| owned == slug) || quick_notes_slug == Some(slug)
 }
 
 fn note_removal_success_message(note: &Note) -> String {
@@ -212,22 +212,18 @@ fn worker_authority_current(
 }
 
 impl RootWindow {
-    fn note_remove_target_is_draft_owned(&self, slug: &str, cx: &App) -> bool {
-        let editor_slug = self.note_editor_view.as_ref().and_then(|view| {
-            view.read(cx)
-                .owns_removal_slug(slug)
-                .then(|| slug.to_owned())
-        });
+    fn note_remove_target_is_draft_owned(&self, note: &Note, cx: &App) -> bool {
+        let editor_slugs = self.note_editors.owned_removal_slugs(cx);
         let quick_notes_slug = self.quick_notes_view.as_ref().and_then(|view| {
             view.read(cx)
-                .owns_removal_slug(slug, cx)
-                .then(|| slug.to_owned())
+                .owns_removal_slug(&note.slug, cx)
+                .then(|| note.slug.clone())
         });
         target_owned_by_draft(
-            slug,
-            editor_slug.as_deref(),
+            &note.slug,
+            &editor_slugs,
             quick_notes_slug.as_deref(),
-        )
+        ) || self.note_editors.reservation_blocks_note(note)
     }
 
     fn note_remove_projection_is_current(&self, binding: &SearchBinding) -> bool {
@@ -336,7 +332,7 @@ impl RootWindow {
                             if *version == request.version && Arc::ptr_eq(note, &request.note))
                 })
             && self.note_remove_projection_is_current(binding)
-            && !self.note_remove_target_is_draft_owned(&request.note.slug, cx)
+            && !self.note_remove_target_is_draft_owned(&request.note, cx)
     }
 
     fn note_remove_search_focus_is_current(
@@ -371,7 +367,7 @@ impl RootWindow {
             && !self
                 .plugin_membership_pending
                 .is_some_and(|plugin| plugin.id() == "notes")
-            && !self.note_remove_target_is_draft_owned(&request.note.slug, cx)
+            && !self.note_remove_target_is_draft_owned(&request.note, cx)
             && !self.restart_admission.is_fenced()
             && self.root_window.is_some_and(|host| host.window_id() == request.host)
             && window.window_handle().window_id() == request.host
@@ -406,7 +402,7 @@ impl RootWindow {
             || window.has_active_dialog(cx)
             || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || self.note_remove_target_is_draft_owned(&note.slug, cx)
+            || self.note_remove_target_is_draft_owned(&note, cx)
         {
             return;
         }
@@ -789,6 +785,9 @@ impl RootWindow {
         let notes_wake = self.search_catalog.providers.notes_wake.clone();
         let authority = WorkerAuthority::from(&request);
         let worker_lease = lease.clone();
+        let reservation_registry = self.note_editors.save_reservation_registry();
+        let reserved_slug = request.note.slug.clone();
+        let reserved_path = request.note.path.clone();
         let task = cx.background_executor().spawn(async move {
             let is_current = || {
                 worker_authority_current(
@@ -796,6 +795,10 @@ impl RootWindow {
                     &worker_lease,
                     &visibility,
                     &admission,
+                ) && !super::note_editor::reservation_blocks_note(
+                    &reservation_registry,
+                    &reserved_slug,
+                    &reserved_path,
                 )
             };
             let before_effect = || {
@@ -805,6 +808,10 @@ impl RootWindow {
                         &worker_lease,
                         &visibility,
                         &admission,
+                    ) && !super::note_editor::reservation_blocks_note(
+                        &reservation_registry,
+                        &reserved_slug,
+                        &reserved_path,
                     )
                 })
             };
@@ -1033,11 +1040,43 @@ mod tests {
 
     #[test]
     fn draft_gate_blocks_only_the_exact_target() {
-        assert!(target_owned_by_draft("alpha", Some("alpha"), None));
-        assert!(target_owned_by_draft("alpha", None, Some("alpha")));
-        assert!(!target_owned_by_draft("alpha", Some("beta"), None));
-        assert!(!target_owned_by_draft("alpha", None, Some("beta")));
-        assert!(!target_owned_by_draft("alpha", None, None));
+        assert!(target_owned_by_draft("alpha", &["alpha".to_owned()], None));
+        assert!(target_owned_by_draft("alpha", &[], Some("alpha")));
+        assert!(!target_owned_by_draft("alpha", &["beta".to_owned()], None));
+        assert!(!target_owned_by_draft("alpha", &[], Some("beta")));
+        assert!(!target_owned_by_draft("alpha", &[], None));
+    }
+
+    #[test]
+    fn every_open_editor_blocks_removal_of_its_slug_or_new_draft_target() {
+        let editors = vec!["first".to_owned(), "target-slug".to_owned(), "third".to_owned()];
+        assert!(target_owned_by_draft("target-slug", &editors, None));
+        assert!(target_owned_by_draft("first", &editors, None));
+        assert!(!target_owned_by_draft("unrelated", &editors, None));
+    }
+
+    #[test]
+    fn first_save_reservation_blocks_only_the_exact_remove_destination() {
+        let mut target = note("renamed");
+        target.path = "notes/renamed.md".into();
+        let registry = super::super::note_editor::save_registry_with_reservation_for_test(
+            super::super::floating_workspace::NoteEditorWindowId(8),
+            super::super::note_editor::SaveReservation {
+                attempt: 4,
+                slug: target.slug.clone(),
+                path: target.path.clone(),
+            },
+        );
+        assert!(super::super::note_editor::reservation_blocks_note(
+            &registry,
+            &target.slug,
+            &target.path,
+        ));
+        assert!(!super::super::note_editor::reservation_blocks_note(
+            &registry,
+            &target.slug,
+            std::path::Path::new("other/alpha.md"),
+        ));
     }
 
     #[test]

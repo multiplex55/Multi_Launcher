@@ -4,15 +4,26 @@
 //! only the window's body-relative presentation state and guards input against
 //! stale mounts.
 
-use super::{AppliedWindowSize, PreferredWindowSize};
+use super::{AppliedWindowSize, PreferredWindowSize, RootWindow};
+use super::gpui::{
+    DispatchPhase, Div, Hsla, IntoElement, MouseButton, MouseUpEvent, Role, SharedString, Stateful,
+    WeakEntity, canvas, div, px,
+};
+use gpui_kit::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
 
 // Matches the pinned GPUI drag threshold for release before its next move event.
 const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct FloatingWindowKey(&'static str);
+pub(super) enum FloatingWindowKey {
+    HashGenerator,
+    NoteEditor(NoteEditorWindowId),
+}
 
-pub(super) const HASH_GENERATOR_WINDOW: FloatingWindowKey = FloatingWindowKey("hash-generator");
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct NoteEditorWindowId(pub u64);
+
+pub(super) const HASH_GENERATOR_WINDOW: FloatingWindowKey = FloatingWindowKey::HashGenerator;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct MountIdentity {
@@ -66,6 +77,7 @@ struct FloatingWindowState {
     mount: Option<MountIdentity>,
     x: f32,
     y: f32,
+    preferred_size: Option<PreferredWindowSize>,
     stack_order: u64,
 }
 
@@ -90,6 +102,7 @@ impl FloatingWorkspace {
                 mount: None,
                 x: 20.0 + stagger,
                 y: 20.0 + stagger,
+                preferred_size: None,
                 stack_order: 0,
             });
             self.windows.len() - 1
@@ -109,8 +122,29 @@ impl FloatingWorkspace {
             self.windows[index].mount = None;
             self.clear_capture_for(key);
             if self.focused == Some(key) {
-                self.focused = None;
+                self.focused = self
+                    .windows
+                    .iter()
+                    .filter(|window| window.mount.is_some())
+                    .max_by_key(|window| window.stack_order)
+                    .map(|window| window.key);
             }
+        }
+    }
+
+    /// Permanently forget a closed internal window and its geometry.
+    pub fn retire(&mut self, key: FloatingWindowKey) {
+        self.clear_capture_for(key);
+        if let Some(index) = self.window_index(key) {
+            self.windows.remove(index);
+        }
+        if self.focused == Some(key) {
+            self.focused = self
+                .windows
+                .iter()
+                .filter(|window| window.mount.is_some())
+                .max_by_key(|window| window.stack_order)
+                .map(|window| window.key);
         }
     }
 
@@ -149,6 +183,38 @@ impl FloatingWorkspace {
         windows.iter().map(|window| window.key).collect()
     }
 
+    pub fn focused_window(&self) -> Option<FloatingWindowKey> {
+        self.focused.filter(|key| {
+            self.window_index(*key)
+                .is_some_and(|index| self.windows[index].mount.is_some())
+        })
+    }
+
+    pub fn preferred_size(
+        &self,
+        key: FloatingWindowKey,
+        fallback: PreferredWindowSize,
+    ) -> PreferredWindowSize {
+        self.window_index(key)
+            .and_then(|index| self.windows[index].preferred_size)
+            .unwrap_or(fallback)
+    }
+
+    pub fn set_preferred_size(
+        &mut self,
+        key: FloatingWindowKey,
+        preferred: PreferredWindowSize,
+    ) -> bool {
+        let Some(index) = self.window_index(key) else {
+            return false;
+        };
+        self.windows[index].preferred_size = Some(PreferredWindowSize {
+            width: preferred.width.max(1.0),
+            height: preferred.height.max(1.0),
+        });
+        true
+    }
+
     pub fn fitted_rect(
         &self,
         key: FloatingWindowKey,
@@ -160,8 +226,14 @@ impl FloatingWorkspace {
         let requested = FloatingRect {
             x: self.windows[index].x,
             y: self.windows[index].y,
-            width: preferred.width,
-            height: preferred.height,
+            width: self.windows[index]
+                .preferred_size
+                .unwrap_or(preferred)
+                .width,
+            height: self.windows[index]
+                .preferred_size
+                .unwrap_or(preferred)
+                .height,
         };
         Some(FittedFloatingRect {
             requested,
@@ -293,6 +365,43 @@ impl FloatingWorkspace {
         true
     }
 
+    pub fn update_resize(
+        &mut self,
+        payload: PointerCapturePayload,
+        pointer_x: f32,
+        pointer_y: f32,
+        minimum: PreferredWindowSize,
+        maximum: PreferredWindowSize,
+    ) -> bool {
+        if payload.kind != PointerKind::Resize || !self.capture_is_current(payload) {
+            return false;
+        }
+        let Some(capture) = self.pointer_capture else {
+            return false;
+        };
+        let Some(index) = self.window_index(payload.window) else {
+            return false;
+        };
+        let width = (capture.width + pointer_x - capture.pointer_x)
+            .clamp(minimum.width.min(maximum.width), maximum.width.max(minimum.width));
+        let height = (capture.height + pointer_y - capture.pointer_y)
+            .clamp(minimum.height.min(maximum.height), maximum.height.max(minimum.height));
+        let current_size = self.windows[index].preferred_size.unwrap_or(PreferredWindowSize {
+            width: capture.width,
+            height: capture.height,
+        });
+        if (width - current_size.width).abs() < f32::EPSILON
+            && (height - current_size.height).abs() < f32::EPSILON
+        {
+            return false;
+        }
+        if let Some(capture) = self.pointer_capture.as_mut() {
+            capture.moved = true;
+        }
+        self.windows[index].preferred_size = Some(PreferredWindowSize { width, height });
+        true
+    }
+
     pub fn finish_capture(&mut self, payload: PointerCapturePayload) -> bool {
         if !self
             .pointer_capture
@@ -334,6 +443,58 @@ impl FloatingWorkspace {
     }
 }
 
+/// Shared visual and hit-test boundary for attached utility windows.
+pub(super) fn floating_frame(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    rect: FittedFloatingRect,
+    surface: Hsla,
+    border: Hsla,
+    corner_radius: f32,
+    title: impl IntoElement,
+    body: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .absolute()
+        .left(px(rect.fitted.x))
+        .top(px(rect.fitted.y))
+        .occlude()
+        .w(px(rect.fitted.width))
+        .h(px(rect.fitted.height))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(surface)
+        .border_1()
+        .border_color(border)
+        .rounded(px(corner_radius))
+        .child(title)
+        .child(body)
+}
+
+/// Install the GPUI capture-phase release listener shared by attached windows.
+pub(super) fn pointer_release_capture(owner: WeakEntity<RootWindow>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let owner = owner.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, app| {
+                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                    return;
+                }
+                let _ = owner.update(app, |root, cx| {
+                    root.finish_floating_pointer_capture(event, cx);
+                });
+            });
+        },
+    )
+    .absolute()
+    .size(px(0.0))
+}
+
 pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) -> FloatingRect {
     let width = requested.width.max(1.0).min(available.width.max(1.0));
     let height = requested.height.max(1.0).min(available.height.max(1.0));
@@ -360,8 +521,8 @@ pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, FloatingWorkspace, HASH_GENERATOR_WINDOW, MountIdentity, PointerKind,
-        fit_rect,
+        FloatingRect, FloatingWindowKey, FloatingWorkspace, HASH_GENERATOR_WINDOW, MountIdentity,
+        NoteEditorWindowId, PointerKind, fit_rect,
     };
     use crate::gpui_frontend::{AppliedWindowSize, PreferredWindowSize};
 
@@ -644,7 +805,7 @@ mod tests {
     #[test]
     fn raising_a_mounted_window_updates_focus_and_paint_order() {
         let mut workspace = FloatingWorkspace::default();
-        let notes = super::FloatingWindowKey("notes");
+        let notes = super::FloatingWindowKey::NoteEditor(super::NoteEditorWindowId(1));
         workspace.mount(HASH_GENERATOR_WINDOW, mount(1));
         workspace.mount(notes, mount(2));
         assert_eq!(
@@ -660,6 +821,104 @@ mod tests {
             vec![notes, HASH_GENERATOR_WINDOW]
         );
         assert!(workspace.is_focused(HASH_GENERATOR_WINDOW));
-        assert!(!workspace.raise(super::FloatingWindowKey("closed")));
+        assert!(!workspace.raise(super::FloatingWindowKey::NoteEditor(super::NoteEditorWindowId(2))));
+    }
+
+    #[test]
+    fn note_windows_keep_independent_size_and_pointer_resize_state() {
+        let mut workspace = FloatingWorkspace::default();
+        let first = FloatingWindowKey::NoteEditor(NoteEditorWindowId(1));
+        let second = FloatingWindowKey::NoteEditor(NoteEditorWindowId(2));
+        workspace.mount(first, mount(1));
+        workspace.mount(second, mount(2));
+        let available = AppliedWindowSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let default = PreferredWindowSize {
+            width: 760.0,
+            height: 620.0,
+        };
+        let geometry = workspace.fitted_rect(first, default, available).unwrap();
+        let payload = workspace
+            .reserve_capture(first, mount(1), PointerKind::Resize)
+            .unwrap();
+        assert!(workspace.begin_capture(payload, 0.0, 0.0, geometry));
+        assert!(workspace.update_resize(
+            payload,
+            80.0,
+            40.0,
+            PreferredWindowSize {
+                width: 460.0,
+                height: 360.0,
+            },
+            PreferredWindowSize {
+                width: 8192.0,
+                height: 8192.0,
+            },
+        ));
+        assert_eq!(
+            workspace.preferred_size(first, default),
+            PreferredWindowSize {
+                width: 840.0,
+                height: 660.0,
+            }
+        );
+        assert!(workspace.update_resize(
+            payload,
+            0.0,
+            0.0,
+            PreferredWindowSize {
+                width: 460.0,
+                height: 360.0,
+            },
+            PreferredWindowSize {
+                width: 8192.0,
+                height: 8192.0,
+            },
+        ));
+        assert!(workspace.finish_capture(payload));
+        assert_eq!(
+            workspace.preferred_size(first, default),
+            default
+        );
+        assert_eq!(workspace.preferred_size(second, default), default);
+    }
+
+    #[test]
+    fn retiring_a_note_clears_its_capture_geometry_and_stack_entry() {
+        let mut workspace = FloatingWorkspace::default();
+        let first = FloatingWindowKey::NoteEditor(NoteEditorWindowId(1));
+        let second = FloatingWindowKey::NoteEditor(NoteEditorWindowId(2));
+        workspace.mount(first, mount(1));
+        workspace.mount(second, mount(2));
+        let payload = workspace
+            .reserve_capture(first, mount(1), PointerKind::Move)
+            .unwrap();
+        let geometry = workspace
+            .fitted_rect(
+                first,
+                PreferredWindowSize {
+                    width: 760.0,
+                    height: 620.0,
+                },
+                AppliedWindowSize {
+                    width: 1200.0,
+                    height: 900.0,
+                },
+            )
+            .unwrap();
+        assert!(workspace.begin_capture(payload, 12.0, 18.0, geometry));
+        workspace.retire(first);
+        assert!(!workspace.capture_is_current(payload));
+        assert_eq!(workspace.mounted_order(), vec![second]);
+        assert_eq!(workspace.focused_window(), Some(second));
+        assert!(workspace.fitted_rect(first, PreferredWindowSize {
+            width: 760.0,
+            height: 620.0,
+        }, AppliedWindowSize {
+            width: 1200.0,
+            height: 900.0,
+        }).is_none());
     }
 }
