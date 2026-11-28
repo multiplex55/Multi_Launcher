@@ -780,11 +780,12 @@ impl RootWindow {
                                 .search_catalog
                                 .resolve_result_layout(&query, root.enabled_plugins.as_ref());
                             root.launcher_results.replace(
-                                query,
+                                query.clone(),
                                 Vec::new(),
                                 layout,
                                 root.search_catalog.page_jump,
                             );
+                            root.reconcile_note_remove_results(&query);
                             root.fresh_search_enter = None;
                             root.launcher_results_scroll = ScrollHandle::new();
                         }

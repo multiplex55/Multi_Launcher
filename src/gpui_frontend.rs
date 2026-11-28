@@ -14,6 +14,7 @@ mod external_launch;
 mod history_search;
 mod missing_search;
 mod history_clear;
+mod note_remove;
 mod multi_manager_auto;
 mod file_search;
 mod folder_size;
@@ -260,6 +261,7 @@ enum LauncherResultOrigin {
     CalendarJump { serial: u64, index: usize },
     OmniNote { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     Note { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
+    NoteRemove { version: u64, note: Arc<multi_launcher::plugins::note::Note> },
     NoteNew { version: u64 },
     CachedCommand,
     Provider(String),
@@ -346,6 +348,27 @@ struct LauncherSearchCatalog {
 }
 
 use search_providers::InstalledLauncherProviders;
+
+fn notes_provider_row_is_current(
+    providers: &InstalledLauncherProviders,
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    quick_notes::current_provider(query, action, enabled, capabilities)
+        || providers
+            .note_source(&multi_launcher::common::query::split_action_filters(query).0, action)
+            .is_some()
+        || providers
+            .note_new_source(&multi_launcher::common::query::split_action_filters(query).0, action)
+            .is_some()
+        || providers
+            .note_remove_source(&multi_launcher::common::query::split_action_filters(query).0, action)
+            .is_some_and(|(version, note)| {
+                note_remove::current_provider(query, action, version, &note, enabled, capabilities)
+            })
+}
 
 impl LauncherSearchCatalog {
     fn new(
@@ -630,6 +653,7 @@ impl LauncherSearchCatalog {
                     .then(|| omni_projection.as_ref().and_then(|projection| projection.note_for(&action))).flatten();
                 if omni_source == Some(multi_launcher::plugins::omni_search::OmniSource::Note) && omni_note.is_none() { return None; }
                 let note_source = (provider == "notes").then(|| self.providers.note_source(&note_effective, &action)).flatten();
+                let note_remove_source = (provider == "notes").then(|| self.providers.note_remove_source(&note_effective, &action)).flatten();
                 let note_new = (provider == "notes").then(|| self.providers.note_new_source(&note_effective, &action)).flatten();
                 let history = (provider == "history").then(|| {
                     history_projection.and_then(|projection| projection.receipt(
@@ -660,7 +684,7 @@ impl LauncherSearchCatalog {
                 let settings_result = provider == "settings" && (settings_navigation::current_provider(raw_query, &action, None, None).is_some() || dashboard_editor::current_provider(raw_query, &action, None, None));
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -669,7 +693,7 @@ impl LauncherSearchCatalog {
                         raw_query,
                         &provider_term,
                         self.match_exact || self.fuzzy_weight <= 0.0,
-                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || note_source.is_some() || note_new.is_some() || settings_result || folder_command
+                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
                             || bookmark_authoring::normalized_add_bypass(&action, bookmark_command)
                             || (clipboard_modify_result && multi_launcher::actions::search::clipboard_modify_resolved_postfilter_bypass(raw_query, &action.action)),
                         &self.matcher,
@@ -684,6 +708,7 @@ impl LauncherSearchCatalog {
                     .or_else(|| omni_note.map(|(version, note)| LauncherResultOrigin::OmniNote { version, note }))
                     .or_else(|| omni_source.map(LauncherResultOrigin::Omni))
                     .or_else(|| note_source.map(|(version, note)| LauncherResultOrigin::Note { version, note }))
+                    .or_else(|| note_remove_source.map(|(version, note)| LauncherResultOrigin::NoteRemove { version, note }))
                     .or_else(|| note_new.map(|version| LauncherResultOrigin::NoteNew { version })).unwrap_or(LauncherResultOrigin::Provider(provider));
                 Some((action, score, origin))
             })
@@ -691,6 +716,7 @@ impl LauncherSearchCatalog {
         scored_provider_actions.retain(|(_, _, origin)| match origin {
             LauncherResultOrigin::OmniNote { version, .. } => *version == multi_launcher::plugins::note::note_version(),
             LauncherResultOrigin::NoteNew { version } => *version == multi_launcher::plugins::note::note_version(),
+            LauncherResultOrigin::NoteRemove { version, .. } => *version == multi_launcher::plugins::note::note_version(),
             _ => true,
         });
         scored_provider_actions.extend(
@@ -2501,6 +2527,7 @@ struct RootWindow {
     external_launch_preferences: ExternalLaunchPreferences,
     require_confirm_destructive: bool,
     history_clear: history_clear::Owner,
+    note_remove: note_remove::Owner,
     action_sheet: Option<action_sheet::Sheet>,
     action_sheet_serial: u64,
     context_favorite_popup: Option<ContextFavoritePopup>,
@@ -7387,6 +7414,7 @@ impl RootWindow {
     }
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
+        self.revalidate_note_remove_provider();
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.commands = self.search_catalog.providers.cached_commands(effective.as_deref());
         self.search_catalog.command_cached_entries = self.search_catalog.commands.iter().map(CachedSearchEntry::from_action).collect();
@@ -7482,6 +7510,7 @@ impl RootWindow {
         if calculator_enabled {
             let layout = self.search_catalog.resolve_result_layout(&query, self.enabled_plugins.as_ref());
             self.launcher_results.replace(query.clone(), Vec::new(), layout, self.search_catalog.page_jump);
+            self.reconcile_note_remove_results(&query);
             self.fresh_search_enter = None;
             self.launcher_results_scroll = ScrollHandle::new();
             if scroll_to_search { self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
@@ -7578,9 +7607,13 @@ impl RootWindow {
                 } else if provider == "MultiManager" {
                     multi_manager::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "notes" {
-                    quick_notes::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
-                        || self.search_catalog.providers.note_source(&multi_launcher::common::query::split_action_filters(&query).0, action).is_some()
-                        || self.search_catalog.providers.note_new_source(&multi_launcher::common::query::split_action_filters(&query).0, action).is_some()
+                    notes_provider_row_is_current(
+                        &self.search_catalog.providers,
+                        &query,
+                        action,
+                        self.enabled_plugins.as_ref(),
+                        self.enabled_capabilities.as_ref(),
+                    )
                 } else if provider == "file_lock" {
                     cfg!(windows) && file_lock::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "folder_size" {
@@ -7614,6 +7647,7 @@ impl RootWindow {
         }
         self.launcher_results
             .replace(query.clone(), actions, layout, self.search_catalog.page_jump);
+        self.reconcile_note_remove_results(&query);
         self.clipboard_modify_startup.published = self.clipboard_modify_startup.projection.take()
             .filter(|(projected, _, catalog)| projected == &query
                 && self.search_catalog.providers.clipboard_modify_catalog().read().ok()
@@ -8429,6 +8463,19 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "history")
             && history_clear::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
             self.start_history_clear(generation, index, query, result.action, source, window, cx);
+            return;
+        }
+        if let LauncherResultOrigin::NoteRemove { version, note } = &result.origin {
+            self.start_note_remove(
+                generation,
+                index,
+                query,
+                result.action,
+                *version,
+                note.clone(),
+                window,
+                cx,
+            );
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::CalendarJump { .. }) {
@@ -14050,6 +14097,7 @@ pub(crate) fn run_foundation_window(
                 external_launch_preferences: external_launch_preferences_for_root.clone(),
                 require_confirm_destructive,
                 history_clear: history_clear::Owner::default(),
+                note_remove: note_remove::Owner::default(),
                 action_sheet: None,
                 action_sheet_serial: 0,
                 context_favorite_popup: None,
@@ -14411,6 +14459,8 @@ pub(crate) fn run_foundation_window(
                         match event {
                             InputEvent::Change => {
                                 let query_text = query.read(cx).value().to_string();
+                                root.note_remove
+                                    .revoke_if_query_changed(&query_text);
                                 root.dashboard_epoch = root.dashboard_epoch.wrapping_add(1);
                                 if root.calendar_results.accept_change(&query_text, root.launcher_results.generation) {
                                     root.query_history.synchronize(&query_text);
@@ -15306,7 +15356,8 @@ pub(crate) fn run_foundation_window(
                                 if root.calendar_results.invalidate_source() {
                                     let current = root.query.read(cx).value().to_string();
                                     let layout = root.search_catalog.resolve_result_layout(&current, root.enabled_plugins.as_ref());
-                                    root.launcher_results.replace(current, Vec::new(), layout, root.search_catalog.page_jump);
+                                    root.launcher_results.replace(current.clone(), Vec::new(), layout, root.search_catalog.page_jump);
+                                    root.reconcile_note_remove_results(&current);
                                     root.fresh_search_enter = None;
                                     root.launcher_results_scroll = ScrollHandle::new();
                                 }
@@ -16671,6 +16722,66 @@ mod tests {
             },
             enabled_plugins,
         )
+    }
+
+    #[test]
+    fn note_remove_row_survives_root_publication_filter_and_composes_with_exact_origin() {
+        let catalog = completion_catalog(Vec::new(), true, None);
+        let query = "note rm Alpha";
+        let action = catalog.providers.install_test_note_remove_row(
+            query,
+            multi_launcher::plugins::note::Note {
+                title: "Alpha".into(),
+                path: "alpha.md".into(),
+                content: "# Alpha".into(),
+                tags: Vec::new(),
+                links: Vec::new(),
+                slug: "alpha".into(),
+                alias: Some("Plan".into()),
+                aliases: vec!["Plan".into()],
+                entity_refs: Vec::new(),
+            },
+        );
+        let raw = vec![("notes".to_owned(), action.clone())];
+        assert!(super::notes_provider_row_is_current(
+            &catalog.providers,
+            query,
+            &action,
+            None,
+            None,
+        ));
+        assert!(!super::notes_provider_row_is_current(
+            &catalog.providers,
+            query,
+            &action,
+            Some(&HashSet::new()),
+            None,
+        ));
+        let admitted = raw
+            .into_iter()
+            .filter(|(provider, action)| {
+                provider != "notes"
+                    || super::notes_provider_row_is_current(
+                        &catalog.providers,
+                        query,
+                        action,
+                        None,
+                        None,
+                    )
+            })
+            .collect();
+        let results = catalog.compose(query, admitted, false);
+        assert!(results.iter().any(|result| {
+            result.action.action == "note:remove:alpha"
+                && matches!(
+                    &result.origin,
+                    super::LauncherResultOrigin::NoteRemove { note, .. }
+                        if note.slug == "alpha"
+                )
+        }));
+        assert!(catalog
+            .commands
+            .contains(&multi_launcher::plugins::note::note_remove_command_action()));
     }
 
     #[test]

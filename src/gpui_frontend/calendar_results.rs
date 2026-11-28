@@ -390,6 +390,7 @@ impl RootWindow {
                         layout,
                         root.search_catalog.page_jump,
                     );
+                    root.reconcile_note_remove_results(&next);
                     root.calendar_results.replacement = Some(Replacement {
                         serial,
                         query: next.clone(),

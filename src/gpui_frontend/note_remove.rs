@@ -1,0 +1,1118 @@
+//! Checked direct-provider removal for stock `note rm` results.
+use super::*;
+use multi_launcher::plugins::note::{self, CheckedNoteRemovalOutcome, CheckedNoteRemovalRow, Note};
+
+pub(super) fn current_provider(
+    query: &str,
+    action: &Action,
+    version: u64,
+    note: &Note,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    current_route(query, action, note, enabled, capabilities)
+        && version == note::note_version()
+}
+
+fn current_route(
+    query: &str,
+    action: &Action,
+    note: &Note,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    direct_remove_query(query)
+        && enabled.is_none_or(|set| set.contains("notes"))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
+        && action == &note::note_remove_action(note)
+        && matches!(
+            parse_action(action),
+            Ok(Command::Note(multi_launcher::commands::NoteCommand::Remove { slug }))
+                if slug == note.slug
+        )
+}
+
+fn direct_remove_query(query: &str) -> bool {
+    let effective = multi_launcher::common::query::split_action_filters(query).0;
+    let Some(rest) = multi_launcher::common::strip_prefix_ci(&effective, "notes")
+        .or_else(|| multi_launcher::common::strip_prefix_ci(&effective, "note"))
+    else {
+        return false;
+    };
+    rest.split_whitespace()
+        .next()
+        .is_some_and(|command| command.eq_ignore_ascii_case("rm"))
+}
+
+fn target_owned_by_draft(slug: &str, editor_slug: Option<&str>, quick_notes_slug: Option<&str>) -> bool {
+    editor_slug == Some(slug) || quick_notes_slug == Some(slug)
+}
+
+fn note_removal_success_message(note: &Note) -> String {
+    format!(
+        "Removed note {} ({} words)",
+        note.alias.as_deref().unwrap_or(&note.title),
+        note.content.split_whitespace().count(),
+    )
+}
+
+#[derive(Clone)]
+struct SearchBinding {
+    serial: u64,
+    generation: u64,
+    index: usize,
+    query: String,
+    effective_query: String,
+    action: Action,
+    version: u64,
+    note: Arc<Note>,
+}
+
+#[derive(Default)]
+pub(super) struct Owner {
+    serial: u64,
+    active: bool,
+    claimed: bool,
+    target_slug: Option<String>,
+    binding: Option<SearchBinding>,
+    lease: Option<Arc<AtomicBool>>,
+    effect_gate: Option<Arc<external_launch::EffectGate>>,
+    permit: Option<EffectPermit>,
+    focus_guard: Option<Subscription>,
+    activation_guard: Option<Subscription>,
+}
+
+impl Owner {
+    fn revoke(&mut self) {
+        if let Some(lease) = &self.lease {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(gate) = &self.effect_gate {
+            gate.revoke_pending();
+        }
+    }
+
+    pub(super) fn revoke_if_query_changed(&mut self, query: &str) {
+        if self.active
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.query != query)
+        {
+            self.revoke();
+        }
+    }
+
+    fn rebind_result(&mut self, serial: u64, generation: u64, index: usize) {
+        if self.active && self.binding.as_ref().is_some_and(|binding| binding.serial == serial) {
+            if let Some(binding) = self.binding.as_mut() {
+                binding.generation = generation;
+                binding.index = index;
+            }
+        }
+    }
+
+    fn revoke_stale_result(&mut self) {
+        if self.effect_gate.as_ref().is_some_and(|gate| gate.is_entered()) {
+            return;
+        }
+        self.revoke();
+    }
+
+    fn claim(&mut self, serial: u64) -> bool {
+        if !self.active || self.serial != serial || self.claimed {
+            return false;
+        }
+        self.claimed = true;
+        true
+    }
+
+    fn cancel(&mut self, serial: u64) {
+        if self.active && self.serial == serial {
+            self.finish(serial);
+        }
+    }
+
+    fn finish(&mut self, serial: u64) {
+        if self.serial != serial {
+            return;
+        }
+        if let Some(lease) = self.lease.take() {
+            lease.store(false, Ordering::Release);
+        }
+        if let Some(gate) = self.effect_gate.take() {
+            gate.revoke_pending();
+        }
+        self.active = false;
+        self.claimed = false;
+        self.target_slug = None;
+        self.binding = None;
+        self.permit = None;
+        self.focus_guard = None;
+        self.activation_guard = None;
+    }
+
+    pub(super) fn revoke_if_slug(&mut self, slug: &str) {
+        if self.active && self.target_slug.as_deref() == Some(slug) {
+            self.revoke();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Request {
+    serial: u64,
+    generation: u64,
+    index: usize,
+    query: String,
+    effective_query: String,
+    action: Action,
+    version: u64,
+    note: Arc<Note>,
+    native: NativeWindow,
+    host: WindowId,
+    revision: u64,
+    focus: FocusHandle,
+}
+
+#[derive(Clone, Copy)]
+struct WorkerAuthority {
+    version: u64,
+    native: NativeWindow,
+    revision: u64,
+}
+
+impl From<&Request> for WorkerAuthority {
+    fn from(request: &Request) -> Self {
+        Self {
+            version: request.version,
+            native: request.native,
+            revision: request.revision,
+        }
+    }
+}
+
+fn worker_authority_current(
+    authority: WorkerAuthority,
+    lease: &AtomicBool,
+    visibility: &RootVisibility,
+    admission: &RestartAdmission,
+) -> bool {
+    lease.load(Ordering::Acquire)
+        && note::note_version() == authority.version
+        && !admission.is_fenced()
+        && current_foreground_identity() == Some(authority.native.identity)
+        && json_utility::native_host_current(
+            visibility,
+            authority.revision,
+            Some(authority.native),
+            false,
+        )
+}
+
+impl RootWindow {
+    fn note_remove_target_is_draft_owned(&self, slug: &str, cx: &App) -> bool {
+        let editor_slug = self.note_editor_view.as_ref().and_then(|view| {
+            view.read(cx)
+                .owns_removal_slug(slug)
+                .then(|| slug.to_owned())
+        });
+        let quick_notes_slug = self.quick_notes_view.as_ref().and_then(|view| {
+            view.read(cx)
+                .owns_removal_slug(slug, cx)
+                .then(|| slug.to_owned())
+        });
+        target_owned_by_draft(
+            slug,
+            editor_slug.as_deref(),
+            quick_notes_slug.as_deref(),
+        )
+    }
+
+    fn note_remove_projection_is_current(&self, binding: &SearchBinding) -> bool {
+        current_provider(
+            &binding.query,
+            &binding.action,
+            binding.version,
+            &binding.note,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        ) && self
+            .search_catalog
+            .providers
+            .note_remove_source(&binding.effective_query, &binding.action)
+            .is_some_and(|(version, note)| {
+                version == binding.version && Arc::ptr_eq(&note, &binding.note)
+            })
+            && !self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "notes")
+    }
+
+    pub(super) fn revalidate_note_remove_provider(&mut self) {
+        let Some(binding) = self.note_remove.binding.clone() else {
+            return;
+        };
+        if !self.note_remove_projection_is_current(&binding) {
+            self.note_remove.revoke();
+        }
+    }
+
+    pub(super) fn reconcile_note_remove_results(&mut self, query: &str) {
+        let Some(binding) = self.note_remove.binding.clone() else {
+            return;
+        };
+        if query != binding.query {
+            self.note_remove.revoke();
+            return;
+        }
+        if !self.note_remove_projection_is_current(&binding) {
+            self.note_remove.revoke_stale_result();
+            return;
+        }
+        let matching = self
+            .launcher_results
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.action == binding.action
+                    && matches!(&row.origin, LauncherResultOrigin::NoteRemove { version, note }
+                        if *version == binding.version && Arc::ptr_eq(note, &binding.note))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [index] = matching.as_slice() {
+            self.note_remove.rebind_result(
+                binding.serial,
+                self.launcher_results.generation,
+                *index,
+            );
+        } else {
+            self.note_remove.revoke_stale_result();
+        }
+    }
+
+    fn note_remove_request_is_current(
+        &self,
+        request: &Request,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let Some(binding) = self
+            .note_remove
+            .binding
+            .as_ref()
+            .filter(|binding| binding.serial == request.serial)
+        else {
+            return false;
+        };
+        self.note_remove.active
+            && self.note_remove.serial == request.serial
+            && binding.query == request.query
+            && binding.action == request.action
+            && binding.version == request.version
+            && Arc::ptr_eq(&binding.note, &request.note)
+            && !self.restart_admission.is_fenced()
+            && self.root_window.is_some_and(|host| host.window_id() == request.host)
+            && window.window_handle().window_id() == request.host
+            && window.is_window_active()
+            && self.native_window == Some(request.native)
+            && current_foreground_identity() == Some(request.native.identity)
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                request.revision,
+                Some(request.native),
+                false,
+            )
+            && self.query.read(cx).value().as_str() == request.query
+            && self
+                .launcher_results
+                .resolve_result(binding.generation, binding.index, &request.query)
+                .is_some_and(|row| {
+                    row.action == request.action
+                        && matches!(&row.origin, LauncherResultOrigin::NoteRemove { version, note }
+                            if *version == request.version && Arc::ptr_eq(note, &request.note))
+                })
+            && self.note_remove_projection_is_current(binding)
+            && !self.note_remove_target_is_draft_owned(&request.note.slug, cx)
+    }
+
+    fn note_remove_search_focus_is_current(
+        &self,
+        request: &Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.note_remove_request_is_current(request, window, cx)
+            && !window.has_active_dialog(cx)
+            && request.focus.is_focused(window)
+            && self.external_owner_is_current(Some(&request.focus), window, cx)
+    }
+
+    fn note_remove_completion_is_live(
+        &self,
+        request: &Request,
+        lease: &AtomicBool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        lease.load(Ordering::Acquire)
+            && self.note_remove.active
+            && self.note_remove.serial == request.serial
+            && current_route(
+                &request.query,
+                &request.action,
+                &request.note,
+                self.enabled_plugins.as_ref(),
+                self.enabled_capabilities.as_ref(),
+            )
+            && !self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "notes")
+            && !self.note_remove_target_is_draft_owned(&request.note.slug, cx)
+            && !self.restart_admission.is_fenced()
+            && self.root_window.is_some_and(|host| host.window_id() == request.host)
+            && window.window_handle().window_id() == request.host
+            && window.is_window_active()
+            && self.native_window == Some(request.native)
+            && current_foreground_identity() == Some(request.native.identity)
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                request.revision,
+                Some(request.native),
+                false,
+            )
+            && self.query.read(cx).value().as_str() == request.query
+            && request.focus.is_focused(window)
+            && self.external_owner_is_current(Some(&request.focus), window, cx)
+    }
+
+    pub(super) fn start_note_remove(
+        &mut self,
+        generation: u64,
+        index: usize,
+        query: String,
+        action: Action,
+        version: u64,
+        note: Arc<Note>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_remove.active
+            || self.external_launch.operation_pending()
+            || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || self.note_remove_target_is_draft_owned(&note.slug, cx)
+        {
+            return;
+        }
+        let effective_query = multi_launcher::common::query::split_action_filters(&query).0;
+        if !current_provider(
+            &query,
+            &action,
+            version,
+            &note,
+            self.enabled_plugins.as_ref(),
+            self.enabled_capabilities.as_ref(),
+        ) || !self
+            .search_catalog
+            .providers
+            .note_remove_source(&effective_query, &action)
+            .is_some_and(|(current_version, current_note)| {
+                current_version == version && Arc::ptr_eq(&current_note, &note)
+            })
+            || self
+                .plugin_membership_pending
+                .is_some_and(|plugin| plugin.id() == "notes")
+        {
+            return;
+        }
+        let Some(native) = self
+            .native_window
+            .filter(|native| current_foreground_identity() == Some(native.identity))
+        else {
+            return;
+        };
+        let Some(focus) = window.focused(cx) else {
+            return;
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let serial = self.note_remove.serial.wrapping_add(1).max(1);
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let request = Request {
+            serial,
+            generation,
+            index,
+            query,
+            effective_query,
+            action,
+            version,
+            note,
+            native,
+            host: window.window_handle().window_id(),
+            revision,
+            focus: focus.clone(),
+        };
+        let lease = Arc::new(AtomicBool::new(true));
+        let effect_gate = Arc::new(external_launch::EffectGate::default());
+        self.note_remove.serial = serial;
+        self.note_remove.active = true;
+        self.note_remove.claimed = false;
+        self.note_remove.target_slug = Some(request.note.slug.clone());
+        self.note_remove.binding = Some(SearchBinding {
+            serial,
+            generation: request.generation,
+            index: request.index,
+            query: request.query.clone(),
+            effective_query: request.effective_query.clone(),
+            action: request.action.clone(),
+            version: request.version,
+            note: request.note.clone(),
+        });
+        self.note_remove.lease = Some(lease.clone());
+        self.note_remove.effect_gate = Some(effect_gate.clone());
+        self.note_remove.permit = None;
+        let revoked = lease.clone();
+        let revoke_gate = effect_gate.clone();
+        self.note_remove.focus_guard = Some(cx.on_blur(&focus, window, move |_, _, _| {
+            revoke_gate.revoke_pending();
+            revoked.store(false, Ordering::Release);
+        }));
+        let inactive = lease.clone();
+        let inactive_gate = effect_gate.clone();
+        self.note_remove.activation_guard = Some(cx.observe_window_activation(
+            window,
+            move |_, window, _| {
+                if !window.is_window_active() {
+                    inactive_gate.revoke_pending();
+                    inactive.store(false, Ordering::Release);
+                }
+            },
+        ));
+        if !self.note_remove_search_focus_is_current(&request, window, cx) {
+            self.note_remove.finish(serial);
+            return;
+        }
+
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let authority = WorkerAuthority::from(&request);
+        let worker_action = request.action.clone();
+        let worker_note = request.note.clone();
+        let worker_lease = lease.clone();
+        let task = cx.background_executor().spawn(async move {
+            let prepared = note::prepare_checked_note_removal_if(
+                &worker_action,
+                &worker_note,
+                authority.version,
+                || {
+                    worker_authority_current(
+                        authority,
+                        &worker_lease,
+                        &visibility,
+                        &admission,
+                    )
+                },
+            );
+            (permit, prepared)
+        });
+        let host = window.window_handle();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (permit, prepared) = task.await;
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.note_remove_search_focus_is_current(&request, window, cx)
+                        || !lease.load(Ordering::Acquire)
+                    {
+                        root.note_remove.finish(serial);
+                        return;
+                    }
+                    match prepared {
+                        Ok(checked) => {
+                            root.note_remove.permit = Some(permit);
+                            if root.require_confirm_destructive {
+                                root.show_note_remove_review(
+                                    request,
+                                    checked,
+                                    lease,
+                                    window,
+                                    cx,
+                                );
+                            } else if root.note_remove.claim(serial) {
+                                root.begin_note_remove_effect(
+                                    request,
+                                    checked,
+                                    lease,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                root.note_remove.finish(serial);
+                            }
+                        }
+                        Err(error) => {
+                            root.note_remove.finish(serial);
+                            root.launcher_search_error = Some(format!(
+                                "Could not prepare note removal: {error:#}"
+                            ));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn show_note_remove_review(
+        &mut self,
+        request: Request,
+        checked: CheckedNoteRemovalRow,
+        lease: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel_focus = cx.focus_handle();
+        let owner = cx.focus_handle();
+        let root = cx.entity().downgrade();
+        let first = Cell::new(true);
+        let checked = Arc::new(Mutex::new(Some(checked)));
+        self.note_remove.focus_guard = None;
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                cancel_focus.focus(window, cx);
+            }
+            let valid = root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.note_remove_request_is_current(&request, window, cx)
+                    && lease.load(Ordering::Acquire)
+            });
+            let cancel = root.clone();
+            let accept = root.clone();
+            let keys = root.clone();
+            let escape = root.clone();
+            let request_for_accept = request.clone();
+            let checked_for_cancel = checked.clone();
+            let checked_for_accept = checked.clone();
+            let lease_for_accept = lease.clone();
+            let serial = request.serial;
+            let cancel_focus = cancel_focus.clone();
+            let owner = owner.clone();
+            let key_owner = owner.clone();
+            dialog
+                .title("Remove note?")
+                .keyboard(false)
+                .close_button(false)
+                .overlay_closable(false)
+                .child(
+                    div()
+                        .track_focus(&owner)
+                        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.modifiers != Modifiers::default()
+                                || !key_owner.contains_focused(window, cx)
+                            {
+                                return;
+                            }
+                            let escape_key = event.keystroke.key == "escape";
+                            if !escape_key
+                                && !(event.is_held
+                                    && matches!(event.keystroke.key.as_str(), "enter" | "space"))
+                            {
+                                return;
+                            }
+                            let _ = keys.update(cx, |root, cx| {
+                                if root.note_remove.active
+                                    && root.note_remove.serial == serial
+                                {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    if escape_key && !event.is_held {
+                                        root.note_remove.cancel(serial);
+                                        root.pane_escape_latched = true;
+                                        window.close_dialog(cx);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .capture_action(
+                            move |_: &gpui_kit::base::input::Escape, window, cx| {
+                                let _ = escape.update(cx, |root, cx| {
+                                    if root.note_remove.active
+                                        && root.note_remove.serial == serial
+                                    {
+                                        root.note_remove.cancel(serial);
+                                        root.pane_escape_latched = true;
+                                        window.close_dialog(cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        )
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Label::new(if valid {
+                            format!(
+                                "Remove {} from Notes?",
+                                request.note.alias.as_ref().unwrap_or(&request.note.title)
+                            )
+                        } else {
+                            "This Remove selection changed. Cancel and search again."
+                                .to_owned()
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("note-remove-cancel")
+                                        .label("Cancel")
+                                        .track_focus(&cancel_focus)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = cancel.update(cx, |root, cx| {
+                                                if root.note_remove.active
+                                                    && root.note_remove.serial == serial
+                                                {
+                                                    root.note_remove.cancel(serial);
+                                                    if let Ok(mut checked) = checked_for_cancel.lock() {
+                                                        checked.take();
+                                                    }
+                                                    window.close_dialog(cx);
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("note-remove-confirm")
+                                        .label("Remove")
+                                        .disabled(!valid)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = accept.update(cx, |root, cx| {
+                                                if !owner.contains_focused(window, cx)
+                                                    || context_stack_has_primary(
+                                                        &window.context_stack(),
+                                                        "PopupMenu",
+                                                    )
+                                                    || context_stack_has_primary(
+                                                        &window.context_stack(),
+                                                        "AlertDialog",
+                                                    )
+                                                    || !lease_for_accept.load(Ordering::Acquire)
+                                                    || !root.note_remove_request_is_current(
+                                                        &request_for_accept,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    || !root.note_remove.claim(serial)
+                                                {
+                                                    return;
+                                                }
+                                                let Some(checked) = checked_for_accept
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|mut checked| checked.take())
+                                                else {
+                                                    root.note_remove.finish(serial);
+                                                    return;
+                                                };
+                                                window.close_dialog(cx);
+                                                let weak = cx.entity().downgrade();
+                                                let request = request_for_accept.clone();
+                                                let lease = lease_for_accept.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = weak.update(cx, |root, cx| {
+                                                        root.begin_note_remove_effect(
+                                                            request,
+                                                            checked,
+                                                            lease,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    fn begin_note_remove_effect(
+        &mut self,
+        request: Request,
+        checked: CheckedNoteRemovalRow,
+        lease: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.note_remove.claimed
+            || !self.note_remove_search_focus_is_current(&request, window, cx)
+            || !lease.load(Ordering::Acquire)
+        {
+            self.note_remove.finish(request.serial);
+            return;
+        }
+        let Some(permit) = self.note_remove.permit.take() else {
+            self.note_remove.finish(request.serial);
+            return;
+        };
+        let Some(effect_gate) = self.note_remove.effect_gate.clone() else {
+            self.note_remove.finish(request.serial);
+            return;
+        };
+        if self.note_remove.focus_guard.is_none() {
+            let revoked = lease.clone();
+            let revoke_gate = effect_gate.clone();
+            self.note_remove.focus_guard = Some(cx.on_blur(
+                &request.focus,
+                window,
+                move |_, _, _| {
+                    revoke_gate.revoke_pending();
+                    revoked.store(false, Ordering::Release);
+                },
+            ));
+        }
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let notes_wake = self.search_catalog.providers.notes_wake.clone();
+        let authority = WorkerAuthority::from(&request);
+        let worker_lease = lease.clone();
+        let task = cx.background_executor().spawn(async move {
+            let is_current = || {
+                worker_authority_current(
+                    authority,
+                    &worker_lease,
+                    &visibility,
+                    &admission,
+                )
+            };
+            let before_effect = || {
+                effect_gate.claim(|| {
+                    worker_authority_current(
+                        authority,
+                        &worker_lease,
+                        &visibility,
+                        &admission,
+                    )
+                })
+            };
+            let outcome = note::remove_checked_note_with_effect(
+                checked,
+                is_current,
+                before_effect,
+            );
+            match &outcome {
+                Ok(CheckedNoteRemovalOutcome::Removed(removed))
+                | Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+                    removed,
+                    ..
+                })
+                | Ok(CheckedNoteRemovalOutcome::CommittedButNameReappeared {
+                    removed,
+                    ..
+                }) => {
+                    notes_wake.notify();
+                    multi_launcher::toast_log::append_toast_log(
+                        &note_removal_success_message(removed),
+                    );
+                }
+                Ok(CheckedNoteRemovalOutcome::EffectUncertain { .. }) => {
+                    notes_wake.notify();
+                }
+                Err(_) => {}
+            }
+            (permit, outcome)
+        });
+        let host = window.window_handle();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let (_permit, outcome) = task.await;
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    if !root.note_remove.active || root.note_remove.serial != request.serial {
+                        return;
+                    }
+                    let live = root.note_remove_completion_is_live(
+                        &request,
+                        &lease,
+                        window,
+                        cx,
+                    );
+                    root.note_remove.finish(request.serial);
+                    if !live {
+                        return;
+                    }
+                    let success_message = match &outcome {
+                        Ok(CheckedNoteRemovalOutcome::Removed(removed))
+                        | Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+                            removed,
+                            ..
+                        })
+                        | Ok(CheckedNoteRemovalOutcome::CommittedButNameReappeared {
+                            removed,
+                            ..
+                        }) => Some(note_removal_success_message(removed)),
+                        _ => None,
+                    };
+                    if let Some(message) = success_message
+                        .filter(|_| root.external_launch_preferences.enable_toasts)
+                    {
+                        root.note_removal_notification(
+                            request.serial,
+                            message,
+                            root.external_launch_preferences.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
+                    match outcome {
+                        Ok(CheckedNoteRemovalOutcome::Removed(_)) => {
+                            root.finish_note_removal_success(&request, window, cx);
+                        }
+                        Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+                            removed,
+                            cache_error,
+                        }) => {
+                            root.launcher_search_error = Some(format!(
+                                "Removed '{}', but Notes could not refresh its cache: {cache_error:#}. Inspect Notes before trying again.",
+                                removed.title
+                            ));
+                            cx.notify();
+                        }
+                        Ok(CheckedNoteRemovalOutcome::CommittedButNameReappeared {
+                            removed,
+                            current,
+                        }) => {
+                            root.finish_note_removal_success(&request, window, cx);
+                            root.launcher_search_error = Some(format!(
+                                "Removed '{}', but another note now uses the same slug as '{}'. Review Notes before removing it again.",
+                                removed.title, current.title
+                            ));
+                            cx.notify();
+                        }
+                        Ok(CheckedNoteRemovalOutcome::EffectUncertain { note, error }) => {
+                            root.launcher_search_error = Some(format!(
+                                "The removal effect for '{}' is uncertain: {error:#}. Inspect Notes before trying again.",
+                                note.title
+                            ));
+                            cx.notify();
+                        }
+                        Err(error) => {
+                            root.launcher_search_error = Some(format!(
+                                "Could not remove note: {error:#}"
+                            ));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn finish_note_removal_success(
+        &mut self,
+        request: &Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.launcher_search_error = None;
+        if let Some(view) = self.quick_notes_view.clone() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        self.refresh_launcher_results_with_viewport(request.query.clone(), false, cx);
+        if self.query.read(cx).value().as_str() != request.query
+            || self.native_window != Some(request.native)
+            || current_foreground_identity() != Some(request.native.identity)
+            || !json_utility::native_host_current(
+                &self.root_visibility,
+                request.revision,
+                Some(request.native),
+                false,
+            )
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+        {
+            cx.notify();
+            return;
+        }
+        self.open_quick_notes(window, cx);
+        if self.query.read(cx).value().as_str() == request.query
+            && self.native_window == Some(request.native)
+            && current_foreground_identity() == Some(request.native.identity)
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                request.revision,
+                Some(request.native),
+                false,
+            )
+        {
+            self.query.focus_handle(cx).focus(window, cx);
+            self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Owner, current_provider, external_launch, note, target_owned_by_draft};
+    use multi_launcher::{actions::Action, plugins::note::Note};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    fn note(slug: &str) -> Note {
+        Note {
+            title: "Alpha".into(),
+            path: "alpha.md".into(),
+            content: "# Alpha".into(),
+            tags: Vec::new(),
+            links: Vec::new(),
+            slug: slug.into(),
+            alias: Some("Plan".into()),
+            aliases: vec!["Plan".into()],
+            entity_refs: Vec::new(),
+        }
+    }
+
+    fn action(note: &Note) -> Action {
+        note::note_remove_action(note)
+    }
+
+    #[test]
+    fn exact_remove_provider_rejects_disabled_stale_and_forged_rows() {
+        let note = note("alpha");
+        let action = action(&note);
+        let version = note::note_version();
+        assert!(current_provider("note rm Plan", &action, version, &note, None, None));
+        assert!(!current_provider(
+            "note rm Plan",
+            &action,
+            version,
+            &note,
+            Some(&HashSet::new()),
+            None,
+        ));
+        assert!(!current_provider(
+            "note rm Plan",
+            &action,
+            version,
+            &note,
+            None,
+            Some(&HashMap::from([("notes".into(), Vec::new())])),
+        ));
+        assert!(!current_provider("kind:omni o note rm Plan", &action, version, &note, None, None));
+        assert!(!current_provider("note open Plan", &action, version, &note, None, None));
+        let mut forged = action.clone();
+        forged.label.push('!');
+        assert!(!current_provider("note rm Plan", &forged, version, &note, None, None));
+        let mut other = note.clone();
+        other.slug = "other".into();
+        assert!(!current_provider("note rm Plan", &action, version, &other, None, None));
+        assert!(!current_provider(
+            "note rm Plan",
+            &action,
+            version.wrapping_sub(1),
+            &note,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn draft_gate_blocks_only_the_exact_target() {
+        assert!(target_owned_by_draft("alpha", Some("alpha"), None));
+        assert!(target_owned_by_draft("alpha", None, Some("alpha")));
+        assert!(!target_owned_by_draft("alpha", Some("beta"), None));
+        assert!(!target_owned_by_draft("alpha", None, Some("beta")));
+        assert!(!target_owned_by_draft("alpha", None, None));
+    }
+
+    #[test]
+    fn confirmation_owner_claims_once_and_target_draft_revokes_the_lease() {
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(external_launch::EffectGate::default());
+        let mut owner = Owner {
+            serial: 7,
+            active: true,
+            claimed: false,
+            target_slug: Some("alpha".into()),
+            lease: Some(lease.clone()),
+            effect_gate: Some(gate.clone()),
+            ..Owner::default()
+        };
+        assert!(owner.claim(7));
+        assert!(!owner.claim(7));
+        owner.revoke_if_slug("beta");
+        assert!(lease.load(Ordering::Acquire));
+        owner.revoke_if_slug("alpha");
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(!gate.claim(|| true));
+    }
+
+    #[test]
+    fn query_change_revokes_pending_selection_and_result_rebind_preserves_exact_receipt() {
+        let target = Arc::new(note("alpha"));
+        let lease = Arc::new(AtomicBool::new(true));
+        let mut owner = Owner {
+            serial: 11,
+            active: true,
+            target_slug: Some("alpha".into()),
+            binding: Some(super::SearchBinding {
+                serial: 11,
+                generation: 4,
+                index: 2,
+                query: "note rm Plan".into(),
+                effective_query: "note rm Plan".into(),
+                action: action(&target),
+                version: note::note_version(),
+                note: target,
+            }),
+            lease: Some(lease.clone()),
+            effect_gate: Some(Arc::new(external_launch::EffectGate::default())),
+            ..Owner::default()
+        };
+        owner.rebind_result(11, 9, 0);
+        let binding = owner.binding.as_ref().unwrap();
+        assert_eq!((binding.generation, binding.index), (9, 0));
+        owner.revoke_if_query_changed("note rm Plan");
+        assert!(lease.load(Ordering::Acquire));
+        owner.revoke_if_query_changed("note rm Other");
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(!owner.effect_gate.as_ref().unwrap().claim(|| true));
+    }
+
+    #[test]
+    fn stale_result_after_effect_entry_keeps_settlement_lease() {
+        let lease = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(external_launch::EffectGate::default());
+        let mut owner = Owner {
+            active: true,
+            lease: Some(lease.clone()),
+            effect_gate: Some(gate.clone()),
+            ..Owner::default()
+        };
+        assert!(gate.claim(|| true));
+        owner.revoke_stale_result();
+        assert!(lease.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stock_removal_success_feedback_uses_alias_and_word_count() {
+        let note = note("alpha");
+        assert_eq!(
+            super::note_removal_success_message(&note),
+            "Removed note Plan (2 words)",
+        );
+    }
+}

@@ -2462,3 +2462,15 @@ The scoped locked `fast-dev` launcher check passed in 1m 01s. Independent review
 Both workflows remain Stage 2. Paired 1516 × 937 Windows List and Grid replay remains open with matching scaling and both Paste Sequences shortcuts disabled. Use the owned `f list` and `bm list` profiles. Right-click an unselected row, save an alias, cancel a Remove, then confirm it. Preserve the highlighted row while choosing, avoid changing unrelated stores, and verify exact siblings and original folder witness bytes.
 
 Continue P0.09 stock checked `note rm` in direct Search through the canonical Notes owner.
+
+### P0.09 checked Note removal from Search
+
+The direct Notes provider exposes the stock `note rm` completion and matching Remove rows. Search resolves the exact slug, full action and note snapshot through the existing cache. Once selected, a background worker verifies the canonical selected file before GPUI shows the Cancel-first review. The canonical confirmation preference can admit the same checked effect directly. The effect refuses stale Search ownership and an active editor or inline draft for the target.
+
+The shared Notes writer compares the full file contents and native identity under the mutation lock. It holds the local directory chain, checks the exact parent and filename, and confirms absence after closing the deleting handle. It distinguishes an unconfirmed disposition, a confirmed deletion with cache publication failure and a replaced name. Cached Notes updates and the stock success log are delivered independently of old focus. A still-current success reveals retained Quick Notes and returns focus to Search, with a success toast when enabled. The retained query, visibility, History and Usage keep their ordinary ownership.
+
+The locked `fast-dev` shared checks passed in 1m 59s and 29.38s. The first integrated check caught one launcher input-borrow issue after compiling the shared library. The corrected launcher check passed in 13.79s. Independent review cleared the exact native parent and outcome checks, Search publication and retirement, and settlement ownership. The initial grouped build caught a test-only unqualified helper call. After correction the grouped link finished in 18m 08s. Nextest run `8e152271-8e1f-47b3-a0b4-d671796d3ef0` passed all seventeen focused tests in 5.206s across two binaries, with 9684 skipped.
+
+P0.09 remains Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scale and both Paste Sequences shortcuts disabled. Use the owned notes with a title/alias collision. Check Cancel, held input, exact Remove, direct opt-out, sibling bytes, unchanged unrelated draft, Search refresh and the success return. Checked removal requires an ordinary local Windows path, and its component spelling must match the held on-disk directory. Quick Notes row actions and other remaining G12 criteria keep their own owners.
+
+Continue P0.14 live Require confirm for destructive actions with an admission-time snapshot in History Clear and Note Remove.

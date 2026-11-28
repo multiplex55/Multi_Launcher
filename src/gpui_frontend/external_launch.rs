@@ -645,6 +645,10 @@ const EFFECT_PENDING: u8 = 0;
 const EFFECT_ENTERED: u8 = 1;
 const EFFECT_REVOKED: u8 = 2;
 impl EffectGate {
+    pub(super) fn is_entered(&self) -> bool {
+        self.0.load(Ordering::Acquire) == EFFECT_ENTERED
+    }
+
     pub(super) fn revoke_pending(&self) -> bool {
         self.0.compare_exchange(EFFECT_PENDING, EFFECT_REVOKED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
@@ -1409,6 +1413,7 @@ fn switch_receipt_foreground_current(
 }
 
 struct ExternalNotification;
+struct NoteRemovalNotification;
 
 impl RootWindow {
     pub(super) fn start_gesture_external(&mut self, guard: super::gesture_query::Request, cx: &mut Context<Self>) {
@@ -2459,6 +2464,34 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         multi_launcher::toast_log::append_toast_log(&message);
+        self.present_notification::<ExternalNotification>(
+            ticket, index, message, error, duration, window, cx,
+        );
+    }
+
+    pub(super) fn note_removal_notification(
+        &self,
+        ticket: u64,
+        message: String,
+        duration: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.present_notification::<NoteRemovalNotification>(
+            ticket, 0, message, false, duration, window, cx,
+        );
+    }
+
+    fn present_notification<Id: 'static>(
+        &self,
+        ticket: u64,
+        index: usize,
+        message: String,
+        error: bool,
+        duration: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = format!("{ticket}:{index}");
         let notification = if error {
             Notification::error(message)
@@ -2467,7 +2500,7 @@ impl RootWindow {
         };
         window.push_notification(
             notification
-                .id1::<ExternalNotification>(key.clone())
+                .id1::<Id>(key.clone())
                 .delivery(NotificationDelivery::InApp)
                 .autohide(false),
             cx,
@@ -2478,7 +2511,7 @@ impl RootWindow {
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(delay).await;
             let _ = window_handle.update(cx, |_, window, app| {
-                window.remove_notification1::<ExternalNotification>(key, app)
+                window.remove_notification1::<Id>(key, app)
             });
         })
         .detach();

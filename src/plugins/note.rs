@@ -107,6 +107,67 @@ pub struct Note {
     pub entity_refs: Vec<EntityRef>,
 }
 
+/// A stock `note rm` result bound to the exact note observed in the Notes
+/// cache. The action keeps the existing title/alias projection while the
+/// private receipt carries the checked removal authority.
+pub struct CheckedNoteRemovalRow {
+    action: Action,
+    receipt: NoteRemovalReceipt,
+}
+
+impl CheckedNoteRemovalRow {
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+}
+
+struct NoteRemovalReceipt {
+    note: Note,
+    #[cfg(windows)]
+    directory: NoteRemovalDirectoryProof,
+    #[cfg(windows)]
+    file_identity: NoteRemovalFileIdentity,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct NoteRemovalDirectoryProof {
+    notes_path: PathBuf,
+    configured_path: PathBuf,
+    resolved_path: PathBuf,
+    identities: Vec<crate::file_operations::NativeFileIdentity>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NoteRemovalFileIdentity {
+    file_id: crate::file_operations::NativeFileIdentity,
+    creation_time: u64,
+}
+
+/// A note removal that committed to disk but could not publish the resulting
+/// Notes cache. Callers can report the committed effect without retrying it.
+pub enum CheckedNoteRemovalOutcome {
+    Removed(Note),
+    CommittedButCachePublicationFailed {
+        removed: Note,
+        cache_error: anyhow::Error,
+    },
+    /// The native disposition or its name effect could not be confirmed.
+    /// The receipt is consumed; callers must inspect Notes before offering a
+    /// new Remove action instead of retrying this effect automatically.
+    EffectUncertain {
+        note: Note,
+        error: anyhow::Error,
+    },
+    /// The selected object was removed, then a note with the same exact slug
+    /// appeared before the post-commit inventory was published.
+    CommittedButNameReappeared {
+        removed: Note,
+        current: Note,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteLinkMenuTarget {
     pub slug: String,
@@ -1014,10 +1075,20 @@ pub fn unused_assets() -> Vec<String> {
 pub fn load_notes() -> anyhow::Result<Vec<Note>> {
     let dir = notes_dir();
     std::fs::create_dir_all(&dir)?;
+    load_notes_in_dir(&dir, &dir)
+}
+
+/// Read notes from a pinned directory while preserving the canonical path
+/// spelling returned by the configured Notes location. The caller owns any
+/// required directory-creation policy.
+fn load_notes_in_dir(
+    scan_dir: &std::path::Path,
+    note_path_root: &std::path::Path,
+) -> anyhow::Result<Vec<Note>> {
     let mut notes = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
+    for entry in std::fs::read_dir(scan_dir)? {
         let entry = entry?;
-        let path = entry.path();
+        let path = note_path_root.join(entry.file_name());
         if path.extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
@@ -1026,7 +1097,7 @@ pub fn load_notes() -> anyhow::Result<Vec<Note>> {
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let content = std::fs::read_to_string(&path)?;
+        let content = std::fs::read_to_string(entry.path())?;
         let aliases = extract_aliases(&content);
         let alias = aliases.first().cloned();
         let title = content
@@ -1897,6 +1968,465 @@ pub fn read_note_exact_if(
     Ok(Some(note))
 }
 
+/// Prepare one selected stock `note rm` result for checked removal.
+///
+/// The search projection remains in-memory. The caller supplies the exact
+/// Action, Notes-cache row and cache revision already bound to the selected
+/// result; this worker-side boundary verifies only that row and captures its
+/// full path, content and native file identity. Aliases are filtering/display
+/// data only and never become removal identities.
+pub fn prepare_checked_note_removal_if(
+    action: &Action,
+    note: &Note,
+    cache_version: u64,
+    is_current: impl Fn() -> bool,
+) -> anyhow::Result<CheckedNoteRemovalRow> {
+    #[cfg(not(windows))]
+    {
+        let _ = (action, note, cache_version, is_current);
+        anyhow::bail!("Checked note removal requires Windows handle verification")
+    }
+
+    #[cfg(windows)]
+    {
+        prepare_checked_note_removal_windows(action, note, cache_version, &is_current)
+    }
+}
+
+/// Commit exactly one checked stock note removal.
+///
+/// `before_effect` is the caller's final authority claim. The current-state
+/// predicate is checked again immediately after that claim and before the
+/// held file is marked for deletion. A committed delete whose cache refresh
+/// fails is returned as a distinct outcome so callers do not retry it.
+pub fn remove_checked_note_with_effect(
+    row: CheckedNoteRemovalRow,
+    is_current: impl Fn() -> bool,
+    before_effect: impl Fn() -> bool,
+) -> anyhow::Result<CheckedNoteRemovalOutcome> {
+    #[cfg(not(windows))]
+    {
+        let _ = (row, is_current, before_effect);
+        anyhow::bail!("Checked note removal requires Windows handle verification")
+    }
+
+    #[cfg(windows)]
+    {
+        remove_checked_note_windows(row, &is_current, &before_effect)
+    }
+}
+
+#[cfg(windows)]
+fn prepare_checked_note_removal_windows(
+    action: &Action,
+    note: &Note,
+    cache_version: u64,
+    is_current: &dyn Fn() -> bool,
+) -> anyhow::Result<CheckedNoteRemovalRow> {
+    use crate::archive::transfer_native::{
+        TransferIo,
+    };
+    use crate::file_operations::ScanCancellation;
+
+    anyhow::ensure!(is_current(), "Note removal preparation was superseded");
+    anyhow::ensure!(action == &note_remove_action(note), "Selected Action is not this note's stock Remove result");
+    let _mutation = NOTE_MUTATION_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
+    anyhow::ensure!(is_current(), "Note removal preparation was superseded");
+    verify_note_removal_cache_candidate(note, cache_version)?;
+
+    let notes_path = notes_dir();
+    let configured_path = std::path::absolute(&notes_path)?;
+    let (directory, proof) = open_note_removal_directory(&configured_path, &notes_path)?;
+    let leaf = note_removal_leaf(&note.slug)?;
+    ensure_note_source_path(&note.path, &proof, &leaf)?;
+    anyhow::ensure!(is_current(), "Note removal preparation was superseded");
+    let file = directory
+        .open_read(leaf.as_os_str())
+        .map_err(|error| anyhow::anyhow!("open checked note {}: {error:?}", note.slug))?;
+    let file_path = crate::file_operations::final_path_for_handle_verbatim(file.file())
+        .with_context(|| format!("resolve checked note {}", note.slug))?;
+    let expected_path = proof.resolved_path.join(&leaf);
+    anyhow::ensure!(
+        note_removal_handle_path_is_exact(&file_path, &proof.resolved_path, &leaf)
+            && file_path == expected_path,
+        "Note path changed while preparing removal");
+    let io = TransferIo::new(ScanCancellation::new());
+    anyhow::ensure!(transfer_file_matches_content(&io, &file, note.content.as_bytes(), is_current)?,
+        "Note content changed while preparing removal");
+    let metadata = file.file().metadata()?;
+    use std::os::windows::fs::MetadataExt;
+    let file_identity = NoteRemovalFileIdentity {
+        file_id: file.identity(),
+        creation_time: metadata.creation_time(),
+    };
+    anyhow::ensure!(is_current(), "Note removal preparation was superseded");
+    verify_note_removal_cache_candidate(note, cache_version)?;
+    let mut verified_note = note.clone();
+    verified_note.path = file_path;
+    Ok(CheckedNoteRemovalRow {
+        action: action.clone(),
+        receipt: NoteRemovalReceipt {
+            note: verified_note,
+            directory: proof,
+            file_identity,
+        },
+    })
+}
+
+#[cfg(windows)]
+fn remove_checked_note_windows(
+    row: CheckedNoteRemovalRow,
+    is_current: &dyn Fn() -> bool,
+    before_effect: &dyn Fn() -> bool,
+) -> anyhow::Result<CheckedNoteRemovalOutcome> {
+    use crate::archive::transfer_native::TransferIo;
+    use crate::file_operations::ScanCancellation;
+
+    let receipt = row.receipt;
+    let _mutation = NOTE_MUTATION_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
+    anyhow::ensure!(is_current(), "Note removal was superseded");
+
+    let notes_path = notes_dir();
+    let configured_path = std::path::absolute(&notes_path)?;
+    anyhow::ensure!(notes_path == receipt.directory.notes_path,
+        "Notes directory spelling changed since the Remove result was shown");
+    anyhow::ensure!(configured_path == receipt.directory.configured_path,
+        "Notes directory changed since the Remove result was shown");
+    let (directory, current_proof) = open_note_removal_directory(&configured_path, &notes_path)?;
+    anyhow::ensure!(current_proof.identities == receipt.directory.identities
+        && current_proof.resolved_path == receipt.directory.resolved_path,
+        "Notes directory changed since the Remove result was shown");
+
+    let leaf = note_removal_leaf(&receipt.note.slug)?;
+    verify_note_removal_cache(&receipt, &leaf)?;
+
+    let relocation = directory
+        .open_move_relocation(leaf.as_os_str(), receipt.file_identity.file_id, true)
+        .map_err(|error| anyhow::anyhow!("open checked note for removal: {error:?}"))?;
+    let actual_identity = relocation.identity();
+    use std::os::windows::fs::MetadataExt;
+    anyhow::ensure!(
+        actual_identity == receipt.file_identity.file_id
+            && relocation.file().metadata()?.creation_time() == receipt.file_identity.creation_time,
+        "Note file was replaced since the Remove result was shown"
+    );
+    let file_path = crate::file_operations::final_path_for_handle_verbatim(relocation.file())
+        .context("resolve held note before removal")?;
+    anyhow::ensure!(
+        note_removal_handle_path_is_exact(&file_path, &receipt.directory.resolved_path, &leaf)
+            && file_path == receipt.note.path,
+        "Note path changed since the Remove result was shown");
+    let transfer = relocation
+        .data_file()
+        .ok_or_else(|| anyhow::anyhow!("checked note removal did not retain verified content access"))?;
+    let io = TransferIo::new(ScanCancellation::new());
+    anyhow::ensure!(transfer_file_matches_content(&io, transfer, receipt.note.content.as_bytes(), is_current)?,
+        "Note content changed since the Remove result was shown");
+
+    // Recheck only the selected exact cache identity with the held target.
+    // Unrelated notes may have arrived since this row was prepared; the
+    // post-commit reload below preserves them in the canonical cache.
+    verify_note_removal_cache(&receipt, &leaf)?;
+    anyhow::ensure!(is_current(), "Note removal was superseded");
+    anyhow::ensure!(before_effect(), "Note removal authority was revoked");
+    anyhow::ensure!(is_current(), "Note removal was superseded");
+    anyhow::ensure!(
+        note_removal_directory_is_still_configured(&receipt.directory),
+        "Notes directory changed before removal"
+    );
+    verify_note_removal_cache(&receipt, &leaf)?;
+    anyhow::ensure!(is_current(), "Note removal was superseded");
+    let disposition = relocation.mark_delete_pending();
+    drop(relocation);
+    let disposition_uncertain = match disposition {
+        Ok(()) => None,
+        Err(error) if error.unconfirmed_name_effect() => Some(format!(
+            "native disposition reported an unconfirmed effect: {error:?}"
+        )),
+        Err(error) => return Err(anyhow::anyhow!("delete checked note: {error:?}")),
+    };
+    if let Some(disposition) = disposition_uncertain {
+        let observation = confirm_note_removal_absence(&directory, &leaf).err();
+        let error = match observation {
+            Some(observation) => anyhow::anyhow!(
+                "{disposition}; could not prove the exact note name absent: {observation:#}"
+            ),
+            None => anyhow::anyhow!(
+                "{disposition}; the exact note name is currently absent, but the deleting actor is unknown"
+            ),
+        };
+        return Ok(CheckedNoteRemovalOutcome::EffectUncertain {
+            note: receipt.note,
+            error,
+        });
+    }
+    if let Err(observation) = confirm_note_removal_absence(&directory, &leaf) {
+        return Ok(CheckedNoteRemovalOutcome::EffectUncertain {
+            note: receipt.note,
+            error: observation.context("note removal effect is uncertain; inspect Notes before retrying"),
+        });
+    }
+
+    let removed = receipt.note;
+    if !note_removal_directory_is_still_configured(&receipt.directory) {
+        return Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+            removed,
+            cache_error: anyhow::anyhow!("note was removed from disk, but the Notes directory changed before cache publication"),
+        });
+    }
+    let next_notes = match load_notes_in_dir(
+        &receipt.directory.resolved_path,
+        &receipt.directory.notes_path,
+    ) {
+        Ok(notes) => notes,
+        Err(cache_error) => {
+            return Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+                removed,
+                cache_error: cache_error.context("note was removed from disk, but current Notes could not be reloaded"),
+            });
+        }
+    };
+    if !note_removal_directory_is_still_configured(&receipt.directory) {
+        return Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+            removed,
+            cache_error: anyhow::anyhow!("note was removed from disk, but the Notes directory changed during reload"),
+        });
+    }
+    let reappeared = next_notes
+        .iter()
+        .find(|note| note.slug == removed.slug)
+        .cloned();
+    match publish_note_cache(next_notes).context("note was removed from disk, but the updated cache could not be published") {
+        Ok(_) => match reappeared {
+            Some(current) => Ok(CheckedNoteRemovalOutcome::CommittedButNameReappeared {
+                removed,
+                current,
+            }),
+            None => Ok(CheckedNoteRemovalOutcome::Removed(removed)),
+        },
+        Err(cache_error) => Ok(CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed {
+            removed,
+            cache_error,
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn open_note_removal_directory(
+    configured_path: &std::path::Path,
+    notes_path: &std::path::Path,
+) -> anyhow::Result<(
+    crate::archive::transfer_native::TransferDirectory,
+    NoteRemovalDirectoryProof,
+)> {
+    use crate::archive::transfer_native::TransferDirectory;
+
+    anyhow::ensure!(
+        std::path::absolute(notes_path)? == configured_path,
+        "Notes path spelling changed while resolving its configured location"
+    );
+    let (root_path, components) = crate::archive::transfer_native::split_local_absolute_path(configured_path)
+        .map_err(|error| anyhow::anyhow!("validate Notes directory path: {error:?}"))?;
+    let mut directory = TransferDirectory::open_root(&root_path)
+        .map_err(|error| anyhow::anyhow!("open Notes volume root: {error:?}"))?;
+    let mut identities = vec![directory.identity()];
+    for component in &components {
+        directory = directory
+            .open_child(component.as_os_str())
+            .map_err(|error| anyhow::anyhow!("open Notes directory component: {error:?}"))?;
+        identities.push(directory.identity());
+    }
+    directory
+        .verify_identity()
+        .map_err(|error| anyhow::anyhow!("verify Notes directory chain: {error:?}"))?;
+    let resolved_path = crate::file_operations::final_path_for_handle_verbatim(directory.file())
+        .context("resolve verified Notes directory")?;
+    anyhow::ensure!(
+        note_removal_directory_path_is_exact(configured_path, &resolved_path),
+        "Notes directory path resolved through a case-distinct component"
+    );
+    Ok((
+        directory,
+        NoteRemovalDirectoryProof {
+            notes_path: notes_path.to_owned(),
+            configured_path: configured_path.to_owned(),
+            resolved_path,
+            identities,
+        },
+    ))
+}
+
+#[cfg(windows)]
+fn note_removal_directory_is_still_configured(proof: &NoteRemovalDirectoryProof) -> bool {
+    let notes_path = notes_dir();
+    notes_path == proof.notes_path
+        && std::path::absolute(&notes_path)
+            .ok()
+            .is_some_and(|path| path == proof.configured_path)
+}
+
+#[cfg(windows)]
+fn note_removal_leaf(slug: &str) -> anyhow::Result<std::ffi::OsString> {
+    use std::path::Component;
+
+    anyhow::ensure!(
+        !slug.is_empty()
+            && !slug.chars().any(|character| {
+                matches!(character, ':' | '\\' | '/' | '\0' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+            && !slug.ends_with('.')
+            && !slug.ends_with(' '),
+        "Note slug is not a canonical file identity"
+    );
+    let mut components = std::path::Path::new(slug).components();
+    anyhow::ensure!(matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+        "Note slug is not a canonical file identity");
+    let leaf = std::ffi::OsString::from(format!("{slug}.md"));
+    anyhow::ensure!(std::path::Path::new(&leaf).file_stem().and_then(|stem| stem.to_str()) == Some(slug),
+        "Note slug is not a canonical file identity");
+    Ok(leaf)
+}
+
+#[cfg(windows)]
+fn ensure_note_source_path(
+    path: &std::path::Path,
+    proof: &NoteRemovalDirectoryProof,
+    leaf: &std::ffi::OsStr,
+) -> anyhow::Result<()> {
+    let absolute = std::path::absolute(path)?;
+    anyhow::ensure!(absolute == proof.configured_path.join(leaf),
+        "Note path is outside the canonical Notes directory");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_note_removal_cache_candidate(note: &Note, expected_version: u64) -> anyhow::Result<()> {
+    let cache = CACHE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("note cache lock poisoned while preparing removal"))?;
+    let version = NOTE_VERSION.load(Ordering::SeqCst);
+    anyhow::ensure!(version == expected_version, "Notes changed since the selected Remove result was projected");
+    let mut exact = cache.notes.iter().filter(|cached| cached.slug == note.slug);
+    let Some(cached) = exact.next() else {
+        anyhow::bail!("Selected note is no longer in the Notes cache");
+    };
+    anyhow::ensure!(exact.next().is_none(), "Note slug is ambiguous in the current Notes cache");
+    anyhow::ensure!(cached == note, "Selected note changed since the Remove result was projected");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_note_removal_cache(
+    receipt: &NoteRemovalReceipt,
+    leaf: &std::ffi::OsStr,
+) -> anyhow::Result<()> {
+    let cache = CACHE
+        .lock()
+        .map_err(|_| anyhow::anyhow!("note cache lock poisoned while rechecking removal"))?;
+    let mut exact = cache.notes.iter().filter(|note| note.slug == receipt.note.slug);
+    let Some(note) = exact.next() else {
+        anyhow::bail!("Note changed or was removed; reopen the result before removing it");
+    };
+    anyhow::ensure!(exact.next().is_none(), "Note slug is ambiguous in the current Notes store");
+    ensure_note_source_path(&note.path, &receipt.directory, leaf)?;
+    anyhow::ensure!(
+        note.content == receipt.note.content
+            && note.title == receipt.note.title
+            && note.aliases == receipt.note.aliases,
+        "Note changed since the Remove result was shown"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn confirm_note_removal_absence(
+    directory: &crate::archive::transfer_native::TransferDirectory,
+    leaf: &std::ffi::OsStr,
+) -> anyhow::Result<()> {
+    match directory.open_relative_metadata(leaf) {
+        Ok(_file) => anyhow::bail!("the requested note name remains present or a case-insensitive sibling prevents absence proof"),
+        Err(error) if crate::archive::transfer_native::is_missing_relative_leaf(&error) => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("could not confirm note name absence: {error:?}")),
+    }
+}
+
+#[cfg(windows)]
+fn note_removal_handle_path_is_exact(
+    path: &std::path::Path,
+    verified_parent: &std::path::Path,
+    leaf: &std::ffi::OsStr,
+) -> bool {
+    path.parent() == Some(verified_parent) && path.file_name() == Some(leaf)
+}
+
+#[cfg(windows)]
+fn note_removal_directory_path_is_exact(
+    configured_path: &std::path::Path,
+    resolved_path: &std::path::Path,
+) -> bool {
+    use std::path::{Component, Prefix};
+
+    let mut configured_components = configured_path.components();
+    let mut resolved_components = resolved_path.components();
+    let configured_drive = match configured_components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive.to_ascii_uppercase(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let resolved_drive = match resolved_components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive.to_ascii_uppercase(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if configured_drive != resolved_drive
+        || !matches!(configured_components.next(), Some(Component::RootDir))
+        || !matches!(resolved_components.next(), Some(Component::RootDir))
+    {
+        return false;
+    }
+
+    loop {
+        match (configured_components.next(), resolved_components.next()) {
+            (Some(Component::Normal(configured)), Some(Component::Normal(resolved)))
+                if configured == resolved => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn transfer_file_matches_content(
+    io: &crate::archive::transfer_native::TransferIo,
+    file: &crate::archive::transfer_native::TransferFile,
+    expected: &[u8],
+    is_current: &dyn Fn() -> bool,
+) -> anyhow::Result<bool> {
+    let metadata = file.file().metadata()?;
+    if metadata.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut offset = 0_usize;
+    while offset < expected.len() {
+        anyhow::ensure!(is_current(), "Note content verification was superseded");
+        let requested = (expected.len() - offset).min(64 * 1024);
+        let (bytes, read) = io.read_at(file, offset as u64, requested)?;
+        if read == 0 || read > requested || bytes[..read] != expected[offset..offset + read] {
+            return Ok(false);
+        }
+        offset += read;
+    }
+    Ok(true)
+}
+
 /// Write a Quick Notes draft under the canonical note mutation lock.
 pub fn write_quick_note_if(
     draft: QuickNoteDraft<'_>,
@@ -2519,6 +3049,15 @@ fn note_matches_title_or_alias(matcher: &SkimMatcherV2, note: &Note, filter: &st
             .any(|a| note_fuzzy_match_ci(matcher, a, filter))
 }
 
+pub fn note_remove_action(note: &Note) -> Action {
+    Action {
+        label: format!("Remove {}", note.alias.as_ref().unwrap_or(&note.title)),
+        desc: "Note".into(),
+        action: format!("note:remove:{}", note.slug),
+        args: None,
+    }
+}
+
 fn note_query_action(command: NoteRelationshipCommand, query: &str) -> Action {
     Action {
         label: format!("{} for {}", command.query_name(), query),
@@ -2763,6 +3302,11 @@ fn note_command_action(label: &str, action: &str) -> Action {
     }
 }
 
+/// The stock completion that enters the direct Notes removal query.
+pub fn note_remove_command_action() -> Action {
+    note_command_action("note rm", "query:note rm ")
+}
+
 fn note_command_suggestions(
     backlinks_enabled: bool,
     aliases_enabled: bool,
@@ -2785,7 +3329,7 @@ fn note_command_suggestions(
         note_command_action("note meta", "query:note meta"),
         note_command_action("note meta wrap-links", "query:note meta wrap-links "),
         note_command_action("note meta wrap-links <note>", "query:note meta wrap-links "),
-        note_command_action("note rm", "query:note rm "),
+        note_remove_command_action(),
         note_command_action("note reload", "note:reload"),
         note_command_action("notes unused", "note:unused_assets"),
     ];
@@ -2850,7 +3394,7 @@ fn note_root_suggestions(backlinks_enabled: bool, templates_enabled: bool) -> Ve
         note_command_action("note open", "query:note open "),
         note_command_action("note today", "query:note today"),
         note_command_action("note link", "query:note link "),
-        note_command_action("note rm", "query:note rm "),
+        note_remove_command_action(),
         note_command_action("note reload", "note:reload"),
         note_command_action("notes unused", "note:unused_assets"),
     ]);
@@ -3172,12 +3716,7 @@ impl Plugin for NotePlugin {
                         .notes
                         .iter()
                         .filter(|n| note_matches_title_or_alias(&self.matcher, n, filter))
-                        .map(|n| Action {
-                            label: format!("Remove {}", n.alias.as_ref().unwrap_or(&n.title)),
-                            desc: "Note".into(),
-                            action: format!("note:remove:{}", n.slug),
-                            args: None,
-                        })
+                        .map(note_remove_action)
                         .collect();
                 }
                 "unused" if args.is_empty() => {
@@ -6247,5 +6786,192 @@ Body",
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].slug, "beta");
         assert_eq!(note_cache_snapshot()[0].slug, "beta");
+    }
+
+    #[cfg(windows)]
+    fn checked_remove_row(filter: &str, slug: &str) -> CheckedNoteRemovalRow {
+        let (version, notes) = note_cache_snapshot_with_version().unwrap();
+        let (plugin, _) = test_plugin_with_notes(notes.clone());
+        let action = plugin
+            .search(&format!("note rm {filter}"))
+            .into_iter()
+            .find(|action| action.action == format!("note:remove:{slug}"))
+            .expect("stock Remove action exists");
+        let note = notes
+            .iter()
+            .find(|note| note.slug == slug)
+            .expect("stock Remove action has a canonical note row");
+        prepare_checked_note_removal_if(&action, note, version, || true).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn write_checked_remove_fixture(dir: &std::path::Path) {
+        std::fs::write(dir.join("target.md"), "# Target\n\nremove this note\n").unwrap();
+        std::fs::write(
+            dir.join("alias-owner.md"),
+            "# Unrelated Note\nAlias: Target\n\nkeep this sibling\n",
+        )
+        .unwrap();
+        refresh_cache().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_requires_the_exact_leaf_case() {
+        let parent = std::path::Path::new(r"\\?\C:\Notes");
+        let leaf = std::ffi::OsStr::new("target.md");
+
+        assert!(note_removal_handle_path_is_exact(
+            &parent.join("target.md"),
+            parent,
+            leaf,
+        ));
+        assert!(!note_removal_handle_path_is_exact(
+            &parent.join("Target.md"),
+            parent,
+            leaf,
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_rejects_a_case_distinct_notes_directory_component() {
+        assert!(note_removal_directory_path_is_exact(
+            std::path::Path::new(r"C:\Notes\Subfolder"),
+            std::path::Path::new(r"\\?\c:\Notes\Subfolder"),
+        ));
+        assert!(!note_removal_directory_path_is_exact(
+            std::path::Path::new(r"C:\Notes\subfolder"),
+            std::path::Path::new(r"\\?\C:\Notes\Subfolder"),
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_uses_exact_slug_when_filter_matches_another_notes_alias() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let _original_cache = publish_note_cache_for_test(Vec::new());
+        write_checked_remove_fixture(dir.path());
+
+        let (version, notes) = note_cache_snapshot_with_version().unwrap();
+        let (plugin, _) = test_plugin_with_notes(notes.clone());
+        let projected = plugin.search("note rm Target");
+        assert!(projected
+            .iter()
+            .any(|action| action.action == "note:remove:alias-owner"));
+        let target_action = projected
+            .into_iter()
+            .find(|action| action.action == "note:remove:target")
+            .expect("slug row is projected separately from alias matches");
+        assert_eq!(target_action.label, "Remove Target");
+        let target_note = notes.iter().find(|note| note.slug == "target").unwrap();
+        let target = prepare_checked_note_removal_if(&target_action, target_note, version, || true)
+            .unwrap();
+        let mut late_sibling = test_note("Late Sibling", "late-sibling", "# Late Sibling\n\nkeep this new sibling");
+        save_note(&mut late_sibling, true).unwrap();
+        match remove_checked_note_with_effect(target, || true, || true).unwrap() {
+            CheckedNoteRemovalOutcome::Removed(note) => assert_eq!(note.slug, "target"),
+            CheckedNoteRemovalOutcome::CommittedButCachePublicationFailed { .. } => {
+                panic!("fixture cache publication should succeed")
+            }
+            CheckedNoteRemovalOutcome::EffectUncertain { .. } => {
+                panic!("the held-target disposition should be confirmed")
+            }
+            CheckedNoteRemovalOutcome::CommittedButNameReappeared { .. } => {
+                panic!("the exact note name should remain absent")
+            }
+        }
+
+        assert!(!dir.path().join("target.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("alias-owner.md")).unwrap(),
+            "# Unrelated Note\nAlias: Target\n\nkeep this sibling\n"
+        );
+        let notes = load_notes().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().any(|note| note.slug == "alias-owner"));
+        assert!(notes.iter().any(|note| note.slug == "late-sibling"));
+        assert_eq!(note_cache_snapshot().len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_rejects_changed_target_and_preserves_sibling() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let _original_cache = publish_note_cache_for_test(Vec::new());
+        write_checked_remove_fixture(dir.path());
+        let row = checked_remove_row("Target", "target");
+
+        let changed = "# Target\n\nchanged outside the checked editor\n";
+        std::fs::write(dir.path().join("target.md"), changed).unwrap();
+        assert!(remove_checked_note_with_effect(row, || true, || true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
+            changed
+        );
+        assert!(dir.path().join("alias-owner.md").exists());
+        assert!(std::fs::read_to_string(dir.path().join("alias-owner.md"))
+            .unwrap()
+            .contains("keep this sibling"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_rejects_replaced_target_and_preserves_sibling() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let _original_cache = publish_note_cache_for_test(Vec::new());
+        write_checked_remove_fixture(dir.path());
+        let row = checked_remove_row("Target", "target");
+
+        let original_path = dir.path().join("target.md");
+        std::fs::rename(&original_path, dir.path().join("target-moved.md")).unwrap();
+        std::fs::write(&original_path, "# Target\n\nremove this note\n").unwrap();
+        assert!(remove_checked_note_with_effect(row, || true, || true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&original_path).unwrap(),
+            "# Target\n\nremove this note\n"
+        );
+        assert!(dir.path().join("target-moved.md").exists());
+        assert!(std::fs::read_to_string(dir.path().join("alias-owner.md"))
+            .unwrap()
+            .contains("keep this sibling"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_remove_rechecks_revoked_authority_before_commit() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let _original_cache = publish_note_cache_for_test(Vec::new());
+        write_checked_remove_fixture(dir.path());
+        let row = checked_remove_row("Target", "target");
+        let active = std::cell::Cell::new(true);
+        let claim_called = std::cell::Cell::new(false);
+
+        assert!(remove_checked_note_with_effect(
+            row,
+            || active.get(),
+            || {
+                claim_called.set(true);
+                active.set(false);
+                true
+            },
+        )
+        .is_err());
+        assert!(claim_called.get());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target.md")).unwrap(),
+            "# Target\n\nremove this note\n"
+        );
+        assert!(std::fs::read_to_string(dir.path().join("alias-owner.md"))
+            .unwrap()
+            .contains("keep this sibling"));
     }
 }

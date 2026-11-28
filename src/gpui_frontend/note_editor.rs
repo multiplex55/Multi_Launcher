@@ -335,6 +335,14 @@ impl NoteEditor {
             && self.mount.is_current()
             && (self.pending || self.decision.is_some() || self.dirty(cx) || (self.save_on_close && matches!(&self.identity, Identity::New(_))))
     }
+    pub(super) fn owns_removal_slug(&self, slug: &str) -> bool {
+        self.open
+            && self.mount.is_current()
+            && match &self.identity {
+                Identity::Existing => self.note.slug == slug,
+                Identity::New(target) => target == slug,
+            }
+    }
     pub(super) fn handle_escape(
         &mut self,
         window: &mut Window,
@@ -1006,6 +1014,11 @@ impl Render for NoteEditor {
 
 impl RootWindow {
     fn mount_note_destination(&mut self, destination: Destination, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
+        let target_slug = match &destination.identity {
+            Identity::Existing => destination.note.slug.as_str(),
+            Identity::New(slug) => slug,
+        };
+        self.note_remove.revoke_if_slug(target_slug);
         if let Some(view) = self.note_editor_view.clone() {
             view.update(cx, |view, cx| {
                 if !view.open {

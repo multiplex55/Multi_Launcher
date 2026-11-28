@@ -121,6 +121,7 @@ pub(super) struct QuickNotesBare {
     owner: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::note::NotePlugin>>>>,
     snapshots: Arc<NoteSnapshots>,
     projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, (Action, Arc<multi_launcher::plugins::note::Note>)>)>>,
+    remove_projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, (Action, Arc<multi_launcher::plugins::note::Note>)>)>>,
     new_projected: std::sync::Mutex<Option<(String, u64, Vec<Action>)>>,
 }
 impl multi_launcher::plugin::Plugin for QuickNotesBare {
@@ -129,6 +130,7 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["note", "notes"] }
     fn search(&self, query: &str) -> Vec<Action> {
+        if let Ok(mut slot) = self.remove_projected.lock() { *slot = None; }
         if query.trim().eq_ignore_ascii_case("note") || query.trim().eq_ignore_ascii_case("notes") {
             vec![multi_launcher::plugins::note::quick_notes_action()]
         } else {
@@ -146,6 +148,37 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
                     if multi_launcher::plugins::note::note_version() != snapshot.version { return Vec::new(); }
                     if let Ok(mut slot) = self.new_projected.lock() { *slot = Some((query.to_owned(), snapshot.version, rows.clone())); }
                     rows
+                });
+            }
+            if command == "rm" {
+                return self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(Vec::new, |plugin| {
+                    let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
+                    let version = snapshot.version;
+                    let rows = plugin.search(query);
+                    if multi_launcher::plugins::note::note_version() != version { return Vec::new(); }
+                    let mut projected = std::collections::HashMap::new();
+                    let mut admitted = Vec::new();
+                    for action in rows {
+                        match multi_launcher::commands::parse_action(&action) {
+                            Ok(multi_launcher::commands::Command::Note(
+                                multi_launcher::commands::NoteCommand::Remove { slug },
+                            )) => {
+                                let Some(note) = snapshot.by_slug.get(&slug) else { continue; };
+                                let expected = multi_launcher::plugins::note::note_remove_action(note);
+                                if slug == note.slug && action == expected {
+                                    projected.insert(action.action.clone(), (action.clone(), note.clone()));
+                                    admitted.push(action);
+                                }
+                            }
+                            _ if action == multi_launcher::plugins::note::note_remove_command_action() => admitted.push(action),
+                            _ => {}
+                        }
+                    }
+                    if multi_launcher::plugins::note::note_version() != version { return Vec::new(); }
+                    if let Ok(mut slot) = self.remove_projected.lock() {
+                        *slot = Some((query.to_owned(), version, projected));
+                    }
+                    admitted
                 });
             }
             if !matches!(command.as_str(), "list" | "open" | "search") { return Vec::new(); }
@@ -166,7 +199,22 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             })
         }
     }
-    fn commands(&self) -> Vec<Action> { vec![multi_launcher::plugins::note::quick_notes_command()] }
+    fn commands(&self) -> Vec<Action> {
+        vec![
+            multi_launcher::plugins::note::quick_notes_command(),
+            multi_launcher::plugins::note::note_remove_command_action(),
+        ]
+    }
+}
+
+impl QuickNotesBare {
+    fn note_remove_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
+        let projection = self.remove_projected.lock().ok()?;
+        let (query, version, rows) = projection.as_ref()?;
+        if query != effective || *version != multi_launcher::plugins::note::note_version() { return None; }
+        let (expected, note) = rows.get(&action.action)?;
+        (expected == action).then(|| (*version, note.clone()))
+    }
 }
 
 impl multi_launcher::plugin::Plugin for CalculatorMetadata {
@@ -430,12 +478,37 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    #[cfg(test)]
+    pub(super) fn install_test_note_remove_row(
+        &self,
+        query: &str,
+        note: multi_launcher::plugins::note::Note,
+    ) -> Action {
+        let note = Arc::new(note);
+        let action = multi_launcher::plugins::note::note_remove_action(&note);
+        let rows = std::collections::HashMap::from([(
+            action.action.clone(),
+            (action.clone(), note),
+        )]);
+        if let Ok(mut slot) = self.quick_notes.remove_projected.lock() {
+            *slot = Some((
+                query.to_owned(),
+                multi_launcher::plugins::note::note_version(),
+                rows,
+            ));
+        }
+        action
+    }
+
     pub(super) fn note_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
         let projection = self.quick_notes.projected.lock().ok()?;
         let (query, version, rows) = projection.as_ref()?;
         if query != effective || *version != multi_launcher::plugins::note::note_version() { return None; }
         let (expected, note) = rows.get(&action.action)?;
         (expected == action).then(|| (*version, note.clone()))
+    }
+    pub(super) fn note_remove_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
+        self.quick_notes.note_remove_source(effective, action)
     }
     pub(super) fn note_new_source(&self, effective: &str, action: &Action) -> Option<u64> {
         let slot = self.quick_notes.new_projected.lock().ok()?;
@@ -790,6 +863,28 @@ mod tests {
         let rows = provider.search("note search needle");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "note:open:alpha");
+        assert!(provider
+            .commands()
+            .contains(&multi_launcher::plugins::note::note_remove_command_action()));
+        let remove_rows = provider.search("note rm Alpha");
+        assert_eq!(remove_rows.len(), 1);
+        assert_eq!(remove_rows[0].action, "note:remove:alpha");
+        let (remove_version, remove_note) = provider
+            .note_remove_source("note rm Alpha", &remove_rows[0])
+            .expect("the exact installed Remove row is bound to its Notes snapshot");
+        assert_eq!(remove_version, multi_launcher::plugins::note::note_version());
+        assert_eq!(remove_note.slug, "alpha");
+        let mut forged_remove = remove_rows[0].clone();
+        forged_remove.label.push('!');
+        assert!(provider.note_remove_source("note rm Alpha", &forged_remove).is_none());
+        assert!(provider.note_remove_source("note rm alpha", &remove_rows[0]).is_none());
+        assert!(super::search_routed(
+            [&provider as &dyn multi_launcher::plugin::Plugin],
+            "note rm Alpha",
+            Some(&HashSet::new()),
+            None,
+        )
+        .is_empty());
         for query in ["note new alpha", "notes add alpha", "note create alpha"] {
             let rows = provider.search(query);
             assert_eq!(rows.len(), 1);
@@ -832,6 +927,10 @@ mod tests {
         assert_eq!(*version, multi_launcher::plugins::note::note_version());
         assert_eq!(projection.get("note:open:alpha").unwrap().1.path, dir.path().join("alpha.md"));
         drop(stored);
+        let stale_remove = provider.search("note rm Alpha").remove(0);
+        let (stale_remove_version, _) = provider
+            .note_remove_source("note rm Alpha", &stale_remove)
+            .expect("the freshly projected Remove result is current");
         let omni = super::super::omni_search::Provider::new(None, None, provider.owner.clone(), provider.snapshots.clone());
         let app = multi_launcher::actions::Action { label: "Alpha App".into(), desc: "App".into(), action: "alpha.exe".into(), args: None };
         let catalog = multi_launcher::plugins::omni_search::OmniAppCatalog::build(std::sync::Arc::new(vec![app.clone()]), 7, || true).unwrap();
@@ -847,6 +946,8 @@ mod tests {
         multi_launcher::plugins::note::refresh_cache().unwrap();
         assert!(projection.source_for(&note_action).is_none());
         assert!(projection.source_for(&app).is_some());
+        assert!(provider.note_remove_source("note rm Alpha", &stale_remove).is_none());
+        assert_ne!(stale_remove_version, multi_launcher::plugins::note::note_version());
         omni.configure(Some(&serde_json::json!({"include_notes": false})));
         assert!(omni.search("o").iter().all(|action| action.action != "note:open:alpha"));
         drop(omni); drop(provider);

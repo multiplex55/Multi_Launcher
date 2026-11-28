@@ -154,8 +154,13 @@ impl QuickNotesView {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&body, |_: &mut Self, _, event: &InputEvent, cx| {
+            cx.subscribe(&body, |view: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let target_slug = view.draft_target_slug(cx);
+                    if let Some(slug) = target_slug {
+                        let root = view.root.clone();
+                        let _ = root.update(cx, |root, _| root.note_remove.revoke_if_slug(&slug));
+                    }
                     cx.notify();
                 }
             }),
@@ -197,6 +202,21 @@ impl QuickNotesView {
             self.draft.as_ref().map(|draft| draft.baseline.as_str()),
             self.body.read(cx).value().as_str(),
         )
+    }
+    fn draft_target_slug(&self, cx: &App) -> Option<String> {
+        let draft = self.draft.as_ref()?;
+        if let Some(original) = &draft.original {
+            return Some(original.slug.clone());
+        }
+        let body = self.body.read(cx).value().to_string();
+        let title = body.lines().next()?;
+        let slug = multi_launcher::common::slug::slugify(title);
+        (!slug.is_empty()).then_some(slug)
+    }
+    pub(super) fn owns_removal_slug(&self, slug: &str, cx: &App) -> bool {
+        self.open
+            && self.mount.is_current()
+            && self.draft_target_slug(cx).as_deref() == Some(slug)
     }
     fn reproject(&mut self, cx: &App) {
         let filter = self.filter.read(cx).value().to_lowercase();
@@ -415,6 +435,10 @@ impl QuickNotesView {
     fn begin_edit(&mut self, original: Option<Note>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.draft.is_some() || !self.current(window, cx) {
             return;
+        }
+        if let Some(slug) = original.as_ref().map(|note| note.slug.clone()) {
+            let root = self.root.clone();
+            let _ = root.update(cx, |root, _| root.note_remove.revoke_if_slug(&slug));
         }
         let baseline = original
             .as_ref()
