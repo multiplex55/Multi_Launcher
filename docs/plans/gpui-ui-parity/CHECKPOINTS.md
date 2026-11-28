@@ -2452,3 +2452,13 @@ The two locked shared `fast-dev` checks passed in 1m 02s and 24.05s. The first i
 The Missing plugin reaches Stage 2. The P0.02 workflow remains Stage 2 until paired Windows replay at 1516 × 937 with matching scaling. Use the owned missing executable, valid sibling and replacement with both Paste Sequences shortcuts disabled. Check that opening and cancelling preserves Actions bytes, Save changes only the selected path, and a fresh scan omits the corrected row. Multi-store Repair and its native chooser checks remain open.
 
 Continue P0.03 and P0.04 direct Search right-click Set Alias and Remove through the existing checked authoring owners.
+
+### P0.03/P0.04 direct Folder and Bookmark result menus
+
+Right-click a direct Folder or Bookmark Search result in List or Grid to access stock Set Alias and Remove for that exact row. The popup retains the complete rendered result, clicks independently of keyboard selection, and refuses a changed focus before installation. After dismissal it checks the prior Search focus, current visible native owner, query and exact current result. Set Alias and Cancel-first Remove reuse the existing canonical authoring and commit owners. Secondary authoring keeps the query and visibility, refreshes after a write, and skips History and Usage. Existing Favorites and the Action Sheet remain available through their established routes.
+
+The scoped locked `fast-dev` launcher check passed in 1m 01s. Independent review confirmed provider origin and registry choices, deferred focus and existing secondary authoring guards. The first launcher test build found a wildcard import that shadowed the standard test macro. After narrowing the test imports, the launcher-only link took 1m 16s. Nextest run `70dd5492-a68b-4c77-a1de-ccf66434572f` passed all ten selected tests in 5.137s with 625 skipped.
+
+Both workflows remain Stage 2. Paired 1516 × 937 Windows List and Grid replay remains open with matching scaling and both Paste Sequences shortcuts disabled. Use the owned `f list` and `bm list` profiles. Right-click an unselected row, save an alias, cancel a Remove, then confirm it. Preserve the highlighted row while choosing, avoid changing unrelated stores, and verify exact siblings and original folder witness bytes.
+
+Continue P0.09 stock checked `note rm` in direct Search through the canonical Notes owner.

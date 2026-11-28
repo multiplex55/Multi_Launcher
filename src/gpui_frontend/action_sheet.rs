@@ -57,7 +57,7 @@ fn alias_origin_matches(origin: &LauncherResultOrigin, source: multi_launcher::p
     }
 }
 
-fn child_authoring_choice(operation: &UniversalActionOperation, action: &Action, folder: bool, bookmark: bool) -> bool {
+pub(super) fn child_authoring_choice(operation: &UniversalActionOperation, action: &Action, folder: bool, bookmark: bool) -> bool {
     match operation {
         UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path })
         | UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } => folder && *path == action.action,

@@ -2,6 +2,7 @@ use std::pin::Pin;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, Sender, channel};
 mod action_sheet;
+mod context_authoring;
 mod folder_authoring;
 mod omni_search;
 mod external_drop;
@@ -162,7 +163,7 @@ use multi_launcher::actions::Action;
 use multi_launcher::universal_actions::{
     ActionResolutionContext, ActionSurface, ActionTargetResolver, ActionTargetResolverContext,
     RootLauncherPolicy, UniversalActionInvocationContext, UniversalActionOperation,
-    UniversalActionRegistry, UniversalUiIntent, action_ids,
+    UniversalActionRegistry, UniversalUiIntent,
 };
 use multi_launcher::actions::search::{
     CachedSearchEntry, ReadOnlySearchInput,
@@ -2722,9 +2723,12 @@ struct ContextFavoriteReceipt {
     generation: u64,
     row: usize,
     invocation: UniversalActionInvocationContext,
-    action: Action,
+    result: LauncherSearchResult,
+    host: WindowId,
+    native: Option<NativeWindow>,
     visibility_revision: u64,
     previous_focus: Option<FocusHandle>,
+    initiating_focus: Option<FocusHandle>,
 }
 struct ContextFavoritePopup {
     receipt: ContextFavoriteReceipt,
@@ -2738,7 +2742,7 @@ impl ContextFavoriteReceipt {
             && self.invocation.surface == ActionSurface::ContextMenu
             && self.invocation.source == ActivationSource::Click
             && self.invocation.history_query == query
-            && results.resolve_action(self.generation, self.row, query).as_ref() == Some(&self.action)
+            && results.resolve_result(self.generation, self.row, query).as_ref() == Some(&self.result)
     }
 }
 
@@ -2844,6 +2848,7 @@ impl LauncherSearchResults {
         Some((self.generation, index))
     }
 
+    #[cfg(test)]
     fn resolve_action(
         &self,
         generation: u64,
@@ -2943,7 +2948,7 @@ fn launcher_result_grid_geometry(
 }
 
 fn render_launcher_result_cell(
-    action: &Action,
+    result: &LauncherSearchResult,
     display_label: &str,
     hide_description: bool,
     compact_description: bool,
@@ -2960,6 +2965,7 @@ fn render_launcher_result_cell(
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
+    let action = &result.action;
     let description = if list {
         launcher_result::list_description(&action.desc, full_folder_path)
     } else if compact_description {
@@ -2976,7 +2982,7 @@ fn render_launcher_result_cell(
         palette,
         metrics,
     );
-    let context_action = action.clone();
+    let context_result = result.clone();
     let cell = div()
         .id(launcher_result_row_id(generation, absolute_index))
         .relative()
@@ -3012,7 +3018,7 @@ fn render_launcher_result_cell(
                 root.open_context_favorite(
                     generation,
                     absolute_index,
-                    &context_action,
+                    &context_result,
                     event.position,
                     window,
                     cx,
@@ -7985,6 +7991,8 @@ impl RootWindow {
             });
         self.root_visibility.visible.load(Ordering::Acquire)
             && self.root_visibility.active.load(Ordering::Acquire)
+            && self.native_window == receipt.native
+            && window.window_handle().window_id() == receipt.host
             && window.is_window_active()
             && !self.restart_admission.is_fenced()
             && !self.file_menu_open
@@ -8004,7 +8012,7 @@ impl RootWindow {
         &mut self,
         generation: u64,
         row: usize,
-        rendered_action: &Action,
+        rendered_result: &LauncherSearchResult,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -8018,15 +8026,13 @@ impl RootWindow {
             return;
         };
         if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) { return; }
-        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if external_launch::AssociationKind::from_provider_name(name).is_some())
-        {
-            return;
-        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name)
+            if name != "folders" && name != "bookmarks" && external_launch::AssociationKind::from_provider_name(name).is_some()) { return; }
         let indexed = matches!(result.origin, LauncherResultOrigin::Indexed { .. });
-        let action = result.action;
-        if &action != rendered_action {
+        if &result != rendered_result {
             return;
         }
+        let initiating_focus = window.focused(cx);
         let previous_focus = self
             .context_favorite_popup
             .as_ref()
@@ -8043,34 +8049,47 @@ impl RootWindow {
                 root_policy: RootLauncherPolicy::PreserveOrdinaryState,
                 ..UniversalActionInvocationContext::legacy(ActionSurface::ContextMenu, ActivationSource::Click)
             },
-            action,
+            result,
+            host: window.window_handle().window_id(),
+            native: self.native_window,
             visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
             previous_focus,
+            initiating_focus,
         };
         if !self.context_favorite_is_live(&receipt, window, cx) {
             return;
         }
+        let action = &receipt.result.action;
+        let (folder, bookmark) = context_authoring::direct_kind(&receipt.result,
+            !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
+                && self.search_catalog.providers.folder_row_is_current(&receipt.invocation.history_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()),
+            !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "bookmarks")
+                && self.search_catalog.providers.bookmark_row_is_current(&receipt.invocation.history_query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()));
+        if matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "folders") && !folder
+            || matches!(&receipt.result.origin, LauncherResultOrigin::Provider(name) if name == "bookmarks") && !bookmark { return; }
+        let targets = HashSet::from([action.action.as_str()]);
+        let (folders, bookmarks) = self.search_catalog.providers.current_search_aliases(&targets);
+        let empty = HashMap::new();
         let resolver = ActionTargetResolverContext::new(
-            &self.search_catalog.folder_aliases_lc,
-            &self.search_catalog.bookmark_aliases_lc,
+            if folder { folders.as_ref().unwrap_or(&empty) } else if bookmark { &empty } else { &self.search_catalog.folder_aliases_lc },
+            if bookmark { bookmarks.as_ref().unwrap_or(&empty) } else if folder { &empty } else { &self.search_catalog.bookmark_aliases_lc },
             if indexed { &[] } else { self.search_catalog.saved_actions() },
         );
-        let target = ActionTargetResolver.resolve(&receipt.action, &resolver);
+        let target = ActionTargetResolver.resolve(action, &resolver);
         let surface = receipt.invocation.surface;
         let mut context = ActionResolutionContext::new(surface, &receipt.invocation.history_query);
         context.can_add_favorite = target.target.persistent_ref().is_some();
-        let Some(favorite) = UniversalActionRegistry.resolve(&target, &context).into_iter()
-            .find(|item| item.id == action_ids::RESULT_FAVORITE && item.is_available())
-        else {
-            return;
-        };
-        let presentation = favorite.effective_presentation(surface);
-        let UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action }) = favorite.operation else {
-            return;
-        };
-        if !presentation.visible || action != receipt.action {
-            return;
-        }
+        let choices: Vec<_> = UniversalActionRegistry.resolve(&target, &context).into_iter().filter_map(|item| {
+            if !item.is_available() { return None; }
+            let presentation = item.effective_presentation(surface);
+            if !presentation.visible { return None; }
+            let choice = match &item.operation {
+                UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action: candidate }) if candidate == action => context_authoring::Choice::Favorite(candidate.clone()),
+                operation => context_authoring::authoring_choice(operation, action, folder, bookmark)?,
+            };
+            Some((presentation.label, choice))
+        }).collect();
+        if choices.is_empty() { return; }
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
         self.app_editor.revoke_picker_prelaunch();
@@ -8092,17 +8111,21 @@ impl RootWindow {
                 if this.context_favorite_serial != receipt.serial {
                     return;
                 }
-                if !this.context_favorite_is_live(&receipt, window, cx) {
+                if !this.context_favorite_is_live(&receipt, window, cx)
+                    || !receipt.initiating_focus.as_ref().map_or_else(|| window.focused(cx).is_none(), |focus| focus.is_focused(window)) {
                     this.retire_context_favorite();
                     cx.notify();
                     return;
                 }
-                let selected = Rc::new(Cell::new(false));
+                let selected = Rc::new(RefCell::new(None));
                 let clicked = selected.clone();
                 let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-                    menu.item(PopupMenuItem::new(presentation.label).on_click(move |_, _, _| {
-                        clicked.set(true);
-                    }))
+                    choices.iter().fold(menu, |menu, (label, choice)| {
+                        let clicked = clicked.clone(); let choice = choice.clone();
+                        menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, _| {
+                            *clicked.borrow_mut() = Some(choice.clone());
+                        }))
+                    })
                 });
                 let menu_focus = menu.focus_handle(cx);
                 let root = cx.entity().downgrade();
@@ -8115,11 +8138,10 @@ impl RootWindow {
                         let Some(popup) = this.context_favorite_popup.take() else {
                             return;
                         };
-                        let choice = selected.replace(false);
-                        let restore_focus = !choice && menu_focus.contains_focused(window, cx);
+                        let choice = selected.borrow_mut().take();
+                        let restore_focus = menu_focus.contains_focused(window, cx);
                         let menu_focus = menu_focus.clone();
                         let root = cx.entity().downgrade();
-                        let action = action.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = root.update(cx, |this, cx| {
                                 let receipt = popup.receipt;
@@ -8128,15 +8150,34 @@ impl RootWindow {
                                 {
                                     return;
                                 }
-                                if choice {
-                                    this.open_result_favorites(action, receipt.previous_focus, window, cx);
-                                } else if restore_focus && window.focused(cx).is_none_or(|focus| {
-                                    menu_focus.contains(&focus, window)
-                                }) {
-                                    if let Some(focus) = receipt.previous_focus.filter(|focus| this.focus_handle.contains(focus, window)) {
-                                        focus.focus(window, cx);
-                                    }
+                                if let Some(context_authoring::Choice::Favorite(action)) = choice.as_ref() {
+                                    this.open_result_favorites(action.clone(), receipt.previous_focus, window, cx);
+                                    return;
                                 }
+                                if !restore_focus || !window.focused(cx).is_none_or(|focus| menu_focus.contains(&focus, window)) { return; }
+                                let Some(focus) = receipt.previous_focus.clone().filter(|focus| this.focus_handle.contains(focus, window)) else { return; };
+                                focus.focus(window, cx);
+                                let Some(choice) = choice else { return; };
+                                let root = cx.entity().downgrade();
+                                window.defer(cx, move |window, cx| { let _ = root.update(cx, |root, cx| {
+                                    if root.context_favorite_serial != receipt.serial || !root.context_favorite_is_live(&receipt, window, cx)
+                                        || !focus.is_focused(window) || window.has_active_dialog(cx)
+                                        || !root.external_owner_is_current(Some(&focus), window, cx) { return; }
+                                    let query = &receipt.invocation.history_query;
+                                    let action = &receipt.result.action;
+                                    let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
+                                    match choice {
+                                        context_authoring::Choice::FolderAlias | context_authoring::Choice::FolderRemove
+                                            if !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
+                                                && root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
+                                            root.start_folder_sheet(receipt.generation, receipt.row, query, action.clone(), remove, ActivationSource::Click, None, window, cx),
+                                        context_authoring::Choice::BookmarkAlias | context_authoring::Choice::BookmarkRemove
+                                            if !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "bookmarks")
+                                                && root.search_catalog.providers.bookmark_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
+                                            root.start_bookmark_sheet(receipt.generation, receipt.row, query, action.clone(), remove, ActivationSource::Click, None, window, cx),
+                                        _ => {}
+                                    }
+                                }); });
                             });
                         });
                         cx.notify();
@@ -11215,7 +11256,7 @@ impl Render for RootWindow {
                         .w_full()
                         .min_w(px(0.0));
                     for absolute_index in first_index..end_index {
-                        let action = &self.launcher_results.actions[absolute_index].action;
+                        let result = &self.launcher_results.actions[absolute_index];
                         let target_id =
                             search_jump_result_target_id(result_generation, absolute_index);
                         let hint = self.search_jump_mode.hint_for(&target_id);
@@ -11224,7 +11265,7 @@ impl Render for RootWindow {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(render_launcher_result_cell(
-                                    action,
+                                    result,
                                     self.launcher_results.actions[absolute_index].label(),
                                     self.launcher_results.actions[absolute_index].hide_description,
                                     matches!(&self.launcher_results.actions[absolute_index].origin, LauncherResultOrigin::Provider(name) if name == "folders"),
@@ -11256,11 +11297,11 @@ impl Render for RootWindow {
                     }
                     row.into_any_element()
                 } else {
-                    let action = &self.launcher_results.actions[first_index].action;
+                    let result = &self.launcher_results.actions[first_index];
                     let target_id = search_jump_result_target_id(result_generation, first_index);
                     let hint = self.search_jump_mode.hint_for(&target_id);
                     render_launcher_result_cell(
-                        action,
+                        result,
                         self.launcher_results.actions[first_index].label(),
                         self.launcher_results.actions[first_index].hide_description,
                         false,
@@ -18163,14 +18204,20 @@ mod tests {
                     history_query: "hash".into(),
                     ..UniversalActionInvocationContext::legacy(ActionSurface::ContextMenu, ActivationSource::Click)
                 },
-                action: clicked.clone(),
+                result: results.actions[1].clone(),
+                host: gpui_kit::WindowId::from(1),
+                native: None,
                 visibility_revision: 4,
                 previous_focus: None,
+                initiating_focus: None,
             };
             assert!(receipt.matches(&results, "hash", 4));
             assert_eq!(results.selected, Some(0));
             assert!(!receipt.matches(&results, "other", 4));
             assert!(!receipt.matches(&results, "hash", 5));
+            results.actions[1].origin = super::LauncherResultOrigin::Provider("folders".into());
+            assert!(!receipt.matches(&results, "hash", 4));
+            results.actions[1].origin = receipt.result.origin.clone();
             results.actions[1].action.args = Some("changed".into());
             assert!(!receipt.matches(&results, "hash", 4));
             results.replace_test_actions("hash".into(), vec![first, clicked], layout, 2);
