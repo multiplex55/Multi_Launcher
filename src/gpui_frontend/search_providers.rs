@@ -268,6 +268,15 @@ impl multi_launcher::plugin::Plugin for TempfileBare {
     }
 }
 
+struct MissingMetadata;
+impl multi_launcher::plugin::Plugin for MissingMetadata {
+    fn name(&self) -> &str { "missing" }
+    fn description(&self) -> &str { "Check saved entries for missing targets" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn search(&self, _: &str) -> Vec<Action> { Vec::new() }
+    fn commands(&self) -> Vec<Action> { vec![multi_launcher::plugins::missing::command_action()] }
+}
+
 pub(super) fn tempfile_rows(query: &str, enabled: Option<&HashSet<String>>, caps: Option<&std::collections::HashMap<String, Vec<String>>>) -> Vec<Action> {
     search_routed([&TempfileBare as &dyn multi_launcher::plugin::Plugin], query, enabled, caps)
         .into_iter().map(|(_, action)| action).collect()
@@ -374,6 +383,7 @@ pub(super) fn snippets_rows(
 /// Providers admitted by GPUI Search, including the owners of watched stores.
 pub(super) struct InstalledLauncherProviders {
     pub(super) history: super::history_search::Provider,
+    missing: MissingMetadata,
     pub(super) hash_generator: multi_launcher::plugins::hash_generator::HashGeneratorPlugin,
     settings: multi_launcher::plugins::settings::SettingsPlugin,
     help: multi_launcher::plugins::help::HelpPlugin,
@@ -482,6 +492,7 @@ impl InstalledLauncherProviders {
         let omni = super::omni_search::Provider::new(folders.clone(), bookmarks.clone(), quick_notes.owner.clone(), quick_notes.snapshots.clone());
         Self {
             history: super::history_search::Provider::default(),
+            missing: MissingMetadata,
             omni,
             omni_wake,
             notes_wake: Arc::new(super::HashWakeSignal::default()),
@@ -540,6 +551,7 @@ impl InstalledLauncherProviders {
     ) -> impl Iterator<Item = &'a dyn multi_launcher::plugin::Plugin> {
         [
             Some(&self.history as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.missing as &dyn multi_launcher::plugin::Plugin),
             Some(&self.hash_generator as &dyn multi_launcher::plugin::Plugin),
             Some(&self.omni as &dyn multi_launcher::plugin::Plugin),
             Some(&self.settings as &dyn multi_launcher::plugin::Plugin),
@@ -850,6 +862,15 @@ mod tests {
         plugin::{Plugin, search_filtered_plugins_with_origin},
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn missing_completion_uses_stock_command_and_membership() {
+        let provider = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["missing".to_owned()]);
+        let commands = provider.cached_commands(Some(&enabled));
+        assert!(commands.contains(&multi_launcher::plugins::missing::command_action()));
+        assert!(!provider.cached_commands(Some(&HashSet::new())).contains(&multi_launcher::plugins::missing::command_action()));
+    }
 
     #[test]
     fn tempfile_bare_provider_admits_checked_create_and_dialog() {

@@ -11,6 +11,7 @@ mod add_action;
 mod appearance;
 mod external_launch;
 mod history_search;
+mod missing_search;
 mod history_clear;
 mod multi_manager_auto;
 mod file_search;
@@ -251,6 +252,7 @@ pub(crate) struct LauncherSearchStartup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LauncherResultOrigin {
     Saved,
+    Missing { index: Option<usize> },
     History(Arc<history_search::Receipt>),
     Indexed { generation: u64, index: usize },
     Omni(multi_launcher::plugins::omni_search::OmniSource),
@@ -2606,6 +2608,7 @@ struct RootWindow {
     tempfile_view: Option<Entity<tempfile_view::TempfileView>>,
     tempfile_alias: Option<Entity<tempfile_alias::AliasView>>,
     tempfile_search: tempfile_search::Owner,
+    missing_search: missing_search::Owner,
     snippet_fill: Option<Entity<snippet_fill::SnippetFill>>,
     pane_escape_latched: bool,
     pane_enter_latched: bool,
@@ -7427,14 +7430,24 @@ impl RootWindow {
             self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search);
             return;
         }
+        let missing_enabled = missing_search::query_is_missing(&query) && {
+            let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+            missing_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref())
+        };
+        if missing_enabled { self.start_missing_watch(cx); }
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
-        let raw_provider_actions = search_providers::search_routed_excluding(
+        let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins(),
             &query,
             effective.as_deref(),
             self.enabled_capabilities.as_ref(),
             self.plugin_membership_pending.map(|plugin| plugin.id()),
         );
+        if missing_enabled {
+            raw_provider_actions.extend(self.missing_search.request(&self.app_data_root, &query,
+                self.search_catalog.canonical_revision, &self.search_catalog.canonical_saved,
+                effective.as_deref(), self.enabled_capabilities.as_ref()));
+        }
         if omni_search::is_omni_query(&query) {
             let stamp = self.search_catalog.providers.omni.projection(&query).and_then(|projection| projection.calendar_stamp());
             self.calendar_results.source_projected(stamp);
@@ -7518,6 +7531,9 @@ impl RootWindow {
                             }))
                 } else if provider == "clipboard" {
                     clipboard_history::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "missing" {
+                    missing_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                        && self.missing_search.contains(&query, self.search_catalog.canonical_revision, action)
                 } else if provider == "tempfile" {
                     tempfile_search::publication_allows(&query, action, self.tempfile_search.projected(&query, action),
                         self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -7573,6 +7589,11 @@ impl RootWindow {
         let mut actions =
             self.search_catalog
                 .compose_with_history(&query, provider_actions, raw_provider_results_empty, history_projection.as_deref());
+        for result in &mut actions {
+            if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "missing") {
+                result.origin = LauncherResultOrigin::Missing { index: self.missing_row_index(&query, &result.action) };
+            }
+        }
         let layout = self
             .search_catalog
             .resolve_result_layout(&query, self.enabled_plugins.as_ref());
@@ -7996,6 +8017,7 @@ impl RootWindow {
         else {
             return;
         };
+        if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) { return; }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if external_launch::AssociationKind::from_provider_name(name).is_some())
         {
             return;
@@ -8334,6 +8356,17 @@ impl RootWindow {
         };
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == name)) { return; }
         if !self.launcher_result_activation_is_live(origin, window, cx) {
+            return;
+        }
+        if let LauncherResultOrigin::Missing { index } = &result.origin {
+            if index.is_none() { return; }
+            if self.missing_row_index(&query, &result.action) != *index {
+                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+            } else {
+                self.launcher_search_error = Some("Open actions to edit this missing application.".into());
+            }
+            cx.notify();
             return;
         }
         if let LauncherResultOrigin::History(receipt) = &result.origin {
@@ -14085,6 +14118,7 @@ pub(crate) fn run_foundation_window(
                 tempfile_view: None,
                 tempfile_alias: None,
                 tempfile_search: tempfile_search::Owner::default(),
+                missing_search: missing_search::Owner::default(),
                 snippet_fill: None,
                 pane_escape_latched: false,
                 pane_enter_latched: false,

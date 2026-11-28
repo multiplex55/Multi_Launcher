@@ -55,11 +55,35 @@ impl MissingScanInputs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingRowSource {
+    Custom { index: usize },
+    Diagnostic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingRow {
+    pub action: Action,
+    pub source: MissingRowSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingStatus { Checking, Unavailable, Ready, Uncertain, NoIssues }
+
+#[derive(Clone)]
+pub struct MissingProjection {
+    pub status: MissingStatus,
+    pub rows: Vec<MissingRow>,
+    pub custom_actions: Arc<Vec<Action>>,
+    revision: u64,
+    ticket: u64,
+}
+
 #[derive(Clone)]
 struct ScanCache {
     input_revision: u64,
     created: Instant,
-    actions: Vec<Action>,
+    projection: Arc<MissingProjection>,
 }
 
 #[derive(Default)]
@@ -106,6 +130,12 @@ impl MissingPlugin {
         inputs: MissingScanInputs,
         root: PathBuf,
     ) -> Self {
+        Self::new_with_actions_validation(updates, inputs, root, false)
+    }
+
+    fn new_with_actions_validation(
+        updates: Arc<PluginSearchUpdates>, inputs: MissingScanInputs, root: PathBuf, validate_actions: bool,
+    ) -> Self {
         let state = Arc::new(Mutex::new(RuntimeState::default()));
         let cancelled = Arc::new(AtomicBool::new(false));
         let Ok(reaper) = crate::thread_reaper::reserve() else {
@@ -139,6 +169,7 @@ impl MissingPlugin {
                     worker_updates,
                     worker_cancelled,
                     root,
+                    validate_actions,
                 );
             });
         match worker {
@@ -195,7 +226,7 @@ impl MissingPlugin {
             && cache.created.elapsed() < REFRESH_TTL
             && state.active_ticket.is_none()
         {
-            return cache.actions.clone();
+            return cache.projection.rows.iter().map(|row| row.action.clone()).collect();
         }
 
         let ticket = self.updates.schedule_or_join(SOURCE);
@@ -223,6 +254,63 @@ impl MissingPlugin {
             "Checking saved targets…",
             "missing:status:checking",
         )]
+    }
+}
+
+/// Frontend adapter over the same ticketed worker used by the stock plugin.
+pub struct MissingFrontend {
+    plugin: MissingPlugin,
+}
+
+impl MissingFrontend {
+    pub fn new(root: &crate::platform::app_data::AppDataRoot, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let updates = Arc::new(PluginSearchUpdates::default());
+        updates.set_repaint_callback(wake);
+        let plugin = MissingPlugin::new_with_actions_validation(updates, MissingScanInputs::default(), root.path().to_path_buf(), true);
+        Self { plugin }
+    }
+
+    /// Request only the complete maintenance query. Scanning stays on the existing worker.
+    pub fn request(&self, query: &str, custom_actions: Arc<Vec<Action>>) -> Option<Arc<MissingProjection>> {
+        if !MissingPlugin::explicit_scan_query(query) { return None; }
+        self.plugin.inputs.replace_custom_actions(custom_actions.clone());
+        let input = self.plugin.inputs.snapshot();
+        let actions = self.plugin.schedule_scan();
+        let state = self.plugin.state.lock().ok()?;
+        if !state.terminal && state.active_ticket.is_none() {
+            if let Some(cache) = &state.cache
+                && cache.input_revision == input.revision && cache.created.elapsed() < REFRESH_TTL {
+                return Some(cache.projection.clone());
+            }
+        }
+        let status = if state.terminal { MissingStatus::Unavailable } else { MissingStatus::Checking };
+        Some(Arc::new(MissingProjection {
+            status,
+            rows: actions.into_iter().map(diagnostic_row).collect(),
+            custom_actions,
+            revision: input.revision,
+            ticket: state.active_ticket.unwrap_or(0),
+        }))
+    }
+
+    /// A completed projection authorizes only its exact still-current scan and full input snapshot.
+    pub fn is_current(&self, projection: &Arc<MissingProjection>, actions: &[Action]) -> bool {
+        if projection.custom_actions.as_slice() != actions || !self.plugin.inputs.is_current(projection.revision) { return false; }
+        self.plugin.state.lock().ok().is_some_and(|state| {
+            !state.terminal && state.active_ticket.is_none() && state.cache.as_ref().is_some_and(|cache| {
+                cache.created.elapsed() < REFRESH_TTL && cache.projection.ticket == projection.ticket
+                    && Arc::ptr_eq(&cache.projection, projection)
+            })
+        })
+    }
+
+    /// Retire only the completed scan that supplied a stale finding.
+    pub fn invalidate(&self, projection: &Arc<MissingProjection>) -> bool {
+        let Ok(mut state) = self.plugin.state.lock() else { return false; };
+        if state.cache.as_ref().is_some_and(|cache| Arc::ptr_eq(&cache.projection, projection)) {
+            state.cache = None;
+            true
+        } else { false }
     }
 }
 
@@ -276,13 +364,12 @@ impl Plugin for MissingPlugin {
     }
 
     fn commands(&self) -> Vec<Action> {
-        vec![Action {
-            label: "check missing".into(),
-            desc: "Maintenance".into(),
-            action: "query:check missing".into(),
-            args: None,
-        }]
+        vec![command_action()]
     }
+}
+
+pub fn command_action() -> Action {
+    Action { label: "check missing".into(), desc: "Maintenance".into(), action: "query:check missing".into(), args: None }
 }
 
 fn run_scans(
@@ -292,6 +379,7 @@ fn run_scans(
     updates: Arc<PluginSearchUpdates>,
     cancelled: Arc<AtomicBool>,
     root: PathBuf,
+    validate_actions: bool,
 ) {
     while let Ok(command) = receiver.recv() {
         let ScanCommand::Scan { ticket, input } = command else {
@@ -301,7 +389,15 @@ fn run_scans(
             updates.cancel_ticket(SOURCE, ticket);
             break;
         }
-        let result = scan_saved_entries(&root, &input.actions, &cancelled);
+        let mut result = scan_saved_entries(&root, &input.actions, &cancelled);
+        if validate_actions && !canonical_actions_match(&root, &input.actions) {
+            result.rows.retain(|row| !matches!(row.source, MissingRowSource::Custom { .. }));
+            if result.status == MissingStatus::NoIssues { result.rows.clear(); }
+            result.status = MissingStatus::Uncertain;
+            if !result.rows.iter().any(|row| row.action.action == "missing:status:uncertain") {
+                result.rows.push(diagnostic_row(status_action("Some saved targets could not be checked. Refresh after resolving access issues.", "missing:status:uncertain")));
+            }
+        }
         if cancelled.load(Ordering::Acquire) {
             updates.cancel_ticket(SOURCE, ticket);
             break;
@@ -321,7 +417,13 @@ fn run_scans(
             worker_state.cache = Some(ScanCache {
                 input_revision: input.revision,
                 created: Instant::now(),
-                actions: result,
+                projection: Arc::new(MissingProjection {
+                    status: result.status,
+                    rows: result.rows,
+                    custom_actions: input.actions.clone(),
+                    revision: input.revision,
+                    ticket,
+                }),
             });
             worker_state.active_ticket = None;
         }
@@ -332,11 +434,21 @@ fn run_scans(
     }
 }
 
+fn canonical_actions_match(root: &Path, expected: &[Action]) -> bool {
+    match crate::actions::load_actions_typed(root.join("actions.json")) {
+        Ok(LoadState::Loaded(rows)) => rows == expected,
+        Ok(LoadState::Missing | LoadState::Empty) => expected.is_empty(),
+        Err(_) => false,
+    }
+}
+
+struct ScanOutput { rows: Vec<MissingRow>, status: MissingStatus }
+
 fn scan_saved_entries(
     root: &Path,
     custom_actions: &[Action],
     cancelled: &AtomicBool,
-) -> Vec<Action> {
+) -> ScanOutput {
     let mut results = Vec::new();
     let mut uncertain = false;
     let folder_path = root.join(FOLDERS_FILE);
@@ -350,23 +462,23 @@ fn scan_saved_entries(
     };
     for folder in folders {
         if cancelled.load(Ordering::Acquire) {
-            return Vec::new();
+            return ScanOutput { rows: Vec::new(), status: MissingStatus::Unavailable };
         }
         match inspect_target(&folder.path) {
             TargetInspection::Missing => {
                 let display_name = folder.alias.as_deref().unwrap_or(&folder.label);
-                results.push(Action {
+                results.push(diagnostic_row(Action {
                     label: display_name.to_owned(),
                     desc: folder.path.clone(),
                     action: folder.path.clone(),
                     args: None,
-                });
-                results.push(Action {
+                }));
+                results.push(diagnostic_row(Action {
                     label: format!("Remove missing folder {}", folder.path),
                     desc: "Maintenance".into(),
                     action: format!("folder:remove:{}", folder.path),
                     args: None,
-                });
+                }));
             }
             TargetInspection::UnknownUnavailable | TargetInspection::NotFilesystem => {
                 uncertain = true;
@@ -380,19 +492,19 @@ fn scan_saved_entries(
         Ok(LoadState::Loaded(favorites)) => {
             for favorite in favorites {
                 if cancelled.load(Ordering::Acquire) {
-                    return Vec::new();
+                    return ScanOutput { rows: Vec::new(), status: MissingStatus::Unavailable };
                 }
                 let path = favorite.args.as_deref().unwrap_or(&favorite.action);
                 if !Path::new(path).is_absolute() {
                     continue;
                 }
                 match inspect_target(path) {
-                    TargetInspection::Missing => results.push(Action {
+                    TargetInspection::Missing => results.push(diagnostic_row(Action {
                         label: format!("Remove missing fav {}", favorite.label),
                         desc: "Maintenance".into(),
                         action: format!("fav:remove:{}", favorite.label),
                         args: None,
-                    }),
+                    })),
                     TargetInspection::UnknownUnavailable => uncertain = true,
                     TargetInspection::Available(_) | TargetInspection::NotFilesystem => {}
                 }
@@ -407,12 +519,12 @@ fn scan_saved_entries(
         Ok(LoadState::Loaded(bookmarks)) => {
             for bookmark in bookmarks {
                 if Url::parse(&bookmark.url).is_err() {
-                    results.push(Action {
+                    results.push(diagnostic_row(Action {
                         label: format!("Remove invalid bookmark {}", bookmark.url),
                         desc: "Maintenance".into(),
                         action: format!("bookmark:remove:{}", bookmark.url),
                         args: None,
-                    });
+                    }));
                 }
             }
         }
@@ -420,32 +532,40 @@ fn scan_saved_entries(
         Err(_) => uncertain = true,
     }
 
-    for action in custom_actions {
+    for (index, action) in custom_actions.iter().enumerate() {
         if cancelled.load(Ordering::Acquire) {
-            return Vec::new();
+            return ScanOutput { rows: Vec::new(), status: MissingStatus::Unavailable };
         }
         if !Path::new(&action.action).is_absolute() {
             continue;
         }
         match inspect_target(&action.action) {
-            TargetInspection::Missing => results.push(action.clone()),
+            TargetInspection::Missing => results.push(MissingRow { action: action.clone(), source: MissingRowSource::Custom { index } }),
             TargetInspection::UnknownUnavailable => uncertain = true,
             TargetInspection::Available(_) | TargetInspection::NotFilesystem => {}
         }
     }
 
-    if uncertain {
-        results.push(status_action(
+    let status = if uncertain {
+        results.push(diagnostic_row(status_action(
             "Some saved targets could not be checked. Refresh after resolving access issues.",
             "missing:status:uncertain",
-        ));
+        )));
+        MissingStatus::Uncertain
     } else if results.is_empty() {
-        results.push(status_action(
+        results.push(diagnostic_row(status_action(
             "No missing entries were found.",
             "missing:status:complete",
-        ));
-    }
-    results
+        )));
+        MissingStatus::NoIssues
+    } else {
+        MissingStatus::Ready
+    };
+    ScanOutput { rows: results, status }
+}
+
+fn diagnostic_row(action: Action) -> MissingRow {
+    MissingRow { action, source: MissingRowSource::Diagnostic }
 }
 
 fn status_action(label: &str, action: &str) -> Action {
@@ -481,6 +601,68 @@ mod tests {
             action: path.to_string_lossy().into_owned(),
             args: Some("--kept exactly".into()),
         }
+    }
+
+    #[test]
+    fn frontend_projection_preserves_custom_provenance_and_rejects_stale_input() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [BOOKMARKS_FILE, FAV_FILE, FOLDERS_FILE] {
+            std::fs::write(dir.path().join(file), "[]").unwrap();
+        }
+        let root = crate::platform::app_data::AppDataRoot::from_settings_path(dir.path().join("settings.json")).unwrap();
+        let missing = saved_action(&dir.path().join("missing.exe"), "Exact app");
+        let actions = Arc::new(vec![missing.clone(), missing.clone()]);
+        std::fs::write(dir.path().join("actions.json"), serde_json::to_vec(actions.as_ref()).unwrap()).unwrap();
+        let (wake, received) = std::sync::mpsc::channel();
+        let frontend = MissingFrontend::new(&root, Arc::new(move || { let _ = wake.send(()); }));
+        assert!(frontend.request("check missing extra", actions.clone()).is_none());
+        assert!(matches!(frontend.request("check missing", actions.clone()).unwrap().status, MissingStatus::Checking | MissingStatus::Ready));
+        received.recv_timeout(Duration::from_secs(5)).expect("scan publishes wake");
+        let completed = frontend.request("check missing", actions.clone()).unwrap();
+        assert_eq!(completed.status, MissingStatus::Ready);
+        assert!(frontend.is_current(&completed, &actions));
+        assert_eq!(completed.rows.iter().filter(|row| matches!(row.source, MissingRowSource::Custom { .. })).count(), 2);
+        assert_eq!(completed.rows[0].action, missing);
+        assert_eq!(completed.rows[0].source, MissingRowSource::Custom { index: 0 });
+        assert_eq!(completed.rows[1].source, MissingRowSource::Custom { index: 1 });
+        assert_eq!(completed.rows[0].action.args.as_deref(), Some("--kept exactly"));
+        assert!(frontend.invalidate(&completed));
+        assert!(!frontend.invalidate(&completed));
+        assert!(!frontend.is_current(&completed, &actions));
+        let changed = Arc::new(vec![saved_action(&dir.path().join("other.exe"), "New")]);
+        let _ = frontend.request("check missing", changed.clone());
+        assert!(!frontend.is_current(&completed, &actions));
+        assert!(!frontend.is_current(&completed, &changed));
+    }
+
+    #[test]
+    fn scan_status_distinguishes_empty_and_uncertain_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [BOOKMARKS_FILE, FAV_FILE, FOLDERS_FILE] {
+            std::fs::write(dir.path().join(file), "[]").unwrap();
+        }
+        let cancelled = AtomicBool::new(false);
+        let clean = scan_saved_entries(dir.path(), &[], &cancelled);
+        assert_eq!(clean.status, MissingStatus::NoIssues);
+        std::fs::write(dir.path().join(BOOKMARKS_FILE), "[broken").unwrap();
+        let uncertain = scan_saved_entries(dir.path(), &[], &cancelled);
+        assert_eq!(uncertain.status, MissingStatus::Uncertain);
+        assert!(uncertain.rows.iter().any(|row| row.action.action == "missing:status:uncertain"));
+    }
+
+    #[test]
+    fn canonical_actions_guard_rejects_malformed_and_external_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("actions.json");
+        let action = saved_action(&dir.path().join("missing.exe"), "Exact");
+        assert!(canonical_actions_match(dir.path(), &[]));
+        assert!(!canonical_actions_match(dir.path(), std::slice::from_ref(&action)));
+        std::fs::write(&path, serde_json::to_vec(&[action.clone()]).unwrap()).unwrap();
+        assert!(canonical_actions_match(dir.path(), std::slice::from_ref(&action)));
+        let mut changed = action.clone(); changed.args = Some("changed".into());
+        assert!(!canonical_actions_match(dir.path(), &[changed]));
+        std::fs::write(&path, b"[broken").unwrap();
+        assert!(!canonical_actions_match(dir.path(), &[]));
     }
 
     #[test]

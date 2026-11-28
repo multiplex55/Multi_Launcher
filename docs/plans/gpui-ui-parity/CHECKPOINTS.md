@@ -2440,3 +2440,15 @@ The locked `fast-dev` library check passed in 1m 12s, the integrated check in 1m
 Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scaling and both Paste Sequences shortcuts disabled. Use the owned manual CRLF document with 82 physical lines and an error on line 80 after Calculate. Verify offscreen Go before evaluation, invalid and final blank line handling, fresh Go after editing, right-click and Shift+F10 source navigation, Escape ownership and root Ctrl+G after closing the Pad. Compact reachability remains supplemental.
 
 Continue P0.02 stock `check missing` and checked Edit App from exact missing saved application rows.
+
+### P0.02 Check Missing and checked Edit App
+
+The stock `check missing` completion and exact installed Search route use the existing asynchronous scanner. The worker retains typed row provenance and checks the canonical Actions file against the full live catalog before reporting custom findings. A malformed or mismatched Actions source reports uncertainty. Other findings remain diagnostic. Stock egui action rows still come from the same scanner.
+
+Only one exact current missing saved executable or eligible local Windows shortcut offers Edit App. The checked handoff inspects the target and rereads the canonical Actions catalog off the UI thread. It preserves the selected record’s label, description and Args in the existing draft and holds the existing host, focus, query, generation and draft guards. Scan, draft opening and Cancel do not write. Missing rows have no Execute or Add to Favorites authority. An expired finding prompts a fresh scan when the initiating Search owner still holds.
+
+The two locked shared `fast-dev` checks passed in 1m 02s and 24.05s. The first integrated check exposed a launcher borrow conflict. The corrected library and launcher check passed in 37.95s. Independent review confirmed Edit-only authority, final read order, scan expiry and focus ownership before the grouped build. The single grouped link took 19m 01s. Nextest run `9f95ce5e-7c6b-43b3-b8fd-56452b05eae0` passed all eleven focused tests in 4.683s across two binaries, with 9675 skipped.
+
+The Missing plugin reaches Stage 2. The P0.02 workflow remains Stage 2 until paired Windows replay at 1516 × 937 with matching scaling. Use the owned missing executable, valid sibling and replacement with both Paste Sequences shortcuts disabled. Check that opening and cancelling preserves Actions bytes, Save changes only the selected path, and a fresh scan omits the corrected row. Multi-store Repair and its native chooser checks remain open.
+
+Continue P0.03 and P0.04 direct Search right-click Set Alias and Remove through the existing checked authoring owners.

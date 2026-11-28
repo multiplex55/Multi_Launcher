@@ -28,7 +28,7 @@ fn saved_row_receipt(
     revision: u64,
 ) -> Option<(u64, usize, multi_launcher::actions::CustomActionRowTarget)> {
     let selected = results.actions.get(row)?;
-    if selected.origin != LauncherResultOrigin::Saved {
+    if selected.origin != LauncherResultOrigin::Saved && !matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(_) }) {
         return None;
     }
     let mut matches = canonical
@@ -39,6 +39,7 @@ fn saved_row_receipt(
     if matches.next().is_some() {
         return None;
     }
+    if matches!(selected.origin, LauncherResultOrigin::Missing { index: Some(issued) } if issued != index) { return None; }
     Some((
         revision,
         index,
@@ -129,7 +130,8 @@ fn primary_allowed(
     let saved_shortcut = result.saved_shortcut().is_some();
     #[cfg(not(windows))]
     let saved_shortcut = false;
-    !matches!(parse_action(candidate), Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }) | Command::Calendar(_)))
+    !matches!(result.origin, LauncherResultOrigin::Missing { .. })
+        && !matches!(parse_action(candidate), Ok(Command::Todo(multi_launcher::commands::TodoCommand::Done { .. }) | Command::Calendar(_)))
         && candidate == &result.action
         && (parse_installed_search_invocation(candidate.clone(), ActivationSource::Enter).is_ok()
             || matches!(&result.origin, LauncherResultOrigin::Omni(source) if super::omni_search::supported_child(source, candidate))
@@ -185,6 +187,14 @@ impl RootWindow {
                     .request_revision
                     .load(Ordering::Acquire),
             )
+    }
+
+    fn sheet_missing_scan_current(&self, sheet: &Sheet) -> bool {
+        match &sheet.result.origin {
+            LauncherResultOrigin::Missing { index: Some(index) } => self.missing_row_index(&sheet.query, &sheet.result.action) == Some(*index),
+            LauncherResultOrigin::Missing { index: None } => false,
+            _ => true,
+        }
     }
 
     pub(super) fn retire_action_sheet_now(
@@ -276,6 +286,15 @@ impl RootWindow {
         else {
             return;
         };
+        if let LauncherResultOrigin::Missing { index } = &action.origin {
+            if index.is_none() { return; }
+            if self.missing_row_index(&query, &action.action) != *index {
+                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+                cx.notify();
+                return;
+            }
+        }
         if matches!(&action.origin, LauncherResultOrigin::Provider(name) if name != "folders" && name != "bookmarks" && super::external_launch::AssociationKind::from_provider_name(name).is_some())
         {
             return;
@@ -342,6 +361,9 @@ impl RootWindow {
             }
         }
         actions.retain(|choice| match &choice.operation {
+            operation if matches!(&result.origin, LauncherResultOrigin::Missing { .. }) =>
+                matches!(operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) })
+                    if saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved)),
             UniversalActionOperation::InvokePrimary(candidate) => {
                 primary_allowed(&result, candidate, indexed_current, &self.search_catalog.verified_folders)
             }
@@ -583,7 +605,16 @@ impl RootWindow {
             return;
         }
         let current = self.sheet_receipt_current(sheet, window, cx);
-        if selected.is_some() && !current {
+        if selected.is_some() && (!current || !self.sheet_missing_scan_current(sheet)) {
+            if current && matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                let query = sheet.query.clone();
+                self.action_sheet = None;
+                self.action_sheet_serial = self.action_sheet_serial.wrapping_add(1);
+                window.close_dialog(cx);
+                self.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                self.refresh_launcher_results_with_viewport(query, false, cx);
+                cx.notify();
+            }
             return;
         }
         if selected.as_ref().is_some_and(|(choice, _)| {
@@ -614,7 +645,18 @@ impl RootWindow {
                 {
                     return;
                 }
+                if !root.sheet_missing_scan_current(&sheet) {
+                    root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                    root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                    cx.notify();
+                    return;
+                }
                 root.action_sheet_serial = root.action_sheet_serial.wrapping_add(1);
+                if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
+                    && !matches!(&selected.operation, UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action, row: Some(target) })
+                        if sheet.saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && target == saved && action == &sheet.result.action)) {
+                    return;
+                }
                 match selected.operation {
                     UniversalActionOperation::InvokePrimary(action)
                         if action == sheet.result.action =>
@@ -701,9 +743,14 @@ impl RootWindow {
         });
         self.app_editor.sheet_lease = Some(lease.clone());
         let serial = self.action_sheet_serial;
+        let missing_target = matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }).then(|| action.action.clone());
+        let actions_path = self.app_data_root.path().join(add_action::ACTIONS_FILE);
         let task = cx.background_executor().spawn(async move {
-            multi_launcher::actions::load_actions(add_action::ACTIONS_FILE)
-                .map(add_action::CatalogSnapshot::from_rows)
+            if let Some(target) = &missing_target {
+                anyhow::ensure!(matches!(multi_launcher::target_repair::inspect_target(target), multi_launcher::target_repair::TargetInspection::Missing), "Missing target changed; check again");
+            }
+            let rows = multi_launcher::actions::load_actions(actions_path.to_string_lossy().as_ref())?;
+            Ok::<_, anyhow::Error>(add_action::CatalogSnapshot::from_rows(rows))
         });
         let root = cx.entity().downgrade();
         let host = window.window_handle();
@@ -737,6 +784,11 @@ impl RootWindow {
                         && root.action_sheet.is_none()
                         && root.search_catalog.canonical_revision == canonical_revision
                         && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
+                        && match &sheet.result.origin {
+                            LauncherResultOrigin::Missing { index: Some(expected) } => root.missing_row_index(&sheet.query, &sheet.result.action) == Some(*expected),
+                            LauncherResultOrigin::Missing { .. } => false,
+                            _ => true,
+                        }
                         && root.root_visibility.active.load(Ordering::Acquire)
                         && root.root_visibility.visible.load(Ordering::Acquire)
                         && root.root_window.is_some_and(|host| {
@@ -768,6 +820,22 @@ impl RootWindow {
                         )
                         && root.app_editor.accepts_external_drop();
                     if !valid {
+                        if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. })
+                            && lease.load(Ordering::Acquire)
+                            && root.action_sheet_serial == serial && root.action_sheet.is_none()
+                            && root.search_catalog.canonical_revision == canonical_revision
+                            && root.search_catalog.canonical_saved.as_ref() == canonical.as_ref()
+                            && !root.restart_admission.is_fenced() && window.is_window_active()
+                            && !window.has_active_dialog(cx) && sheet.return_focus.is_focused(window)
+                            && root.external_owner_is_current(Some(&sheet.return_focus), window, cx)
+                            && sheet_native_current(&root.root_visibility, sheet.revision, native)
+                            && root.query.read(cx).value().as_str() == sheet.query
+                            && snapshot_matches(&root.launcher_results, sheet.generation, sheet.row, &sheet.query,
+                                &sheet.result, sheet.revision, root.root_visibility.request_revision.load(Ordering::Acquire)) {
+                            root.launcher_search_error = Some("Missing-target results expired or changed; checking again.".into());
+                            root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                            root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -784,10 +852,20 @@ impl RootWindow {
                                 cx,
                             )
                         }
-                        Ok(_) => root.launcher_search_error = Some(APP_EDIT_CONFLICT.into()),
+                        Ok(_) => {
+                            root.launcher_search_error = Some(APP_EDIT_CONFLICT.into());
+                            if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                                root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                                root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                            }
+                        },
                         Err(error) => {
                             root.launcher_search_error =
-                                Some(format!("{APP_EDIT_READ_ERROR}{error:#}"))
+                                Some(format!("{APP_EDIT_READ_ERROR}{error:#}"));
+                            if matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }) {
+                                root.missing_search.invalidate(&sheet.query, canonical_revision, &sheet.result.action);
+                                root.refresh_launcher_results_with_viewport(sheet.query.clone(), false, cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -857,6 +935,20 @@ mod tests {
         assert!(alias_origin_matches(&LauncherResultOrigin::Omni(OmniSource::Bookmark), OmniSource::Bookmark));
         assert!(!alias_origin_matches(&LauncherResultOrigin::Omni(OmniSource::Folder), OmniSource::Bookmark));
         assert!(!alias_origin_matches(&LauncherResultOrigin::Saved, OmniSource::Folder));
+    }
+
+    #[test]
+    fn missing_app_sheet_requires_exact_unique_custom_ordinal_and_never_executes() {
+        let action = Action { label: "Missing".into(), desc: "App".into(), action: "C:\\fixture\\gone.exe".into(), args: Some("--kept exactly".into()) };
+        let mut results = LauncherSearchResults::default();
+        results.actions.push(LauncherSearchResult { action: action.clone(), origin: LauncherResultOrigin::Missing { index: Some(0) }, display_label: None, hide_description: false });
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_some());
+        assert!(!primary_allowed(&results.actions[0], &action, false, &[]));
+        assert!(saved_row_receipt(&results, 0, &[action.clone(), action.clone()], 4).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: Some(1) };
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
+        results.actions[0].origin = LauncherResultOrigin::Missing { index: None };
+        assert!(saved_row_receipt(&results, 0, std::slice::from_ref(&action), 4).is_none());
     }
 
     #[test]
