@@ -1100,7 +1100,7 @@ const SEEDS: &[Seed] = &[
         ids::ACTIONS_CONFIRM_DESTRUCTIVE,
         Application,
         S::Main(M::ActionsFeedback),
-        "Confirm destructive actions",
+        "Require confirm for destructive actions",
         "Ask before running destructive actions.",
         &["safety", "confirmation"]
     ),

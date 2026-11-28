@@ -2474,3 +2474,15 @@ The locked `fast-dev` shared checks passed in 1m 59s and 29.38s. The first integ
 P0.09 remains Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scale and both Paste Sequences shortcuts disabled. Use the owned notes with a title/alias collision. Check Cancel, held input, exact Remove, direct opt-out, sibling bytes, unchanged unrelated draft, Search refresh and the success return. Checked removal requires an ordinary local Windows path, and its component spelling must match the held on-disk directory. Quick Notes row actions and other remaining G12 criteria keep their own owners.
 
 Continue P0.14 live Require confirm for destructive actions with an admission-time snapshot in History Clear and Note Remove.
+
+### P0.14 live destructive-action confirmation
+
+The retained Actions and Feedback pane now exposes the stock **Require confirm for destructive actions** control. The Settings Search result uses the same label and catalog ID. The canonical scoped save keeps the default enabled when the field is absent, retains legacy positional storage and unrelated raw values, and refuses duplicate keys and conflicting writes. The exact current Save acknowledgement applies the policy to future admissions, including a verified acknowledgement for an already-durable requested value.
+
+History Clear and Note Remove capture the live policy at admission and use that value after preparing the operation. An admitted request preserves its confirmation decision. Cancel-first review, exact-worker authority and unrelated authoring confirmations keep their existing responsibilities.
+
+Locked `fast-dev` library and integrated library/launcher checks passed in 1m 05s and 51.10s. Independent review checked exact scoped persistence, current mounted acknowledgement, typed navigation, capture timing and the retained worker guards. The grouped link took 9m 46s. Nextest run `3f110101-bdc5-4795-9914-3b221c22deb6` passed all twelve selected tests in 4.484s across two binaries, with 9694 skipped.
+
+Stage 2. Paired 1516 × 937 Windows replay remains open with matching scale and both Paste Sequences shortcuts disabled. Use the owned History and Notes profiles. Verify that Save affects the next request without restart, Cancel preserves the selected owned data, the unchecked setting chooses the guarded direct path, and egui reads back both saved values.
+
+Continue P0.16 checked stock `tmp clear` through the canonical Temporary Files store.

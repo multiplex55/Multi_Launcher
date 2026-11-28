@@ -12,6 +12,7 @@ struct Values {
     preserve: bool,
     clear: bool,
     hide: bool,
+    require_confirm_destructive: bool,
     clipboard_hide: bool,
     toasts: bool,
     duration: f32,
@@ -24,6 +25,7 @@ impl Values {
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
+            require_confirm_destructive: settings.require_confirm_destructive,
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
             toasts: settings.enable_toasts,
             duration: settings.toast_duration,
@@ -34,6 +36,11 @@ impl Values {
     fn changes(&self, desired: &Self) -> Vec<Change> {
         [
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
+            (
+                Field::RequireConfirmDestructive,
+                Value::Bool(self.require_confirm_destructive),
+                Value::Bool(desired.require_confirm_destructive),
+            ),
             (
                 Field::ClearQueryAfterRun,
                 Value::Bool(self.clear),
@@ -142,6 +149,7 @@ impl ActionsSettings {
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
+            Field::RequireConfirmDestructive,
             Field::ClipboardModifyHideAfterApply,
             Field::EnableToasts,
             Field::ShowInlineErrors,
@@ -175,7 +183,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -197,14 +205,15 @@ impl ActionsSettings {
                 self.checkbox_focus.get(&Field::ClearQueryAfterRun).cloned(),
             ),
             HideWindow => (3, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
-            ClipboardHideAfterApply => (4, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
-            Toasts => (5, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
+            RequireConfirmDestructive => (4, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
+            ClipboardHideAfterApply => (5, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
+            Toasts => (6, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
             Inline => (
-                6,
+                7,
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
-            ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
-            Duration => (9, Some(self.duration.focus_handle(cx))),
+            ErrorToasts => (8, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
+            Duration => (10, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
@@ -597,6 +606,9 @@ impl ActionsSettings {
                             input.set_value(desired.duration.to_string(), window, cx)
                         });
                         let _ = view.root.update(cx, |root, cx| {
+                            if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
+                                root.require_confirm_destructive = value;
+                            }
                             apply_if_acknowledged(
                                 &mut root.external_launch_preferences,
                                 &changes,
@@ -672,6 +684,24 @@ fn apply_if_acknowledged(
     true
 }
 
+fn acknowledged_confirmation_policy(
+    changes: &[Change],
+    ack: &ScopedSettingsAcknowledgement,
+) -> Option<bool> {
+    if !ack_matches(changes, ack) {
+        return None;
+    }
+    changes.iter().find_map(|change| {
+        if change.field != Field::RequireConfirmDestructive {
+            return None;
+        }
+        match &change.desired {
+            Value::Bool(value) => Some(*value),
+            _ => None,
+        }
+    })
+}
+
 fn apply_acknowledged(settings: &mut external_launch::Settings, changes: &[Change]) {
     for change in changes {
         match (&change.field, &change.desired) {
@@ -733,6 +763,11 @@ impl Render for ActionsSettings {
                     draft.hide,
                 ),
                 (
+                    Field::RequireConfirmDestructive,
+                    "Require confirm for destructive actions",
+                    draft.require_confirm_destructive,
+                ),
+                (
                     Field::ClipboardModifyHideAfterApply,
                     "Hide Launcher after applying template or pipeline",
                     draft.clipboard_hide,
@@ -770,6 +805,7 @@ impl Render for ActionsSettings {
                                         Field::PreserveCommand => draft.preserve = value,
                                         Field::ClearQueryAfterRun => draft.clear = value,
                                         Field::HideAfterRun => draft.hide = value,
+                                        Field::RequireConfirmDestructive => draft.require_confirm_destructive = value,
                                         Field::ClipboardModifyHideAfterApply => draft.clipboard_hide = value,
                                         Field::EnableToasts => draft.toasts = value,
                                         Field::ShowInlineErrors => draft.inline = value,
@@ -786,7 +822,7 @@ impl Render for ActionsSettings {
                                 .flex()
                                 .gap_2()
                                 .child(CheckboxIndicator::new().checked(checked)
-                                    .when(matches!(field, Field::PreserveCommand | Field::ClipboardModifyHideAfterApply), |indicator| {
+                                    .when(matches!(field, Field::PreserveCommand | Field::RequireConfirmDestructive | Field::ClipboardModifyHideAfterApply), |indicator| {
                                         indicator.size(px(18.0)).rounded(px(3.0)).border_1()
                                             .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
                                             .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
@@ -848,7 +884,10 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Values, ack_matches, apply_if_acknowledged, resolve_duration};
+    use super::{
+        Values, acknowledged_confirmation_policy, ack_matches, apply_if_acknowledged,
+        resolve_duration,
+    };
     use multi_launcher::settings::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
         ScopedSettingsAcknowledgement,
@@ -904,6 +943,60 @@ mod tests {
         let disable = vec![Change { field: Field::PreserveCommand, baseline: Value::Bool(true), desired: Value::Bool(false) }];
         let ack = ScopedSettingsAcknowledgement { values: vec![(Field::PreserveCommand, Value::Bool(false))], persisted: true };
         assert!(apply_if_acknowledged(&mut settings, &disable, &ack)); assert!(!settings.preserve_command);
+    }
+
+    #[test]
+    fn destructive_confirmation_uses_only_exact_scoped_save_acknowledgement() {
+        let baseline = Values::from_settings(&multi_launcher::settings::Settings::default());
+        let mut desired = baseline.clone();
+        desired.require_confirm_destructive = false;
+        let changes = baseline.changes(&desired);
+        assert_eq!(
+            changes,
+            vec![Change {
+                field: Field::RequireConfirmDestructive,
+                baseline: Value::Bool(true),
+                desired: Value::Bool(false),
+            }]
+        );
+
+        let stale = ScopedSettingsAcknowledgement {
+            values: vec![(Field::RequireConfirmDestructive, Value::Bool(true))],
+            persisted: true,
+        };
+        let mut live_policy = true;
+        if let Some(value) = acknowledged_confirmation_policy(&changes, &stale) {
+            live_policy = value;
+        }
+        assert!(live_policy);
+
+        let exact = ScopedSettingsAcknowledgement {
+            values: vec![(Field::RequireConfirmDestructive, Value::Bool(false))],
+            persisted: true,
+        };
+        if let Some(value) = acknowledged_confirmation_policy(&changes, &exact) {
+            live_policy = value;
+        }
+        assert!(!live_policy);
+
+        let mut enabled_baseline = baseline;
+        enabled_baseline.require_confirm_destructive = false;
+        let mut enabled_desired = enabled_baseline.clone();
+        enabled_desired.require_confirm_destructive = true;
+        let enable = enabled_baseline.changes(&enabled_desired);
+        assert_eq!(
+            enable,
+            vec![Change {
+                field: Field::RequireConfirmDestructive,
+                baseline: Value::Bool(false),
+                desired: Value::Bool(true),
+            }]
+        );
+        let ack = ScopedSettingsAcknowledgement {
+            values: vec![(Field::RequireConfirmDestructive, Value::Bool(true))],
+            persisted: true,
+        };
+        assert_eq!(acknowledged_confirmation_policy(&enable, &ack), Some(true));
     }
 
     #[test]

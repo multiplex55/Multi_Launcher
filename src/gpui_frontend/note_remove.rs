@@ -173,6 +173,7 @@ struct Request {
     host: WindowId,
     revision: u64,
     focus: FocusHandle,
+    require_confirm_destructive: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -457,6 +458,7 @@ impl RootWindow {
             host: window.window_handle().window_id(),
             revision,
             focus: focus.clone(),
+            require_confirm_destructive: self.require_confirm_destructive,
         };
         let lease = Arc::new(AtomicBool::new(true));
         let effect_gate = Arc::new(external_launch::EffectGate::default());
@@ -536,7 +538,7 @@ impl RootWindow {
                     match prepared {
                         Ok(checked) => {
                             root.note_remove.permit = Some(permit);
-                            if root.require_confirm_destructive {
+                            if request.require_confirm_destructive {
                                 root.show_note_remove_review(
                                     request,
                                     checked,

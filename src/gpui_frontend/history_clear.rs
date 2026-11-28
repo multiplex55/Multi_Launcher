@@ -16,7 +16,7 @@ pub(super) fn current_provider(query: &str, action: &Action, plugins: Option<&Ha
 
 #[derive(Clone)]
 struct Request { serial: u64, generation: u64, index: usize, query: String, action: Action, source: ActivationSource,
-    native: NativeWindow, revision: u64, focus: FocusHandle }
+    native: NativeWindow, revision: u64, focus: FocusHandle, require_confirm_destructive: bool }
 
 impl RootWindow {
     fn history_clear_current(&self, request: &Request, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -37,7 +37,8 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else { return; };
         self.history_clear.serial = self.history_clear.serial.wrapping_add(1); self.history_clear.active = true; self.history_clear.claimed = false;
         let request = Request { serial: self.history_clear.serial, generation, index, query, action, source, native,
-            revision: self.root_visibility.request_revision.load(Ordering::Acquire), focus: focus.clone() };
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire), focus: focus.clone(),
+            require_confirm_destructive: self.require_confirm_destructive };
         if !self.history_clear_current(&request, window, cx) { self.history_clear.active = false; return; }
         let lease = Arc::new(AtomicBool::new(true)); let revoked = lease.clone();
         let blur = cx.on_blur(&focus, window, move |_, _, _| { revoked.store(false, Ordering::Release); });
@@ -57,7 +58,7 @@ impl RootWindow {
                     if root.history_clear.serial == request.serial { root.history_clear.active = false; } return;
                 }
                 match snapshot {
-                    Ok(snapshot) => { if root.require_confirm_destructive { root.show_history_clear_review(request, Arc::new(snapshot), window, cx); }
+                    Ok(snapshot) => { if request.require_confirm_destructive { root.show_history_clear_review(request, Arc::new(snapshot), window, cx); }
                         else { root.begin_history_clear_effect(request, Arc::new(snapshot), window, cx); } }
                     Err(_) => { root.history_clear.active = false; root.launcher_search_error = Some("History could not be read; no changes were made.".into()); cx.notify(); }
                 }

@@ -15,6 +15,7 @@ pub(super) enum Target {
     Columns,
     Respect,
     PreserveCommand,
+    RequireConfirmDestructive,
     ClearQuery,
     HideWindow,
     ClipboardHideAfterApply,
@@ -43,6 +44,7 @@ impl Target {
             "search.grid_columns" => Self::Columns,
             ids::SEARCH_RESPECT_PLUGIN_CAPABILITY => Self::Respect,
             ids::ACTIONS_PRESERVE_COMMAND => Self::PreserveCommand,
+            ids::ACTIONS_CONFIRM_DESTRUCTIVE => Self::RequireConfirmDestructive,
             ids::ACTIONS_CLEAR_QUERY => Self::ClearQuery,
             ids::ACTIONS_HIDE_AFTER_RUN => Self::HideWindow,
             "plugin.clipboard_modify.hide_after_apply" => Self::ClipboardHideAfterApply,
@@ -481,6 +483,18 @@ mod tests {
     fn preserve_command_catalog_maps_to_actions_control() {
         assert_eq!(Target::from_id(multi_launcher::settings_editor::catalog::ids::ACTIONS_PRESERVE_COMMAND), Some(Target::PreserveCommand));
         assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default().search("preserve command").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::PreserveCommand)));
+    }
+
+    #[test]
+    fn destructive_confirmation_catalog_maps_to_actions_feedback_control() {
+        assert_eq!(
+            Target::from_id(multi_launcher::settings_editor::catalog::ids::ACTIONS_CONFIRM_DESTRUCTIVE),
+            Some(Target::RequireConfirmDestructive)
+        );
+        assert!(multi_launcher::settings_editor::catalog::SettingsCatalog::default()
+            .search("Require confirm for destructive actions")
+            .iter()
+            .any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::RequireConfirmDestructive)));
     }
 
     #[test]

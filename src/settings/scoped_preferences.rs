@@ -6,6 +6,7 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScopedSetting {
     PreserveCommand,
+    RequireConfirmDestructive,
     ClearQueryAfterRun,
     HideAfterRun,
     EnableToasts,
@@ -78,6 +79,7 @@ impl ScopedSetting {
     fn keys(self) -> (&'static str, Option<&'static str>) {
         match self {
             Self::PreserveCommand => ("preserve_command", None),
+            Self::RequireConfirmDestructive => ("require_confirm_destructive", None),
             Self::ClearQueryAfterRun => ("clear_query_after_run", None),
             Self::HideAfterRun => ("hide_after_run", None),
             Self::EnableToasts => ("enable_toasts", None),
@@ -109,6 +111,7 @@ impl ScopedSetting {
         use ScopedSettingValue::*;
         match self {
             Self::PreserveCommand => Bool(settings.preserve_command),
+            Self::RequireConfirmDestructive => Bool(settings.require_confirm_destructive),
             Self::ClearQueryAfterRun => Bool(settings.clear_query_after_run),
             Self::HideAfterRun => Bool(settings.hide_after_run),
             Self::EnableToasts => Bool(settings.enable_toasts),
@@ -150,6 +153,7 @@ impl ScopedSetting {
             (Self::StaticPosition | Self::StaticSize, OptionalPair(_)) => true,
             (
                 Self::PreserveCommand
+                | Self::RequireConfirmDestructive
                 | Self::ClearQueryAfterRun
                 | Self::HideAfterRun
                 | Self::EnableToasts
@@ -288,7 +292,16 @@ impl Settings {
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
-        let strict_group = clipboard_group || seen.contains(&ScopedSetting::PreserveCommand);
+        let strict_group = clipboard_group
+            || seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::RequireConfirmDestructive);
+        let strict_conflict_field = if clipboard_group {
+            ScopedSetting::ClipboardModifyHideAfterApply
+        } else if seen.contains(&ScopedSetting::PreserveCommand) {
+            ScopedSetting::PreserveCommand
+        } else {
+            ScopedSetting::RequireConfirmDestructive
+        };
         let mouse_group = seen.contains(&ScopedSetting::MouseGesturesEnabled) || seen.contains(&ScopedSetting::MouseGesturesPracticeMode);
         if grouped && !placement.iter().all(|field| seen.contains(field)) {
             return Err(ScopedSettingsError::Invalid(ScopedSetting::FollowMouse));
@@ -319,7 +332,11 @@ impl Settings {
             for ((name, _), value) in fields.iter().zip(values) { root.insert(name.clone(), value.clone()); }
             Some(root)
         } else { None };
-        if seen.contains(&ScopedSetting::PreserveCommand) && positional.is_none() && !bytes.iter().all(u8::is_ascii_whitespace) {
+        if (seen.contains(&ScopedSetting::PreserveCommand)
+            || seen.contains(&ScopedSetting::RequireConfirmDestructive))
+            && positional.is_none()
+            && !bytes.iter().all(u8::is_ascii_whitespace)
+        {
             super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                 .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         }
@@ -453,7 +470,7 @@ impl Settings {
                 }
                 claimed.set(true);
                 let now = match std::fs::read(path) { Ok(value) => Some(value), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None, Err(error) => { *failure.borrow_mut() = Some(ScopedSettingsError::Store(error.to_string())); return false; } };
-                if now != original { *failure.borrow_mut() = Some(ScopedSettingsError::Conflict(if clipboard_group { ScopedSetting::ClipboardModifyHideAfterApply } else { ScopedSetting::PreserveCommand })); return false; }
+                if now != original { *failure.borrow_mut() = Some(ScopedSettingsError::Conflict(strict_conflict_field)); return false; }
                 true
             };
             let result = if original.is_some() {
@@ -536,6 +553,135 @@ mod tests {
         let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
         assert!(ack.persisted); assert_eq!(ack.values, vec![(Field::PreserveCommand, Value::Bool(false))]);
         assert!(!Settings::read_current(&path).unwrap().preserve_command);
+    }
+
+    #[test]
+    fn require_confirm_destructive_sparse_roundtrip_preserves_siblings_and_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"opaque":{"number":123456789012345678901},"preserve_command":false}"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let settings = Settings::read_current(&path).unwrap();
+        assert!(settings.require_confirm_destructive);
+        assert_eq!(
+            Field::RequireConfirmDestructive.value(&settings),
+            Value::Bool(true)
+        );
+
+        let disable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(true),
+            Value::Bool(false),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[disable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(false))]
+        );
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(true))]
+        );
+        assert!(Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("123456789012345678901"));
+        assert!(saved.contains("\"preserve_command\":false"));
+    }
+
+    #[test]
+    fn require_confirm_destructive_legacy_false_is_retained_and_positional_save_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"require_confirm_destructive":false,"opaque":7}"#)
+            .unwrap();
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let mut legacy_settings = Settings::default();
+        legacy_settings.require_confirm_destructive = false;
+        let positional = super::super::legacy_positional_settings(&legacy_settings);
+        std::fs::write(&path, &positional).unwrap();
+        assert!(!Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        let ack = Settings::save_scoped_preferences_checked(&path, &[enable]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(
+            ack.values,
+            vec![(Field::RequireConfirmDestructive, Value::Bool(true))]
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.is_array());
+        assert!(Settings::read_current(&path)
+            .unwrap()
+            .require_confirm_destructive);
+    }
+
+    #[test]
+    fn require_confirm_destructive_rejects_duplicate_keys_conflicts_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let duplicate = br#"{"require_confirm_destructive":true,"require_confirm_destructive":false,"opaque":1}"#;
+        std::fs::write(&path, duplicate).unwrap();
+        let enable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(false),
+            Value::Bool(true),
+        );
+        assert!(Settings::save_scoped_preferences_checked(&path, &[enable]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+
+        let raw = br#"{"require_confirm_destructive":true,"toast_duration":2.0,"opaque":123456789012345678901}"#;
+        std::fs::write(&path, raw).unwrap();
+        let disable = change(
+            Field::RequireConfirmDestructive,
+            Value::Bool(true),
+            Value::Bool(false),
+        );
+        let stale_sibling = change(
+            Field::ToastDuration,
+            Value::Float(1.0),
+            Value::Float(3.0),
+        );
+        assert_eq!(
+            Settings::save_scoped_preferences_checked(
+                &path,
+                &[disable.clone(), stale_sibling],
+            ),
+            Err(ScopedSettingsError::Conflict(Field::ToastDuration))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+
+        let token = SettingsBooleanSaveToken::new(909);
+        assert!(token.request_cancel());
+        assert_eq!(
+            Settings::save_scoped_preferences_cancellable(&path, &[disable], &token),
+            Err(ScopedSettingsError::Cancelled)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
     }
 
     #[test]
