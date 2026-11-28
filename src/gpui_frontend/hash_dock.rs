@@ -11,6 +11,7 @@ pub(super) struct Gesture {
 pub(super) struct Reveal {
     pub gesture: Gesture,
     pub mount_generation: u64,
+    pub editor_focus: Option<HashEditorFocus>,
     pub acknowledgement: Acknowledgement,
 }
 
@@ -31,11 +32,23 @@ impl Drop for UtilityAcknowledgement {
     fn drop(&mut self) { self.signal.close(); }
 }
 
-pub(super) struct Acknowledgement(pub Arc<HashWakeSignal>);
+pub(super) struct Acknowledgement {
+    pub signal: Arc<HashWakeSignal>,
+    pub accepted_revision: Arc<AtomicU64>,
+}
+
+impl Acknowledgement {
+    pub(super) fn accept(&self, revision: u64) {
+        self.accepted_revision.store(revision, Ordering::Release);
+        self.signal.notify();
+    }
+}
 
 impl Drop for Acknowledgement {
     fn drop(&mut self) {
-        self.0.close();
+        if self.accepted_revision.load(Ordering::Acquire) == 0 {
+            self.signal.close();
+        }
     }
 }
 
@@ -50,8 +63,9 @@ pub(super) fn may_activate(
 
 #[cfg(test)]
 mod tests {
-    use super::super::ForegroundIdentity;
-    use super::may_activate;
+    use super::super::{ForegroundIdentity, HashWakeSignal};
+    use super::{Acknowledgement, may_activate};
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
     #[test]
     fn dock_activation_requires_original_and_current_source_authority() {
@@ -65,5 +79,22 @@ mod tests {
         assert!(!may_activate(false, source, Some(source), true));
         assert!(!may_activate(true, source, Some(other), true));
         assert!(!may_activate(true, source, Some(source), false));
+    }
+
+    #[test]
+    fn accepted_hash_reveal_wakes_waiter_without_marking_it_superseded() {
+        let signal = Arc::new(HashWakeSignal::default());
+        let revision = Arc::new(AtomicU64::new(0));
+        let acknowledgement = Acknowledgement {
+            signal: Arc::clone(&signal),
+            accepted_revision: Arc::clone(&revision),
+        };
+
+        acknowledgement.accept(17);
+        drop(acknowledgement);
+
+        let state = signal.state.lock().unwrap();
+        assert!(!state.closed);
+        assert_eq!(revision.load(Ordering::Acquire), 17);
     }
 }

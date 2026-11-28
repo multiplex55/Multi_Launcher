@@ -349,7 +349,10 @@ image = { path = "vendor/image" }
 egui-toast = { path = "vendor/egui-toast" }
 # Allow bounded Timeline event-card color configuration.
 mermaid-rs-renderer = { path = "vendor/mermaid-rs-renderer" }
+# Keep the Hash editor-state transfer seam local to the published GPUI Textarea engine.
+gpui-base = { path = "vendor/gpui-base" }
 
 [workspace]
 members = [".", "crates/multi_launcher_table_core"]
 default-members = [".", "crates/multi_launcher_table_core"]
+exclude = ["vendor/gpui-base"]

@@ -41,6 +41,7 @@ mod plugin_editor;
 mod downloads_triage;
 mod favorites;
 mod favorite_search;
+mod floating_workspace;
 mod hash_jump;
 mod hash_progress;
 mod hash_layout;
@@ -133,6 +134,7 @@ use std::{
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::base::Disableable;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
+use gpui_kit::base::input::{TextareaTransferError, TextareaTransferReceipt};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{
     IndentInline, InputEvent, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveUp,
@@ -2615,6 +2617,7 @@ struct RootWindow {
     focus_handle: FocusHandle,
     resize_focus_handle: FocusHandle,
     root_scroll: ScrollHandle,
+    floating_workspace: floating_workspace::FloatingWorkspace,
     utility_presentations: UtilityPresentationStore,
     utility_size_store: Arc<Mutex<UtilitySizeStore>>,
     utility_size_polling: Arc<AtomicBool>,
@@ -3258,6 +3261,13 @@ struct DockedHashResizePayload {
     preview_extent: Arc<Mutex<Option<DockedHashResize>>>,
 }
 
+#[derive(Clone)]
+struct FloatingHashPointerPayload {
+    capture: floating_workspace::PointerCapturePayload,
+    resize: Option<DockedHashResizePayload>,
+    geometry: floating_workspace::FittedFloatingRect,
+}
+
 impl DockedHashResizePayload {
     fn mark_drag_started(&self) {
         let mut preview = self
@@ -3314,12 +3324,12 @@ fn docked_hash_resize_accessibility_label(
     );
     if preview_active {
         format!(
-            "Resize docked Hash Generator. Current preferred size: {current_preferred} logical points, displayed {current_visible}. Preview size: {:.0} by {:.0} logical points, displayed {:.0} by {:.0}. Use arrow keys to preview, Enter to save, Escape to discard.",
+            "Resize the attached Hash Generator window. Current preferred size: {current_preferred} logical points, displayed {current_visible}. Preview size: {:.0} by {:.0} logical points, displayed {:.0} by {:.0}. Use arrow keys to preview, Enter to save, Escape to discard.",
             preview.width, preview.height, preview_visible.width, preview_visible.height,
         )
     } else {
         format!(
-            "Resize docked Hash Generator. Current preferred size: {current_preferred} logical points, displayed {current_visible}. Use arrow keys to preview, Enter to save, Escape to discard."
+            "Resize the attached Hash Generator window. Current preferred size: {current_preferred} logical points, displayed {current_visible}. Use arrow keys to preview, Enter to save, Escape to discard."
         )
     }
 }
@@ -3841,7 +3851,7 @@ fn settings_return_focus_is_still_owned(
 const ROOT_SCROLL_SEARCH_ITEM: usize = 0;
 const ROOT_SCROLL_SETTINGS_ITEM: usize = 1;
 
-fn docked_hash_root_scroll_item_index(
+fn quick_help_root_scroll_item_index(
     settings_open: bool,
     toast_log_open: bool,
     command_help_open: bool,
@@ -3850,16 +3860,6 @@ fn docked_hash_root_scroll_item_index(
         + usize::from(settings_open)
         + usize::from(toast_log_open)
         + usize::from(command_help_open)
-}
-
-fn quick_help_root_scroll_item_index(
-    settings_open: bool,
-    toast_log_open: bool,
-    command_help_open: bool,
-    docked_hash_open: bool,
-) -> usize {
-    docked_hash_root_scroll_item_index(settings_open, toast_log_open, command_help_open)
-        + usize::from(docked_hash_open)
 }
 
 const LINKING_GUIDE_FILTER: &str = "todo note cal @note: @todo:";
@@ -4092,6 +4092,64 @@ struct HashMountConfig {
     size_write_error: Option<String>,
     root: WeakEntity<RootWindow>,
     mode: HashPresentationMode,
+    prepared_readonly: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashEditorFocus {
+    Text,
+    Expected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashTransitionBlocker {
+    FilePicker,
+    ClipboardCopy,
+    Composition,
+}
+
+impl HashTransitionBlocker {
+    fn feedback(self) -> &'static str {
+        match self {
+            Self::FilePicker => "Finish or cancel the Hash Generator file picker before changing its presentation.",
+            Self::ClipboardCopy => "Wait for the Hash Generator copy to finish before changing its presentation.",
+            Self::Composition => "Finish the current text composition before moving the Hash Generator.",
+        }
+    }
+}
+
+fn hash_transition_blocker(
+    file_picker_pending: bool,
+    clipboard_copy_pending: bool,
+    text_composing: bool,
+    expected_composing: bool,
+) -> Option<HashTransitionBlocker> {
+    if file_picker_pending {
+        Some(HashTransitionBlocker::FilePicker)
+    } else if clipboard_copy_pending {
+        Some(HashTransitionBlocker::ClipboardCopy)
+    } else if text_composing || expected_composing {
+        Some(HashTransitionBlocker::Composition)
+    } else {
+        None
+    }
+}
+
+fn hash_transfer_error_feedback(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => {
+            "Finish the current text composition before moving the Hash Generator.".to_owned()
+        }
+        TextareaTransferError::NonPlainTextContent => {
+            "Hash Generator editor content cannot be transferred safely.".to_owned()
+        }
+        TextareaTransferError::TextMismatch => {
+            "Hash Generator text changed while its new presentation was being prepared.".to_owned()
+        }
+        TextareaTransferError::StaleReceipt => {
+            "Hash Generator editing state changed while its new presentation was being prepared.".to_owned()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4425,6 +4483,7 @@ fn create_hash_generator_view(
         size_write_error,
         root,
         mode,
+        prepared_readonly,
     } = config;
     if mode == HashPresentationMode::Popout {
         let pending = Arc::clone(&clipboard_pending);
@@ -4448,16 +4507,24 @@ fn create_hash_generator_view(
         });
     }
     let text = cx.new(|cx| {
-        TextareaState::new(window, cx)
+        let mut state = TextareaState::new(window, cx)
             .default_value(initial_draft.text.clone())
             .auto_grow(4, 10)
-            .placeholder("Enter text to hash")
+            .placeholder("Enter text to hash");
+        if prepared_readonly {
+            state.set_readonly(true, cx);
+        }
+        state
     });
     let expected = cx.new(|cx| {
-        TextareaState::new(window, cx)
+        let mut state = TextareaState::new(window, cx)
             .default_value(initial_draft.expected.clone())
             .auto_grow(1, 2)
-            .placeholder("Optional expected digest")
+            .placeholder("Optional expected digest");
+        if prepared_readonly {
+            state.set_readonly(true, cx);
+        }
+        state
     });
 
     let source_popup = hash_jump_select::PopupCollector::new(
@@ -4509,14 +4576,18 @@ fn create_hash_generator_view(
         )
     });
 
-    if initial_draft.mode == HashInputMode::Text {
-        text.focus_handle(cx).focus(window, cx);
-    } else {
-        source.update(cx, |state, cx| state.focus(window, cx));
+    if !prepared_readonly {
+        if initial_draft.mode == HashInputMode::Text {
+            text.focus_handle(cx).focus(window, cx);
+        } else {
+            source.update(cx, |state, cx| state.focus(window, cx));
+        }
     }
 
     let source_trigger = source.read(cx).focus_handle(cx);
     let algorithm_trigger = algorithm.read(cx).focus_handle(cx);
+    let source_focus_for_tracking = source_trigger.clone();
+    let algorithm_focus_for_tracking = algorithm_trigger.clone();
     let native_geometry_slot = new_native_geometry_slot();
     let native_geometry_stamp = NativeGeometryStamp {
         session_epoch,
@@ -4537,9 +4608,33 @@ fn create_hash_generator_view(
         });
     let text_for_subscription = text.clone();
     let expected_for_subscription = expected.clone();
+    let text_focus_handle = text.focus_handle(cx).clone();
+    let expected_focus_handle = expected.focus_handle(cx).clone();
     let source_for_subscription = source.clone();
     let algorithm_for_subscription = algorithm.clone();
     cx.new(move |cx| {
+        let text_focus = cx.on_focus(&text_focus_handle, window, |this: &mut HashGeneratorWindow, _, _| {
+            this.last_editor_focus = Some(HashEditorFocus::Text);
+        });
+        let expected_focus = cx.on_focus(&expected_focus_handle, window, |this: &mut HashGeneratorWindow, _, _| {
+            this.last_editor_focus = Some(HashEditorFocus::Expected);
+        });
+        let text_blur = cx.on_blur(&text_focus_handle, window, |this: &mut HashGeneratorWindow, window, cx| {
+            if !this.expected.focus_handle(cx).is_focused(window)
+                && !this.jump.dock.is_focused(window)
+                && !this.jump.popout.is_focused(window)
+            {
+                this.last_editor_focus = None;
+            }
+        });
+        let expected_blur = cx.on_blur(&expected_focus_handle, window, |this: &mut HashGeneratorWindow, window, cx| {
+            if !this.text.focus_handle(cx).is_focused(window)
+                && !this.jump.dock.is_focused(window)
+                && !this.jump.popout.is_focused(window)
+            {
+                this.last_editor_focus = None;
+            }
+        });
         let text_subscription = cx.subscribe(
             &text_for_subscription,
             |this: &mut HashGeneratorWindow,
@@ -4705,14 +4800,35 @@ fn create_hash_generator_view(
             },
         );
         let jump = hash_jump::HashJump::new(jump_controller, cx);
+        let clear_editor_focus = [
+            source_focus_for_tracking,
+            algorithm_focus_for_tracking,
+            jump.clipboard.clone(),
+            jump.file.clone(),
+            jump.calculate.clone(),
+            jump.cancel.clone(),
+            jump.copy.clone(),
+            jump.close.clone(),
+        ]
+        .into_iter()
+        .map(|focus| {
+            cx.on_focus(&focus, window, |this: &mut HashGeneratorWindow, _, _| {
+                this.last_editor_focus = None;
+            })
+        })
+        .collect::<Vec<_>>();
         let focus_handle = cx.focus_handle();
         let focus_out = cx.on_focus_out(
             &focus_handle,
             window,
             |this: &mut HashGeneratorWindow, _, window, cx| {
-                if !this.focus_handle.contains_focused(window, cx) && this.hash_popup_scope(window, cx).is_none() && this.jump.retire()
+                if !this.focus_handle.contains_focused(window, cx)
+                    && this.hash_popup_scope(window, cx).is_none()
                 {
-                    cx.notify();
+                    this.last_editor_focus = None;
+                    if this.jump.retire() {
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -4736,6 +4852,21 @@ fn create_hash_generator_view(
                     if this.jump.retire() { cx.notify(); }
                 }
             });
+        let mut subscriptions = clear_editor_focus;
+        subscriptions.extend([
+            text_focus,
+            expected_focus,
+            text_blur,
+            expected_blur,
+            text_subscription,
+            expected_subscription,
+            source_subscription,
+            algorithm_subscription,
+            source_dismiss,
+            algorithm_dismiss,
+            focus_out,
+            activation,
+        ]);
         HashGeneratorWindow {
             jump,
             source_popup,
@@ -4768,17 +4899,10 @@ fn create_hash_generator_view(
             presentation_feedback,
             root,
             mode,
+            last_editor_focus: (!prepared_readonly && initial_draft.mode == HashInputMode::Text)
+                .then_some(HashEditorFocus::Text),
             file_picker_feedback: None,
-            _subscriptions: vec![
-                text_subscription,
-                expected_subscription,
-                source_subscription,
-                algorithm_subscription,
-                source_dismiss,
-                algorithm_dismiss,
-                focus_out,
-                activation,
-            ],
+            _subscriptions: subscriptions,
         }
     })
 }
@@ -5272,14 +5396,222 @@ impl RootWindow {
         {
             return;
         }
-        if self.quick_help.open || self.result_favorites.is_open() || self.file_search.as_ref().is_some_and(|view| view.read(cx).root_slot_occupied()) || self.downloads_triage_open(cx) || self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).open) {
-            self.root_scroll
-                .scroll_to_top_of_item(self.docked_hash_scroll_item());
-        } else {
-            self.root_scroll.scroll_to_bottom();
-        }
+        self.floating_workspace
+            .raise(floating_workspace::HASH_GENERATOR_WINDOW);
         self.resize_focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn capture_root_pointer_down(&mut self, cx: &mut Context<Self>) {
+        self.external_launch.retire_focus_bound_effects();
+        self.external_launch.retire_omni();
+        self.app_editor.revoke_picker_prelaunch();
+        self.folder_authoring.revoke();
+        self.bookmark_authoring.revoke();
+        self.external_drop.pointer_down();
+        if self.hash_window.mode() == Some(HashPresentationMode::Docked)
+            && self.cancel_docked_hash_preview()
+        {
+            cx.notify();
+        }
+    }
+
+    fn current_floating_hash_mount(&self) -> Option<floating_workspace::MountIdentity> {
+        let mount_generation = self.hash_window.mount_generation()?;
+        if self.hash_window.mode() != Some(HashPresentationMode::Docked)
+            || self.hash_mount_generation.load(Ordering::Acquire) != mount_generation
+        {
+            return None;
+        }
+        let session_epoch = self
+            .hash_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epoch();
+        Some(floating_workspace::MountIdentity {
+            generation: mount_generation,
+            session_epoch,
+        })
+    }
+
+    fn floating_hash_capture_is_current(
+        &self,
+        payload: floating_workspace::PointerCapturePayload,
+    ) -> bool {
+        payload.window == floating_workspace::HASH_GENERATOR_WINDOW
+            && self.floating_workspace.capture_is_current(payload)
+            && self.current_floating_hash_mount() == Some(payload.mount)
+            && !self.hash_rehost_pending.load(Ordering::Acquire)
+            && !self.restart_admission.is_fenced()
+    }
+
+    fn raise_floating_hash_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_floating_hash_mount().is_none()
+            || self.hash_rehost_pending.load(Ordering::Acquire)
+            || self.restart_admission.is_fenced()
+        {
+            return;
+        }
+        self.floating_workspace
+            .raise(floating_workspace::HASH_GENERATOR_WINDOW);
+        if let Some(view) = self.hash_window.view().cloned() {
+            view.update(cx, |tool, cx| {
+                if !tool.focus_handle.contains_focused(window, cx) {
+                    tool.focus_handle.focus(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn begin_floating_hash_pointer_capture(
+        &mut self,
+        payload: &FloatingHashPointerPayload,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if payload.capture.window != floating_workspace::HASH_GENERATOR_WINDOW
+            || self.hash_rehost_pending.load(Ordering::Acquire)
+            || self.restart_admission.is_fenced()
+            || self.current_floating_hash_mount() != Some(payload.capture.mount)
+            || !self.floating_workspace.begin_capture(
+                payload.capture,
+                position.x.as_f32(),
+                position.y.as_f32(),
+                payload.geometry,
+            )
+        {
+            return;
+        }
+
+        match payload.capture.kind {
+            floating_workspace::PointerKind::Move => {
+                if let Some(view) = self.hash_window.view().cloned() {
+                    view.update(cx, |tool, cx| tool.focus_handle.focus(window, cx));
+                }
+            }
+            floating_workspace::PointerKind::Resize => {
+                let Some(resize) = payload.resize.as_ref() else {
+                    self.floating_workspace.finish_capture(payload.capture);
+                    return;
+                };
+                self.resize_focus_handle.focus(window, cx);
+                self.begin_docked_hash_pointer_resize(resize, position, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn update_floating_hash_pointer_drag(
+        &mut self,
+        payload: &FloatingHashPointerPayload,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_hash_capture_is_current(payload.capture) {
+            return;
+        }
+        match payload.capture.kind {
+            floating_workspace::PointerKind::Move => {
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                if self.floating_workspace.update_move(
+                    payload.capture,
+                    position.x.as_f32(),
+                    position.y.as_f32(),
+                    available,
+                ) {
+                    cx.notify();
+                }
+            }
+            floating_workspace::PointerKind::Resize => {
+                if let Some(resize) = payload.resize.as_ref() {
+                    self.update_docked_hash_pointer_resize(resize, position, cx);
+                }
+            }
+        }
+    }
+
+    fn active_docked_hash_resize_payload(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> Option<DockedHashResizePayload> {
+        let resize = self
+            .hash_docked_resize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resize = resize.as_ref().filter(|resize| {
+            resize.mount_generation == mount.generation
+                && resize.session_epoch == mount.session_epoch
+                && matches!(resize.origin, DockedHashResizeOrigin::Pointer { .. })
+        })?;
+        Some(DockedHashResizePayload {
+            mount_generation: resize.mount_generation,
+            session_epoch: resize.session_epoch,
+            start_size: resize.start_size,
+            preview_extent: Arc::clone(&self.hash_docked_resize),
+        })
+    }
+
+    fn finish_floating_hash_pointer_capture(
+        &mut self,
+        event: &MouseUpEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some(capture) = self.floating_workspace.active_capture() else {
+            return;
+        };
+        let current = self.floating_hash_capture_is_current(capture.payload);
+        if !current {
+            if self.floating_workspace.finish_capture(capture.payload) {
+                cx.notify();
+            }
+            return;
+        }
+        match capture.payload.kind {
+            floating_workspace::PointerKind::Move => {
+                let pointer_x = event.position.x.as_f32();
+                let pointer_y = event.position.y.as_f32();
+                if self.floating_workspace.capture_has_moved(capture.payload)
+                    || self.floating_workspace.move_threshold_crossed(
+                        capture.payload,
+                        pointer_x,
+                        pointer_y,
+                    )
+                {
+                    let available = self
+                        .root_body_viewport
+                        .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                    if self.floating_workspace.update_move(
+                        capture.payload,
+                        pointer_x,
+                        pointer_y,
+                        available,
+                    ) {
+                        cx.notify();
+                    }
+                }
+            }
+            floating_workspace::PointerKind::Resize => {
+                if let Some(resize) = self.active_docked_hash_resize_payload(capture.payload.mount)
+                {
+                    self.update_docked_hash_pointer_resize(
+                        &resize,
+                        event.position,
+                        cx,
+                    );
+                    self.commit_docked_hash_resize(&resize, false, cx);
+                }
+            }
+        }
+        if self.floating_workspace.finish_capture(capture.payload) {
+            cx.notify();
+        }
     }
 
     fn forward_docked_hash_action(
@@ -5321,8 +5653,8 @@ impl RootWindow {
             }
             match action {
                 DockedHashAction::Calculate => tool.calculate_hash(cx),
-                DockedHashAction::Dock => tool.request_rehost(HashPresentationMode::Docked, cx),
-                DockedHashAction::Popout => tool.request_rehost(HashPresentationMode::Popout, cx),
+                DockedHashAction::Dock => tool.request_rehost(HashPresentationMode::Docked, window, cx),
+                DockedHashAction::Popout => tool.request_rehost(HashPresentationMode::Popout, window, cx),
                 DockedHashAction::Close => tool.request_close(hash_pin::CloseOrigin::Keyboard, cx),
             }
             true
@@ -5360,7 +5692,9 @@ impl RootWindow {
         if !self.docked_hash_resize_is_current(payload) {
             return;
         }
-        let available = root_scroll_viewport_size(self.root_scroll.bounds());
+        let available = self
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
         let visible_size = docked_hash_fit(payload.start_size, available);
         let mut preview = payload
             .preview_extent
@@ -6851,15 +7185,6 @@ impl RootWindow {
             self.settings_editor.open,
             self.toast_log_viewer.open,
             self.command_help.open,
-            self.hash_window.mode() == Some(HashPresentationMode::Docked),
-        )
-    }
-
-    fn docked_hash_scroll_item(&self) -> usize {
-        docked_hash_root_scroll_item_index(
-            self.settings_editor.open,
-            self.toast_log_viewer.open,
-            self.command_help.open,
         )
     }
 
@@ -8288,21 +8613,65 @@ impl RootWindow {
         let source_mount = source.mount_receipt();
         let source_host = window.window_handle();
         if source_popup {
-            let Some(operation) = self.restart_admission.admit() else { return; };
+            let origin = HashInheritedOrigin {
+                receipt: receipt.clone(),
+                mount: source_mount,
+                host: source_host,
+                native: source_native,
+                focus: source.hash_action_focus(cx),
+            };
             if let HashWindowState::Docked { view: hash_view, mount_generation } = &self.hash_window {
-                if self.hash_file_picker_pending.load(Ordering::Acquire) || self.hash_clipboard_pending.is_pending()
-                    || self.hash_rehost_pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
                 let hash_view = hash_view.clone(); let generation = *mount_generation;
+                let blocker = hash_view.update(cx, |tool, cx| {
+                    (!tool.transition_is_allowed(cx)).then(|| tool.file_picker_feedback.clone()).flatten()
+                });
+                if let Some(message) = blocker {
+                    self.report_inherited_hash_origin_error(&origin, &message, cx);
+                    return;
+                }
+                if self.hash_clipboard_pending.is_pending() {
+                    self.report_inherited_hash_origin_error(&origin, "Hash Generator is busy with another operation.", cx);
+                    return;
+                }
+                let Some(operation) = self.restart_admission.admit() else {
+                    self.report_inherited_hash_origin_error(&origin, "Hash Generator is busy with another operation.", cx);
+                    return;
+                };
+                if self.hash_rehost_pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                    self.report_inherited_hash_origin_error(&origin, "Hash Generator is changing presentation.", cx);
+                    return;
+                }
+                let prepared = hash_view.update(cx, |tool, cx| {
+                    if !tool.transition_is_allowed(cx) {
+                        Err(tool.file_picker_feedback.clone().unwrap_or_else(|| "Hash Generator cannot change presentation right now.".to_owned()))
+                    } else if tool.sync_session_draft(cx).is_none() {
+                        Err("Hash Generator session changed before File Search could be applied.".to_owned())
+                    } else {
+                        tool.set_editors_readonly(true, cx);
+                        cx.notify();
+                        Ok(())
+                    }
+                });
+                if let Err(message) = prepared {
+                    self.hash_rehost_pending.store(false, Ordering::Release);
+                    self.report_inherited_hash_origin_error(&origin, &message, cx);
+                    return;
+                }
                 let epoch = self.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch();
                 let revision = self.hash_rehost_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
-                let origin = HashInheritedOrigin { receipt, mount: source_mount, host: source_host,
-                    native: source_native, focus: source.hash_action_focus(cx) };
-                hash_view.update(cx, |tool, cx| { tool.set_editors_readonly(true, cx); cx.notify(); });
-                self.start_hash_rehost(HashPresentationMode::Popout, generation, epoch, revision, None, Some(origin), operation, cx);
+                self.start_hash_rehost(HashPresentationMode::Popout, generation, epoch, revision, None, Some(origin), None, operation, cx);
                 return;
             }
-            let origin = HashInheritedOrigin { receipt, mount: source_mount, host: source_host,
-                native: source_native, focus: source.hash_action_focus(cx) };
+            if let Some(hash_view) = self.hash_window.view().cloned() {
+                let blocker = hash_view.update(cx, |tool, cx| {
+                    (!tool.transition_is_allowed(cx)).then(|| tool.file_picker_feedback.clone()).flatten()
+                });
+                if let Some(message) = blocker {
+                    self.report_inherited_hash_origin_error(&origin, &message, cx);
+                    return;
+                }
+            }
+            let Some(operation) = self.restart_admission.admit() else { return; };
             self.start_direct_inherited_hash(origin, operation, cx);
             return;
         }
@@ -8316,7 +8685,8 @@ impl RootWindow {
             Ok(()) => {
                 self.hash_return = Some(HashReturnReceipt::FileSearch(receipt));
                 if self.hash_window.mode() == Some(HashPresentationMode::Docked) {
-                    self.root_scroll.scroll_to_top_of_item(self.docked_hash_scroll_item());
+                    self.floating_workspace
+                        .raise(floating_workspace::HASH_GENERATOR_WINDOW);
                 }
             }
             Err(error) => view.update(cx, |view, cx| view.report_hash_error(error, cx)),
@@ -9253,7 +9623,8 @@ impl RootWindow {
                     Ok::<(), String>(())
                 })?;
                 panel_stack::promote(&mut self.panel_stack, Panel::HashGeneratorDialog);
-                self.root_scroll.scroll_to_top_of_item(self.docked_hash_scroll_item());
+                self.floating_workspace
+                    .raise(floating_workspace::HASH_GENERATOR_WINDOW);
                 return Ok(());
             }
             HashWindowState::Popout { window, view, mount_generation } => {
@@ -9381,6 +9752,7 @@ impl RootWindow {
             size_write_error: self.hash_size_write_error.clone(),
             root,
             mode,
+            prepared_readonly: false,
         };
         let mut popout_setup = None;
         match mode {
@@ -9465,7 +9837,8 @@ impl RootWindow {
         }
         mount_intent.record_stack(&mut self.panel_stack);
         if mode == HashPresentationMode::Docked && mount_intent.is_user_activation() {
-            self.root_scroll.scroll_to_top_of_item(self.docked_hash_scroll_item());
+            self.floating_workspace
+                .raise(floating_workspace::HASH_GENERATOR_WINDOW);
         }
         self.hash_wake_signal.notify();
         self.hash_open_error = None;
@@ -9537,6 +9910,19 @@ impl RootWindow {
     }
 
     fn start_direct_inherited_hash(&mut self, origin: HashInheritedOrigin, operation: EffectPermit, cx: &mut Context<Self>) {
+        let existing = match &self.hash_window {
+            HashWindowState::Popout { window, view, mount_generation } => Some((*window, view.clone(), *mount_generation)),
+            HashWindowState::Closed => None,
+            _ => {
+                self.report_inherited_hash_origin_error(&origin, "Hash Generator changed before activation.", cx);
+                return;
+            }
+        };
+        if let Some((_, view, _)) = &existing
+            && !view.update(cx, |tool, cx| tool.transition_is_allowed(cx))
+        {
+            return;
+        }
         if self.hash_pin.pending.is_some() || self.hash_file_picker_pending.load(Ordering::Acquire)
             || self.hash_clipboard_pending.is_pending()
             || self.hash_rehost_pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -9544,13 +9930,24 @@ impl RootWindow {
         }
         let revision = self.hash_rehost_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
         let epoch = self.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch();
-        let existing = match &self.hash_window {
-            HashWindowState::Popout { window, view, mount_generation } => Some((*window, view.clone(), *mount_generation)),
-            HashWindowState::Closed => None,
-            _ => { self.hash_rehost_pending.store(false, Ordering::Release);
-                self.report_inherited_hash_origin_error(&origin, "Hash Generator changed before activation.", cx); return; }
-        };
-        if let Some((_, view, _)) = &existing { view.update(cx, |tool, cx| { tool.set_editors_readonly(true, cx); cx.notify(); }); }
+        if let Some((_, view, _)) = &existing {
+            let prepared = view.update(cx, |tool, cx| {
+                if !tool.transition_is_allowed(cx) {
+                    Err(tool.file_picker_feedback.clone().unwrap_or_else(|| "Hash Generator cannot change presentation right now.".to_owned()))
+                } else if tool.sync_session_draft(cx).is_none() {
+                    Err("Hash Generator session changed before File Search could be applied.".to_owned())
+                } else {
+                    tool.set_editors_readonly(true, cx);
+                    cx.notify();
+                    Ok(())
+                }
+            });
+            if let Err(error) = prepared {
+                self.hash_rehost_pending.store(false, Ordering::Release);
+                self.report_inherited_hash_origin_error(&origin, &error, cx);
+                return;
+            }
+        }
         let target_mount = existing.as_ref().map(|(_, _, mount)| *mount).unwrap_or_else(|| self.next_hash_mount_generation());
         let candidate_epoch = if existing.is_some() { epoch } else { epoch.wrapping_add(1) };
         let root = cx.entity().downgrade();
@@ -9568,6 +9965,7 @@ impl RootWindow {
             rehost_revision: Arc::clone(&self.hash_rehost_revision), presentation_feedback: Arc::clone(&self.hash_presentation_feedback),
             native_geometry_sequence: Arc::clone(&self.hash_geometry_sequence), hash_tool_key: self.hash_tool_key,
             size_write_error: self.hash_size_write_error.clone(), root: root.clone(), mode: HashPresentationMode::Popout,
+            prepared_readonly: true,
         });
         cx.spawn(async move |_, cx| {
             let _operation = operation;
@@ -9657,7 +10055,10 @@ impl RootWindow {
                 root.hash_wake_signal.notify(); cx.notify(); true
             }).unwrap_or(false) } else { false };
             if committed {
-                let _ = update_kit_window_content(window, &view, cx, |tool, window, cx| tool.focus_editable(window, cx));
+                let _ = update_kit_window_content(window, &view, cx, |tool, window, cx| {
+                    tool.set_editors_readonly(false, cx);
+                    tool.focus_editable(window, cx);
+                });
                 if fresh { let _ = root.update(cx, |root, cx| root.schedule_hash_popout_setup(native, view, target_mount, candidate_epoch, _operation, cx)); }
                 return;
             }
@@ -9695,6 +10096,7 @@ impl RootWindow {
         revision: u64,
         dock_gesture: Option<hash_dock::Gesture>,
         inherited: Option<HashInheritedOrigin>,
+        editor_focus: Option<HashEditorFocus>,
         operation: EffectPermit,
         cx: &mut Context<Self>,
     ) {
@@ -9783,10 +10185,12 @@ impl RootWindow {
         let size_write_error = self.hash_size_write_error.clone();
         let utility_presentations = self.utility_presentations.clone();
         let root_visibility = self.root_visibility.clone();
+        let root_native_window = self.native_window;
         let jump_controller = self.search_jump_mode.fresh();
         let setup_session = Arc::clone(&session);
         let setup_active_mount_generation = Arc::clone(&active_mount_generation);
         let setup_restart_admission = Arc::clone(&restart_admission);
+        let transition_revision = Arc::clone(&self.hash_rehost_revision);
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -9810,6 +10214,7 @@ impl RootWindow {
                 size_write_error,
                 root: root.clone(),
                 mode: target,
+                prepared_readonly: true,
             };
             let built = match target {
                 HashPresentationMode::Docked => {
@@ -9833,7 +10238,10 @@ impl RootWindow {
                 }
                 HashPresentationMode::Popout => {
                     let mut options = cx.update(|app| hash_popout_window_options(app));
-                    if inherited.is_some() { options.show = false; options.focus = false; }
+                    if inherited.is_some() || cfg!(windows) {
+                        options.show = false;
+                        options.focus = false;
+                    }
                     let config = mount_config;
                     match cx.update(|app| {
                         gpui_kit::open_window(options, app, move |window, app| {
@@ -9933,6 +10341,68 @@ impl RootWindow {
                     view.clone()
                 }
             };
+            let transfer_receipts = root.update(cx, |root, cx| {
+                let source = root
+                    .hash_window
+                    .view()
+                    .ok_or_else(|| "The source Hash Generator view is no longer mounted.".to_owned())?;
+                source
+                    .read(cx)
+                    .preflight_editor_transfer_to(&new_view.read(cx), cx)
+            });
+            let transfer_receipts = match transfer_receipts {
+                Ok(Ok(receipts)) => receipts,
+                Ok(Err(error)) => {
+                    if let BuiltHashMount::Popout { window, native_window, view, .. } = &built {
+                        let _ = view.update(cx, |tool, _| {
+                            let _ = tool.take_native_geometry();
+                            tool.detach_native_geometry();
+                        });
+                        let candidate = RetiringHashWindow { window: *window, native_window: *native_window };
+                        if !remove_and_wait_for_hash_window(cx, candidate).await {
+                            let _ = root.update(cx, |root, cx| {
+                                root.hash_retiring_windows.push(candidate);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    let _ = root.update(cx, |root, cx| {
+                        root.restore_hash_transition(
+                            source_mount_generation,
+                            session_epoch,
+                            revision,
+                            error,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(error) => {
+                    if let BuiltHashMount::Popout { window, native_window, view, .. } = &built {
+                        let _ = view.update(cx, |tool, _| {
+                            let _ = tool.take_native_geometry();
+                            tool.detach_native_geometry();
+                        });
+                        let candidate = RetiringHashWindow { window: *window, native_window: *native_window };
+                        if !remove_and_wait_for_hash_window(cx, candidate).await {
+                            let _ = root.update(cx, |root, cx| {
+                                root.hash_retiring_windows.push(candidate);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    let _ = root.update(cx, |root, cx| {
+                        root.restore_hash_transition(
+                            source_mount_generation,
+                            session_epoch,
+                            revision,
+                            format!("Could not inspect Hash Generator editing state: {error}"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
             let candidate_popout = match &built {
                 BuiltHashMount::Docked { .. } => None,
                 BuiltHashMount::Popout {
@@ -9967,7 +10437,7 @@ impl RootWindow {
                     Some((window, close_subscription)),
                 ),
             };
-            let inherited_ready = if let Some(origin) = inherited.as_ref() {
+            let destination_ready = if let Some(origin) = inherited.as_ref() {
                 let current = root.update(cx, |root, cx| {
                     root.hash_rehost_pending.load(Ordering::Acquire)
                         && root.hash_rehost_revision.load(Ordering::Acquire) == revision
@@ -9983,6 +10453,46 @@ impl RootWindow {
                         && activate_native_window(native).is_ok()
                         && current_foreground_identity() == Some(native.identity)
                 } else { false }
+            } else if target == HashPresentationMode::Popout && cfg!(windows) {
+                match (candidate_native_window, dock_gesture.filter(|gesture| gesture.foreground_authorized)) {
+                    (Some(candidate), Some(source)) => {
+                        let source_is_current = root.update(cx, |root, _| {
+                            root.hash_rehost_pending.load(Ordering::Acquire)
+                                && root.hash_rehost_revision.load(Ordering::Acquire) == revision
+                                && root.hash_mount_generation.load(Ordering::Acquire) == source_mount_generation
+                                && root.hash_window.mount_generation() == Some(source_mount_generation)
+                                && root.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch() == session_epoch
+                                && !root.restart_admission.is_fenced()
+                                && root.native_window == Some(source.source)
+                                && root.root_visibility.is_current(source.visibility_revision, true)
+                                && native_window_is_valid(source.source)
+                                && current_foreground_identity() == Some(source.source.identity)
+                        }).unwrap_or(false);
+                        source_is_current
+                            && native_window_is_valid(candidate)
+                            && set_native_window_visible(candidate, true).is_ok()
+                            && current_foreground_identity() == Some(source.source.identity)
+                            && activate_for_secondary_window_if(
+                                &transition_revision,
+                                revision,
+                                candidate,
+                                Some(source.source.identity),
+                                &|| {
+                                    setup_active_mount_generation.load(Ordering::Acquire) == source_mount_generation
+                                        && transition_revision.load(Ordering::Acquire) == revision
+                                        && rehost_pending.load(Ordering::Acquire)
+                                        && !setup_restart_admission.is_fenced()
+                                        && setup_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch() == session_epoch
+                                        && root_visibility.is_current(source.visibility_revision, true)
+                                        && native_window_is_valid(source.source)
+                                        && current_foreground_identity() == Some(source.source.identity)
+                                },
+                            )
+                            && native_window_is_valid(candidate)
+                            && current_foreground_identity() == Some(candidate.identity)
+                    }
+                    _ => false,
+                }
             } else { true };
             let commit = root.update(cx, |root, cx| {
                 let still_current = root.hash_rehost_pending.load(Ordering::Acquire)
@@ -9997,12 +10507,44 @@ impl RootWindow {
                         .epoch()
                         == session_epoch;
                 if !still_current { return Err("The active Hash Generator mount changed before rehosting completed.".to_owned()); }
-                if !inherited_ready { return Err("The initiating File Search changed before rehosting completed.".to_owned()); }
+                if !destination_ready {
+                    return Err(if inherited.is_some() {
+                        "The initiating File Search changed before rehosting completed.".to_owned()
+                    } else {
+                        "Hash Generator could not activate the popout from its current source window.".to_owned()
+                    });
+                }
+                if target == HashPresentationMode::Popout
+                    && inherited.is_none()
+                    && cfg!(windows)
+                    && candidate_native_window.is_none_or(|candidate| {
+                        !native_window_is_valid(candidate)
+                            || current_foreground_identity() != Some(candidate.identity)
+                    })
+                {
+                    return Err("Hash Generator lost foreground before the popout could be committed.".to_owned());
+                }
                 if let Some(origin) = inherited.as_ref() {
                     let Some(candidate) = candidate_native_window else { return Err("Hash Generator has no checked native window.".into()); };
                     if !native_window_is_valid(candidate) || !root.hash_inherited_origin_current(origin, candidate.identity, cx) {
                         return Err("File Search or Hash Generator changed before the handoff completed.".into());
                     }
+                }
+                let source_view = root
+                    .hash_window
+                    .view()
+                    .cloned()
+                    .ok_or_else(|| "The source Hash Generator view is no longer mounted.".to_owned())?;
+                let transfer = source_view.update(cx, |source, cx| {
+                    new_view.update(cx, |destination, cx| {
+                        destination.apply_editor_transfer_from(source, transfer_receipts, cx)
+                    })
+                });
+                match transfer {
+                    Ok(()) => {}
+                    Err(error) => return Err(error),
+                }
+                if let Some(origin) = inherited.as_ref() {
                     commit_inherited_hash_file(&mut root.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                         &origin.receipt.path, true);
                     root.hash_return = Some(HashReturnReceipt::FileSearchPopup { receipt: origin.receipt.clone(),
@@ -10058,7 +10600,7 @@ impl RootWindow {
                 }
                 let show_root = target == HashPresentationMode::Docked
                     && source_mode == Some(HashPresentationMode::Popout)
-                    && !root.root_visibility.visible.load(Ordering::Acquire);
+                    && cfg!(windows);
                 root.notify_hash_mount(cx);
                 root.hash_wake_signal.notify();
                 Ok((retiring, preference_update, show_root))
@@ -10092,6 +10634,19 @@ impl RootWindow {
                     return;
                 }
                 Err(error) => {
+                    let _ = new_view.update(cx, |tool, _| {
+                        let _ = tool.take_native_geometry();
+                        tool.detach_native_geometry();
+                    });
+                    if let Some(candidate) = candidate_popout {
+                        let retired = remove_and_wait_for_hash_window(cx, candidate).await;
+                        if !retired {
+                            let _ = root.update(cx, |root, cx| {
+                                root.hash_retiring_windows.push(candidate);
+                                cx.notify();
+                            });
+                        }
+                    }
                     let _ = root.update(cx, |root, cx| {
                         root.restore_hash_transition(
                             source_mount_generation,
@@ -10174,7 +10729,9 @@ impl RootWindow {
             }
 
             let reveal_ack = if show_root {
-                dock_gesture.and_then(|gesture| root_visibility.request_hash_visible(gesture, destination_mount_generation))
+                dock_gesture.and_then(|gesture| {
+                    root_visibility.request_hash_visible(gesture, destination_mount_generation, editor_focus)
+                })
             } else { None };
             if show_root && reveal_ack.is_none() {
                 let _ = root.update(cx, |root, cx| {
@@ -10187,12 +10744,94 @@ impl RootWindow {
                 });
             }
 
-            if let Some(receiver) = reveal_ack {
-                receiver.wait().await;
+            let reveal_delivered = if let Some((receiver, accepted_revision)) = reveal_ack {
+                let notified = receiver.wait().await;
+                let accepted_revision = accepted_revision.load(Ordering::Acquire);
+                #[cfg(windows)]
+                let native_revision_current = root_native_window.is_some_and(|native| {
+                    root_visibility.is_current_visible_revision(accepted_revision, native)
+                });
+                #[cfg(windows)]
+                let visibility_has_no_new_request = !root_visibility.has_current_established_request();
+                #[cfg(not(windows))]
+                let native_revision_current = false;
+                #[cfg(not(windows))]
+                let visibility_has_no_new_request = false;
+                let root_mount_current = root.update(cx, |root, _| {
+                    root.root_window.is_some_and(|handle| handle.window_id() == root_window.window_id())
+                        && root.native_window == root_native_window
+                        && root.hash_mount_generation.load(Ordering::Acquire) == destination_mount_generation
+                        && root.hash_window.mode() == Some(HashPresentationMode::Docked)
+                        && root.hash_window.mount_generation() == Some(destination_mount_generation)
+                        && root.hash_window.view().is_some_and(|view| view.entity_id() == new_view.entity_id())
+                        && root.hash_session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch() == destination_session_epoch
+                        && root.hash_rehost_revision.load(Ordering::Acquire) == revision
+                        && !root.hash_rehost_pending.load(Ordering::Acquire)
+                        && !root.restart_admission.is_fenced()
+                        && root.native_window.is_some_and(native_window_is_valid)
+                        && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                }).unwrap_or(false);
+                let exact_editor_focus = update_kit_window_content(root_window, &new_view, cx, |tool, window, cx| {
+                    tool.is_current_mount()
+                        && if let Some(focus) = editor_focus {
+                            tool.editor_focus_is_exact(focus, window, cx)
+                        } else {
+                            tool.editable_focus_is_exact(window, cx)
+                        }
+                }).unwrap_or(false);
+                notified
+                    && accepted_revision != 0
+                    && root_visibility.is_current(accepted_revision, true)
+                    && native_revision_current
+                    && visibility_has_no_new_request
+                    && root_mount_current
+                    && exact_editor_focus
+                    && root_native_window.is_some_and(|native| {
+                        native_window_is_valid(native)
+                            && current_foreground_identity() == Some(native.identity)
+                    })
+            } else { false };
+
+            if show_root && !reveal_delivered {
+                let _ = root.update(cx, |root, cx| {
+                    let message = "Hash Generator was docked, but its root reveal or editor focus was superseded.".to_owned();
+                    root.hash_open_error = Some(message.clone());
+                    *root.hash_presentation_feedback
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+                    cx.notify();
+                });
+            }
+
+            let destination_foreground_is_exact = target != HashPresentationMode::Popout
+                || !cfg!(windows)
+                || candidate_native_window.is_some_and(|native| {
+                    native_window_is_valid(native)
+                        && current_foreground_identity() == Some(native.identity)
+                });
+            if !show_root && (inherited.is_some() || editor_focus.is_some()) && destination_foreground_is_exact {
+                let host = if target == HashPresentationMode::Docked {
+                    Some(root_window)
+                } else {
+                    candidate_popout.map(|candidate| candidate.window)
+                };
+                if let Some(host) = host {
+                    let _ = update_kit_window_content(host, &new_view, cx, |tool, window, cx| {
+                        if !tool.is_current_mount() {
+                            return;
+                        }
+                        if inherited.is_some() {
+                            tool.focus_editable(window, cx);
+                        } else if let Some(focus) = editor_focus {
+                            tool.focus_editor(focus, window, cx);
+                        }
+                    });
+                }
             }
 
             if inherited.is_none() && source_mode == Some(HashPresentationMode::Docked)
                 && target == HashPresentationMode::Popout
+                && editor_focus.is_none()
                 && let Some(root_view) = root.upgrade()
             {
                 let focus_result = update_kit_window_content(
@@ -11239,6 +11878,24 @@ impl Render for RootWindow {
             } => Some((view.clone(), *mount_generation)),
             _ => None,
         };
+        let floating_hash_mount = if let Some((_, mount_generation)) = &docked_hash {
+            let session_epoch = self
+                .hash_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch();
+            let mount = floating_workspace::MountIdentity {
+                generation: *mount_generation,
+                session_epoch,
+            };
+            self.floating_workspace
+                .mount(floating_workspace::HASH_GENERATOR_WINDOW, mount);
+            Some(mount)
+        } else {
+            self.floating_workspace
+                .unmount(floating_workspace::HASH_GENERATOR_WINDOW);
+            None
+        };
         let scale = window.scale_factor();
         let root_controls_width = launcher_column_width(
             window.viewport_size().width.as_f32(),
@@ -11380,7 +12037,8 @@ impl Render for RootWindow {
                 }
             })
             .collect::<Vec<_>>();
-        let docked_hash_frame = docked_hash.as_ref().map(|(view, mount_generation)| {
+        let floating_hash_frame = docked_hash.as_ref().and_then(|(view, mount_generation)| {
+            let mount = floating_hash_mount?;
             let session_epoch = self
                 .hash_session
                 .lock()
@@ -11394,10 +12052,20 @@ impl Render for RootWindow {
             };
             let resize_preview = self.docked_hash_resize_preview(*mount_generation, session_epoch);
             let requested_size = resize_preview.unwrap_or(self.hash_docked_preferred_size);
-            let available_size = root_scroll_viewport_size(self.root_scroll.bounds());
+            let available_size = self
+                .root_body_viewport
+                .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
             let current_visible_size =
                 docked_hash_fit(self.hash_docked_preferred_size, available_size);
-            let displayed_size = docked_hash_fit(requested_size, available_size);
+            let rect = self.floating_workspace.fitted_rect(
+                floating_workspace::HASH_GENERATOR_WINDOW,
+                requested_size,
+                available_size,
+            )?;
+            let displayed_size = AppliedWindowSize {
+                width: rect.fitted.width,
+                height: rect.fitted.height,
+            };
             let resize_accessibility_label = docked_hash_resize_accessibility_label(
                 self.hash_docked_preferred_size,
                 current_visible_size,
@@ -11410,12 +12078,59 @@ impl Render for RootWindow {
                 .min(displayed_size.height)
                 .max(1.0);
 
-            let pointer_payload = payload.clone();
             let key_payload = payload.clone();
             let drag_started_payload = payload.clone();
             let key_available_size = available_size;
+            let title_capture = FloatingHashPointerPayload {
+                capture: self.floating_workspace.reserve_capture(
+                    floating_workspace::HASH_GENERATOR_WINDOW,
+                    mount,
+                    floating_workspace::PointerKind::Move,
+                )?,
+                resize: None,
+                geometry: rect,
+            };
+            let title_mouse_down = title_capture.clone();
+            let title_drag = title_capture.clone();
+            let resize_capture = FloatingHashPointerPayload {
+                capture: self.floating_workspace.reserve_capture(
+                    floating_workspace::HASH_GENERATOR_WINDOW,
+                    mount,
+                    floating_workspace::PointerKind::Resize,
+                )?,
+                resize: Some(payload.clone()),
+                geometry: rect,
+            };
+            let resize_mouse_down = resize_capture.clone();
+            let resize_drag = resize_capture.clone();
+            let title_bar = div()
+                .id("hash-generator-floating-titlebar")
+                .role(Role::Group)
+                .aria_label("Hash Generator window title bar")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .w_full()
+                .h(px(36.0))
+                .px(px(metrics.panel_padding))
+                .bg(appearance::to_hsla(palette.panel_surface))
+                .text_color(appearance::to_hsla(palette.primary_text))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                        root.begin_floating_hash_pointer_capture(
+                            &title_mouse_down,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                .child(Label::new("Hash Generator").text_size(px(metrics.heading_text_size)));
             let resize_handle = div()
-                .id("hash-generator-docked-resize-handle")
+                .id("hash-generator-floating-resize-handle")
                 .absolute()
                 .right_0()
                 .bottom_0()
@@ -11436,17 +12151,16 @@ impl Render for RootWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
-                        root.resize_focus_handle.focus(window, cx);
-                        cx.stop_propagation();
-                        root.begin_docked_hash_pointer_resize(
-                            &pointer_payload,
+                        root.begin_floating_hash_pointer_capture(
+                            &resize_mouse_down,
                             event.position,
                             window,
                             cx,
                         );
+                        cx.stop_propagation();
                     }),
                 )
-                .on_drag(payload.clone(), move |_, _, _, cx| {
+                .on_drag(resize_drag, move |_, _, _, cx| {
                     drag_started_payload.mark_drag_started();
                     cx.new(|_| Empty)
                 })
@@ -11465,63 +12179,81 @@ impl Render for RootWindow {
                 }))
                 .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
 
-            let release_payload = payload.clone();
-            let outside_release_payload = payload.clone();
-            div()
-                .id("hash-generator-docked-frame")
-                .relative()
-                .flex_shrink_0()
+            Some(div()
+                .id("hash-generator-floating-frame")
+                .role(Role::Group)
+                .aria_label("Hash Generator floating window")
+                .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+                    root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+                }))
+                .absolute()
+                .left(px(rect.fitted.x))
+                .top(px(rect.fitted.y))
+                .occlude()
                 .w(px(displayed_size.width))
                 .h(px(displayed_size.height))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(appearance::to_hsla(palette.panel_surface))
+                .border_1()
+                .border_color(appearance::to_hsla(
+                    if view.read(cx).focus_handle.contains_focused(window, cx)
+                        || self.resize_focus_handle.is_focused(window)
+                    {
+                        palette.focus
+                    } else {
+                        palette.control_border
+                    },
+                ))
+                .rounded(px(metrics.corner_radius))
+                .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                    root.capture_root_pointer_down(cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|root, _, window, cx| {
+                        root.raise_floating_hash_window(window, cx);
+                    }),
+                )
                 .on_drag_move(cx.listener(
-                    move |root, event: &DragMoveEvent<DockedHashResizePayload>, _, cx| {
+                    move |root, event: &DragMoveEvent<FloatingHashPointerPayload>, _, cx| {
                         let drag_payload = event.drag(cx).clone();
-                        root.update_docked_hash_pointer_resize(
+                        root.update_floating_hash_pointer_drag(
                             &drag_payload,
                             event.event.position,
                             cx,
                         );
                     },
                 ))
-                .capture_any_mouse_up(cx.listener(move |root, event: &MouseUpEvent, _, cx| {
-                    if event.button == MouseButton::Left {
-                        root.update_docked_hash_pointer_resize(
-                            &release_payload,
-                            event.position,
-                            cx,
-                        );
-                        root.commit_docked_hash_resize(&release_payload, false, cx);
-                    }
-                }))
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(move |root, event: &MouseUpEvent, _, cx| {
-                        root.update_docked_hash_pointer_resize(
-                            &outside_release_payload,
-                            event.position,
-                            cx,
-                        );
-                        root.commit_docked_hash_resize(&outside_release_payload, false, cx);
-                    }),
-                )
+                .child(title_bar)
                 .child(
                     div()
-                        .id("hash-generator-docked-scroll-viewport")
-                        .size_full()
+                        .id("hash-generator-floating-content")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .pr(px(handle_size))
-                        .pb(px(handle_size))
                         .child(
                             Label::new("Ctrl+Shift+R: focus resize grip · arrows preview · Enter saves · Escape discards")
-                                .id("docked-hash-resize-instructions")
+                                .id("floating-hash-resize-instructions")
                                 .w_full()
+                                .px(px(metrics.panel_padding))
                                 .text_size(px(metrics.small_text_size))
                                 .line_height(px(metrics.line_height)),
                         )
-                        .child(div().flex_1().min_h(px(0.0)).child(view.clone())),
+                        .child(
+                            div()
+                                .id("hash-generator-floating-scroll-viewport")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(view.clone()),
+                        ),
                 )
-                .child(resize_handle)
+                .child(resize_handle))
         });
         let search_target_id = search_jump_search_target_id(result_generation);
         let search_hint = self.search_jump_mode.hint_for(&search_target_id);
@@ -11828,14 +12560,8 @@ impl Render for RootWindow {
                     if let Some(view) = root.settings_navigation.clone() { view.update(cx, |view, _| view.release_enter()); }
                 }
             }))
-            .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
-                root.external_launch.retire_focus_bound_effects();
-                root.external_launch.retire_omni();
-                root.app_editor.revoke_picker_prelaunch();
-                root.folder_authoring.revoke();
-                root.bookmark_authoring.revoke();
-                root.external_drop.pointer_down();
-                let _ = (window, cx);
+            .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                root.capture_root_pointer_down(cx);
             }))
             .capture_any_mouse_up(cx.listener(|root, _, window, cx| {
                 root.external_drop.pointer_up();
@@ -12023,15 +12749,13 @@ impl Render for RootWindow {
                 }
             }))
             .child(header);
+        // GPUI's Windows backend captures the native mouse on down; the out
+        // route completes a floating gesture when this root hitbox is occluded
+        // or the pointer leaves the launcher.
         for button in MouseButton::all() {
             root_shell = root_shell.on_mouse_up_out(button, cx.listener(|root, _, window, cx| {
                 root.external_drop.pointer_up();
                 root.defer_queued_drop_alias(window, cx);
-            }));
-        }
-        if docked_hash.is_some() {
-            root_shell = root_shell.capture_any_mouse_down(cx.listener(|this, _, _, cx| {
-                if this.cancel_docked_hash_preview() { cx.notify(); }
             }));
         }
         let mut root_scroll = div()
@@ -12040,7 +12764,6 @@ impl Render for RootWindow {
             .gap_y(px(metrics.section_spacing))
             .overflow_y_scroll().items_center().justify_start()
             .track_scroll(&self.root_scroll)
-            .when(docked_hash.is_some(), |this| this.items_start())
             .child(search_body);
         if let Some(settings_editor_panel) = settings_editor_panel {
             root_scroll = root_scroll.child(
@@ -12062,9 +12785,6 @@ impl Render for RootWindow {
                     .flex_shrink_0()
                     .child(command_help_panel),
             );
-        }
-        if let Some(docked_hash_frame) = docked_hash_frame {
-            root_scroll = root_scroll.child(docked_hash_frame);
         }
         if let Some(quick_help_panel) = quick_help_panel {
             root_scroll = root_scroll.child(
@@ -12227,7 +12947,51 @@ impl Render for RootWindow {
                 .with_priority(gpui_kit::base::POPUP_PRIORITY)
             })
         });
-        root_shell.child(root_scroll).children(popup)
+        let mut workspace = div()
+            .id("multi-launcher-workspace")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full();
+        if floating_hash_mount.is_some() {
+            // GPUI's Windows backend captures the native mouse on down. This
+            // window listener can therefore finish a drag after it leaves any hitbox.
+            let owner = cx.entity().downgrade();
+            workspace = workspace.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let owner = owner.clone();
+                        window.on_mouse_event(
+                            move |event: &MouseUpEvent, phase, _, app| {
+                                if phase != DispatchPhase::Capture
+                                    || event.button != MouseButton::Left
+                                {
+                                    return;
+                                }
+                                let _ = owner.update(app, |root, cx| {
+                                    root.finish_floating_hash_pointer_capture(event, cx);
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .size(px(0.0)),
+            );
+        }
+        workspace = workspace.child(root_scroll);
+        let mut floating_hash_frame = floating_hash_frame;
+        for key in self.floating_workspace.mounted_order() {
+            if key == floating_workspace::HASH_GENERATOR_WINDOW
+                && let Some(frame) = floating_hash_frame.take()
+            {
+                workspace = workspace.child(frame);
+            }
+        }
+        root_shell.child(workspace).children(popup)
     }
 }
 
@@ -12263,11 +13027,105 @@ struct HashGeneratorWindow {
     presentation_feedback: Arc<Mutex<Option<String>>>,
     root: WeakEntity<RootWindow>,
     mode: HashPresentationMode,
+    last_editor_focus: Option<HashEditorFocus>,
     file_picker_feedback: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl HashGeneratorWindow {
+    fn transition_blocker(&self, cx: &App) -> Option<HashTransitionBlocker> {
+        hash_transition_blocker(
+            self.file_picker_pending.load(Ordering::Acquire),
+            self.clipboard_pending.is_copying(),
+            self.text.read(cx).has_active_composition(),
+            self.expected.read(cx).has_active_composition(),
+        )
+    }
+
+    fn transition_is_allowed(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(blocker) = self.transition_blocker(cx) {
+            self.file_picker_feedback = Some(blocker.feedback().to_owned());
+            cx.notify();
+            return false;
+        }
+        self.file_picker_feedback = None;
+        true
+    }
+
+    fn capture_editor_focus(&self, window: &Window, cx: &App) -> Option<HashEditorFocus> {
+        if self.text.focus_handle(cx).is_focused(window) {
+            Some(HashEditorFocus::Text)
+        } else if self.expected.focus_handle(cx).is_focused(window) {
+            Some(HashEditorFocus::Expected)
+        } else if self.jump.dock.is_focused(window) || self.jump.popout.is_focused(window) {
+            self.last_editor_focus
+        } else {
+            None
+        }
+    }
+
+    fn preflight_editor_transfer_to(
+        &self,
+        destination: &Self,
+        cx: &App,
+    ) -> Result<(TextareaTransferReceipt, TextareaTransferReceipt), String> {
+        let text = self
+            .text
+            .read(cx)
+            .preflight_transfer_to(&destination.text.read(cx))
+            .map_err(hash_transfer_error_feedback)?;
+        let expected = self
+            .expected
+            .read(cx)
+            .preflight_transfer_to(&destination.expected.read(cx))
+            .map_err(hash_transfer_error_feedback)?;
+        Ok((text, expected))
+    }
+
+    fn apply_editor_transfer_from(
+        &mut self,
+        source: &mut Self,
+        receipts: (TextareaTransferReceipt, TextareaTransferReceipt),
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let text_transfer = source
+            .text
+            .read(cx)
+            .validate_transfer_to(&self.text.read(cx), receipts.0)
+            .map_err(hash_transfer_error_feedback)?;
+        let expected_transfer = source
+            .expected
+            .read(cx)
+            .validate_transfer_to(&self.expected.read(cx), receipts.1)
+            .map_err(hash_transfer_error_feedback)?;
+
+        source.text.update(cx, |source, cx| {
+            self.text.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, text_transfer, cx);
+            })
+        });
+        source.expected.update(cx, |source, cx| {
+            self.expected.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, expected_transfer, cx);
+            })
+        });
+        Ok(())
+    }
+
+    fn focus_editor(&mut self, focus: HashEditorFocus, window: &mut Window, cx: &mut Context<Self>) {
+        match focus {
+            HashEditorFocus::Text => self.text.focus_handle(cx).focus(window, cx),
+            HashEditorFocus::Expected => self.expected.focus_handle(cx).focus(window, cx),
+        }
+    }
+
+    fn editor_focus_is_exact(&self, focus: HashEditorFocus, window: &Window, cx: &App) -> bool {
+        match focus {
+            HashEditorFocus::Text => self.text.focus_handle(cx).is_focused(window),
+            HashEditorFocus::Expected => self.expected.focus_handle(cx).is_focused(window),
+        }
+    }
+
     fn attach_native_geometry(&mut self) -> Result<(), String> {
         if self.native_geometry_binding.is_some() || self.mode != HashPresentationMode::Popout {
             return Ok(());
@@ -12706,12 +13564,13 @@ impl HashGeneratorWindow {
         cx.notify();
     }
 
-    fn request_rehost(&mut self, target: HashPresentationMode, cx: &mut Context<Self>) {
-        if target == self.mode
-            || !self.is_current_mount()
-            || self.clipboard_pending.is_copying()
-            || self.file_picker_pending.load(Ordering::Acquire)
-        {
+    fn request_rehost(&mut self, target: HashPresentationMode, window: &Window, cx: &mut Context<Self>) {
+        if target == self.mode || !self.is_current_mount() {
+            return;
+        }
+        let editor_focus = self.capture_editor_focus(window, cx);
+        if !self.transition_is_allowed(cx) {
+            cx.notify();
             return;
         }
         if self
@@ -12725,19 +13584,28 @@ impl HashGeneratorWindow {
             self.rehost_pending.store(false, Ordering::Release);
             return;
         };
+        if !self.transition_is_allowed(cx) {
+            self.rehost_pending.store(false, Ordering::Release);
+            cx.notify();
+            return;
+        }
         let Some(_) = self.sync_session_draft(cx) else {
             self.rehost_pending.store(false, Ordering::Release);
             return;
         };
-        let dock_gesture = if target == HashPresentationMode::Docked && self.mode == HashPresentationMode::Popout {
-            self.native_window.and_then(|source| {
-                self.root.upgrade().map(|root| hash_dock::Gesture {
-                    source,
-                    foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
-                    visibility_revision: root.read(cx).root_visibility.request_revision.load(Ordering::Acquire),
-                })
+        let dock_gesture = self.root.upgrade().and_then(|root| {
+            let root = root.read(cx);
+            let source = if self.mode == HashPresentationMode::Popout {
+                self.native_window
+            } else {
+                root.native_window
+            }?;
+            Some(hash_dock::Gesture {
+                source,
+                foreground_authorized: native_window_is_valid(source) && current_foreground_identity() == Some(source.identity),
+                visibility_revision: root.root_visibility.request_revision.load(Ordering::Acquire),
             })
-        } else { None };
+        });
         self.set_editors_readonly(true, cx);
         let revision = self
             .rehost_revision
@@ -12756,6 +13624,7 @@ impl HashGeneratorWindow {
                     revision,
                     dock_gesture,
                     None,
+                    editor_focus,
                     operation,
                     cx,
                 );
@@ -13474,10 +14343,24 @@ impl RootVisibility {
         }
     }
 
-    fn request_hash_visible(&self, gesture: hash_dock::Gesture, mount_generation: u64) -> Option<Arc<HashWakeSignal>> {
+    fn request_hash_visible(
+        &self,
+        gesture: hash_dock::Gesture,
+        mount_generation: u64,
+        editor_focus: Option<HashEditorFocus>,
+    ) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
         let receiver = Arc::new(HashWakeSignal::default());
-        let acknowledgement = hash_dock::Acknowledgement(Arc::clone(&receiver));
-        self.queue_visible(RootVisibilityRequest::DockHash(hash_dock::Reveal { gesture, mount_generation, acknowledgement })).then_some(receiver)
+        let accepted_revision = Arc::new(AtomicU64::new(0));
+        let acknowledgement = hash_dock::Acknowledgement {
+            signal: Arc::clone(&receiver),
+            accepted_revision: Arc::clone(&accepted_revision),
+        };
+        self.queue_visible(RootVisibilityRequest::DockHash(hash_dock::Reveal {
+            gesture,
+            mount_generation,
+            editor_focus,
+            acknowledgement,
+        })).then_some((receiver, accepted_revision))
     }
     fn request_utility_visible(&self, kind: utility_mount::UtilityKind, gesture: hash_dock::Gesture, mount: utility_mount::MountReceipt) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
         let receiver = Arc::new(HashWakeSignal::default());
@@ -14197,6 +15080,7 @@ pub(crate) fn run_foundation_window(
                 focus_handle,
                 resize_focus_handle,
                 root_scroll: ScrollHandle::new(),
+                floating_workspace: floating_workspace::FloatingWorkspace::default(),
                 utility_presentations: utility_presentations.clone(),
                 utility_size_store: Arc::clone(&utility_sizes_for_root),
                 utility_size_polling: Arc::clone(&utility_size_polling_for_root),
@@ -15210,7 +16094,8 @@ pub(crate) fn run_foundation_window(
                     let dock_current = dock_reveal.as_ref().is_none_or(|(gesture, generation, utility_mount_receipt)| {
                         generation.is_none_or(|generation| dock_mount_generation.load(Ordering::Acquire) == generation)
                             && utility_mount_receipt.as_ref().is_none_or(|(mount, _)| mount.is_current())
-                            && (utility_mount_receipt.is_none() || (gesture.foreground_authorized && current_foreground_identity() == Some(gesture.source.identity)))
+                            && gesture.foreground_authorized
+                            && current_foreground_identity() == Some(gesture.source.identity)
                             && native_window_is_valid(gesture.source)
                             && !restart_admission_for_hotkey.is_fenced()
                     });
@@ -15452,8 +16337,18 @@ pub(crate) fn run_foundation_window(
                                     root.scroll_to_json(cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_editor(window, cx); tool.contains_focus(window, cx) });
                                 } else if let Some(view) = hash_view {
-                                    view.update(cx, |tool, cx| {
-                                        tool.focus_editable(window, cx);
+                                    let editor_focus = requested_visible.as_ref().and_then(|request| match request {
+                                        RootVisibilityRequest::DockHash(reveal) => reveal.editor_focus,
+                                        _ => None,
+                                    });
+                                    utility_focus_delivered = view.update(cx, |tool, cx| {
+                                        if let Some(focus) = editor_focus {
+                                            tool.focus_editor(focus, window, cx);
+                                            tool.editor_focus_is_exact(focus, window, cx)
+                                        } else {
+                                            tool.focus_editable(window, cx);
+                                            tool.editable_focus_is_exact(window, cx)
+                                        }
                                     });
                                 } else {
                                     root.query.focus_handle(cx).focus(window, cx);
@@ -15637,7 +16532,9 @@ pub(crate) fn run_foundation_window(
                         let current = visibility.is_current(revision, true)
                             && generation.is_none_or(|generation| dock_mount_generation.load(Ordering::Acquire) == generation)
                             && utility_mount_receipt.as_ref().is_none_or(|(mount, _)| mount.is_current())
-                            && (utility_mount_receipt.is_none() || utility_focus_delivered)
+                            && utility_focus_delivered
+                            && !turn.pending()
+                            && !visibility.has_current_established_request()
                             && !restart_admission_for_hotkey.is_fenced()
                             && native_window_is_valid(native_window)
                             && native_window_is_valid(gesture.source);
@@ -15651,14 +16548,51 @@ pub(crate) fn run_foundation_window(
                         }
                         root_activation_accepted = activated
                             && current_foreground_identity() == Some(native_window.identity);
-                        let destination_current = utility_mount_receipt.as_ref().is_none_or(|(receipt, kind)| {
-                            update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
-                                root.native_window == Some(native_window)
-                                    && root.utility_destination_current(*kind, receipt, window.window_handle().window_id(), app)
-                            }).unwrap_or(false)
-                        });
+                        let destination_current = match requested_visible.as_ref() {
+                            Some(RootVisibilityRequest::DockHash(reveal)) => {
+                                update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                                    root.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
+                                        && root.native_window == Some(native_window)
+                                        && root.hash_mount_generation.load(Ordering::Acquire) == reveal.mount_generation
+                                        && root.hash_window.mode() == Some(HashPresentationMode::Docked)
+                                        && root.hash_window.mount_generation() == Some(reveal.mount_generation)
+                                        && !root.hash_rehost_pending.load(Ordering::Acquire)
+                                        && !root.restart_admission.is_fenced()
+                                        && !window.has_active_dialog(app)
+                                        && root.hash_window.view().is_some_and(|view| view.update(app, |tool, cx| {
+                                            tool.is_current_mount()
+                                                && if let Some(focus) = reveal.editor_focus {
+                                                    tool.editor_focus_is_exact(focus, window, cx)
+                                                } else {
+                                                    tool.editable_focus_is_exact(window, cx)
+                                                }
+                                        }))
+                                }).unwrap_or(false)
+                            }
+                            Some(RootVisibilityRequest::DockUtility(kind, reveal)) => {
+                                update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                                    root.native_window == Some(native_window)
+                                        && root.utility_destination_current(*kind, &reveal.mount, window.window_handle().window_id(), app)
+                                }).unwrap_or(false)
+                            }
+                            _ => false,
+                        };
                         match requested_visible.take() {
-                            Some(RootVisibilityRequest::DockHash(reveal)) => drop(reveal.acknowledgement),
+                            Some(RootVisibilityRequest::DockHash(reveal)) => {
+                                if activated
+                                    && utility_focus_delivered
+                                    && current
+                                    && destination_current
+                                    && visibility.is_current_visible_revision(revision, native_window)
+                                    && current_foreground_identity() == Some(native_window.identity)
+                                    && gesture.foreground_authorized
+                                    && native_window_is_valid(gesture.source)
+                                    && !restart_admission_for_hotkey.is_fenced()
+                                {
+                                    reveal.acknowledgement.accept(revision);
+                                }
+                                drop(reveal.acknowledgement);
+                            }
                             Some(RootVisibilityRequest::DockUtility(_, reveal)) => {
                                 if utility_dock_ack_allowed(activated, utility_focus_delivered, destination_current) && reveal.mount.is_current() && visibility.is_current(revision, true)
                                     && native_window_is_valid(gesture.source)
@@ -15902,6 +16836,32 @@ pub(crate) fn run_foundation_window(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn hash_editor_transition_preflight_rejects_picker_copy_and_composition() {
+        use super::{HashTransitionBlocker, hash_transition_blocker};
+
+        assert_eq!(
+            hash_transition_blocker(true, false, false, false),
+            Some(HashTransitionBlocker::FilePicker),
+        );
+        assert_eq!(
+            hash_transition_blocker(false, true, false, false),
+            Some(HashTransitionBlocker::ClipboardCopy),
+        );
+        assert_eq!(
+            hash_transition_blocker(false, false, true, false),
+            Some(HashTransitionBlocker::Composition),
+        );
+        assert_eq!(
+            hash_transition_blocker(false, false, false, true),
+            Some(HashTransitionBlocker::Composition),
+        );
+        assert_eq!(
+            hash_transition_blocker(false, false, false, false),
+            None,
+        );
+    }
+
+    #[test]
     fn app_activity_tracks_hash_across_fresh_sessions_without_private_inputs() {
         use multi_launcher::activity::{ActivityLifecycle, ActivityOperation, ActivityOutcome, ActivityOwner};
         use std::sync::Arc;
@@ -15975,7 +16935,6 @@ mod tests {
         RootCloseBlocker, ToastLogViewerState,
         clear_stale_settings_restart_status, clear_toast_log_open_pending_status,
         command_help_escape_capture_should_close,
-        docked_hash_root_scroll_item_index,
         quick_help_escape_capture_should_close, quick_help_event_targets_visible_revision,
         quick_help_focus_change_is_allowed, quick_help_viewport_body_height,
         QuickHelpFocusBlockers, GPUI_BOUND_KEYS,
@@ -17248,7 +18207,7 @@ mod tests {
             foreground_authorized: true,
             visibility_revision: 0,
         };
-        assert!(idle.request_hash_visible(gesture, 7).is_none());
+        assert!(idle.request_hash_visible(gesture, 7, None).is_none());
         let (late_tx, late_rx) = channel();
         idle.bind_request_sender(late_tx);
         assert!(!idle.activate());
@@ -17258,13 +18217,14 @@ mod tests {
         let (tx, rx) = channel();
         pending.bind_request_sender(tx);
         assert!(pending.activate());
-        let acknowledgement = pending.request_hash_visible(gesture, 9).unwrap();
+        let (acknowledgement, accepted_revision) = pending.request_hash_visible(gesture, 9, None).unwrap();
         assert!(!acknowledgement.state.lock().unwrap().closed);
         assert_eq!(rx.try_recv(), Ok(()));
         pending.deactivate();
         assert_eq!(rx.try_recv(), Ok(()));
         assert!(pending.take_requested_visible().is_none());
         assert!(acknowledgement.state.lock().unwrap().closed);
+        assert_eq!(accepted_revision.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(!pending.request_external_hide(0));
     }
 
@@ -17317,17 +18277,19 @@ mod tests {
             foreground_authorized: true,
             visibility_revision: 0,
         };
-        let acknowledged = visibility.request_hash_visible(gesture, 1).unwrap();
+        let (acknowledged, accepted_revision) = visibility.request_hash_visible(gesture, 1, None).unwrap();
         assert!(!acknowledged.state.lock().unwrap().closed);
         let request = visibility.take_requested_visible().unwrap();
         assert!(!acknowledged.state.lock().unwrap().closed);
         drop(request);
         assert!(acknowledged.state.lock().unwrap().closed);
+        assert_eq!(accepted_revision.load(std::sync::atomic::Ordering::Acquire), 0);
 
-        let superseded = visibility.request_hash_visible(gesture, 2).unwrap();
+        let (superseded, superseded_revision) = visibility.request_hash_visible(gesture, 2, None).unwrap();
         assert!(!superseded.state.lock().unwrap().closed);
         assert!(visibility.request_external_hide(0));
         assert!(superseded.state.lock().unwrap().closed);
+        assert_eq!(superseded_revision.load(std::sync::atomic::Ordering::Acquire), 0);
         visibility.deactivate();
     }
 
@@ -19565,12 +20527,9 @@ mod tests {
     }
 
     #[test]
-    fn quick_help_scroll_anchor_follows_optional_docked_hash_and_existing_panels() {
-        assert_eq!(docked_hash_root_scroll_item_index(false, false, false), 1);
-        assert_eq!(quick_help_root_scroll_item_index(false, false, false, false), 1);
-        assert_eq!(quick_help_root_scroll_item_index(false, false, false, true), 2);
-        assert_eq!(docked_hash_root_scroll_item_index(true, true, true), 4);
-        assert_eq!(quick_help_root_scroll_item_index(true, true, true, true), 5);
+    fn quick_help_scroll_anchor_tracks_only_inline_root_panels() {
+        assert_eq!(quick_help_root_scroll_item_index(false, false, false), 1);
+        assert_eq!(quick_help_root_scroll_item_index(true, true, true), 4);
     }
 
     #[test]
@@ -20315,12 +21274,12 @@ mod tests {
         let root = super::ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 };
         let gesture = super::hash_dock::Gesture { source: super::NativeWindow { identity: root }, foreground_authorized: true, visibility_revision: 0 };
         let lease = || Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let first = visibility.request_hash_visible(gesture, 1).unwrap();
+        let (first, _) = visibility.request_hash_visible(gesture, 1, None).unwrap();
         assert!(!visibility.request_clipboard_undo_hide(0, root, 1, "cm undo", lease(), None, None));
         assert!(!first.state.lock().unwrap().closed);
         assert!(matches!(visibility.take_requested_visible(), Some(super::RootVisibilityRequest::DockHash(_))));
         assert!(visibility.request_clipboard_undo_hide(0, root, 1, "cm undo", lease(), None, None));
-        let second = visibility.request_hash_visible(gesture, 1).unwrap();
+        let (second, _) = visibility.request_hash_visible(gesture, 1, None).unwrap();
         assert!(matches!(visibility.take_requested_visible(), Some(super::RootVisibilityRequest::DockHash(_))));
         assert!(second.state.lock().unwrap().closed);
         assert!(visibility.request_clipboard_undo_hide(0, root, 1, "cm undo", lease(), None, None));

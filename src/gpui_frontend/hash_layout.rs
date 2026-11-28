@@ -186,8 +186,8 @@ impl HashGeneratorWindow {
                 .label("Dock (Ctrl+Shift+D)")
                 .tab_stop(true)
                 .disabled(!eligibility.allows(hash_jump::HashControl::Dock))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.request_rehost(HashPresentationMode::Docked, cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.request_rehost(HashPresentationMode::Docked, window, cx)
                 })),
             hash_jump::HashControl::Dock,
         );
@@ -199,8 +199,8 @@ impl HashGeneratorWindow {
                 .label("Pop Out (Ctrl+Shift+P)")
                 .tab_stop(true)
                 .disabled(!eligibility.allows(hash_jump::HashControl::Popout))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.request_rehost(HashPresentationMode::Popout, cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.request_rehost(HashPresentationMode::Popout, window, cx)
                 })),
             hash_jump::HashControl::Popout,
         );
@@ -381,11 +381,11 @@ impl Render for HashGeneratorWindow {
             .on_action(cx.listener(|this, _: &CalculateHash, _, cx| {
                 this.calculate_hash(cx);
             }))
-            .on_action(cx.listener(|this, _: &DockHashGenerator, _, cx| {
-                this.request_rehost(HashPresentationMode::Docked, cx);
+            .on_action(cx.listener(|this, _: &DockHashGenerator, window, cx| {
+                this.request_rehost(HashPresentationMode::Docked, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &PopoutHashGenerator, _, cx| {
-                this.request_rehost(HashPresentationMode::Popout, cx);
+            .on_action(cx.listener(|this, _: &PopoutHashGenerator, window, cx| {
+                this.request_rehost(HashPresentationMode::Popout, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseHashGenerator, _, cx| {
                 this.request_close(super::hash_pin::CloseOrigin::Keyboard, cx);

@@ -6,7 +6,7 @@ Read the [User Priorities](USER_PRIORITIES.md), [Plugin Maturity Register](PLUGI
 
 ## Shared window and workspace acceptance
 
-The attached window layer, native host round trips, adoption across applicable tools, and ordinary-use workflows each need evidence. Hash, a retained editor and a concurrent tool will prove the shared hosting pattern. Readiness also requires the relevant scenarios across the remaining applicable tools. Existing focused and native evidence remains valid for its recorded scope. Inline attached surfaces and the 1516 × 937 concurrent-window and dirty-host replay are open. Desktop replay is paused following the interrupted session.
+The attached window layer, native host round trips, adoption across applicable tools, and ordinary-use workflows each need evidence. Hash, a retained editor and a concurrent tool will prove the shared hosting pattern. Readiness also requires the relevant scenarios across the remaining applicable tools. Existing focused and native evidence remains valid for its recorded scope. Hash uses the first floating attachment. The remaining applicable inline surfaces, the 1516 × 937 concurrent-window replay and native editor-state round trips are open. Desktop replay is paused following the interrupted session.
 
 ### Working host inventory
 
@@ -15,7 +15,7 @@ This is the source baseline for the rollout. Confirm each host’s child dialogs
 | Surface | egui source behavior | Current GPUI and open windowing evidence |
 | --- | --- | --- |
 | Launcher and home | Stable query above dashboard or results. [Source](../../../src/gui/mod.rs) | Anchored query has matched evidence. Verify dashboard switching and concurrent windows in the same workspace. |
-| Hash Generator | Floating attached window and retained independent native popout. [Source](../../../src/gui/hash_generator_dialog.rs) | Attached content is inline. Earlier native round trips retain Hash domain state. Floating geometry and editor transient state need evidence. |
+| Hash Generator | Floating attached window and retained independent native popout. [Source](../../../src/gui/hash_generator_dialog.rs) | Hash has a movable and resizable attached frame and checked native editor-state transfer in source, with focused launcher test evidence. Matched native movement, focus, IME and editor-state round trips remain open. [Hash checkpoint](CHECKPOINTS.md#g04-hash-floating-workspace-and-checked-native-rehost) |
 | Note Editor and Quick Notes | Distinct note windows, same-note reuse and native host support where provided. [Editor entry](../../../src/gui/mod.rs) · [Quick Notes host](../../../src/gui/notes_dialog.rs) | One GPUI note editor and a retained Quick Notes pane. Per-note ownership, floating attachment and dirty host transitions are open. |
 | Calculation Pad | Floating editor with host controls. [Source](../../../src/gui/calculation_pad_dialog.rs) | Retained session in the launcher body. Independent attachment, supported transitions and editing continuity are open. |
 | Clipboard Modify and Snippets | Attached utility windows with native presentation paths. [Clipboard Modify](../../../src/gui/clipboard_modify_dialog.rs) · [Snippets](../../../src/gui/snippet_dialog.rs) | Retained GPUI host paths exist. Floating attachment and paired state replay, including child prompts, are open. |

@@ -3490,7 +3490,11 @@ mod tests {
                 visibility_revision: 2,
             },
             mount_generation: 5,
-            acknowledgement: hash_dock::Acknowledgement(Arc::new(HashWakeSignal::default())),
+            editor_focus: None,
+            acknowledgement: hash_dock::Acknowledgement {
+                signal: Arc::new(HashWakeSignal::default()),
+                accepted_revision: Arc::new(AtomicU64::new(0)),
+            },
         });
         assert!(reveal.is_current(2, false, false));
         assert!(!reveal.is_current(3, false, false));

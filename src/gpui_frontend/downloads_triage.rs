@@ -663,8 +663,8 @@ impl RootWindow {
             Ok(()) => {
                 self.hash_return = Some(HashReturnReceipt::Downloads(receipt));
                 if self.hash_window.mode() == Some(HashPresentationMode::Docked) {
-                    self.root_scroll
-                        .scroll_to_top_of_item(self.docked_hash_scroll_item());
+                    self.floating_workspace
+                        .raise(floating_workspace::HASH_GENERATOR_WINDOW);
                 }
             }
             Err(error) => view.update(cx, |view, cx| view.report_inspect_error(error, cx)),

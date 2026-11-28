@@ -68,8 +68,8 @@ struct ToolFocus {
     stamp: (u64, u64, u64, usize, usize),
 }
 
-fn body_visible(enabled: bool, show_empty: bool, query: &str, has_slots: bool) -> bool {
-    enabled && show_empty && query.trim().is_empty() && has_slots
+fn body_visible(enabled: bool, show_empty: bool, query: &str) -> bool {
+    enabled && show_empty && query.trim().is_empty()
 }
 
 fn current_slot(snapshot: &Snapshot, generation: u64, identity: &SlotIdentity) -> bool {
@@ -360,9 +360,6 @@ impl RootWindow {
             self.dashboard_source.settings.enabled,
             self.dashboard_source.settings.show_when_query_empty,
             self.query.read(cx).value().as_str(),
-            self.dashboard_source
-                .snapshot()
-                .is_some_and(|snapshot| !snapshot.slots.is_empty()),
         )
     }
 
@@ -439,15 +436,33 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let snapshot = self.dashboard_source.snapshot()?;
         if !body_visible(
             self.dashboard_source.settings.enabled,
             self.dashboard_source.settings.show_when_query_empty,
             self.query.read(cx).value().as_str(),
-            !snapshot.slots.is_empty(),
         ) {
             return None;
         }
+        let Some(snapshot) = self.dashboard_source.snapshot() else {
+            return Some(
+                div()
+                    .id("dashboard-body")
+                    .role(Role::Group)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dashboard_ui.outer)
+                    .child(
+                        div()
+                            .id("dashboard-loading")
+                            .role(Role::Status)
+                            .child(Label::new("Loading Dashboard…")),
+                    )
+                    .into_any_element(),
+            );
+        };
         let has_timers = snapshot
             .slots
             .iter()
@@ -485,36 +500,42 @@ impl RootWindow {
             .overflow_y_scroll()
             .track_scroll(&outer);
         let generation = snapshot.generation;
-        body = body.child(
-            Button::new("dashboard-customize")
-                .label("Customize Dashboard")
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    if window.has_active_dialog(cx)
-                        || !root.dashboard_body_owned(cx)
-                        || root.dashboard_epoch != epoch
-                        || !window.is_window_active()
-                        || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                        || !root.native_window.is_some_and(|native| {
-                            current_foreground_identity() == Some(native.identity)
-                                && json_utility::native_host_current(
-                                    &root.root_visibility,
-                                    revision,
-                                    Some(native),
-                                    false,
-                                )
-                        })
-                    {
-                        return;
-                    }
-                    if let Some(_permit) = root.restart_admission.admit()
-                        && root.dashboard_source.claim(|snapshot| {
-                            snapshot.generation == generation && !snapshot.slots.is_empty()
-                        })
-                    {
-                        root.open_dashboard_editor(window, cx);
-                    }
-                })),
-        );
+        if !snapshot.slots.is_empty() {
+            body = body.child(
+                Button::new("dashboard-customize")
+                    .label("Customize Dashboard")
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if window.has_active_dialog(cx)
+                            || !root.dashboard_body_owned(cx)
+                            || root.dashboard_epoch != epoch
+                            || !window.is_window_active()
+                            || !root.external_owner_is_current(
+                                window.focused(cx).as_ref(),
+                                window,
+                                cx,
+                            )
+                            || !root.native_window.is_some_and(|native| {
+                                current_foreground_identity() == Some(native.identity)
+                                    && json_utility::native_host_current(
+                                        &root.root_visibility,
+                                        revision,
+                                        Some(native),
+                                        false,
+                                    )
+                            })
+                        {
+                            return;
+                        }
+                        if let Some(_permit) = root.restart_admission.admit()
+                            && root.dashboard_source.claim(|snapshot| {
+                                snapshot.generation == generation && !snapshot.slots.is_empty()
+                            })
+                        {
+                            root.open_dashboard_editor(window, cx);
+                        }
+                    })),
+            );
+        }
         for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
             body = body.child(
                 Label::new(warning.clone())
@@ -818,11 +839,11 @@ mod tests {
         };
         assert!(current_slot(&snapshot, 4, &identity));
         assert!(!current_slot(&snapshot, 3, &identity));
-        assert!(body_visible(true, true, " \t", true));
-        assert!(!body_visible(true, true, "o", true));
-        assert!(!body_visible(false, true, "", true));
-        assert!(!body_visible(true, false, "", true));
-        assert!(!body_visible(true, true, "", false));
+        assert!(body_visible(true, true, " \t"));
+        assert!(!body_visible(true, true, "o"));
+        assert!(!body_visible(false, true, ""));
+        assert!(!body_visible(true, false, ""));
+        assert!(body_visible(true, true, ""));
         let Widget::QuickTools { actions, .. } = &snapshot.slots[0].widget else {
             unreachable!()
         };
@@ -870,7 +891,8 @@ mod tests {
         empty.slots[0].settings =
             serde_json::json!({"queries":[" ", {"query":"danger","auto_submit":true}]});
         assert!(project(&empty).is_empty());
-        assert!(!body_visible(true, true, "", !project(&empty).is_empty()));
+        assert!(project(&empty).is_empty());
+        assert!(body_visible(true, true, ""));
     }
 
     #[test]
