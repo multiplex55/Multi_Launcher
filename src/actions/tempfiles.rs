@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Arc;
 
+mod checked_clear;
+pub use checked_clear::{
+    CheckedTempClear, CheckedTempClearOutcome, clear_checked_tempfiles_with_effect,
+    prepare_checked_tempfile_clear_if,
+};
+
 #[cfg(windows)]
 type FileIdentity = (crate::file_operations::NativeFileIdentity, u64);
 #[cfg(unix)]

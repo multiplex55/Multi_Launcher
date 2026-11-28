@@ -74,6 +74,7 @@ mod invocation;
 #[cfg(windows)]
 mod invocation_reconfigure;
 mod tempfile_search;
+mod tempfile_clear;
 mod clipboard_modify_startup;
 mod regex_history;
 mod regex_presets;
@@ -2636,6 +2637,7 @@ struct RootWindow {
     tempfile_view: Option<Entity<tempfile_view::TempfileView>>,
     tempfile_alias: Option<Entity<tempfile_alias::AliasView>>,
     tempfile_search: tempfile_search::Owner,
+    tempfile_clear: tempfile_clear::Owner,
     missing_search: missing_search::Owner,
     snippet_fill: Option<Entity<snippet_fill::SnippetFill>>,
     pane_escape_latched: bool,
@@ -6476,6 +6478,7 @@ impl RootWindow {
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
+        self.tempfile_clear.retire();
         self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
@@ -7460,6 +7463,7 @@ impl RootWindow {
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
+        self.tempfile_clear.retire();
         if query.trim().is_empty() {
             self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search);
             return;
@@ -7532,6 +7536,7 @@ impl RootWindow {
     fn publish_launcher_provider_results(&mut self, query: String, raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
+        self.tempfile_clear.retire();
         let raw_provider_results_empty = raw_provider_actions.is_empty();
         let omni_projection = self.search_catalog.providers.omni.projection(&query);
         let history_projection = self.search_catalog.providers.history.projection(&query);
@@ -8463,6 +8468,11 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "history")
             && history_clear::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
             self.start_history_clear(generation, index, query, result.action, source, window, cx);
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "tempfile")
+            && tempfile_clear::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+            self.start_tempfile_clear(generation, index, query, result.action, source, window, cx);
             return;
         }
         if let LauncherResultOrigin::NoteRemove { version, note } = &result.origin {
@@ -11074,6 +11084,7 @@ impl RootWindow {
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
         self.tempfile_search.retire();
+        self.tempfile_clear.retire();
         self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
@@ -14207,6 +14218,7 @@ pub(crate) fn run_foundation_window(
                 tempfile_view: None,
                 tempfile_alias: None,
                 tempfile_search: tempfile_search::Owner::default(),
+                tempfile_clear: tempfile_clear::Owner::default(),
                 missing_search: missing_search::Owner::default(),
                 snippet_fill: None,
                 pane_escape_latched: false,
@@ -14461,6 +14473,8 @@ pub(crate) fn run_foundation_window(
                                 let query_text = query.read(cx).value().to_string();
                                 root.note_remove
                                     .revoke_if_query_changed(&query_text);
+                                root.external_launch.retire_timer_before_effect();
+                                root.tempfile_clear.retire();
                                 root.dashboard_epoch = root.dashboard_epoch.wrapping_add(1);
                                 if root.calendar_results.accept_change(&query_text, root.launcher_results.generation) {
                                     root.query_history.synchronize(&query_text);
@@ -14690,7 +14704,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire();
+                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -14726,7 +14740,7 @@ pub(crate) fn run_foundation_window(
                             if let Some(view) = &root.file_search { view.read(cx).retire_explorer(); }
                             root.retire_json_workspace(cx);
                             if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
-                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire();
+                            root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
                             root.note_open_epoch.fetch_add(1, Ordering::AcqRel);
                             root.omni_search.retire(); root.search_catalog.providers.omni.install(None);
                             root.indexed_applications.retire();
@@ -15563,14 +15577,14 @@ pub(crate) fn run_foundation_window(
                                     root.retire_context_favorite();
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
-                                    root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire();
+                                    root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
                                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| { view.retire_inline_preview(cx); }); }
                                 },
                             );
                         } else {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.window_search.retire();
-                                root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire();
+                                root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
                                 if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| { view.retire_inline_preview(cx); }); }
                             });
                         }

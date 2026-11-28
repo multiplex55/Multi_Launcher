@@ -573,6 +573,13 @@ pub(super) enum RunCommand {
     TempfileCreate { command: multi_launcher::commands::StorageCommand, guard: OmniGuard },
     TempfileOpen { guard: OmniGuard },
     TempfileMutation { command: multi_launcher::commands::StorageCommand, row: multi_launcher::actions::tempfiles::ListedTempFile, guard: OmniGuard },
+    TempfileClear {
+        receipt: Arc<std::sync::Mutex<Option<multi_launcher::actions::tempfiles::CheckedTempClear>>>,
+        guard: OmniGuard,
+        serial: u64,
+        generation: u64,
+        index: usize,
+    },
     Todo { owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard },
     CalendarJump { owner: Arc<multi_launcher::plugins::calendar::CheckedCalendarOwner>, snapshot: Arc<multi_launcher::plugins::calendar::CheckedCalendarSnapshot>, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, day: chrono::NaiveDate },
     Copy(String),
@@ -858,10 +865,10 @@ impl ExternalLaunch {
             clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), _ => None },
             focus_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
-            omni_lease: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_lease: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command, RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. }),
+            omni_gate: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            query_retire_lease: matches!(&request.command, RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. }),
             shell_handoff: matches!(&request.command, RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1225,6 +1232,29 @@ fn execute_request(
                     refocus: true,
                 })
         }
+        RunCommand::TempfileClear { receipt, guard, .. } => {
+            let effect = (|| {
+                let receipt = receipt.lock()
+                    .map_err(|_| anyhow::anyhow!("Temporary-file clear review was unavailable"))?
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("Temporary-file clear review expired"))?;
+                multi_launcher::actions::tempfiles::clear_checked_tempfiles_with_effect(
+                    receipt,
+                    || guard.current(),
+                    || guard.effect_current(),
+                )
+            })();
+            CommandBus.complete_checked_tempfile_clear(
+                &request.action,
+                request.source,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                },
+                effect,
+            )
+        }
         RunCommand::Todo { owner, receipt, scope, revision, guard } => {
             let command = multi_launcher::commands::parse_action(&request.action).map_err(|error| CommandError::new("todo", error.to_string()).with_gui_failure_policy())?;
             let checked = AtomicBool::new(false);
@@ -1367,7 +1397,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-            RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } => None,
+        RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -1885,6 +1915,35 @@ impl RootWindow {
         window: &mut Window, cx: &mut Context<Self>) {
         self.start_run(action, RunCommand::TempfileMutation { command, row, guard }, query, source, None, window, cx);
     }
+    pub(super) fn start_checked_tempfile_clear(
+        &mut self,
+        action: Action,
+        receipt: multi_launcher::actions::tempfiles::CheckedTempClear,
+        guard: OmniGuard,
+        serial: u64,
+        generation: u64,
+        index: usize,
+        query: String,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_run(
+            action,
+            RunCommand::TempfileClear {
+                receipt: Arc::new(std::sync::Mutex::new(Some(receipt))),
+                guard,
+                serial,
+                generation,
+                index,
+            },
+            query,
+            source,
+            None,
+            window,
+            cx,
+        );
+    }
     pub(super) fn start_omni_todo(&mut self, action: Action, owner: Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, receipt: multi_launcher::plugins::todo::CheckedTodoReceipt, scope: Arc<AtomicU64>, revision: u64, guard: OmniGuard, query: String, source: ActivationSource, window: &mut Window, cx: &mut Context<Self>) {
         self.start_run(action, RunCommand::Todo { owner, receipt, scope, revision, guard }, query, source, None, window, cx);
     }
@@ -1942,11 +2001,11 @@ impl RootWindow {
                 lease.store(false, Ordering::Release);
             }
         }
-        if let RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
+        if let RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = guard.lease.clone();
                 let effect_gate = guard.effect_gate.clone();
-                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. });
+                let strict_focus = matches!(&request.command, RunCommand::CalendarJump { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileClear { .. });
                 let shell_focus = matches!(&request.command, RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                     || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable);
                 let native = guard.native;
@@ -1966,7 +2025,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. }) {
+        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -1983,6 +2042,20 @@ impl RootWindow {
                                     && super::tempfile_search::current_open(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
                                 RunCommand::TempfileCreate { guard, .. } => guard.current()
                                     && super::tempfile_search::current_create(&request.query, &request.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                RunCommand::TempfileClear { guard, serial, generation, index, .. } => {
+                                    let effective = super::plugin_editor::effective_membership(
+                                        root.enabled_plugins.as_ref(), root.plugin_membership_pending,
+                                    );
+                                    guard.current()
+                                        && root.tempfile_clear.current(*serial, &guard.lease)
+                                        && root.tempfile_clear.claimed(*serial, &guard.lease)
+                                        && super::tempfile_clear::exact_result_is_current(
+                                            &root.launcher_results, *generation, *index, &request.query, &request.action,
+                                        )
+                                        && super::tempfile_clear::current_provider(
+                                            &request.query, &request.action, effective.as_deref(), root.enabled_capabilities.as_ref(),
+                                        )
+                                }
                                 RunCommand::TimerCreate { guard, .. } => guard.current()
                                     && super::timer_view::current_provider(&request.query, &request.action,
                                         root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
@@ -2003,6 +2076,9 @@ impl RootWindow {
                     } else if root.external_launch.pending.as_ref()
                         .is_some_and(|pending| pending.ticket == ticket)
                     {
+                        if let RunCommand::TempfileClear { serial, guard, .. } = &request.command {
+                            root.tempfile_clear.cancel(*serial, &guard.lease);
+                        }
                         root.external_launch.pending.take();
                         cx.notify();
                     }
@@ -2020,7 +2096,11 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::GestureExternal { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. });
+        let tempfile_clear_owner = match &request.command {
+            RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
             let result = run(&request);
             if let RunCommand::TimerCreate { lane, .. } = &request.command { lane.release(); }
@@ -2050,6 +2130,9 @@ impl RootWindow {
                     if root.external_launch.pending.as_ref()
                         .is_some_and(|pending| pending.ticket == ticket)
                     {
+                        if let Some((serial, lease)) = &tempfile_clear_owner {
+                            root.tempfile_clear.cancel(*serial, lease);
+                        }
                         root.external_launch.pending.take();
                         cx.notify();
                     }
@@ -2158,6 +2241,21 @@ impl RootWindow {
                     || guard.current() && window.is_window_active()
             },
             RunCommand::HistoryClear { guard, .. } => guard.current() && window.is_window_active(),
+            RunCommand::TempfileClear { guard, serial, generation, index, .. } => {
+                let effective = super::plugin_editor::effective_membership(
+                    self.enabled_plugins.as_ref(), self.plugin_membership_pending,
+                );
+                guard.current()
+                    && self.tempfile_clear.current(*serial, &guard.lease)
+                    && self.tempfile_clear.claimed(*serial, &guard.lease)
+                    && super::tempfile_clear::exact_result_is_current(
+                        &self.launcher_results, *generation, *index, &receipt.request.query, &receipt.request.action,
+                    )
+                    && super::tempfile_clear::current_provider(
+                        &receipt.request.query, &receipt.request.action, effective.as_deref(), self.enabled_capabilities.as_ref(),
+                    )
+                    && window.is_window_active()
+            },
             RunCommand::HistoryReplay { receipt, epoch, guard } => guard.receipt_current()
                 && epoch.load(Ordering::Acquire) == receipt.canonical_revision,
             RunCommand::Omni { guard, .. } | RunCommand::TempfileMutation { guard, .. } => guard.receipt_current(),
@@ -2173,6 +2271,9 @@ impl RootWindow {
             visible,
         ) && window.window_handle().window_id() == root.window_id()
             && local_focus_owned && switch_current;
+        if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
+            self.tempfile_clear.cancel(*serial, &guard.lease);
+        }
         if !current {
             if matches!(&receipt.request.command, RunCommand::HistoryClear { .. }) && receipt.result.outcome.is_ok()
                 && visible && !self.restart_admission.is_fenced() {
@@ -2337,15 +2438,21 @@ impl RootWindow {
                     else { self.launcher_search_error = Some(error.message.clone()); }
                 }
                 if error.toast && settings.enable_toasts && settings.show_error_toasts {
-                    self.external_notification(
-                        ticket,
-                        0,
-                        error.message.clone(),
-                        true,
-                        settings.toast_duration,
-                        window,
-                        cx,
-                    );
+                    if matches!(&receipt.request.command, RunCommand::TempfileClear { .. }) {
+                        self.present_notification::<ExternalNotification>(
+                            ticket, 0, error.message.clone(), true, settings.toast_duration, window, cx,
+                        );
+                    } else {
+                        self.external_notification(
+                            ticket,
+                            0,
+                            error.message.clone(),
+                            true,
+                            settings.toast_duration,
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 if error.refocus && focus_owned {
                     self.query.focus_handle(cx).focus(window, cx);

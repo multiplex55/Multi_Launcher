@@ -95,6 +95,45 @@ impl CommandBus {
         let invocation = CommandInvocation { command: Command::Storage(command), original_action: action.clone(), query_override: None, source };
         handle_checked_tempfile_mutation(preferences, &invocation, effect)
     }
+    /// Complete a checked stock temporary-file clear without repeating the
+    /// held-file effect. Only a fully confirmed clear receives normal success
+    /// query, visibility, history, and usage policy.
+    pub fn complete_checked_tempfile_clear(
+        &self,
+        action: &Action,
+        source: ActivationSource,
+        preferences: LauncherRunPreferences,
+        result: anyhow::Result<crate::actions::tempfiles::CheckedTempClearOutcome>,
+    ) -> Result<CommandOutcome, CommandError> {
+        if crate::plugins::tempfile::clear_action("tmp clear").as_ref() != Some(action)
+            || super::parse_action(action).ok() != Some(Command::Storage(super::StorageCommand::TempfileClear))
+        {
+            return Err(CommandError::new("launcher", "Invalid checked temporary-file clear"));
+        }
+        let result = match result {
+            Ok(crate::actions::tempfiles::CheckedTempClearOutcome::Cleared { .. }) => Ok(()),
+            Ok(crate::actions::tempfiles::CheckedTempClearOutcome::Partial { removed, reason }) => {
+                return Err(CommandError::new(
+                    "tempfile_clear_partial",
+                    format!("Removed {removed} temporary file(s), but {reason}. Inspect the remaining files before retrying."),
+                ).with_gui_failure_policy());
+            }
+            Ok(crate::actions::tempfiles::CheckedTempClearOutcome::EffectUncertain { confirmed_removed, reason }) => {
+                return Err(CommandError::new(
+                    "tempfile_clear_uncertain",
+                    format!("Confirmed {confirmed_removed} temporary file(s) removed, but another deletion is uncertain: {reason}. Inspect the directory before retrying."),
+                ).with_gui_failure_policy());
+            }
+            Err(error) => Err(error),
+        };
+        let invocation = CommandInvocation {
+            command: Command::Storage(super::StorageCommand::TempfileClear),
+            original_action: action.clone(),
+            query_override: None,
+            source,
+        };
+        handle_checked_headless_effect(preferences, &invocation, result)
+    }
     /// Complete a checked folder write without repeating its filesystem effect.
     pub fn complete_checked_folder(&self, command: super::StorageCommand, action: &Action,
         source: ActivationSource, preserve_command: bool, preferences: LauncherRunPreferences,
@@ -384,6 +423,46 @@ mod tests {
         assert_eq!(result.visibility, VisibilityPolicy::Hide);
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(None), &action, ActivationSource::Enter, false, prefs, Err(anyhow::anyhow!("published but not opened"))).is_err());
         assert!(CommandBus.complete_checked_tempfile_new(StorageCommand::TempfileNew(Some("other".into())), &action, ActivationSource::Enter, false, prefs, Ok(())).is_err());
+    }
+
+    #[test]
+    fn checked_tempfile_clear_applies_stock_policy_only_to_complete_success() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy, VisibilityPolicy};
+        use crate::actions::tempfiles::CheckedTempClearOutcome;
+        let action = crate::plugins::tempfile::clear_action("tmp clear").unwrap();
+        let preferences = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+
+        let success = CommandBus.complete_checked_tempfile_clear(
+            &action, ActivationSource::Enter, preferences,
+            Ok(CheckedTempClearOutcome::Cleared { removed: 3 }),
+        ).unwrap();
+        assert_eq!(success.query, QueryPolicy::Set(String::new()));
+        assert_eq!(success.visibility, VisibilityPolicy::Hide);
+        assert_eq!(success.history, HistoryPolicy::Record);
+
+        let partial = CommandBus.complete_checked_tempfile_clear(
+            &action, ActivationSource::Enter, preferences,
+            Ok(CheckedTempClearOutcome::Partial { removed: 2, reason: "1 new file was preserved".into() }),
+        ).unwrap_err();
+        assert!(partial.message.contains("Removed 2"));
+        assert!(partial.message.contains("1 new file was preserved"));
+        assert_eq!(partial.domain, "tempfile_clear_partial");
+
+        let uncertain = CommandBus.complete_checked_tempfile_clear(
+            &action, ActivationSource::Enter, preferences,
+            Ok(CheckedTempClearOutcome::EffectUncertain { confirmed_removed: 1, reason: "name absence was not proven".into() }),
+        ).unwrap_err();
+        assert!(uncertain.message.contains("Confirmed 1"));
+        assert!(uncertain.message.contains("name absence was not proven"));
+        assert_eq!(uncertain.domain, "tempfile_clear_uncertain");
+
+        let mut forged = action.clone();
+        forged.label.push('!');
+        assert!(CommandBus.complete_checked_tempfile_clear(
+            &forged, ActivationSource::Enter, preferences,
+            Ok(CheckedTempClearOutcome::Cleared { removed: 3 }),
+        ).is_err());
     }
 
     #[test]

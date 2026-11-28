@@ -9853,6 +9853,8 @@ pub(crate) enum TransferEnumerationError {
 pub(crate) struct TransferDirectoryEntry {
     pub(crate) name: OsString,
     pub(crate) kind: TransferDirectoryEntryKind,
+    pub(crate) is_directory: bool,
+    pub(crate) is_reparse_point: bool,
 }
 
 #[cfg(windows)]
@@ -9932,6 +9934,8 @@ pub(crate) fn enumerate_transfer_directory_visit(
                 } else {
                     TransferDirectoryEntryKind::Ordinary
                 },
+                is_directory: entry.is_directory,
+                is_reparse_point: entry.is_reparse_point,
             });
         },
     )

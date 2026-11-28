@@ -281,6 +281,20 @@ pub fn immediate_create_action(query: &str) -> Option<Action> {
     None
 }
 
+/// Return the stock `tmp clear` action for its exact query, shared by egui and
+/// installed-provider projections.
+pub fn clear_action(query: &str) -> Option<Action> {
+    let trimmed = query.trim();
+    crate::common::strip_prefix_ci(trimmed, "tmp clear")
+        .filter(|rest| rest.is_empty())
+        .map(|_| Action {
+            label: "Clear temp files".into(),
+            desc: "Tempfile".into(),
+            action: "tempfile:clear".into(),
+            args: None,
+        })
+}
+
 impl Plugin for TempfilePlugin {
     fn search(&self, query: &str) -> Vec<Action> {
         let trimmed = query.trim();
@@ -296,16 +310,7 @@ impl Plugin for TempfilePlugin {
         }
         if let Some(action) = immediate_create_action(trimmed) { return vec![action]; }
         if let Some(action) = open_directory_action(trimmed) { return vec![action]; }
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, "tmp clear")
-            && rest.is_empty()
-        {
-            return vec![Action {
-                label: "Clear temp files".into(),
-                desc: "Tempfile".into(),
-                action: "tempfile:clear".into(),
-                args: None,
-            }];
-        }
+        if let Some(action) = clear_action(trimmed) { return vec![action]; }
         if let Some(filter) = remove_filter(trimmed) {
             let files = list_files().unwrap_or_default();
             return files

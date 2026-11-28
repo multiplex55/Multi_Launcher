@@ -55,10 +55,18 @@ pub(super) fn current_open(query: &str, action: &Action, plugins: Option<&HashSe
     enabled(plugins, caps) && search_providers::tempfile_rows(query, plugins, caps).iter().any(|candidate| candidate == action)
         && multi_launcher::plugins::tempfile::open_directory_action("tmp open").as_ref() == Some(action)
 }
+pub(super) fn current_clear(query: &str, action: &Action, plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
+    let (effective_query, _) = multi_launcher::common::query::split_action_filters(query);
+    enabled(plugins, caps)
+        && multi_launcher::plugins::tempfile::clear_action(&effective_query).as_ref() == Some(action)
+        && search_providers::tempfile_rows(query, plugins, caps).iter().any(|candidate| candidate == action)
+        && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::TempfileClear)))
+}
 pub(super) fn publication_allows(query: &str, action: &Action, scanned: bool,
     plugins: Option<&HashSet<String>>, caps: Option<&HashMap<String, Vec<String>>>) -> bool {
     super::tempfile_view::current_provider(query, action, plugins, caps)
         || scanned || current_create(query, action, plugins, caps) || current_open(query, action, plugins, caps)
+        || current_clear(query, action, plugins, caps)
 }
 pub(super) fn list_query(query: &str) -> bool {
     let (query, _) = multi_launcher::common::query::split_action_filters(query);
@@ -144,6 +152,31 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clear_requires_exact_installed_stock_row_and_capability() {
+        let enabled = std::collections::HashSet::from(["tempfile".to_owned()]);
+        let action = multi_launcher::plugins::tempfile::clear_action(" tmp clear ").unwrap();
+        assert_eq!(
+            super::search_providers::tempfile_rows("tmp clear", Some(&enabled), None),
+            vec![action.clone()]
+        );
+        assert!(super::current_clear("tmp clear", &action, Some(&enabled), None));
+        assert!(super::current_clear("!id:unrelated tmp clear", &action, Some(&enabled), None));
+        assert!(!super::current_clear("!id:tempfile:clear tmp clear", &action, Some(&enabled), None));
+        assert!(super::publication_allows("tmp clear", &action, false, Some(&enabled), None));
+        assert!(!super::current_clear("tmp clear extra", &action, Some(&enabled), None));
+        assert!(!super::current_clear("tmp clear", &action, Some(&std::collections::HashSet::new()), None));
+        let caps = std::collections::HashMap::from([("tempfile".to_owned(), Vec::new())]);
+        assert!(!super::current_clear("tmp clear", &action, Some(&enabled), Some(&caps)));
+        let mut forged = action.clone();
+        forged.desc.push('!');
+        assert!(!super::current_clear("tmp clear", &forged, Some(&enabled), None));
+        assert!(multi_launcher::plugin::Plugin::search(
+            &multi_launcher::plugins::tempfile::TempfilePlugin,
+            "tmp clear",
+        ).contains(&action));
+    }
+
     #[test]
     fn immediate_open_requires_exact_provider_row_and_capability() {
         let enabled = std::collections::HashSet::from(["tempfile".to_owned()]);

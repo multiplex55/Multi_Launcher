@@ -2486,3 +2486,15 @@ Locked `fast-dev` library and integrated library/launcher checks passed in 1m 05
 Stage 2. Paired 1516 × 937 Windows replay remains open with matching scale and both Paste Sequences shortcuts disabled. Use the owned History and Notes profiles. Verify that Save affects the next request without restart, Cancel preserves the selected owned data, the unchecked setting chooses the guarded direct path, and egui reads back both saved values.
 
 Continue P0.16 checked stock `tmp clear` through the canonical Temporary Files store.
+
+### P0.16 checked Temporary Files Clear
+
+Direct Search exposes the stock `tmp clear` row and completion. Activation captures the exact live action, provider and Search owner, and the confirmation preference at admission. The Cancel-first review shows the configured directory and captured file count. The direct branch uses the same checked worker.
+
+The canonical worker binds the ordinary local directory and exact direct regular-file inventory, including Unicode, extensionless and non-text files. It excludes directories and reparse entries. It compares the reviewed inventory before deletion, confirms names through the held directory, and preserves late additions and replacements. A verified missing directory clears zero files without creating it. Partial and uncertain outcomes report confirmed removals and keep the stock success accounting unissued. Verified completion applies stock query, visibility and accounting once.
+
+The initial locked `fast-dev` library check passed in 1m 01s. The corrected library check passed in 24.47s after removing a duplicate Windows import. The first integrated check exposed launcher App/Context type errors. The corrected integrated check passed in 34.71s. Independent review covered held inventory and partial outcomes, exact routed action and effect ownership, and success accounting. The grouped link took 12m 30s. Nextest run `beac224f-2072-4be5-8fe2-847fb75f84b4` passed all fifteen focused cases in 3.743s across two binaries, with 9703 skipped.
+
+P0.16 remains Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scale and both Paste Sequences shortcuts disabled. Use the owned `ML_TMP_DIR` profiles with text, non-text, extensionless and nested witness files. Verify Cancel, confirmed Clear, configured direct Clear, unchanged nested bytes and stock History/Usage settlement.
+
+Continue the newly adopted daily-driver windowing contract. The planned inline Snippet Add and Edit remains queued under P0.08.

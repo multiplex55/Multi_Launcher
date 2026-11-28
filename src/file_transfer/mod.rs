@@ -767,6 +767,8 @@ mod tests {
         let listed = TransferDirectoryEntry {
             name: OsString::from("placeholder.txt"),
             kind: TransferDirectoryEntryKind::CloudPlaceholder,
+            is_directory: false,
+            is_reparse_point: false,
         };
         let result = inspect_listed_entry(&listed, |_| panic!("placeholder was opened"));
         assert!(matches!(result, Err(AdmissionError::CloudPlaceholder)));

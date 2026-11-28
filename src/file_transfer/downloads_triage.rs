@@ -257,6 +257,8 @@ mod tests {
         let entry = TransferDirectoryEntry {
             name: "cloud".into(),
             kind: TransferDirectoryEntryKind::CloudPlaceholder,
+            is_directory: false,
+            is_reparse_point: false,
         };
         assert!(matches!(
             inspect_listed_entry(&entry, |_| panic!("cloud entry opened")),

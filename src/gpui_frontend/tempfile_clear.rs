@@ -1,0 +1,439 @@
+//! Checked stock `tmp clear` admission and Cancel-first review.
+use super::*;
+use multi_launcher::actions::tempfiles::CheckedTempClear;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
+type Prepared = Arc<Mutex<Option<CheckedTempClear>>>;
+
+#[derive(Default)]
+pub(super) struct Owner {
+    serial: u64,
+    active: bool,
+    claimed: bool,
+    lease: Option<Arc<AtomicBool>>,
+}
+
+impl Owner {
+    fn begin(&mut self) -> Option<(u64, Arc<AtomicBool>)> {
+        if self.active { return None; }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.active = true;
+        self.claimed = false;
+        let lease = Arc::new(AtomicBool::new(true));
+        self.lease = Some(lease.clone());
+        Some((self.serial, lease))
+    }
+
+    pub(super) fn current(&self, serial: u64, lease: &Arc<AtomicBool>) -> bool {
+        self.active && self.serial == serial
+            && self.lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease))
+            && lease.load(Ordering::Acquire)
+    }
+
+    fn claim(&mut self, serial: u64, lease: &Arc<AtomicBool>) -> bool {
+        if !self.current(serial, lease) || self.claimed { return false; }
+        self.claimed = true;
+        true
+    }
+
+    pub(super) fn claimed(&self, serial: u64, lease: &Arc<AtomicBool>) -> bool {
+        self.current(serial, lease) && self.claimed
+    }
+
+    pub(super) fn cancel(&mut self, serial: u64, lease: &Arc<AtomicBool>) {
+        if self.serial != serial || !self.lease.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease)) { return; }
+        self.active = false;
+        self.claimed = false;
+        lease.store(false, Ordering::Release);
+        self.lease = None;
+    }
+
+    pub fn retire(&mut self) {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.active = false;
+        self.claimed = false;
+        if let Some(lease) = self.lease.take() { lease.store(false, Ordering::Release); }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) { self.retire(); }
+}
+
+#[derive(Clone)]
+struct Request {
+    serial: u64,
+    generation: u64,
+    index: usize,
+    query: String,
+    action: Action,
+    source: ActivationSource,
+    native: NativeWindow,
+    revision: u64,
+    focus: FocusHandle,
+    require_confirm_destructive: bool,
+    lease: Arc<AtomicBool>,
+}
+
+pub(super) fn current_provider(
+    query: &str,
+    action: &Action,
+    plugins: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    tempfile_search::current_clear(query, action, plugins, caps)
+}
+
+pub(super) fn exact_result_is_current(
+    results: &LauncherSearchResults,
+    generation: u64,
+    index: usize,
+    query: &str,
+    action: &Action,
+) -> bool {
+    results.resolve_result(generation, index, query).is_some_and(|row| {
+        row.action == *action && row.origin == LauncherResultOrigin::Provider("tempfile".into())
+    })
+}
+
+fn request_is_current(
+    root: &RootWindow,
+    request: &Request,
+    window: &Window,
+    cx: &gpui_kit::App,
+) -> bool {
+    let effective = plugin_editor::effective_membership(
+        root.enabled_plugins.as_ref(),
+        root.plugin_membership_pending,
+    );
+    root.tempfile_clear.current(request.serial, &request.lease)
+        && !root.restart_admission.is_fenced()
+        && window.is_window_active()
+        && root.native_window == Some(request.native)
+        && current_foreground_identity() == Some(request.native.identity)
+        && root.root_visibility.visible.load(Ordering::Acquire)
+        && root.root_visibility.active.load(Ordering::Acquire)
+        && json_utility::native_host_current(
+            &root.root_visibility,
+            request.revision,
+            Some(request.native),
+            false,
+        )
+        && root.query.read(cx).value().as_str() == request.query
+        && exact_result_is_current(
+            &root.launcher_results,
+            request.generation,
+            request.index,
+            &request.query,
+            &request.action,
+        )
+        && current_provider(
+            &request.query,
+            &request.action,
+            effective.as_deref(),
+            root.enabled_capabilities.as_ref(),
+        )
+}
+
+impl RootWindow {
+    pub(super) fn start_tempfile_clear(
+        &mut self,
+        generation: u64,
+        index: usize,
+        query: String,
+        action: Action,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let effective = plugin_editor::effective_membership(
+            self.enabled_plugins.as_ref(),
+            self.plugin_membership_pending,
+        );
+        if self.external_launch.operation_pending()
+            || self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !exact_result_is_current(&self.launcher_results, generation, index, &query, &action)
+            || !current_provider(&query, &action, effective.as_deref(), self.enabled_capabilities.as_ref())
+        {
+            return;
+        }
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        let Some(focus) = window.focused(cx) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some((serial, lease)) = self.tempfile_clear.begin() else { return; };
+        let request = Request {
+            serial,
+            generation,
+            index,
+            query,
+            action,
+            source,
+            native,
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            focus: focus.clone(),
+            require_confirm_destructive: self.require_confirm_destructive,
+            lease: lease.clone(),
+        };
+        if !request_is_current(self, &request, window, &**cx)
+            || !request.focus.is_focused(window)
+            || !self.external_owner_is_current(Some(&request.focus), window, cx)
+        {
+            self.tempfile_clear.cancel(serial, &lease);
+            return;
+        }
+
+        let blur_lease = lease.clone();
+        let blur = cx.on_blur(&focus, window, move |_, _, _| {
+            blur_lease.store(false, Ordering::Release);
+        });
+        let worker_lease = lease.clone();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let revision = request.revision;
+        let task = cx.background_executor().spawn(async move {
+            multi_launcher::actions::tempfiles::prepare_checked_tempfile_clear_if(|| {
+                worker_lease.load(Ordering::Acquire)
+                    && !admission.is_fenced()
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+            })
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let prepared = task.await;
+            let _permit = permit;
+            drop(blur);
+            let _ = host.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    if !request_is_current(root, &request, window, &**cx)
+                        || !lease.load(Ordering::Acquire)
+                        || !request.focus.is_focused(window)
+                        || window.has_active_dialog(cx)
+                        || root.external_launch.operation_pending()
+                        || !root.external_owner_is_current(Some(&request.focus), window, cx)
+                    {
+                        root.tempfile_clear.cancel(request.serial, &lease);
+                        return;
+                    }
+                    match prepared {
+                        Ok(receipt) => {
+                            let prepared = Arc::new(Mutex::new(Some(receipt)));
+                            if request.require_confirm_destructive {
+                                root.show_tempfile_clear_review(request, prepared, window, cx);
+                            } else if root.tempfile_clear.claim(request.serial, &lease) {
+                                root.begin_tempfile_clear_effect(request, prepared, window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            root.tempfile_clear.cancel(request.serial, &lease);
+                            root.launcher_search_error = Some(format!(
+                                "Could not review temporary files: {error}"
+                            ));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn begin_tempfile_clear_effect(
+        &mut self,
+        request: Request,
+        prepared: Prepared,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !request_is_current(self, &request, window, &**cx)
+            || !self.tempfile_clear.claimed(request.serial, &request.lease)
+            || window.has_active_dialog(cx)
+            || !request.focus.is_focused(window)
+            || !self.external_owner_is_current(Some(&request.focus), window, cx)
+            || self.external_launch.operation_pending()
+        {
+            self.tempfile_clear.cancel(request.serial, &request.lease);
+            return;
+        }
+        let receipt = prepared.lock().ok().and_then(|mut receipt| receipt.take());
+        let Some(receipt) = receipt else {
+            self.tempfile_clear.cancel(request.serial, &request.lease);
+            self.launcher_search_error = Some("Temporary-file clear review expired; search again.".into());
+            cx.notify();
+            return;
+        };
+        let guard = external_launch::OmniGuard {
+            catalog: Arc::new(AtomicBool::new(true)),
+            lease: request.lease.clone(),
+            effect_gate: Arc::new(external_launch::EffectGate::default()),
+            visibility: self.root_visibility.clone(),
+            revision: request.revision,
+            native: request.native,
+            admission: self.restart_admission.clone(),
+        };
+        self.start_checked_tempfile_clear(
+            request.action,
+            receipt,
+            guard,
+            request.serial,
+            request.generation,
+            request.index,
+            request.query,
+            request.source,
+            window,
+            cx,
+        );
+    }
+
+    fn show_tempfile_clear_review(
+        &mut self,
+        request: Request,
+        prepared: Prepared,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = prepared.lock().ok().and_then(|receipt| receipt.as_ref().map(CheckedTempClear::file_count)).unwrap_or(0);
+        let path = prepared.lock().ok().and_then(|receipt| receipt.as_ref().map(|receipt| receipt.storage_path().display().to_string())).unwrap_or_else(|| "the configured temporary-file directory".into());
+        let cancel_focus = cx.focus_handle();
+        let dialog_focus = cx.focus_handle();
+        let root = cx.entity().downgrade();
+        let first = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) { cancel_focus.focus(window, cx); }
+            let valid = root.upgrade().is_some_and(|root| request_is_current(&root.read(cx), &request, window, &*cx));
+            let cancel = root.clone();
+            let accept = root.clone();
+            let keys = root.clone();
+            let escape = root.clone();
+            let request = request.clone();
+            let cancel_request = request.clone();
+            let chosen = request.clone();
+            let serial = request.serial;
+            let lease = request.lease.clone();
+            let escape_lease = request.lease.clone();
+            let prepared = prepared.clone();
+            let cancel_focus = cancel_focus.clone();
+            let dialog_focus = dialog_focus.clone();
+            let key_owner = dialog_focus.clone();
+            dialog.title("Clear temporary files?")
+                .keyboard(false)
+                .close_button(false)
+                .overlay_closable(false)
+                .child(div().track_focus(&dialog_focus)
+                    .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers != Modifiers::default() || !key_owner.contains_focused(window, cx) { return; }
+                        let escape_key = event.keystroke.key == "escape";
+                        if !escape_key && !(event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space")) { return; }
+                        let _ = keys.update(cx, |root, cx| {
+                            if root.tempfile_clear.current(serial, &lease) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                if escape_key && !event.is_held {
+                                    root.tempfile_clear.cancel(serial, &lease);
+                                    root.pane_escape_latched = true;
+                                    window.close_dialog(cx);
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .capture_action(move |_: &gpui_kit::base::input::Escape, window, cx| {
+                        let _ = escape.update(cx, |root, cx| {
+                            root.tempfile_clear.cancel(serial, &escape_lease);
+                            root.pane_escape_latched = true;
+                            window.close_dialog(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        });
+                    })
+                    .flex().flex_col().gap_2()
+                    .child(Label::new(if valid {
+                        format!("Remove {count} direct file(s) from {path}? Nested folders and reparse entries will be kept.")
+                    } else {
+                        "The temporary-file result changed. Cancel and search again.".to_owned()
+                    }))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("tempfile-clear-cancel").label("Cancel").track_focus(&cancel_focus)
+                            .on_click(move |_, window, cx| {
+                                let _ = cancel.update(cx, |root, cx| {
+                                    root.tempfile_clear.cancel(cancel_request.serial, &cancel_request.lease);
+                                    window.close_dialog(cx);
+                                    cx.notify();
+                                });
+                            }))
+                        .child(Button::new("tempfile-clear-confirm").label("Clear").disabled(!valid)
+                            .on_click(move |_, window, cx| {
+                                let _ = accept.update(cx, |root, cx| {
+                                    if !request_is_current(root, &chosen, window, &**cx)
+                                        || !dialog_focus.contains_focused(window, cx)
+                                        || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                                        || context_stack_has_primary(&window.context_stack(), "AlertDialog")
+                                        || !root.tempfile_clear.claim(chosen.serial, &chosen.lease)
+                                    {
+                                        return;
+                                    }
+                                    let receipt = prepared.lock().ok().and_then(|mut receipt| receipt.take());
+                                    let Some(receipt) = receipt else {
+                                        root.tempfile_clear.cancel(chosen.serial, &chosen.lease);
+                                        window.close_dialog(cx);
+                                        root.launcher_search_error = Some("Temporary-file clear review expired; search again.".into());
+                                        cx.notify();
+                                        return;
+                                    };
+                                    window.close_dialog(cx);
+                                    let weak = cx.entity().downgrade();
+                                    let chosen = chosen.clone();
+                                    let prepared = Arc::new(Mutex::new(Some(receipt)));
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |root, cx| {
+                                            root.begin_tempfile_clear_effect(chosen, prepared, window, cx);
+                                        });
+                                    });
+                                });
+                            }))))
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Owner, exact_result_is_current};
+    use super::super::{LauncherResultOrigin, LauncherSearchResult, LauncherSearchResults};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn direct_clear_result_requires_exact_generation_query_action_and_provider() {
+        let action = multi_launcher::plugins::tempfile::clear_action("tmp clear").unwrap();
+        let mut results = LauncherSearchResults::default();
+        results.generation = 7;
+        results.query = "tmp clear".into();
+        results.actions.push(LauncherSearchResult {
+            action: action.clone(),
+            origin: LauncherResultOrigin::Provider("tempfile".into()),
+            display_label: None,
+            hide_description: false,
+        });
+        assert!(exact_result_is_current(&results, 7, 0, "tmp clear", &action));
+        assert!(!exact_result_is_current(&results, 6, 0, "tmp clear", &action));
+        assert!(!exact_result_is_current(&results, 7, 0, "tmp clear extra", &action));
+        let mut forged = action.clone(); forged.label.push('!');
+        assert!(!exact_result_is_current(&results, 7, 0, "tmp clear", &forged));
+        results.actions[0].origin = LauncherResultOrigin::Saved;
+        assert!(!exact_result_is_current(&results, 7, 0, "tmp clear", &action));
+    }
+
+    #[test]
+    fn owner_claims_once_and_retirement_revokes_the_lease() {
+        let mut owner = Owner::default();
+        let (serial, lease) = owner.begin().unwrap();
+        assert!(owner.current(serial, &lease));
+        assert!(owner.claim(serial, &lease));
+        assert!(!owner.claim(serial, &lease));
+        owner.retire();
+        assert!(!lease.load(Ordering::Acquire));
+        assert!(!owner.current(serial, &lease));
+    }
+}

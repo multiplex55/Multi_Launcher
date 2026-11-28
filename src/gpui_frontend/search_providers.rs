@@ -308,11 +308,13 @@ impl multi_launcher::plugin::Plugin for TempfileBare {
     fn search(&self, query: &str) -> Vec<Action> {
         if query.trim().eq_ignore_ascii_case("tmp") {
             multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::tempfile::TempfilePlugin, query)
-        } else { multi_launcher::plugins::tempfile::immediate_create_action(query).or_else(|| multi_launcher::plugins::tempfile::open_directory_action(query)).into_iter().collect() }
+        } else { multi_launcher::plugins::tempfile::immediate_create_action(query)
+            .or_else(|| multi_launcher::plugins::tempfile::open_directory_action(query))
+            .or_else(|| multi_launcher::plugins::tempfile::clear_action(query)).into_iter().collect() }
     }
     fn commands(&self) -> Vec<Action> {
         multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::tempfile::TempfilePlugin)
-            .into_iter().filter(|action| matches!(action.action.as_str(), "query:tmp" | "query:tmp new " | "query:tmp create " | "query:tmp open" | "query:tmp list" | "query:tmp rm ")).collect()
+            .into_iter().filter(|action| matches!(action.action.as_str(), "query:tmp" | "query:tmp new " | "query:tmp create " | "query:tmp open" | "query:tmp clear" | "query:tmp list" | "query:tmp rm ")).collect()
     }
 }
 
@@ -982,11 +984,14 @@ mod tests {
         let created = super::tempfile_rows("tmp new café notes", Some(&enabled), None);
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].action, "tempfile:new:café notes");
+        let cleared = super::tempfile_rows("tmp clear", Some(&enabled), None);
+        assert_eq!(cleared, vec![multi_launcher::plugins::tempfile::clear_action("tmp clear").unwrap()]);
+        assert!(super::tempfile_rows("tmp clear", Some(&HashSet::new()), None).is_empty());
         assert!(super::tempfile_rows("tmp create café notes", Some(&HashSet::new()), None).is_empty());
         assert!(super::tempfile_rows("tmp", Some(&HashSet::new()), None).is_empty());
         let commands = super::TempfileBare.commands();
         assert!(commands.iter().any(|action| action.action == "query:tmp rm "));
-        assert!(!commands.iter().any(|action| action.action == "query:tmp clear"));
+        assert_eq!(commands.iter().filter(|action| action.action == "query:tmp clear").count(), 1);
     }
 
     #[test]
