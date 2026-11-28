@@ -1,6 +1,6 @@
 # Calculation Pad
 
-G15 owns `calculation-pad`. Exact `calc pad` emits `calc:pad` and opens `DialogCommand::CalculationPad`. The retained dialog owns the editor, layout and native host. `CalculationPadSession` owns the document incarnation, stable line IDs, source revisions, evaluation basis, current results and document options. The existing calculation engine remains authoritative.
+G15 owns `calculation-pad`. Exact `calc pad` emits `calc:pad` and opens `DialogCommand::CalculationPad`. The retained dialog owns the editor, layout and native host. `CalculationPadSession` owns the document incarnation, stable line IDs, source revisions, evaluation basis, current results and document options. The existing calculation engine remains authoritative. Daily-driver acceptance includes an independent floating attached presentation, concurrent use with other tools, and retention of the session and editor state across supported host changes. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md)
 
 | Criterion | Source-backed behavior |
 | --- | --- |

@@ -1,8 +1,30 @@
 # Daily-Driver Readiness
 
-**Milestone open.** To complete Pass A, each P0 workflow must reach Stage 3 with essential Windows evidence and its ordinary-use blockers resolved. This milestone measures regular usability. The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and [parity matrix](PARITY_MATRIX.md).
+**Milestone open.** To complete Pass A, each of the 19 P0 workflows must reach Stage 3 with essential Windows evidence. The [windowing contract](DAILY_DRIVER_WINDOWING.md) also requires applicable tools to support floating attached windows, concurrent independent use and state-preserving native Undock/Dock where available in egui. This milestone measures regular usability. The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and [parity matrix](PARITY_MATRIX.md).
 
 Read the [User Priorities](USER_PRIORITIES.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md) and [startup sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Use the 19 ordered rows below for P0 counts. The gaps column tracks individual operations within each workflow.
+
+## Shared window and workspace acceptance
+
+The attached window layer, native host round trips, adoption across applicable tools, and ordinary-use workflows each need evidence. Hash, a retained editor and a concurrent tool will prove the shared hosting pattern. Readiness also requires the relevant scenarios across the remaining applicable tools. Existing focused and native evidence remains valid for its recorded scope. Inline attached surfaces and the 1516 × 937 concurrent-window and dirty-host replay are open. Desktop replay is paused following the interrupted session.
+
+### Working host inventory
+
+This is the source baseline for the rollout. Confirm each host’s child dialogs, supported transitions and native behavior as it is adopted.
+
+| Surface | egui source behavior | Current GPUI and open windowing evidence |
+| --- | --- | --- |
+| Launcher and home | Stable query above dashboard or results. [Source](../../../src/gui/mod.rs) | Anchored query has matched evidence. Verify dashboard switching and concurrent windows in the same workspace. |
+| Hash Generator | Floating attached window and retained independent native popout. [Source](../../../src/gui/hash_generator_dialog.rs) | Attached content is inline. Earlier native round trips retain Hash domain state. Floating geometry and editor transient state need evidence. |
+| Note Editor and Quick Notes | Distinct note windows, same-note reuse and native host support where provided. [Editor entry](../../../src/gui/mod.rs) · [Quick Notes host](../../../src/gui/notes_dialog.rs) | One GPUI note editor and a retained Quick Notes pane. Per-note ownership, floating attachment and dirty host transitions are open. |
+| Calculation Pad | Floating editor with host controls. [Source](../../../src/gui/calculation_pad_dialog.rs) | Retained session in the launcher body. Independent attachment, supported transitions and editing continuity are open. |
+| Clipboard Modify and Snippets | Attached utility windows with native presentation paths. [Clipboard Modify](../../../src/gui/clipboard_modify_dialog.rs) · [Snippets](../../../src/gui/snippet_dialog.rs) | Retained GPUI host paths exist. Floating attachment and paired state replay, including child prompts, are open. |
+| MultiManager | Floating workspace and separate settings. [Source](../../../src/multi_manager/ui.rs) | Retained launcher workspace. Floating attachment and native placement and capture replay are open. |
+| Settings, App Editor and alias forms | Settings host and individual authoring surfaces, including attached windows and native or modal behavior where supported. [Settings](../../../src/gui/settings_window_host.rs) · [App form](../../../src/gui/add_action_dialog.rs) · [Alias](../../../src/gui/alias_dialog.rs) | Retained Settings and authoring owners. Verify each presentation and preserve child-dialog ownership during adoption. |
+| Temporary Files, Timers and Alarms | Floating Create form and timer window, with timer native hosting. [Temporary Files](../../../src/gui/tempfile_dialog.rs) · [Timer](../../../src/gui/timer_dialog.rs) | Retained launcher forms and active timer state. Floating attachment and applicable timer mode replay are open. |
+| Mouse Gestures and Dashboard Editor | Attached gesture editor and attached or native Dashboard Editor. [Gestures](../../../src/gui/mouse_gestures_dialog.rs) · [Dashboard Editor](../../../src/gui/dashboard_editor_dialog.rs) | GPUI authoring has focused evidence. Applicable window modes and concurrent use need adoption and replay. |
+
+Search-only providers and direct command routes use the launcher rather than separate tool windows.
 
 ## Current readiness
 

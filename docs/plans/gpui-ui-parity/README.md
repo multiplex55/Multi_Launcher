@@ -6,11 +6,12 @@ Read and follow the required [Execution Strategy](EXECUTION_STRATEGY.md) before 
 
 Execution is on `feat/gpui-ui-parity`. The G00-A baseline checkpoint is `3e67f7396f127d6dcb7bec432e9bb1684e9e6ae3`, pushed to `origin/feat/gpui-ui-parity`. The planning reference and execution parent are recorded separately in [Source baseline](SOURCE_BASELINE.md).
 
-The current checkout integrates the Windows virtual-desktop fix from master at `00620851f`. G14 JSON and XML have retained hosts and saved pins with focused test evidence. Matched Windows replay remains open. The next implementation is the G14-C Regex Tester workspace. See [Checkpoints](CHECKPOINTS.md) and [Progress](PROGRESS.md) for evidence and continuation.
+The November 28 windowing clarification is active. Use the [Progress record](PROGRESS.md) for the current Hash hosting increment and [Checkpoints](CHECKPOINTS.md) for completed work and verification. [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) tracks the rollout and Windows evidence.
 
 ## Contracts and work
 
 - [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and [complete user requirements](REQUIREMENTS.md).
+- [User Priorities](USER_PRIORITIES.md) and [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md).
 - [Required Execution Strategy](EXECUTION_STRATEGY.md) and [Kickstart](../../CODEX_KICKSTART_GPUI_UI_PARITY.md).
 - [Goal register](GOAL_REGISTER.md): all 27 initial goal packets and dependency order.
 - [Source baseline](SOURCE_BASELINE.md) and [provisional discovery inventory](GUI_INVENTORY.md).

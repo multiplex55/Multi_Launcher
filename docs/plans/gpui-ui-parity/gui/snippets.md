@@ -1,6 +1,6 @@
 # Snippets
 
-G13 owns `snippets`. Bare `cs` emits `snippet:dialog` and opens the saved-list editor. `cs edit <alias>` opens the exact eligible entry. The Snippets plugin owns the canonical `snippets.json`, exact aliases, normalization and snapshot writes. The retained editor owns browse, draft, filter and removal review.
+G13 owns `snippets`. Bare `cs` emits `snippet:dialog` and opens the saved-list editor. `cs edit <alias>` opens the exact eligible entry. The Snippets plugin owns the canonical `snippets.json`, exact aliases, normalization and snapshot writes. The retained editor owns browse, draft, filter and removal review. The attached editor must float independently and preserve the draft and editing state through the supported native round trip. Existing retained-host evidence covers the earlier attached presentation. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md)
 
 | Criterion | Source-backed behavior |
 | --- | --- |

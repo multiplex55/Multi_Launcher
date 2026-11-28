@@ -16,7 +16,7 @@ Stages 1–4 are interim maturity. Formal acceptance continues in the original [
 
 ## P0 · Daily-driver essentials
 
-Target Stage 3 or higher. Use this preferred order for remaining work and retain working implementations.
+Target Stage 3 or higher. Use this preferred order for remaining work and retain working implementations. Stage 3 includes the [daily-driver windowing contract](DAILY_DRIVER_WINDOWING.md) for applicable primary tools, including concurrent floating attached windows and supported native Undock/Dock with session preservation.
 
 | Order | Workflow | Current-pass scope |
 | --- | --- | --- |
@@ -129,3 +129,4 @@ Every startup, resumption, compaction, role assignment and next-batch decision f
 | Date | User revision | Scheduling effect |
 | --- | --- | --- |
 | 2026-11-26 | Established usage priorities, five maturity stages, and the distinct Daily-Driver Readiness milestone. | Finish the active read-only Duplicate Finder increment, then move to Pass A and the highest appropriate incomplete P0 work. Preserve G00–G26 and final acceptance. |
+| 2026-11-28 | Clarified [ordinary daily-driver window and workspace behavior](DAILY_DRIVER_WINDOWING.md). | After the active Temporary Files Clear checkpoint, begin attached floating hosting with Hash, prove retained editing and concurrent tools, then adopt it across the applicable daily-driver set. Preserve the priority set and full final scope. |

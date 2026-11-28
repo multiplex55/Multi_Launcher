@@ -11,12 +11,13 @@ Use these steps at startup, resumption, plan reconstruction, after compaction, a
 1. Read the [Master Goal](CODEX_GOAL_GPUI_UI_PARITY.md).
 2. Read this Kickstart, [AGENTS.md](../AGENTS.md), nested instructions and the current agent configuration.
 3. Read the authoritative [User Priorities](plans/gpui-ui-parity/USER_PRIORITIES.md).
-4. Read the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md).
-5. Read the [Plugin Maturity Register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md).
-6. Read the [Daily-Driver Readiness Register](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md).
-7. Reconcile [Progress](plans/gpui-ui-parity/PROGRESS.md) and [Checkpoints](plans/gpui-ui-parity/CHECKPOINTS.md) with the actual branch, source and working tree.
-8. Identify unfinished work in the highest applicable priority. Record any dependency-driven resequencing.
-9. Select the next meaningful batch and provide these governing links in every new role handoff.
+4. Read the [Daily-Driver Windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md).
+5. Read the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md).
+6. Read the [Plugin Maturity Register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md).
+7. Read the [Daily-Driver Readiness Register](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md).
+8. Reconcile [Progress](plans/gpui-ui-parity/PROGRESS.md) and [Checkpoints](plans/gpui-ui-parity/CHECKPOINTS.md) with the actual branch, source and working tree.
+9. Identify unfinished work in the highest applicable priority. Record any dependency-driven resequencing.
+10. Select the next meaningful batch. Include the governing links, including the Windowing contract, in every role handoff and continuation record.
 
 Use the G00–G26 goal register for ownership, dependencies and original acceptance. User priorities govern the implementation order.
 

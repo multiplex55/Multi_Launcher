@@ -2498,3 +2498,11 @@ The initial locked `fast-dev` library check passed in 1m 01s. The corrected libr
 P0.16 remains Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scale and both Paste Sequences shortcuts disabled. Use the owned `ML_TMP_DIR` profiles with text, non-text, extensionless and nested witness files. Verify Cancel, confirmed Clear, configured direct Clear, unchanged nested bytes and stock History/Usage settlement.
 
 Continue the newly adopted daily-driver windowing contract. The planned inline Snippet Add and Edit remains queued under P0.08.
+
+### Daily-driver windowing contract adoption
+
+After the published Temporary Files Clear checkpoint `05c81f6a5`, adopted the November 28 [windowing contract](DAILY_DRIVER_WINDOWING.md) on the existing branch. The mandatory startup order reads it after User Priorities. The readiness register retains 19 P0 workflows and includes a source-backed host inventory. Prior evidence retains its original scope.
+
+Verified the exact embedded contract and eight sections, startup order, the P0 denominator, new relative links and the documentation diff. No Cargo or desktop work was needed for this documentation checkpoint. The floating layer, retained editor transition and concurrent-tool replay remain open.
+
+Start the attached floating Hash host using the existing native transition. Follow with independent Note Editor ownership and concurrent Calculation Pad. Use the matched 1516 × 937 baseline when desktop replay resumes.

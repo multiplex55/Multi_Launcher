@@ -4,7 +4,7 @@ Read and follow this strategy before planning, implementing, reviewing, verifyin
 
 ## Continue the existing migration
 
-Resume the current checkpoint, branch and goal from the existing migration records. Use the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption), including the authoritative [User Priorities](USER_PRIORITIES.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md) and [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md). Follow it through context compaction, agent or model replacement, session restart, new role assignments, checkpoint or milestone selection and interrupted work. Keep one source writer and use the established Planner, Implementer and Reviewer roles.
+Resume the current checkpoint, branch and goal from the existing migration records. Use the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption), including the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md) and [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md). Follow it through context compaction, agent or model replacement, session restart, new role assignments, checkpoint or milestone selection and interrupted work. Keep one source writer and use the established Planner, Implementer and Reviewer roles.
 
 Deliver complete GUI-by-GUI parity with the egui application through official GPUI Kit. Preserve behavior, controls, workflows, configuration, data, the functional egui fallback, and a single authoritative shared engine. Implementation scheduling may change while the original scope, safety requirements, and final acceptance criteria continue to govern.
 
@@ -13,7 +13,7 @@ Deliver complete GUI-by-GUI parity with the egui application through official GP
 Address foundational blockers and reuse existing abstractions before extracting common infrastructure. Use Hash Generator and the implemented launcher and utility interfaces as references. Prioritize broadly applicable capabilities according to real dependencies.
 
 - Global hotkeys, visibility, foreground restoration, virtual desktops, native placement, and window lifecycle.
-- Shared docked, popout, pinned, independent, and retained utility hosting.
+- Shared floating attached, native popout, pinned, independent, and retained utility hosting. Reuse Hash's existing native transitions and preserve independent tool state.
 - Keyboard navigation, focus, Escape, Jump Mode, accessibility semantics, and native interaction patterns.
 - GPUI Kit components, layout, typography, sizing, styling, editors, tables, virtualized lists, filters, menus, dialogs, and confirmations.
 - Typed command dispatch, plugin admission, result activation, and universal actions.
@@ -42,12 +42,14 @@ Keep small, coherent commits. Related lower-risk increments may be compilation-c
 
 | Pass | Objective |
 | --- | --- |
-| A · Daily-driver implementation | Bring P0 to Stage 3 or higher and complete the distinct readiness milestone. Focus on missing or materially incomplete primary workflows. |
+| A · Daily-driver implementation | Bring P0 to Stage 3 or higher. Deliver applicable primary-tool floating and supported native transitions alongside ordinary workflows. After checked Temporary Files Clear, start with Hash hosting, a stateful editor and a concurrent representative tool, then roll out across the applicable set. |
 | B · Dashboard and frequently used features | Start with Dashboard, Dashboard Editor and useful widgets, then bring the remaining P1 workflows to Stage 3. |
 | C · Broad functional coverage | Bring P2 and P3 to at least Stage 2 and Stage 3 where appropriate. Group related providers and GUI families. |
 | D · Daily usage feedback | Once the user begins using GPUI regularly, prioritize observed defects and usability feedback. Record its effect on the schedule. |
 | E · Complete parity | Complete secondary flows, advanced controls and configuration, companion windows, deferred native interactions, Clipboard History, Radial Menu and all other preserved criteria. |
 | F · Final acceptance | Complete the original functional, native, accessibility, performance, compatibility, regression, lifecycle and delivery gates. |
+
+Keep advanced companion windows in the later full-parity pass. Ordinary primary-tool floating and native transitions belong in Pass A.
 
 When a workflow meets its current-pass target, record the functionality, gaps, verification, deferred work and safety issues, then continue the next highest applicable priority. Focused tests and essential native smoke are required for Stage 3. Keep data integrity, checked persistence, cancellation, error handling, worker lifetimes and critical native safeguards with the work that needs them.
 
@@ -79,7 +81,7 @@ Use immediate narrow verification for startup, shutdown, shared engine or servic
 
 ## Preserve visual and functional verification
 
-Use physical **1516 × 937 pixels** at matched display scaling and equivalent application state for primary egui and GPUI behavior comparisons and screenshots. Inspect the stock egui layout. Preserve the GPUI query field at the top center during resize, scrolling and changes in result count. Keep results and docked content in the available scrolling area below it. Preserve query focus, navigation, autocomplete, and Jump Mode. Compare information density, control placement, spacing, alignment, and available workspace. Compact and minimum-size checks are supplemental. Apply the comparison baseline through fixtures and preserve default size, supported minimum, and saved geometry.
+Use physical **1516 × 937 pixels** at matched display scaling and equivalent application state for primary egui and GPUI behavior comparisons and screenshots. Inspect the stock egui layout. Preserve the GPUI query field at the top center during resize, scrolling and changes in result count. Use the background below Search for results or the empty-query dashboard. Give attached floating tools an independent window layer and scrolling content. Preserve query focus, navigation, autocomplete, and Jump Mode. Compare information density, control placement, spacing, alignment, and available workspace. Compact and minimum-size checks are supplemental. Apply the comparison baseline through fixtures and preserve default size, supported minimum, and saved geometry.
 
 Use disposable owned native test profiles with Paste Sequences' Next and Cancel shortcuts unset before app construction. Keep production configuration semantics. Record native scenarios separately from headless or shared-engine tests. Continue eligible implementation if native access is temporarily unavailable and keep the affected verification and acceptance open.
 

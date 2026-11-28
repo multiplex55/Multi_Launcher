@@ -30,7 +30,7 @@ Current focused library tests include `keyboard_navigation_is_consistent_between
 
 ### Top-centered query layout
 
-Inspect the live egui root layout in `src/gui/render.rs` before changing the GPUI layout. Anchor the GPUI query field near the top and horizontally centered. The field stays visible and keeps the same vertical position with zero, few, or overflowing results and while scrolling a docked utility. Results and docked content use the available space beneath the field. Resizing follows egui’s positioning and width behavior. Preserve the existing query focus, keyboard navigation, autocomplete, and Jump Mode contracts.
+Inspect the live egui root layout in `src/gui/render.rs` before changing the GPUI layout. Anchor the GPUI query field near the top and horizontally centered. The field stays visible and keeps the same vertical position with zero, few, or overflowing results and while scrolling a docked utility. The results or configured empty-query dashboard use the background beneath the field. Tools that float in egui use an independent GPUI window layer with their own scrolling and focus. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md) Resizing follows egui’s positioning and width behavior. Preserve the existing query focus, keyboard navigation, autocomplete, and Jump Mode contracts.
 
 Compare equivalent states in both frontends at 1516 × 937 pixels on matching display scaling. Capture the primary visual states at that size. Check placement and visibility through result changes, List and Grid scrolling, docked utility scrolling, and resizing. Replay the affected input paths. Use compact and minimum dimensions for supplemental checks and reuse past evidence for unaffected behaviors.
 

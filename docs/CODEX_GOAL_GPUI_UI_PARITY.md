@@ -12,7 +12,7 @@ The program is finished only when the user can choose GPUI and use all of Multi 
 
 This is one implementation program with **27 initial work goals, G00–G26**, on one dedicated branch. The goal packets are the initial executable breakdown, not a cap on scope. Split complex packets into additional recorded checkpoints or child goals when the actual inventory warrants it. Every discovered GUI and child flow must retain one accountable owner.
 
-The interim [Daily-Driver Readiness milestone](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md) prioritizes ordinary use of P0 workflows. The [maturity register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md) records progress by feature. The original matrix and final acceptance remain the delivery authority.
+The interim [Daily-Driver Readiness milestone](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md) requires ordinary P0 workflows and the applicable attached-window and native host behavior defined in the [daily-driver windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md). The [maturity register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md) records progress by feature. The original matrix and final acceptance remain the delivery authority.
 
 ## 1. Read these contracts first
 
@@ -46,7 +46,7 @@ Pixel-identical egui rendering is not required. Record intentional presentation 
 
 Use a 1516 × 937 pixel window in both frontends for primary visual and functional parity checks. Match display scaling and application state. Capture primary screenshots at that size and compare information density, control placement, spacing, alignment, and usable workspace. Compact and minimum sizes supplement this baseline. Application defaults, minimum sizes, and saved window geometry retain their existing ownership.
 
-G05 must match the egui launcher’s top-centered query field. Keep it visible at a stable vertical position while results and docked utilities occupy and scroll through the space beneath it. Preserve focus, keyboard navigation, autocomplete, and Jump Mode through scrolling and resizing.
+G05 must match the egui launcher’s top-centered query field. Keep it visible at a stable vertical position above the dashboard or Search background. Tools that float inside the egui launcher occupy an independent window layer with their own geometry and scrolling. Preserve focus, keyboard navigation, autocomplete, and Jump Mode through scrolling, resizing, and host changes.
 
 ### PAR-03 — One engine, two complete frontend implementations
 

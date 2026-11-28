@@ -8,6 +8,7 @@ Use the supplied documents as an execution ledger. Avoid copying full checklists
 | --- | --- |
 | README | Active goal/checkpoint, next action, links, last checkpoint |
 | REQUIREMENTS | User scope, controlling clarifications, explicit changes |
+| DAILY_DRIVER_WINDOWING | User’s ordinary window and workspace contract and its acceptance scenarios |
 | SOURCE_BASELINE | Planning reference and actual execution baseline; source/env differences |
 | GUI_INVENTORY | Stable GUI IDs, parent/children, routes, modes, owner goal, discovery status |
 | PARITY_MATRIX | Control/behavior requirement IDs, implementation and evidence, gaps |
