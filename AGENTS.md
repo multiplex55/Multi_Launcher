@@ -1096,6 +1096,10 @@ When operating as the parent/orchestration agent:
 * add clarification only when current repository state materially differs from the plan;
 * keep the parent focused on project state, milestone coordination, scope, and Git boundaries;
 * delegate bounded repository investigation where useful;
+* delegate coherent, bounded work packages and retain concise handoffs in the current checkpoint.
+* batch related planning, implementation, review, and verification when their dependencies allow it.
+* use completion notifications where available and avoid duplicate exploration, redundant coordination, and repeated polling.
+* close completed subagents after collecting their handoff when the session supports closing them.
 * execute overlapping write-heavy work sequentially;
 * do not allow multiple agents to make overlapping source changes concurrently;
 * use targeted milestone verification;
@@ -1114,6 +1118,14 @@ Do not automatically create:
 Those workflows are appropriate only when explicitly required by the current task.
 
 ---
+
+## Codex model and speed defaults
+
+The trusted repository uses `gpt-6.2-sol` with medium reasoning for the orchestrator, planner, reviewer, and unnamed subagent defaults. The implementer uses `gpt-6-luna` with max reasoning. The root service tier is `default` (Standard), which its subagents inherit. Explicit Plan mode retains its dedicated high reasoning setting.
+
+For a genuinely complex architecture problem, difficult debugging, or a high-risk review, use `gpt-6.2-sol` with high reasoning for the bounded assignment. In an active orchestrator session, select Sol High for that work when the client supports a per-turn override. To escalate a subagent, use the default agent with an explicit Sol High selection and provide the assigned role’s scope, constraints, and required validation in the handoff. A named custom agent file supplies its own model and effort.
+
+Start a fresh thread to use updated root defaults. If resuming an existing thread, check its saved model, reasoning, and speed selections, then spawn fresh subagents. Restart the client if a fresh thread still shows stale configuration. [Configuration precedence](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) · [Custom agent settings](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents)
 
 ## Planner Agent
 

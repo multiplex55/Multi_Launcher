@@ -2,10 +2,10 @@ name = "implementer"
 description = "implementation agent for one approved, explicitly scoped pipeline milestone at a time."
 
 
-#model = "gpt-6-luna"
-#model_reasoning_effort = "max"
-model = "gpt-6.1-terra"
-model_reasoning_effort = "medium"
+model = "gpt-6-luna"
+model_reasoning_effort = "max"
+#model = "gpt-6.1-terra"
+#model_reasoning_effort = "medium"
 #model = "gpt-6-astra"
 #model_reasoning_effort = "xhigh"
 
@@ -61,4 +61,8 @@ When finished, report:
 - any remaining risks.
 
 Do not begin another milestone.
+
+Keep exploration within the assigned scope and preserve correctness and
+functional parity. Read the relevant compiler diagnostics when a check fails.
+Escalate genuinely complex architectural problems to the orchestrator.
 """

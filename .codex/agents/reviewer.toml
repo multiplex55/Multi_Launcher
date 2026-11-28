@@ -2,7 +2,7 @@ name = "reviewer"
 description = "High-reasoning final architecture and regression reviewer."
 
 model = "gpt-6.2-sol"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 #model = "gpt-6-astra"
 #model_reasoning_effort = "max"
 
@@ -31,4 +31,9 @@ Inspect the actual diff and relevant surrounding code.
 Return concrete findings ordered by severity.
 
 Do not make source-code changes.
+
+Review the assigned commit range or completed implementation batch. Start
+with the diff and prioritize correctness, behavioral parity, regressions,
+integration risks, and acceptance evidence. Return findings promptly and
+finish the assignment when the review is complete.
 """

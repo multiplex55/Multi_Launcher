@@ -3,7 +3,7 @@ description = "Architecture planner that produces explicit, implementer-ready mi
 
 
 model = "gpt-6.2-sol"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 #model = "gpt-6-astra"
 #model_reasoning_effort = "max"
 
@@ -77,4 +77,9 @@ Be specific without pre-implementing:
 The completed plan must be sufficiently explicit that an implementation agent
 can execute each milestone without rediscovering the overall architecture, while
 still leaving ordinary Rust coding decisions to that implementer.
+
+Reuse established implementation patterns and plan related work in batches. Use
+current checkpoints and relevant files without repeatedly reading historical
+plans. Return a concise, actionable handoff with file references, then finish
+and return control to the orchestrator.
 """

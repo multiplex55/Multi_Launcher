@@ -1,6 +1,7 @@
 
 model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
+service_tier = "default"
 #model = "gpt-6-astra"
 #model_reasoning_effort = "xhigh"
 
@@ -14,6 +15,6 @@ max_concurrent_threads_per_session = 4
 # Previous configuration (retained for rollback):
 # default_subagent_model = "gpt-6.1-sol"
 # default_subagent_reasoning_effort = "medium"
-default_subagent_model = "gpt-6-astra"
-default_subagent_reasoning_effort = "xhigh"
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "medium"
 
