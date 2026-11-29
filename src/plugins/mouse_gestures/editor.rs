@@ -25,6 +25,7 @@ pub enum GestureEdit {
     SetQuery { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, query: String },
     Execute { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, target: String, args: Option<String> },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
+    BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
 }
 
 fn read_exact(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
@@ -49,7 +50,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
@@ -100,6 +101,13 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!enabled || expected.enabled || expected.tokens.is_empty() || !db.gestures.iter().enumerate().any(|(i, row)| i != index && row.enabled && row.dir_mode == DirMode::Four && row.tokens == expected.tokens), "An enabled gesture already uses those directions");
             db.gestures[index].enabled = enabled;
+        }
+        GestureEdit::BindingEnabled { binding, enabled, .. } => {
+            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
+            let entry = db.gestures[index].bindings.get_mut(binding)
+                .ok_or_else(|| anyhow::anyhow!("Binding changed; reload before saving"))?;
+            anyhow::ensure!(super::gpui_binding_supported(entry), "This binding is read-only");
+            entry.enabled = enabled;
         }
         GestureEdit::Add => unreachable!(),
     }
@@ -180,6 +188,20 @@ mod tests {
     use super::{apply_edit, GestureEdit};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
+
+    #[test]
+    fn checked_binding_enablement_preserves_sibling_bindings() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let binding = BindingEntry { label: "Find".into(), kind: BindingKind::SetQuery, action: "hash".into(), args: None, enabled: true };
+        db.gestures[0].bindings = vec![binding.clone(), BindingEntry { label: "Other".into(), ..binding.clone() }];
+        let expected = db.gestures[0].clone();
+        let edit = GestureEdit::BindingEnabled { index: 0, expected: expected.clone(), binding: 1, enabled: false };
+        apply_edit(&mut db, edit.clone()).unwrap();
+        assert!(apply_edit(&mut db, edit).is_err());
+        assert_eq!(db.gestures[0].bindings[0], binding);
+        assert_eq!(db.gestures[0].bindings[1], BindingEntry { enabled: false, ..expected.bindings[1].clone() });
+    }
 
     #[test]
     fn checked_delete_rejects_stale_row_and_preserves_sibling() {

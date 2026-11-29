@@ -1151,7 +1151,8 @@ impl GestureEditor {
                     }
                 })));
         }
-        if binding.is_none() { return panel; }
+        let Some(binding_index) = binding else { return panel; };
+        panel = self.render_binding_enabled(panel, index, row, binding_index, busy, cx);
         let query_mount = self.mount.clone();
         let query_row = row.clone();
         panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
@@ -1166,6 +1167,46 @@ impl GestureEditor {
     }
 
     #[inline(never)]
+    fn render_binding_enabled(
+        &self,
+        panel: Stateful<Div>,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        binding: usize,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let Some(entry) = row.bindings.get(binding) else { return panel; };
+        let enabled = entry.enabled;
+        let palette = appearance::current(cx).palette;
+        let expected = row.clone();
+        let mount = self.mount.clone();
+        let weak = cx.weak_entity();
+        panel.child(Checkbox::new(("gesture-binding-enabled", binding))
+            .checked(enabled)
+            .disabled(busy || self.dirty(cx))
+            .accessibility_label("Binding enabled")
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(enabled).size(px(18.0)).rounded(px(3.0)).border_1()
+                    .border_color(appearance::to_hsla(palette.control_border))
+                    .when(enabled, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
+                    .items_center().justify_center().child(if enabled { "✓" } else { "" }))
+                .child(Label::new("Binding enabled")))
+            .on_change(move |state, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    let next = state == CheckboxState::Checked;
+                    if next != enabled && !view.dirty(cx) && mount.is_current() && mount.matches(&view.mount)
+                        && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+                        && (expected.bindings[binding].kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery
+                            || view.selected_query == Some(binding))
+                    {
+                        view.run(Some(GestureEdit::BindingEnabled { index, expected: expected.clone(), binding, enabled: next }), window, cx);
+                    }
+                });
+            }))
+    }
+
+    #[inline(never)]
     fn render_executable(
         &self,
         mut panel: Stateful<Div>,
@@ -1175,6 +1216,9 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if let Some(binding) = editable_execute {
+            panel = self.render_binding_enabled(panel, index, &row, binding, busy, cx);
+        }
         panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Executable binding name"));
         panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Executable path"));
         panel = panel.child(Input::new(&self.execute_args).readonly(busy).aria_label("Executable arguments"));
