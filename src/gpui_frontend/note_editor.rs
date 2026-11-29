@@ -47,6 +47,9 @@ pub(super) enum OpenOrigin {
         version: u64,
         filter: String,
     },
+    QuickNative {
+        source: super::quick_notes_host::NativeNoteOpenReceipt,
+    },
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -81,6 +84,18 @@ enum Decision { Close }
 enum AfterSave {
     Stay,
     Close,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuickParentEditorOwnership {
+    FreshStaged,
+    Existing,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuickParentExistingAction {
+    PromoteAttached,
+    RaiseNative,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,6 +414,54 @@ fn canonical_content_changed(
         && current.content != incoming.content
 }
 
+fn quick_parent_existing_target_matches(
+    current_identity: &Identity,
+    current: &Note,
+    incoming_identity: &Identity,
+    incoming: &Note,
+) -> bool {
+    matches!(
+        (current_identity, incoming_identity),
+        (Identity::Existing(current), Identity::Existing(incoming)) if current == incoming
+    ) && current.path == incoming.path
+        && !canonical_source_conflicts(current_identity, current, incoming_identity, incoming)
+        && !canonical_content_changed(current_identity, current, incoming_identity, incoming)
+}
+
+fn staged_quick_parent_attempt_matches(staged: Option<u64>, attempt: u64) -> bool {
+    attempt != 0 && staged == Some(attempt)
+}
+
+fn staged_quick_parent_superseded(
+    staged: Option<u64>,
+    incoming_quick_attempt: Option<u64>,
+    inherited_source: bool,
+    current_open_attempt: u64,
+) -> bool {
+    let Some(staged) = staged.filter(|attempt| *attempt != 0) else {
+        return false;
+    };
+    inherited_source
+        || incoming_quick_attempt.map_or(current_open_attempt != staged, |attempt| attempt != staged)
+}
+
+fn quick_parent_existing_action(
+    presentation: note_editor_host::Presentation,
+) -> QuickParentExistingAction {
+    match presentation {
+        note_editor_host::Presentation::Docked => QuickParentExistingAction::PromoteAttached,
+        note_editor_host::Presentation::Popout => QuickParentExistingAction::RaiseNative,
+    }
+}
+
+fn fresh_note_child_uses_popout(
+    inherited_source: bool,
+    quick_parent: bool,
+    remembered_popout: bool,
+) -> bool {
+    inherited_source || quick_parent || remembered_popout
+}
+
 fn editor_blocks_close(
     open: bool,
     mount_current: bool,
@@ -415,6 +478,31 @@ fn editor_blocks_close(
 
 fn open_attempt_current(epoch: &AtomicU64, attempt: u64) -> bool {
     epoch.load(Ordering::Acquire) == attempt
+}
+
+#[cfg(windows)]
+fn quick_parent_activation_current(
+    receipt: &super::quick_notes_host::NativeNoteOpenReceipt,
+    host_authority: &super::quick_notes_host::HostAuthority,
+    epoch: &AtomicU64,
+    admission: &RestartAdmission,
+) -> bool {
+    receipt.open_attempt != 0
+        && super::quick_notes_host::native_note_open_generations_current(
+            receipt.open_attempt,
+            epoch.load(Ordering::Acquire),
+            receipt.issued_projection_generation,
+            receipt.projection_generation.load(Ordering::Acquire),
+        )
+        && receipt.mount.is_current()
+        && receipt.host.mount.matches(&receipt.mount)
+        && receipt.host.window == receipt.window.window_id()
+        && host_authority.current(&receipt.host, receipt.host.window)
+        && receipt.focus_lease.load(Ordering::Acquire)
+        && note::note_version() == receipt.version
+        && native_window_is_valid(receipt.native)
+        && current_foreground_identity() == Some(receipt.native.identity)
+        && !admission.is_fenced()
 }
 
 fn decision_receipt_current(epoch: &AtomicU64, revision: u64, mount: &utility_mount::MountReceipt) -> bool {
@@ -472,6 +560,7 @@ pub(super) struct NoteEditor {
     native_host_presentation: u64,
     native_host_liveness: Option<(note_editor_host::HostReceipt, Arc<AtomicBool>)>,
     pending_presentation: Option<PreparedPresentation>,
+    staged_quick_parent_attempt: Option<u64>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
@@ -1200,6 +1289,20 @@ impl NoteEditor {
         cx.notify();
     }
 
+    fn retire_staged_quick_parent(&mut self, attempt: u64) -> bool {
+        if !staged_quick_parent_attempt_matches(self.staged_quick_parent_attempt, attempt) {
+            return false;
+        }
+        self.staged_quick_parent_attempt = None;
+        self.open = false;
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.transition_pending = false;
+        self.pending_presentation = None;
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.owner.retire();
+        true
+    }
+
     fn abandon_uncommitted_inherited(&mut self) {
         self.open = false;
         self.transition_pending = false;
@@ -1286,6 +1389,9 @@ impl NoteEditor {
         self.native = Some(native);
         self.native_host_liveness = host_liveness;
         self.presentation = target;
+        if target == note_editor_host::Presentation::Popout {
+            self.staged_quick_parent_attempt = None;
+        }
         if let Some(mount) = floating_mount { self.floating_mount = mount; }
         self.transition_pending = false;
         self.transition_guard.fetch_add(1, Ordering::AcqRel);
@@ -1459,6 +1565,7 @@ impl NoteEditor {
             native_host_presentation: 0,
             native_host_liveness: None,
             pending_presentation: None,
+            staged_quick_parent_attempt: None,
             owner,
             mount,
             focus: cx.focus_handle(),
@@ -1685,7 +1792,7 @@ impl NoteEditor {
                             && json_utility::native_host_current(&root.root_visibility, host_revision, Some(native), false)
                             && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
                         {
-                            root.mount_note_destination(Destination::existing(note), native, window, cx, None);
+                            root.mount_note_destination(Destination::existing(note), native, window, cx, None, None, None);
                         }
                     });
                 } else if let Some(inherited_source) = inherited_source {
@@ -1714,6 +1821,8 @@ impl NoteEditor {
                                 root_window,
                                 cx,
                                 Some(inherited_source),
+                                None,
+                                None,
                             );
                         }
                     });
@@ -2194,7 +2303,7 @@ impl Render for NoteEditor {
                                 let editor = cx.entity().clone();
                                 window.defer(cx, move |_, cx| {
                                     let _ = root.update(cx, |root, cx| {
-                                        root.start_note_rehost(editor, receipt, target, captured_focus, None, cx)
+                                        root.start_note_rehost(editor, receipt, target, captured_focus, None, None, None, None, cx)
                                     });
                                 });
                             }
@@ -2419,6 +2528,106 @@ impl RootWindow {
             editor.update(cx, |view, cx| {
                 view.cancel_transition(receipt.transition, Some(message), cx);
             });
+        }
+    }
+
+    #[cfg(windows)]
+    fn cancel_note_rehost_with_quick_parent(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        receipt: note_editor_host::TransitionReceipt,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        quick_parent: Option<&super::quick_notes_host::NativeNoteOpenReceipt>,
+        quick_parent_owner: Option<QuickParentEditorOwnership>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        self.cancel_note_rehost(editor, receipt, inherited_source, message.clone(), cx);
+        if let Some(source) = quick_parent {
+            self.report_quick_notes_native_open_error(source, message, cx);
+            if quick_parent_owner == Some(QuickParentEditorOwnership::FreshStaged) {
+                self.retire_fresh_quick_parent_candidate(editor, source, cx);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn retire_fresh_quick_parent_candidate(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        source: &super::quick_notes_host::NativeNoteOpenReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        let key = editor.read(cx).floating_key;
+        let registered = self.note_editors.editor_by_window_key(key, cx)
+            .is_some_and(|current| current.entity_id() == editor.entity_id());
+        if !registered
+            || !editor.update(cx, |view, _| {
+                view.staged_quick_parent_attempt == Some(source.open_attempt)
+            })
+        {
+            return;
+        }
+        editor.update(cx, |view, _| {
+            view.retire_staged_quick_parent(source.open_attempt);
+        });
+        let _ = self.note_editors.remove_entity(editor.entity_id());
+        self.floating_workspace.retire(key);
+    }
+
+    fn retire_superseded_staged_quick_parent_candidate(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        staged_attempt: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = editor.read(cx).floating_key;
+        let registered = self.note_editors.editor_by_window_key(key, cx)
+            .is_some_and(|current| current.entity_id() == editor.entity_id());
+        if !registered {
+            return false;
+        }
+        if !staged_quick_parent_attempt_matches(
+            editor.read(cx).staged_quick_parent_attempt,
+            staged_attempt,
+        ) {
+            return false;
+        }
+        let retired = editor.update(cx, |view, _| {
+            view.retire_staged_quick_parent(staged_attempt)
+        });
+        if !retired {
+            return false;
+        }
+        let _ = self.note_editors.remove_entity(editor.entity_id());
+        self.floating_workspace.retire(key);
+        true
+    }
+
+    #[cfg(windows)]
+    fn cancel_registered_note_rehost_with_quick_parent(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        receipt: note_editor_host::TransitionReceipt,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        quick_parent: Option<&super::quick_notes_host::NativeNoteOpenReceipt>,
+        quick_parent_owner: Option<QuickParentEditorOwnership>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_editors.editor_by_window_key(
+            floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+        ).is_some_and(|registered| registered.entity_id() == editor.entity_id()) {
+            self.cancel_note_rehost_with_quick_parent(
+                editor,
+                receipt,
+                inherited_source,
+                quick_parent,
+                quick_parent_owner,
+                message,
+                cx,
+            );
         }
     }
 
@@ -2814,29 +3023,32 @@ impl RootWindow {
         target: note_editor_host::Presentation,
         source_focus: Option<EditorFocus>,
         inherited_source: Option<note_editor_host::InheritedSource>,
+        quick_parent: Option<super::quick_notes_host::NativeNoteOpenReceipt>,
+        quick_parent_owner: Option<QuickParentEditorOwnership>,
+        quick_parent_focus_guard: Option<Subscription>,
         cx: &mut Context<Self>,
     ) {
         let key = receipt.key;
         let source_presentation = editor.read(cx).presentation();
         let Some(source_native) = editor.read(cx).native_window() else {
-            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor has no checked native source window.", cx);
+            self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The Note Editor has no checked native source window.", cx);
             return;
         };
         let source_host = editor.read(cx).host_window();
         if !editor.read(cx).transition_source_current(receipt) {
-            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor changed before its host transition started.", cx);
+            self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The Note Editor changed before its host transition started.", cx);
             return;
         }
         let Some(root_window) = self.root_window else {
-            self.cancel_note_rehost(&editor, receipt, inherited_source, "The launcher window is unavailable; the Note Editor stayed in its current window.", cx);
+            self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The launcher window is unavailable; the Note Editor stayed in its current window.", cx);
             return;
         };
         let Some(root_native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
-            self.cancel_note_rehost(&editor, receipt, inherited_source, "The launcher window has no checked native host.", cx);
+            self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The launcher window has no checked native host.", cx);
             return;
         };
         let Some(operation) = self.restart_admission.admit() else {
-            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor cannot change windows while the launcher is restarting.", cx);
+            self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The Note Editor cannot change windows while the launcher is restarting.", cx);
             return;
         };
         let transition_guard = editor.read(cx).transition_guard();
@@ -2845,12 +3057,15 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let editor_for_task = editor.clone();
         let note_tool_key = multi_launcher::settings::UtilityToolKey::parse("note-editor").ok();
+        let quick_parent_host_authority = self.quick_notes_host_authority.clone();
+        let note_open_epoch = self.note_open_epoch.clone();
 
         match target {
             note_editor_host::Presentation::Docked => {
                 if source_presentation != note_editor_host::Presentation::Popout
                     || source_host.window_id() == root_window.window_id()
                     || inherited_source.is_some()
+                    || quick_parent.is_some()
                 {
                     self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor is not hosted in a separate window.", cx);
                     return;
@@ -3009,7 +3224,9 @@ impl RootWindow {
                 }).detach();
             }
             note_editor_host::Presentation::Popout => {
-                let activation_source = inherited_source.map_or(source_native, |source| source.native);
+                let activation_source = quick_parent
+                    .as_ref()
+                    .map_or_else(|| inherited_source.map_or(source_native, |source| source.native), |source| source.native);
                 if source_presentation != note_editor_host::Presentation::Docked
                     || source_host.window_id() != root_window.window_id()
                     || self.note_native_hosts.get(key).is_some()
@@ -3017,8 +3234,11 @@ impl RootWindow {
                     || !native_window_is_valid(activation_source)
                     || current_foreground_identity() != Some(activation_source.identity)
                     || inherited_source.is_some_and(|source| !self.inherited_note_host_current(source, cx))
+                    || quick_parent.as_ref().is_some_and(|source| {
+                        !self.quick_notes_native_note_open_current(source, None, cx, false, true)
+                    })
                 {
-                    self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor source changed before its popout could be prepared.", cx);
+                    self.cancel_note_rehost_with_quick_parent(&editor, receipt, inherited_source, quick_parent.as_ref(), quick_parent_owner, "The Note Editor source changed before its popout could be prepared.", cx);
                     return;
                 }
                 let note_size = self.floating_workspace.preferred_size(
@@ -3029,6 +3249,7 @@ impl RootWindow {
                 cx.notify();
                 cx.spawn(async move |_, cx| {
                     let _operation = operation;
+                    let _quick_parent_focus_guard = quick_parent_focus_guard;
                     let root_for_build = root.clone();
                     let editor_for_build = editor_for_task.clone();
                     let mut options = cx.update(|app| WindowOptions {
@@ -3092,10 +3313,12 @@ impl RootWindow {
                         Ok(opened) => opened,
                         Err(error) => {
                             let _ = root.update(cx, |root, cx| {
-                                root.cancel_registered_note_rehost(
+                                root.cancel_registered_note_rehost_with_quick_parent(
                                     &editor_for_task,
                                     receipt,
                                     inherited_source,
+                                    quick_parent.as_ref(),
+                                    quick_parent_owner,
                                     format!("Could not open the Note Editor popout: {error}"),
                                     cx,
                                 );
@@ -3111,7 +3334,15 @@ impl RootWindow {
                         let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
                         let message = setup_error.unwrap_or_else(|| "The Note Editor popout has no checked native window.".to_owned());
                         let _ = root.update(cx, |root, cx| {
-                            root.cancel_registered_note_rehost(&editor_for_task, receipt, inherited_source, message, cx);
+                            root.cancel_registered_note_rehost_with_quick_parent(
+                                &editor_for_task,
+                                receipt,
+                                inherited_source,
+                                quick_parent.as_ref(),
+                                quick_parent_owner,
+                                message,
+                                cx,
+                            );
                         });
                         return;
                     };
@@ -3123,17 +3354,28 @@ impl RootWindow {
                         let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
                         let message = setup_error.unwrap_or_else(|| "Could not prepare the Note Editor popout state.".to_owned());
                         let _ = root.update(cx, |root, cx| {
-                            root.cancel_registered_note_rehost(&editor_for_task, receipt, inherited_source, message, cx);
+                            root.cancel_registered_note_rehost_with_quick_parent(
+                                &editor_for_task,
+                                receipt,
+                                inherited_source,
+                                quick_parent.as_ref(),
+                                quick_parent_owner,
+                                message,
+                                cx,
+                            );
                         });
                         return;
                     }
                     let source_current = root.update(cx, |root, cx| {
-                        let inherited_current = inherited_source.map_or_else(
-                            || root.root_visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true)
-                                && current_foreground_identity() == Some(source_native.identity),
-                            |source| root.inherited_note_host_current(source, cx)
-                                && current_foreground_identity() == Some(source.native.identity),
-                        );
+                        let inherited_current = if let Some(source) = inherited_source {
+                            root.inherited_note_host_current(source, cx)
+                                && current_foreground_identity() == Some(source.native.identity)
+                        } else if let Some(source) = quick_parent.as_ref() {
+                            root.quick_notes_native_note_open_current(source, None, cx, false, true)
+                        } else {
+                            root.root_visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true)
+                                && current_foreground_identity() == Some(source_native.identity)
+                        };
                         root.note_transition_source_current(
                             &editor_for_task,
                             receipt,
@@ -3147,6 +3389,20 @@ impl RootWindow {
                     }).unwrap_or(false);
                     let activated = source_current
                         && set_native_window_visible(candidate_native, true).is_ok()
+                        && root.update(cx, |root, cx| {
+                            let parent_current = quick_parent.as_ref().is_none_or(|source| {
+                                root.quick_notes_native_note_open_current(source, None, cx, false, true)
+                            });
+                            root.note_transition_source_current(
+                                &editor_for_task,
+                                receipt,
+                                &transition_guard,
+                                source_native,
+                                source_presentation,
+                                cx,
+                            ) && parent_current
+                                && !root.restart_admission.is_fenced()
+                        }).unwrap_or(false)
                         && current_foreground_identity() == Some(activation_source.identity)
                         && activate_for_secondary_window_if(
                             &transition_guard,
@@ -3156,9 +3412,18 @@ impl RootWindow {
                             &|| {
                                 transition_guard.load(Ordering::Acquire) == receipt.transition
                                     && (inherited_source.is_some()
+                                        || quick_parent.is_some()
                                         || visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true))
                                     && current_foreground_identity() == Some(activation_source.identity)
                                     && native_window_is_valid(activation_source)
+                                    && quick_parent.as_ref().is_none_or(|source| {
+                                        quick_parent_activation_current(
+                                            source,
+                                            &quick_parent_host_authority,
+                                            &note_open_epoch,
+                                            &admission,
+                                        )
+                                    })
                                     && !admission.is_fenced()
                             },
                         )
@@ -3168,6 +3433,10 @@ impl RootWindow {
                         let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
                         let inherited_source_current = inherited_source.is_none_or(|source| {
                             root.update(cx, |root, cx| root.inherited_note_host_current(source, cx)).unwrap_or(false)
+                        }) && quick_parent.as_ref().is_none_or(|source| {
+                            root.update(cx, |root, cx| {
+                                root.quick_notes_native_note_open_current(source, None, cx, false, false)
+                            }).unwrap_or(false)
                         });
                         if current_foreground_identity() == Some(candidate_native.identity)
                             && inherited_source_current
@@ -3176,14 +3445,17 @@ impl RootWindow {
                             let _ = activate_native_window(activation_source);
                         }
                         let _ = root.update(cx, |root, cx| {
-                            root.cancel_registered_note_rehost(
+                            root.cancel_registered_note_rehost_with_quick_parent(
                                 &editor_for_task,
                                 receipt,
                                 inherited_source,
+                                quick_parent.as_ref(),
+                                quick_parent_owner,
                                 "The Note Editor popout could not activate from its checked source window.",
                                 cx,
                             );
                             if inherited_source.is_none()
+                                && quick_parent.is_none()
                                 && let Some(root_window) = root.root_window
                             {
                                 let _ = update_kit_window_content(root_window, &editor_for_task, cx, |view, window, cx| {
@@ -3202,10 +3474,13 @@ impl RootWindow {
                     };
                     let host_liveness = Arc::new(AtomicBool::new(true));
                     let committed = root.update(cx, |root, cx| {
-                        let inherited_current = inherited_source.map_or_else(
-                            || visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true),
-                            |source| root.inherited_note_host_current(source, cx),
-                        );
+                        let inherited_current = if let Some(source) = inherited_source {
+                            root.inherited_note_host_current(source, cx)
+                        } else if let Some(source) = quick_parent.as_ref() {
+                            root.quick_notes_native_note_open_current(source, None, cx, false, false)
+                        } else {
+                            visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true)
+                        };
                         let source_current = root.note_transition_source_current(
                             &editor_for_task,
                             receipt,
@@ -3290,24 +3565,32 @@ impl RootWindow {
                         });
                     } else {
                         let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
-                        let inherited_source_current = inherited_source.is_none_or(|source| {
+                        let activation_source_current = inherited_source.is_none_or(|source| {
                             root.update(cx, |root, cx| root.inherited_note_host_current(source, cx)).unwrap_or(false)
+                        }) && quick_parent.as_ref().is_none_or(|source| {
+                            root.update(cx, |root, cx| {
+                                root.quick_notes_native_note_open_current(source, None, cx, false, false)
+                            }).unwrap_or(false)
                         });
                         if current_foreground_identity() == Some(candidate_native.identity)
-                            && inherited_source_current
+                            && activation_source_current
                             && native_window_is_valid(activation_source)
                         {
                             let _ = activate_native_window(activation_source);
                         }
                         let fallback_root_window = root.update(cx, |root, cx| {
-                            root.cancel_registered_note_rehost(
+                            root.cancel_registered_note_rehost_with_quick_parent(
                                 &editor_for_task,
                                 receipt,
                                 inherited_source,
+                                quick_parent.as_ref(),
+                                quick_parent_owner,
                                 "The Note Editor popout could not commit. The attached editor remains available.",
                                 cx,
                             );
-                            inherited_source.is_none().then_some(root.root_window).flatten()
+                            (inherited_source.is_none() && quick_parent.is_none())
+                                .then_some(root.root_window)
+                                .flatten()
                         }).ok().flatten();
                         if let Some(root_window) = fallback_root_window {
                             let _ = update_kit_window_content(root_window, &editor_for_task, cx, |view, window, cx| {
@@ -3326,6 +3609,8 @@ impl RootWindow {
         destination: &Destination,
         source_native: NativeWindow,
         inherited_source: Option<note_editor_host::InheritedSource>,
+        quick_parent: Option<super::quick_notes_host::NativeNoteOpenReceipt>,
+        quick_parent_focus_guard: Option<Subscription>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3342,6 +3627,28 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_) => None,
         };
+        if let Some(source) = quick_parent.as_ref() {
+            let existing = view.read(cx);
+            let target_is_exact = quick_parent_existing_target_matches(
+                &existing.identity,
+                &existing.note,
+                &destination.identity,
+                &destination.note,
+            );
+            let is_new_draft = matches!(&existing.identity, Identity::NewDraft(_));
+            let path_conflict = existing.note.path != destination.note.path;
+            if !target_is_exact {
+                let message = if is_new_draft {
+                    "That note is represented by a new draft. Quick Notes kept the attached editor and its draft unchanged."
+                } else if path_conflict {
+                    "That note slug now resolves to another path. Quick Notes kept the attached editor unchanged."
+                } else {
+                    "That note changed after this editor opened. Quick Notes kept the attached editor and its draft unchanged."
+                };
+                self.report_quick_notes_native_open_error(source, message, cx);
+                return;
+            }
+        }
         view.update(cx, |view, cx| {
             if canonical_source_conflicts(
                 &view.identity,
@@ -3385,11 +3692,46 @@ impl RootWindow {
                 view.message = None;
             }
             view.open = true;
-            if presentation == note_editor_host::Presentation::Docked {
+            if presentation == note_editor_host::Presentation::Docked && quick_parent.is_none() {
                 view.focus_content(window, cx);
             }
             cx.notify();
         });
+        #[cfg(windows)]
+        if quick_parent_existing_action(presentation) == QuickParentExistingAction::PromoteAttached
+            && let Some(source) = quick_parent.clone()
+        {
+            let transition = view.update(cx, |view, cx| {
+                let focus = view.capture_focus(window, cx);
+                view.begin_inherited_popout(window, cx).map(|receipt| (receipt, focus))
+            });
+            match transition {
+                Ok((receipt, focus)) => self.start_note_rehost(
+                    view,
+                    receipt,
+                    note_editor_host::Presentation::Popout,
+                    focus,
+                    inherited_source,
+                    quick_parent,
+                    Some(QuickParentEditorOwnership::Existing),
+                    quick_parent_focus_guard,
+                    cx,
+                ),
+                Err(error) => {
+                    self.report_quick_notes_native_open_error(&source, error, cx);
+                }
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        if let Some(source) = quick_parent.as_ref() {
+            self.report_quick_notes_native_open_error(
+                source,
+                "Native Note Editor windows are unavailable on this platform.",
+                cx,
+            );
+            return;
+        }
         if presentation == note_editor_host::Presentation::Docked {
             if let (floating_workspace::FloatingWindowKey::NoteEditor(id), Some(source)) = (key, inherited_source) {
                 let target = note_editor_host::FocusTarget {
@@ -3418,10 +3760,17 @@ impl RootWindow {
                 let root = cx.entity().downgrade();
                 let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
                 let source_window_id = self.root_window.map(|window| window.window_id());
+                let quick_parent_host_authority = self.quick_notes_host_authority.clone();
+                let note_open_epoch = self.note_open_epoch.clone();
+                let admission = self.restart_admission.clone();
                 let editor = view.clone();
                 cx.spawn(async move |_, cx| {
+                    let _quick_parent_focus_guard = quick_parent_focus_guard;
+                    let activation_origin = quick_parent.as_ref().map_or(source_native, |source| source.native);
                     let authority = root.update(cx, |root, cx| {
-                        let source_current = if let Some(source) = inherited_source {
+                        let source_current = if let Some(source) = quick_parent.as_ref() {
+                            root.quick_notes_native_note_open_current(source, None, cx, false, true)
+                        } else if let Some(source) = inherited_source {
                             root.inherited_note_host_current(source, cx)
                                 && current_foreground_identity() == Some(source.native.identity)
                         } else {
@@ -3445,14 +3794,58 @@ impl RootWindow {
                             .flatten()
                     }).ok().flatten();
                     let Some(_permit) = authority else { return; };
-                    let source_foreground = inherited_source.map_or(source_native.identity, |source| source.native.identity);
-                    if current_foreground_identity() != Some(source_foreground)
+                    if current_foreground_identity() != Some(activation_origin.identity)
                         || !native_window_is_valid(native)
                         || set_native_window_visible(native, true).is_err()
-                        || current_foreground_identity() != Some(source_foreground)
-                        || activate_native_window(native).is_err()
-                        || current_foreground_identity() != Some(native.identity)
                     {
+                        return;
+                    }
+                    let still_authorized = root.update(cx, |root, cx| {
+                        let source_current = if let Some(source) = quick_parent.as_ref() {
+                            root.quick_notes_native_note_open_current(source, None, cx, false, true)
+                        } else if let Some(source) = inherited_source {
+                            root.inherited_note_host_current(source, cx)
+                                && current_foreground_identity() == Some(source.native.identity)
+                        } else {
+                            root.root_window.map(|window| window.window_id()) == source_window_id
+                                && root.native_window == Some(source_native)
+                                && root.root_visibility.is_current_visible_revision(source_visibility_revision, source_native)
+                                && current_foreground_identity() == Some(source_native.identity)
+                        };
+                        let target_current = root.note_native_hosts.current(receipt.key, receipt, host.window_id())
+                            .is_some_and(|host| host.native == native)
+                            && root.inherited_note_host_current(
+                                note_editor_host::InheritedSource { key: receipt.key, native, host: receipt },
+                                cx,
+                            )
+                            && root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
+                            && editor.read(cx).floating_mount_identity() == mount;
+                        source_current && target_current && !root.restart_admission.is_fenced()
+                    }).unwrap_or(false);
+                    let activated = still_authorized
+                        && current_foreground_identity() == Some(activation_origin.identity)
+                        && native_window_is_valid(native)
+                        && if let Some(source) = quick_parent.as_ref() {
+                            activate_for_secondary_window_if(
+                                &note_open_epoch,
+                                source.open_attempt,
+                                native,
+                                Some(activation_origin.identity),
+                                &|| {
+                                    quick_parent_activation_current(
+                                        source,
+                                        &quick_parent_host_authority,
+                                        &note_open_epoch,
+                                        &admission,
+                                    ) && native_window_is_valid(native)
+                                },
+                            )
+                        } else {
+                            activate_native_window(native).is_ok()
+                        };
+                    if !activated || current_foreground_identity() != Some(native.identity) {
                         return;
                     }
                     let still_current = root.update(cx, |root, cx| {
@@ -3466,17 +3859,23 @@ impl RootWindow {
                                 floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
                             ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
                             && editor.read(cx).floating_mount_identity() == mount
+                            && quick_parent.as_ref().is_none_or(|source| {
+                                root.quick_notes_native_note_open_current(source, None, cx, false, false)
+                            })
                             && current_foreground_identity() == Some(native.identity)
                     }).unwrap_or(false);
                     if !still_current { return; }
-                    let _ = update_kit_window_content(host, &editor, cx, |view, window, cx| {
-                        if view.host_window().window_id() == window.window_handle().window_id()
-                            && view.floating_mount_identity() == mount
-                            && view.native_window() == Some(native)
-                        {
-                            view.focus_content(window, cx);
-                        }
-                    });
+                    if quick_parent.is_none() {
+                        let _ = update_kit_window_content(host, &editor, cx, |view, window, cx| {
+                            if view.host_window().window_id() == window.window_handle().window_id()
+                                && view.floating_mount_identity() == mount
+                                && view.native_window() == Some(native)
+                                && !window.has_active_dialog(cx)
+                            {
+                                view.focus_content(window, cx);
+                            }
+                        });
+                    }
                 }).detach();
             }
             #[cfg(not(windows))]
@@ -3485,14 +3884,50 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn mount_note_destination(&mut self, destination: Destination, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>, inherited_source: Option<note_editor_host::InheritedSource>) {
+    fn mount_note_destination(
+        &mut self,
+        destination: Destination,
+        native: NativeWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        quick_parent: Option<super::quick_notes_host::NativeNoteOpenReceipt>,
+        quick_parent_focus_guard: Option<Subscription>,
+    ) {
+        if inherited_source.is_some() {
+            self.note_open_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let target_slug = match &destination.identity {
             Identity::Existing(slug) | Identity::NewDraft(slug) => slug.as_str(),
         };
         self.note_remove.revoke_if_slug(target_slug);
         if let Some(view) = self.note_editors.editor_for_destination(&destination, cx) {
-            self.raise_note_destination_in_editor(view, &destination, native, inherited_source, window, cx);
-            return;
+            let staged_attempt = view.read(cx).staged_quick_parent_attempt;
+            let superseded_quick_stage = staged_quick_parent_superseded(
+                staged_attempt,
+                quick_parent.as_ref().map(|source| source.open_attempt),
+                inherited_source.is_some(),
+                self.note_open_epoch.load(Ordering::Acquire),
+            );
+            if superseded_quick_stage {
+                self.retire_superseded_staged_quick_parent_candidate(
+                    &view,
+                    staged_attempt.unwrap(),
+                    cx,
+                );
+            } else {
+                self.raise_note_destination_in_editor(
+                    view,
+                    &destination,
+                    native,
+                    inherited_source,
+                    quick_parent,
+                    quick_parent_focus_guard,
+                    window,
+                    cx,
+                );
+                return;
+            }
         }
 
         let identity = destination.identity.clone();
@@ -3509,7 +3944,16 @@ impl RootWindow {
                 .editor_by_window_key(conflicting_floating_key, cx)
                 .or_else(|| self.note_editors.editor_for_destination(&destination, cx))
             {
-                self.raise_note_destination_in_editor(view, &destination, native, inherited_source, window, cx);
+                self.raise_note_destination_in_editor(
+                    view,
+                    &destination,
+                    native,
+                    inherited_source,
+                    quick_parent,
+                    quick_parent_focus_guard,
+                    window,
+                    cx,
+                );
             } else {
                 if let Some(source) = inherited_source
                     && self.inherited_note_host_current(source, cx)
@@ -3522,6 +3966,12 @@ impl RootWindow {
                         view.message = Some("That linked note is already owned by another editor. Its draft was preserved; retry after the other editor settles.".into());
                         cx.notify();
                     });
+                } else if let Some(source) = quick_parent.as_ref() {
+                    self.report_quick_notes_native_open_error(
+                        source,
+                        "That note is already reserved by another Note Editor. Its draft was preserved; try again after it settles.",
+                        cx,
+                    );
                 } else {
                     self.launcher_search_error = Some(
                         "This note slug is already owned by another Note Editor. Its draft was preserved; retry after that editor settles.".into(),
@@ -3533,7 +3983,9 @@ impl RootWindow {
         }
         let floating_mount = self.note_editors.allocate_mount();
         let save_reservations = self.note_editors.save_reservation_registry();
-        self.floating_workspace.mount(floating_key, floating_mount);
+        if quick_parent.is_none() {
+            self.floating_workspace.mount(floating_key, floating_mount);
+        }
         let owner = cx.entity().downgrade();
         let settings = self.search_catalog.note_settings.clone();
         let save = self.search_catalog.note_save_on_close;
@@ -3559,7 +4011,12 @@ impl RootWindow {
             window,
             cx,
         ));
-        if inherited_source.is_none() {
+        if let Some(source) = quick_parent.as_ref() {
+            view.update(cx, |view, _| {
+                view.staged_quick_parent_attempt = Some(source.open_attempt);
+            });
+        }
+        if inherited_source.is_none() && quick_parent.is_none() {
             view.update(cx, |view, cx| view.focus_content(window, cx));
         }
         self.note_editors.insert(identity, view.clone());
@@ -3568,17 +4025,19 @@ impl RootWindow {
             let preference = multi_launcher::settings::UtilityToolKey::parse("note-editor")
                 .ok()
                 .and_then(|key| self.utility_presentations.preference(key));
-            let target = inherited_source.map(|_| note_editor_host::Presentation::Popout).or_else(|| {
-                (preference == Some(multi_launcher::settings::RememberedPresentation::Popout))
-                    .then_some(note_editor_host::Presentation::Popout)
-            });
+            let target = fresh_note_child_uses_popout(
+                inherited_source.is_some(),
+                quick_parent.is_some(),
+                preference == Some(multi_launcher::settings::RememberedPresentation::Popout),
+            )
+            .then_some(note_editor_host::Presentation::Popout);
             if target == Some(note_editor_host::Presentation::Popout) {
                 let editor = view.clone();
                 let root = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     let transition = editor.update(cx, |view, cx| {
                         let focus = view.capture_focus(window, cx);
-                        let begun = if inherited_source.is_some() {
+                        let begun = if inherited_source.is_some() || quick_parent.is_some() {
                             view.begin_inherited_popout(window, cx)
                         } else {
                             view.begin_transition(note_editor_host::Presentation::Popout, window, cx)
@@ -3599,12 +4058,18 @@ impl RootWindow {
                                     });
                                     return;
                                 }
+                                let quick_parent_owner = quick_parent
+                                    .as_ref()
+                                    .map(|_| QuickParentEditorOwnership::FreshStaged);
                                 root.start_note_rehost(
                                     editor.clone(),
                                     receipt,
                                     note_editor_host::Presentation::Popout,
                                     focus,
                                     inherited_source,
+                                    quick_parent,
+                                    quick_parent_owner,
+                                    quick_parent_focus_guard,
                                     cx,
                                 );
                             });
@@ -3614,6 +4079,17 @@ impl RootWindow {
                                 if let Some(root_entity) = root.upgrade() {
                                     let _ = root_entity.update(cx, |root, cx| {
                                         root.abandon_inherited_candidate(&editor, window_key, source, &error, cx);
+                                    });
+                                }
+                            } else if let Some(source) = quick_parent.as_ref() {
+                                if let Some(root_entity) = root.upgrade() {
+                                    let _ = root_entity.update(cx, |root, cx| {
+                                        root.report_quick_notes_native_open_error(
+                                            source,
+                                            format!("Could not open the Note Editor window: {error}"),
+                                            cx,
+                                        );
+                                        root.retire_fresh_quick_parent_candidate(&editor, source, cx);
                                     });
                                 }
                             } else {
@@ -3649,7 +4125,9 @@ impl RootWindow {
                             })
                     })
             }
-            OpenOrigin::Search { .. } | OpenOrigin::Quick { .. } => {
+            OpenOrigin::Search { .. }
+            | OpenOrigin::Quick { .. }
+            | OpenOrigin::QuickNative { .. } => {
                 self.enabled_plugins
                     .as_ref()
                     .is_none_or(|enabled| enabled.contains("notes"))
@@ -3715,13 +4193,163 @@ impl RootWindow {
                     || root.search_catalog.providers.note_new_source(&effective, &action) != Some(version)
                     || root.launcher_results.resolve_result(generation, index, &query).is_none_or(|row| row.action != action || row.origin != LauncherResultOrigin::NoteNew { version }) { return; }
                 match result {
-                    Ok(resolved) => { root.launcher_search_error = None; root.mount_note_destination(Destination::resolved(&prepared, resolved), native, window, cx, None); }
+                    Ok(resolved) => { root.launcher_search_error = None; root.mount_note_destination(Destination::resolved(&prepared, resolved), native, window, cx, None, None, None); }
                     Err(error) => root.launcher_search_error = Some(format!("Could not open note: {error:#}")),
                 }
                 cx.notify();
             }); });
         }).detach();
     }
+
+    pub(super) fn open_checked_native_quick_note(
+        &mut self,
+        mut source: super::quick_notes_host::NativeNoteOpenReceipt,
+        focus_guard: Subscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let expected = source.note.clone();
+        let version = source.version;
+        let initial_origin = OpenOrigin::QuickNative { source: source.clone() };
+        if self.restart_admission.is_fenced()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.quick_notes_native_note_open_current(
+                &source,
+                Some(window),
+                cx,
+                true,
+                true,
+            )
+            || !self.note_origin_enabled(&initial_origin, &expected, version)
+        {
+            return;
+        }
+        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else {
+            return;
+        };
+        let Some(focus) = window.focused(cx) else {
+            return;
+        };
+        if !source.focus.contains(&focus, window) {
+            return;
+        }
+        let open_epoch = self.note_open_epoch.clone();
+        let attempt = open_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
+        source.open_attempt = attempt;
+        let origin = OpenOrigin::QuickNative { source: source.clone() };
+        let worker_epoch = open_epoch.clone();
+        let admission = self.restart_admission.clone();
+        let host_authority = self.quick_notes_host_authority.clone();
+        let worker_source = source.clone();
+        let expected_worker = expected.clone();
+        let task = cx.background_executor().spawn(async move {
+            note::read_note_exact_if(&expected_worker.slug, Some(&expected_worker.path), || {
+                open_attempt_current(&worker_epoch, attempt)
+                    && worker_source.mount.is_current()
+                    && worker_source.focus_lease.load(Ordering::Acquire)
+                    && worker_source.host.mount.matches(&worker_source.mount)
+                    && worker_source.host.window == worker_source.window.window_id()
+                    && host_authority.current(&worker_source.host, worker_source.host.window)
+                    && native_window_is_valid(worker_source.native)
+                    && current_foreground_identity() == Some(worker_source.native.identity)
+                    && note::note_version() == version
+                    && !admission.is_fenced()
+            })
+        });
+        let root = cx.entity().downgrade();
+        let worker_source = source.clone();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let checked_note = source.window.update(cx, |_, parent_window, app| {
+                if parent_window.has_active_dialog(app) {
+                    return None;
+                }
+                let source_current = root
+                    .update(app, |root, cx| {
+                        root.quick_notes_native_note_open_current(
+                            &source,
+                            Some(parent_window),
+                            cx,
+                            true,
+                            true,
+                        ) && !root.restart_admission.is_fenced()
+                            && root.note_origin_enabled(&origin, &expected, version)
+                            && root.root_window.is_some_and(|current| {
+                                current.window_id() == root_window.window_id()
+                            })
+                            && root.native_window == Some(root_native)
+                            && open_attempt_current(&open_epoch, attempt)
+                            && note::note_version() == version
+                    })
+                    .unwrap_or(false);
+                if !source_current {
+                    return None;
+                }
+                match result {
+                    Ok(Some(note)) if same_source(&note, &expected) => Some(note),
+                    Ok(_) => {
+                        let _ = root.update(app, |root, cx| {
+                            root.report_quick_notes_native_open_error(
+                                &source,
+                                "That note changed or is unavailable. Refresh and try again.",
+                                cx,
+                            );
+                        });
+                        None
+                    }
+                    Err(error) => {
+                        let message = format!("Could not open note: {error:#}");
+                        let _ = root.update(app, |root, cx| {
+                            root.report_quick_notes_native_open_error(&source, message, cx);
+                        });
+                        None
+                    }
+                }
+            });
+            let Ok(Some(note)) = checked_note else {
+                return;
+            };
+            let result_source = worker_source.clone();
+            let result_origin = OpenOrigin::QuickNative {
+                source: worker_source.clone(),
+            };
+            let _ = root_window.update(cx, move |_, root_window, app| {
+                let _ = root.update(app, move |root, cx| {
+                    if !open_attempt_current(&open_epoch, attempt)
+                        || root.restart_admission.is_fenced()
+                        || !root.quick_notes_native_note_open_current(
+                            &result_source,
+                            None,
+                            cx,
+                            false,
+                            true,
+                        )
+                        || !root.note_origin_enabled(&result_origin, &expected, version)
+                        || root.root_window.is_none_or(|current| {
+                            current.window_id() != root_window.window_handle().window_id()
+                        })
+                        || root.native_window != Some(root_native)
+                        || note::note_version() != version
+                    {
+                        return;
+                    }
+                    root.mount_note_destination(
+                        Destination::existing(note),
+                        root_native,
+                        root_window,
+                        cx,
+                        None,
+                        Some(result_source),
+                        Some(focus_guard),
+                    );
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_checked_note(
         &mut self,
         expected: Note,
@@ -3835,6 +4463,17 @@ impl RootWindow {
                             view.read(cx)
                                 .open_receipt_current(mount, *version, filter, &expected, cx)
                         }),
+                        OpenOrigin::QuickNative { source } => {
+                            source.note == expected
+                                && source.version == version
+                                && root.quick_notes_native_note_open_current(
+                                    source,
+                                    Some(window),
+                                    cx,
+                                    true,
+                                    true,
+                                )
+                        }
                     };
                     if !origin_current {
                         return;
@@ -3858,7 +4497,7 @@ impl RootWindow {
                         }
                     };
                     let destination = Destination::existing(note);
-                    root.mount_note_destination(destination, native, window, cx, None);
+                    root.mount_note_destination(destination, native, window, cx, None, None, None);
                     cx.notify();
                 });
             });
@@ -3874,6 +4513,10 @@ mod tests {
         editor_blocks_close, existing_identity, inline_selection_edit, issued_receipt_current,
         open_attempt_current, pending_draft_matches, preview_source, same_destination,
         same_identity, same_note, same_source, canonical_source_conflicts,
+        quick_parent_existing_target_matches, staged_quick_parent_attempt_matches,
+        staged_quick_parent_superseded,
+        quick_parent_existing_action, QuickParentExistingAction,
+        fresh_note_child_uses_popout,
         rekey_window_identity,
     };
     #[test]
@@ -4091,6 +4734,76 @@ mod tests {
             &existing_identity(&changed_content),
             &changed_content,
         ));
+    }
+
+    #[test]
+    fn quick_parent_promotes_only_the_exact_existing_owner() {
+        let attached = note("alpha", "notes/alpha.md");
+        let identity = existing_identity(&attached);
+        assert!(quick_parent_existing_target_matches(
+            &identity,
+            &attached,
+            &existing_identity(&attached),
+            &attached,
+        ));
+
+        let other_path = note("alpha", "archive/alpha.md");
+        assert!(!quick_parent_existing_target_matches(
+            &identity,
+            &attached,
+            &existing_identity(&other_path),
+            &other_path,
+        ));
+        let updated = Note { content: "# New title".into(), ..attached.clone() };
+        assert!(!quick_parent_existing_target_matches(
+            &identity,
+            &attached,
+            &existing_identity(&updated),
+            &updated,
+        ));
+        assert!(!quick_parent_existing_target_matches(
+            &Identity::NewDraft("alpha".into()),
+            &attached,
+            &existing_identity(&attached),
+            &attached,
+        ));
+    }
+
+    #[test]
+    fn quick_parent_promotes_attached_matches_and_raises_native_matches() {
+        assert_eq!(
+            quick_parent_existing_action(super::note_editor_host::Presentation::Docked),
+            QuickParentExistingAction::PromoteAttached,
+        );
+        assert_eq!(
+            quick_parent_existing_action(super::note_editor_host::Presentation::Popout),
+            QuickParentExistingAction::RaiseNative,
+        );
+    }
+
+    #[test]
+    fn quick_parent_creates_fresh_notes_directly_in_native_windows() {
+        assert!(fresh_note_child_uses_popout(false, true, false));
+        assert!(fresh_note_child_uses_popout(true, false, false));
+        assert!(fresh_note_child_uses_popout(false, false, true));
+        assert!(!fresh_note_child_uses_popout(false, false, false));
+    }
+
+    #[test]
+    fn staged_quick_parent_cleanup_requires_its_exact_nonzero_attempt() {
+        assert!(staged_quick_parent_attempt_matches(Some(9), 9));
+        assert!(!staged_quick_parent_attempt_matches(Some(8), 9));
+        assert!(!staged_quick_parent_attempt_matches(Some(0), 0));
+        assert!(!staged_quick_parent_attempt_matches(None, 9));
+    }
+
+    #[test]
+    fn checked_note_links_supersede_only_provisional_quick_children() {
+        assert!(staged_quick_parent_superseded(Some(9), None, true, 9));
+        assert!(staged_quick_parent_superseded(Some(9), None, false, 10));
+        assert!(!staged_quick_parent_superseded(Some(9), Some(9), false, 9));
+        assert!(staged_quick_parent_superseded(Some(9), Some(10), false, 10));
+        assert!(!staged_quick_parent_superseded(None, None, true, 10));
     }
 
     #[test]

@@ -21,6 +21,7 @@ mod folder_size;
 mod file_lock;
 mod duplicate_finder;
 mod quick_notes;
+mod quick_notes_host;
 mod note_editor;
 mod note_editor_host;
 mod multi_manager;
@@ -2675,6 +2676,9 @@ struct RootWindow {
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
     quick_notes_view: Option<Entity<quick_notes::QuickNotesView>>,
+    quick_notes_popup: Option<utility_mount::UtilityPopup>,
+    quick_notes_retiring: Vec<RetiringHashWindow>,
+    quick_notes_host_authority: Arc<quick_notes_host::HostAuthority>,
     note_editors: note_editor::Owner,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
@@ -7076,6 +7080,7 @@ impl RootWindow {
             return Err(format!("Cannot restart because {error}. Close and rerun Multi Launcher."));
         }
         self.drain_hash_native_geometry(cx, false);
+        self.drain_quick_notes_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
         self.drain_regex_native_geometry(cx, false);
@@ -7228,6 +7233,16 @@ impl RootWindow {
         if let Some(popup) = &self.clipboard_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard History window has no checked native handle.".to_owned()); } }
         if let Some(popup) = &self.clipboard_modify_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard Modify window has no checked native handle.".to_owned()); } }
         if let Some(popup) = &self.snippets_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Snippets window has no checked native handle.".to_owned()); } }
+        if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).rehosting()) {
+            return Err("Quick Notes is changing presentation. Wait for it to finish before restarting.".to_owned());
+        }
+        self.quick_notes_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.quick_notes_retiring.is_empty() { return Err("A previous Quick Notes window has not retired.".to_owned()); }
+        if let Some(popup) = &self.quick_notes_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Quick Notes window has no checked native handle.".to_owned()); }
+        }
 
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
         self.file_lock_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
@@ -7540,6 +7555,7 @@ impl RootWindow {
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         drop(gesture_reservation);
         self.drain_hash_native_geometry(cx, true);
+        self.drain_quick_notes_geometry(cx, true);
 
         self.query
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -12521,6 +12537,7 @@ impl RootWindow {
         self.indexed_applications.retire();
         self.hash_docked_resize.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         self.drain_hash_native_geometry(cx, true);
+        self.drain_quick_notes_geometry(cx, true);
         self.drain_xml_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -12531,7 +12548,10 @@ impl RootWindow {
         if let Some(popup) = self.clipboard_modify_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_clipboard.extend(std::mem::take(&mut self.snippets_retiring));
         if let Some(popup) = self.snippets_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_clipboard.extend(std::mem::take(&mut self.quick_notes_retiring));
+        if let Some(popup) = self.quick_notes_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+        if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
@@ -12593,7 +12613,11 @@ impl RootWindow {
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LauncherHotkeySave); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::LauncherHotkeyDraft); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::DuplicateFinder); }
-        if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::QuickNotes); }
+        if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx))
+            || self.quick_notes_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
+        {
+            return Some(RootCloseBlocker::QuickNotes);
+        }
         if self.note_editors.blocks_close(cx) { return Some(RootCloseBlocker::NoteEditor); }
         if !self.note_retiring_windows.is_empty() { return Some(RootCloseBlocker::NoteEditorRetiring); }
         if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
@@ -16188,11 +16212,39 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::QuickNotes => self.quick_notes_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.dock_destination_current(receipt, window) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::Regex => self.regex_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current()
             }),
         }
+    }
+
+    pub(super) fn quick_notes_native_host_is_current(
+        &self,
+        receipt: &quick_notes_host::HostReceipt,
+        window: WindowId,
+        native: Option<NativeWindow>,
+    ) -> bool {
+        let Some(native) = native else { return false; };
+        receipt.window == window
+            && self.quick_notes_host_authority.current(receipt, window)
+            && self.quick_notes_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == window && popup.native == Some(native)
+            })
+            && native_window_is_valid(native)
+    }
+
+    pub(super) fn retire_quick_notes_workspace_key(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_workspace.retire(key);
+        cx.notify();
     }
 }
 
@@ -16967,7 +17019,9 @@ pub(crate) fn run_foundation_window(
                     root.drain_clipboard_native_geometry(cx, true);
                     root.drain_clipboard_modify_geometry(cx, true);
                     root.drain_snippets_geometry(cx, true);
+                    root.drain_quick_notes_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+                    if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -17227,6 +17281,9 @@ pub(crate) fn run_foundation_window(
                 file_lock_view: None,
                 duplicate_finder_view: None,
                 quick_notes_view: None,
+                quick_notes_popup: None,
+                quick_notes_retiring: Vec::new(),
+                quick_notes_host_authority: Arc::new(quick_notes_host::HostAuthority::default()),
                 note_editors: note_editor::Owner::default(),
                 note_native_hosts: note_editor_host::HostOwner::default(),
                 note_retiring_windows: Vec::new(),
@@ -17910,6 +17967,7 @@ pub(crate) fn run_foundation_window(
                 if closed == root_id {
                     let _ = root_for_window_close.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, true);
+                        root.drain_quick_notes_geometry(cx, true);
                     });
                     hash_wake_signal_for_root_close.close();
                     hash_window_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
@@ -17928,6 +17986,7 @@ pub(crate) fn run_foundation_window(
                 let _ = cx.update(|cx| {
                     let live_window = hash_root_view.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, false);
+                        root.drain_quick_notes_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
@@ -18454,7 +18513,9 @@ pub(crate) fn run_foundation_window(
                                 let clipboard_modify_view = clipboard_modify_receipt.as_ref().and_then(|_| root.clipboard_modify_view.as_ref()).cloned();
                                 let snippets_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Snippets).map(|(mount, _)| mount.clone());
                                 let snippets_view = snippets_receipt.as_ref().and_then(|_| root.snippets_view.as_ref()).cloned();
-                                search_focus_selected = snippets_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !note_requested;
+                                let quick_notes_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QuickNotes).map(|(mount, _)| mount.clone());
+                                let quick_notes_view = quick_notes_receipt.as_ref().and_then(|_| root.quick_notes_view.as_ref()).cloned();
+                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !note_requested;
                                 if let (Some(view), Some(receipt)) = (snippets_view, snippets_receipt) {
                                     if let Some((key, mount)) = root.sync_snippets_workspace_mount(&receipt, cx) {
                                         if root.floating_workspace_mount_is_current(key, mount, cx)
@@ -18463,6 +18524,25 @@ pub(crate) fn run_foundation_window(
                                             let focused = view.update(cx, |view, cx| {
                                                 view.focus_host(window, cx);
                                                 view.contains_focus(window, cx)
+                                            });
+                                            utility_focus_delivered = focused
+                                                && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (quick_notes_view, quick_notes_receipt) {
+                                    if root.utility_destination_current(utility_mount::UtilityKind::QuickNotes, &receipt, window.window_handle().window_id(), cx) {
+                                        let (key, mount) = {
+                                            let view = view.read(cx);
+                                            (view.floating_workspace_key(), view.floating_mount_identity())
+                                        };
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            let focused = view.update(cx, |tool, cx| {
+                                                tool.focus_host(window, cx);
+                                                tool.contains_focus(window, cx)
                                             });
                                             utility_focus_delivered = focused
                                                 && receipt.is_current()

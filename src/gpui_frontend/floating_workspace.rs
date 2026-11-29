@@ -130,6 +130,16 @@ impl FloatingWorkspace {
         }
     }
 
+    /// Mount a recovered window without changing the current keyboard-focus owner.
+    pub fn mount_preserving_focus(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
+        let focused = self.focused;
+        self.mount(key, mount);
+        self.focused = focused.filter(|focused| {
+            self.window_index(*focused)
+                .is_some_and(|index| self.windows[index].mount.is_some())
+        });
+    }
+
     /// Rebind a retained window after its toolkit mount changes while keeping
     /// its attached geometry and raising the current mount.
     pub fn rekey_mount(
@@ -570,7 +580,7 @@ mod tests {
     use super::{
         CALCULATION_PAD_WINDOW, FloatingRect, FloatingWindowKey, FloatingWorkspace,
         HASH_GENERATOR_WINDOW, MountIdentity, ClipboardModifyWindowId, SnippetsWindowId,
-        NoteEditorWindowId, PointerKind, fit_rect,
+        NoteEditorWindowId, PointerKind, QuickNotesWindowId, fit_rect,
     };
     use crate::gpui_frontend::{AppliedWindowSize, PreferredWindowSize};
 
@@ -609,6 +619,17 @@ mod tests {
         assert_eq!(requested.width, 620.0);
         assert_eq!(requested.height, 440.0);
         assert_eq!((requested.x, requested.y), (640.0, 420.0));
+    }
+
+    #[test]
+    fn recovered_mount_preserves_an_unrelated_floating_focus_owner() {
+        let mut workspace = FloatingWorkspace::default();
+        let current = FloatingWindowKey::CalculationPad;
+        let recovered = FloatingWindowKey::QuickNotes(QuickNotesWindowId(51));
+        workspace.mount(current, mount(1));
+        workspace.mount_preserving_focus(recovered, mount(2));
+        assert!(workspace.is_mounted(recovered, mount(2)));
+        assert_eq!(workspace.focused_window(), Some(current));
     }
 
     #[test]

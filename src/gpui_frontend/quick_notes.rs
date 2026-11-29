@@ -16,6 +16,15 @@ impl Drop for NoteReservation {
 
 pub(super) const WAIT: &str = "Save or Cancel the Quick Notes draft before closing.";
 
+fn transfer_error_feedback(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => "Finish the active Quick Notes composition before changing windows.".to_owned(),
+        TextareaTransferError::NonPlainTextContent => "Quick Notes contains protected input that cannot move between windows.".to_owned(),
+        TextareaTransferError::TextMismatch => "Quick Notes text changed while preparing the new window. Try again.".to_owned(),
+        TextareaTransferError::StaleReceipt => "Quick Notes changed while preparing the new window. Try again.".to_owned(),
+    }
+}
+
 fn notes_owner_needed(direct: bool, omni_search: bool, include_notes: bool) -> bool {
     direct || (omni_search && include_notes)
 }
@@ -82,6 +91,19 @@ fn floating_mount_identity(
         generation: mount.generation(),
         session_epoch: mount.owner_identity(),
     }
+}
+
+fn stage_list_scroll(
+    source: &gpui_kit::UniformListScrollHandle,
+) -> gpui_kit::UniformListScrollHandle {
+    let staged = gpui_kit::UniformListScrollHandle::default();
+    {
+        let source_state = source.0.borrow();
+        let mut staged_state = staged.0.borrow_mut();
+        staged_state.base_handle.set_offset(source_state.base_handle.offset());
+        staged_state.deferred_scroll_to_item = source_state.deferred_scroll_to_item;
+    }
+    staged
 }
 
 struct Draft {
@@ -158,6 +180,21 @@ pub(super) struct QuickNotesView {
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    transition: u64,
+    presentation_epoch: u64,
+    transition_pending: bool,
+    transfer_ticket: Option<quick_notes_host::TransferTicket>,
+    pending_editors: Option<quick_notes_host::PreparedEditors>,
+    host_receipt: Option<quick_notes_host::HostReceipt>,
+    host_liveness: Option<Arc<AtomicBool>>,
+    host_authority: Arc<quick_notes_host::HostAuthority>,
+    activation_revision: Arc<AtomicU64>,
+    lost_recovery_pending: bool,
+    requested_popout_after_refresh: Option<quick_notes_host::PreferredPopoutOrigin>,
+    requested_popout_focus_guard: Option<Subscription>,
+    requested_focus: Option<quick_notes_host::FocusTarget>,
     visibility: RootVisibility,
     admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
@@ -179,6 +216,7 @@ pub(super) struct QuickNotesView {
     rows: Arc<Vec<Row>>,
     filtered: Arc<Vec<usize>>,
     version: u64,
+    projection_generation: Arc<AtomicU64>,
     draft: Option<Draft>,
     scroll: gpui_kit::UniformListScrollHandle,
     message: Option<String>,
@@ -190,6 +228,7 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
         root: WeakEntity<RootWindow>,
         native: Option<NativeWindow>,
+        host_authority: Arc<quick_notes_host::HostAuthority>,
         visibility: RootVisibility,
         admission: Arc<RestartAdmission>,
         note_owner: Arc<Mutex<Option<Arc<NotePlugin>>>>,
@@ -200,29 +239,27 @@ impl QuickNotesView {
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes"));
         let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
-        let subscriptions = vec![
-            cx.subscribe(&filter, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    view.reproject(cx);
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&body, |view: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let target_slug = view.draft_target_slug(cx);
-                    if let Some(slug) = target_slug {
-                        let root = view.root.clone();
-                        let _ = root.update(cx, |root, _| root.note_remove.revoke_if_slug(&slug));
-                    }
-                    cx.notify();
-                }
-            }),
-        ];
+        let subscriptions = Self::subscribe_editors(&filter, &body, cx);
         let mut view = Self {
             open: true,
             root,
             host: window.window_handle(),
             native,
+            popout: false,
+            rehosting: false,
+            transition: 0,
+            presentation_epoch: 0,
+            transition_pending: false,
+            transfer_ticket: None,
+            pending_editors: None,
+            host_receipt: None,
+            host_liveness: None,
+            host_authority,
+            activation_revision: Arc::new(AtomicU64::new(0)),
+            lost_recovery_pending: false,
+            requested_popout_after_refresh: None,
+            requested_popout_focus_guard: None,
+            requested_focus: None,
             visibility,
             admission,
             owner,
@@ -244,6 +281,7 @@ impl QuickNotesView {
             rows: Arc::new(Vec::new()),
             filtered: Arc::new(Vec::new()),
             version: 0,
+            projection_generation: Arc::new(AtomicU64::new(1)),
             draft: None,
             scroll: gpui_kit::UniformListScrollHandle::default(),
             message: None,
@@ -251,12 +289,1084 @@ impl QuickNotesView {
         view.refresh(cx);
         view
     }
+
+    fn subscribe_editors(
+        filter: &Entity<InputState>,
+        body: &Entity<TextareaState>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe(filter, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.reproject(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(body, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let target_slug = view.draft_target_slug(cx);
+                    if let Some(slug) = target_slug {
+                        let root = view.root.clone();
+                        let _ = root.update(cx, |root, _| root.note_remove.revoke_if_slug(&slug));
+                    }
+                    cx.notify();
+                }
+            }),
+        ]
+    }
+
+    fn focus_target(&self, window: &Window, cx: &App) -> quick_notes_host::FocusTarget {
+        if self.draft.is_some() || self.body.focus_handle(cx).is_focused(window) {
+            quick_notes_host::FocusTarget::DraftBody
+        } else {
+            quick_notes_host::FocusTarget::Filter
+        }
+    }
+
+    fn preferred_popout_origin_current(
+        &self,
+        origin: &quick_notes_host::PreferredPopoutOrigin,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let target_focus = match origin.target {
+            quick_notes_host::FocusTarget::Filter => self.filter.focus_handle(cx),
+            quick_notes_host::FocusTarget::DraftBody => self.body.focus_handle(cx),
+        };
+        let Some(native) = origin.native else {
+            return false;
+        };
+        self.open
+            && !self.popout
+            && !self.rehosting
+            && !self.transition_pending
+            && !self.loading
+            && !self.pending
+            && self.requested_popout_after_refresh.as_ref().is_some_and(|current| current.matches(origin))
+            && origin.mount.is_current()
+            && origin.mount.matches(&self.mount)
+            && origin.host.window_id() == self.host.window_id()
+            && origin.host.window_id() == window.window_handle().window_id()
+            && origin.native == self.native
+            && origin.visibility_revision == self.visibility.request_revision.load(Ordering::Acquire)
+            && origin.lease.load(Ordering::Acquire)
+            && !self.admission.is_fenced()
+            && origin.focus.is_focused(window)
+            && target_focus.contains(&origin.focus, window)
+            && window.focused(cx).is_some_and(|focused| origin.focus.contains(&focused, window))
+            && native_window_is_valid(native)
+            && current_foreground_identity() == Some(native.identity)
+            && json_utility::native_host_current(
+                &self.visibility,
+                origin.visibility_revision,
+                Some(native),
+                false,
+            )
+    }
+
+    fn clear_preferred_popout_if_current(
+        &mut self,
+        origin: &quick_notes_host::PreferredPopoutOrigin,
+    ) {
+        if self.requested_popout_after_refresh.as_ref().is_some_and(|current| current.matches(origin)) {
+            self.requested_popout_after_refresh = None;
+            self.requested_popout_focus_guard = None;
+        }
+    }
+
+    fn cancel_preferred_popout(&mut self) {
+        self.requested_popout_after_refresh = None;
+        self.requested_popout_focus_guard = None;
+    }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open
+            && self.mount.is_current()
+            && self.popout == popout
+            && self.host.window_id() == id
+    }
+
+    pub(super) fn replace_mount(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_preferred_popout();
+        self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.title_close_focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.host_receipt = None;
+        self.host_liveness = None;
+    }
+
+    pub(super) fn reopen_attached(
+        &mut self,
+        window: &mut Window,
+        native: Option<NativeWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        let filter_value = self.filter.read(cx).value().to_string();
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(filter_value)
+                .placeholder("Filter notes")
+        });
+        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
+        let copied_filter = self.filter.read(cx)
+            .preflight_transfer_to(&filter.read(cx))
+            .and_then(|receipt| {
+                self.filter.update(cx, |source, cx| {
+                    filter.update(cx, |destination, cx| {
+                        let transfer = source.validate_transfer_to(destination, receipt)?;
+                        destination.apply_prevalidated_transfer_from(source, transfer, cx)
+                    })
+                })
+            });
+        self.open = true;
+        self.draft = None;
+        self.message = copied_filter.err().map(transfer_error_feedback);
+        self.replace_mount(window.window_handle(), native, window, cx);
+        self.set_hosted_popout(false);
+        self.filter = filter;
+        self.body = body;
+        self._subscriptions = Self::subscribe_editors(&self.filter, &self.body, cx);
+        self.reproject(cx);
+        self.host_authority.clear();
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_hosted_popout(&mut self, value: bool) {
+        self.popout = value;
+    }
+
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool) {
+        if self.rehosting != value {
+            self.advance_open_projection_generation();
+        }
+        self.rehosting = value;
+        if !value {
+            self.transition_pending = false;
+        }
+    }
+
+    pub(super) fn popout(&self) -> bool {
+        self.popout
+    }
+
+    pub(super) fn rehosting(&self) -> bool {
+        self.rehosting
+    }
+
+    pub(super) fn host_receipt(&self) -> Option<quick_notes_host::HostReceipt> {
+        self.host_receipt.clone()
+    }
+
+    pub(super) fn host_liveness(&self) -> Option<Arc<AtomicBool>> {
+        self.host_liveness.clone()
+    }
+
+    pub(super) fn host_is_fenced(&self) -> bool {
+        self.admission.is_fenced()
+    }
+
+    pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
+        self.mount.clone()
+    }
+
+    pub(super) fn root_handle(&self) -> WeakEntity<RootWindow> {
+        self.root.clone()
+    }
+
+    pub(super) fn native_window(&self) -> Option<NativeWindow> {
+        self.native
+    }
+
+    pub(super) fn native_host_current(&self, window: WindowId) -> bool {
+        self.popout
+            && self.host.window_id() == window
+            && self.host_receipt.as_ref().is_some_and(|receipt| {
+                receipt.window == window && self.host_authority.current(receipt, window)
+            })
+    }
+
+    pub(super) fn transfer_source_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        modal: bool,
+    ) -> bool {
+        let Some(ticket) = self.transfer_ticket.as_ref() else {
+            return false;
+        };
+        if !self.open
+            || !self.rehosting
+            || !self.transition_pending
+            || self.admission.is_fenced()
+            || modal
+            || ticket.transition != self.transition
+            || ticket.presentation != self.presentation_epoch
+        {
+            return false;
+        }
+        let source_still_attached = ticket.source.is_current()
+            && self.mount.matches(&ticket.source)
+            && self.host.window_id() == ticket.source_window
+            && (ticket.source_popout
+                || window.window_handle().window_id() == ticket.source_window);
+        let staged_destination = self.pending_editors.as_ref().is_some_and(|prepared| {
+            prepared.source.matches(&ticket.source)
+                && prepared.destination.is_current()
+                && prepared.destination.matches(&self.mount)
+                && prepared.destination_window.window_id() == self.host.window_id()
+        });
+        if !source_still_attached && !staged_destination {
+            return false;
+        }
+
+        if ticket.source_popout {
+            ticket.source_host.as_ref().is_some_and(|receipt| {
+                match ticket.source_native {
+                    Some(native) => {
+                        root.quick_notes_native_host_is_current(
+                            receipt,
+                            ticket.source_window,
+                            Some(native),
+                        ) && current_foreground_identity() == Some(native.identity)
+                    }
+                    None => {
+                        !cfg!(windows)
+                            && root.quick_notes_host_authority.current(receipt, ticket.source_window)
+                    }
+                }
+            })
+        } else {
+            root.root_window.is_some_and(|host| host.window_id() == ticket.source_window)
+                && root.native_window == ticket.source_native
+                && ticket.source_native.is_some_and(|native| {
+                    native_window_is_valid(native)
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(
+                            &self.visibility,
+                            ticket.source_visibility_revision,
+                            Some(native),
+                            false,
+                        )
+                })
+                && window.window_handle().window_id() == ticket.source_window
+                && window.is_window_active()
+        }
+    }
+
+    pub(super) fn transfer_commit_current(&self, root: &RootWindow) -> bool {
+        let Some(ticket) = self.transfer_ticket.as_ref() else {
+            return false;
+        };
+        let Some(prepared) = self.pending_editors.as_ref() else {
+            return false;
+        };
+        if !self.open
+            || !self.rehosting
+            || !self.transition_pending
+            || self.admission.is_fenced()
+            || ticket.transition != self.transition
+            || !prepared.destination.is_current()
+            || !prepared.destination.matches(&self.mount)
+            || prepared.destination_window.window_id() != self.host.window_id()
+            || !prepared.target_popout
+        {
+            return false;
+        }
+        let Some(native) = self.native else {
+            return !cfg!(windows) && prepared.target_popout;
+        };
+        let Some(popup) = root.quick_notes_popup.as_ref() else { return false; };
+        popup.window.window_id() == self.host.window_id()
+            && popup.native == Some(native)
+            && native_window_is_valid(native)
+            && current_foreground_identity() == Some(native.identity)
+    }
+
+    pub(super) fn dock_destination_current(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+    ) -> bool {
+        self.open
+            && self.rehosting
+            && self.transition_pending
+            && !self.popout
+            && self.mount.is_current()
+            && receipt.matches(&self.mount)
+            && self.host.window_id() == window
+            && self.pending_editors.as_ref().is_some_and(|prepared| {
+                prepared.destination.is_current()
+                    && prepared.destination.matches(receipt)
+                    && prepared.destination_window.window_id() == window
+                    && !prepared.target_popout
+            })
+    }
+
+    pub(super) fn begin_editor_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+    ) -> Result<Option<u64>, String> {
+        if !self.open
+            || !self.rehosting
+            || self.transition_pending
+            || self.loading
+            || self.pending
+            || !source.is_current()
+            || !source.matches(&self.mount)
+            || self.admission.is_fenced()
+        {
+            return Err("Finish the current Quick Notes refresh or save before changing windows.".into());
+        }
+        let source_window = self.host.window_id();
+        let source_native = self.native;
+        let source_host = if self.popout {
+            let Some(receipt) = self.host_receipt.as_ref() else {
+                return Err("Quick Notes' native host receipt is unavailable.".into());
+            };
+            if !self.host_authority.current(receipt, source_window) {
+                return Err("Quick Notes' native host changed before its transfer began.".into());
+            }
+            Some(receipt.clone())
+        } else {
+            None
+        };
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.advance_open_projection_generation();
+        self.transition_pending = true;
+        self.pending_editors = None;
+        let focus = self.requested_focus.take().unwrap_or_else(|| {
+            if self.draft.is_some() {
+                quick_notes_host::FocusTarget::DraftBody
+            } else {
+                quick_notes_host::FocusTarget::Filter
+            }
+        });
+        self.transfer_ticket = Some(quick_notes_host::TransferTicket {
+            transition: self.transition,
+            presentation: self.presentation_epoch,
+            source: source.clone(),
+            source_window,
+            source_popout: self.popout,
+            source_native,
+            source_host,
+            source_visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            recovering_lost_host: false,
+            focus,
+        });
+        Ok(Some(self.transition))
+    }
+
+    pub(super) fn begin_lost_host_recovery(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, String> {
+        if !self.open
+            || !self.popout
+            || self.rehosting
+            || self.transition_pending
+            || self.loading
+            || self.pending
+            || !source.is_current()
+            || !source.matches(&self.mount)
+            || self.admission.is_fenced()
+        {
+            return Err("Quick Notes cannot recover while its current work is unsettled.".into());
+        }
+        let source_host = self.host_receipt.clone()
+            .ok_or_else(|| "Quick Notes lost-host receipt is unavailable.".to_owned())?;
+        if source_host.window != self.host.window_id()
+            || self.host_liveness.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
+        {
+            return Err("Quick Notes lost-host receipt is no longer exact.".into());
+        }
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.advance_open_projection_generation();
+        self.transition_pending = true;
+        self.rehosting = true;
+        self.lost_recovery_pending = true;
+        self.pending_editors = None;
+        self.filter.update(cx, |filter, cx| filter.set_readonly(true, cx));
+        self.body.update(cx, |body, cx| body.set_readonly(true, cx));
+        self.transfer_ticket = Some(quick_notes_host::TransferTicket {
+            transition: self.transition,
+            presentation: self.presentation_epoch,
+            source: source.clone(),
+            source_window: self.host.window_id(),
+            source_popout: true,
+            source_native: self.native,
+            source_host: Some(source_host),
+            source_visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            recovering_lost_host: true,
+            focus: self.requested_focus.unwrap_or_else(|| {
+                if self.draft.is_some() {
+                    quick_notes_host::FocusTarget::DraftBody
+                } else {
+                    quick_notes_host::FocusTarget::Filter
+                }
+            }),
+        });
+        Ok(self.transition)
+    }
+
+    pub(super) fn mark_lost_host_pending(
+        &mut self,
+        receipt: &quick_notes_host::HostReceipt,
+    ) -> Option<utility_mount::MountReceipt> {
+        if !self.open
+            || !self.popout
+            || !self.host_receipt.as_ref().is_some_and(|current| current.matches(receipt))
+            || self.host_liveness.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        self.lost_recovery_pending = true;
+        Some(self.mount.clone())
+    }
+
+    pub(super) fn lost_recovery_attempt_current(
+        &self,
+        receipt: &quick_notes_host::HostReceipt,
+    ) -> bool {
+        self.open
+            && self.lost_recovery_pending
+            && self.rehosting
+            && self.transition_pending
+            && self.transfer_ticket.as_ref().is_some_and(|ticket| {
+                ticket.recovering_lost_host
+                    && ticket.source_host.as_ref().is_some_and(|source| source.matches(receipt))
+            })
+            && !self.admission.is_fenced()
+    }
+
+    pub(super) fn lost_recovery_ticket_id(
+        &self,
+        receipt: &quick_notes_host::HostReceipt,
+    ) -> Option<u64> {
+        self.lost_recovery_attempt_current(receipt)
+            .then(|| self.transfer_ticket.as_ref().map(|ticket| ticket.transition))
+            .flatten()
+    }
+
+    pub(super) fn lost_host_still_current(
+        &self,
+        receipt: &quick_notes_host::HostReceipt,
+    ) -> bool {
+        self.open
+            && self.lost_recovery_pending
+            && (self.host_receipt.as_ref().is_some_and(|current| current.matches(receipt))
+                || self.transfer_ticket.as_ref().is_some_and(|ticket| {
+                    ticket.recovering_lost_host
+                        && ticket.source_host.as_ref().is_some_and(|source| source.matches(receipt))
+                }))
+    }
+
+    pub(super) fn lost_host_recovery_ready(
+        &self,
+        receipt: &quick_notes_host::HostReceipt,
+        admission_open: bool,
+    ) -> bool {
+        if self.lost_recovery_attempt_current(receipt) {
+            return !self.loading && !self.pending && admission_open;
+        }
+        quick_notes_host::lost_host_recovery_ready(
+            self.open,
+            self.popout,
+            self.transition_pending || self.rehosting,
+            self.loading,
+            self.pending,
+            admission_open,
+            self.lost_host_still_current(receipt),
+        )
+    }
+
+    pub(super) fn prepare_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        transfer_state: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ticket = ticket.ok_or_else(|| "Quick Notes transfer ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_ref().ok_or_else(|| "Quick Notes transfer was superseded.".to_owned())?;
+        if !self.transition_pending
+            || !self.rehosting
+            || active.transition != ticket
+            || active.presentation != self.presentation_epoch
+            || !active.source.matches(source)
+            || !destination.is_current()
+            || !destination.matches(&self.mount)
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.popout != target_popout
+        {
+            return Err("Quick Notes changed while its destination editors were being prepared.".into());
+        }
+        let filter_text = self.filter.read(cx).value().to_string();
+        let body_text = self.body.read(cx).value().to_string();
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(filter_text)
+                .placeholder("Filter notes")
+        });
+        let body = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(body_text)
+                .auto_grow(2, 6)
+        });
+        let filter_receipt = if transfer_state {
+            Some(
+                self.filter
+                    .read(cx)
+                    .preflight_transfer_to(&filter.read(cx))
+                    .map_err(transfer_error_feedback)?,
+            )
+        } else {
+            None
+        };
+        let body_receipt = if transfer_state {
+            Some(
+                self.body
+                    .read(cx)
+                    .preflight_transfer_to(&body.read(cx))
+                    .map_err(transfer_error_feedback)?,
+            )
+        } else {
+            None
+        };
+        let scroll = stage_list_scroll(&self.scroll);
+        filter.update(cx, |filter, cx| filter.set_readonly(true, cx));
+        body.update(cx, |body, cx| body.set_readonly(true, cx));
+        let subscriptions = Self::subscribe_editors(&filter, &body, cx);
+        self.pending_editors = Some(quick_notes_host::PreparedEditors {
+            transition: ticket,
+            source: source.clone(),
+            destination: destination.clone(),
+            destination_window: window.window_handle(),
+            target_popout,
+            filter,
+            filter_receipt,
+            body,
+            body_receipt,
+            scroll,
+            transfer_state,
+            subscriptions,
+        });
+        Ok(())
+    }
+
+    pub(super) fn commit_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ticket_id = ticket.ok_or_else(|| "Quick Notes transfer ticket is missing.".to_owned())?;
+        let transfer_state = {
+            let active = self.transfer_ticket.as_ref()
+                .ok_or_else(|| "Quick Notes transfer was superseded.".to_owned())?;
+            let prepared = self.pending_editors.as_ref()
+                .ok_or_else(|| "Quick Notes destination editors were not prepared.".to_owned())?;
+            if !self.transition_pending
+                || active.transition != ticket_id
+                || active.presentation != self.presentation_epoch
+                || !quick_notes_host::prepared_destination_matches(
+                    active,
+                    prepared.transition,
+                    &prepared.source,
+                    &prepared.destination,
+                    prepared.destination_window.window_id(),
+                    prepared.target_popout,
+                    ticket_id,
+                    source,
+                    destination,
+                    window.window_handle().window_id(),
+                    target_popout,
+                )
+                || !self.open
+                || self.admission.is_fenced()
+                || self.pending
+                || self.loading
+                || self.host.window_id() != window.window_handle().window_id()
+                || cfg!(windows) && target_popout && native.is_none()
+                || native.is_some_and(|native| {
+                    !native_window_is_valid(native)
+                        || !active.recovering_lost_host
+                            && current_foreground_identity() != Some(native.identity)
+                })
+            {
+                return Err("Quick Notes transition was superseded before the checked host switch.".into());
+            }
+            prepared.transfer_state
+        };
+        if transfer_state {
+            let (destination_filter, destination_body, filter_receipt, body_receipt) = {
+                let prepared = self.pending_editors.as_mut()
+                    .ok_or_else(|| "Quick Notes destination editors were retired before validation.".to_owned())?;
+                (
+                    prepared.filter.clone(),
+                    prepared.body.clone(),
+                    prepared.filter_receipt.take()
+                        .ok_or_else(|| "Quick Notes filter receipt is missing.".to_owned())?,
+                    prepared.body_receipt.take()
+                        .ok_or_else(|| "Quick Notes body receipt is missing.".to_owned())?,
+                )
+            };
+            let filter_transfer = self.filter.read(cx)
+                .validate_transfer_to(&destination_filter.read(cx), filter_receipt)
+                .map_err(transfer_error_feedback)?;
+            let body_transfer = self.body.read(cx)
+                .validate_transfer_to(&destination_body.read(cx), body_receipt)
+                .map_err(transfer_error_feedback)?;
+            let source = self.filter.clone();
+            source.update(cx, |source, cx| destination_filter.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, filter_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+            let source = self.body.clone();
+            source.update(cx, |source, cx| destination_body.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, body_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+        } else if self.pending_editors.as_ref().is_some_and(|prepared| {
+            prepared.filter_receipt.is_some() || prepared.body_receipt.is_some()
+        }) {
+            return Err("Quick Notes destination contains mismatched editor receipts.".into());
+        }
+
+        if let Some(prepared) = self.pending_editors.as_ref() {
+            prepared.filter.update(cx, |filter, cx| filter.set_readonly(false, cx));
+            prepared.body.update(cx, |body, cx| body.set_readonly(false, cx));
+        }
+        let focus = self.transfer_ticket.as_ref()
+            .map(|active| active.focus)
+            .ok_or_else(|| "Quick Notes transfer was superseded before commit.".to_owned())?;
+
+        let prepared = self.pending_editors.take()
+            .ok_or_else(|| "Quick Notes destination editors were retired before commit.".to_owned())?;
+        self.filter = prepared.filter;
+        self.body = prepared.body;
+        self.scroll = prepared.scroll;
+        self._subscriptions = prepared.subscriptions;
+        self.host = window.window_handle();
+        self.native = native;
+        self.popout = target_popout;
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        self.host_receipt = target_popout.then(|| quick_notes_host::HostReceipt {
+            mount: destination.clone(),
+            transition: ticket_id,
+            presentation: self.presentation_epoch,
+            window: window.window_handle().window_id(),
+        });
+        self.host_liveness = target_popout.then(|| Arc::new(AtomicBool::new(true)));
+        self.requested_focus = Some(focus);
+        self.transfer_ticket = None;
+        self.transition_pending = false;
+        self.lost_recovery_pending = false;
+        self.rehosting = false;
+        self.reproject(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn restore_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ticket_id = ticket.ok_or_else(|| "Quick Notes rollback ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_ref().ok_or_else(|| "Quick Notes rollback was superseded.".to_owned())?;
+        if !quick_notes_host::transfer_source_matches(
+            active,
+            ticket_id,
+            self.presentation_epoch,
+            source,
+            window.window_handle().window_id(),
+            self.popout,
+        )
+            || !restored.is_current()
+            || !restored.matches(&self.mount)
+        {
+            return Err("Quick Notes rollback no longer owns its exact original window.".into());
+        }
+        // This is the original live Window. Keep its source entities intact so
+        // IME composition, undo history and selection survive the rollback.
+        let focus = active.focus;
+        let was_popout = active.source_popout;
+        self.pending_editors = None;
+        self.host = window.window_handle();
+        self.popout = was_popout;
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        self.host_receipt = was_popout.then(|| quick_notes_host::HostReceipt {
+            mount: restored.clone(),
+            transition: ticket_id,
+            presentation: self.presentation_epoch,
+            window: window.window_handle().window_id(),
+        });
+        self.host_liveness = was_popout.then(|| Arc::new(AtomicBool::new(true)));
+        self.requested_focus = Some(focus);
+        self.transfer_ticket = None;
+        self.transition_pending = false;
+        self.rehosting = false;
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn cancel_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+    ) {
+        if self.transfer_ticket.as_ref().is_some_and(|active| {
+            Some(active.transition) == ticket && active.source.matches(source)
+        }) {
+            self.transfer_ticket = None;
+            self.pending_editors = None;
+            self.transition_pending = false;
+            self.rehosting = false;
+        }
+    }
+
+    pub(super) fn recover_lost_source_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        source_host_lost: bool,
+        source_native: Option<NativeWindow>,
+        destination_native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let ticket_id = ticket.ok_or_else(|| "Quick Notes recovery ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_mut()
+            .ok_or_else(|| "Quick Notes recovery was superseded.".to_owned())?;
+        if active.transition != ticket_id
+            || !active.source.matches(source)
+            || !active.source_popout
+            || !source_host_lost
+            || active.source_native != source_native
+            || active.source_host.as_ref().is_none_or(|receipt| {
+                receipt.window != active.source_window
+                    || !receipt.mount.matches(source)
+            })
+            || source_native.is_some_and(native_window_is_valid)
+            || !restored.is_current()
+            || !restored.matches(&self.mount)
+            || self.popout
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.native != destination_native
+        {
+            return Err("Quick Notes lost-host recovery no longer owns its exact source and attached destination.".into());
+        }
+        active.recovering_lost_host = true;
+        if self.pending_editors.as_ref().is_none_or(|prepared| {
+            prepared.destination_window.window_id() != window.window_handle().window_id()
+                || !prepared.destination.matches(restored)
+                || prepared.target_popout
+        }) {
+            self.pending_editors = None;
+            if let Err(error) = self.prepare_editor_transfer(
+                ticket, source, restored, false, true, window, cx,
+            ) {
+                self.prepare_editor_transfer(ticket, source, restored, false, false, window, cx)
+                    .map_err(|fallback| format!("Could not recover Quick Notes editors ({error}); {fallback}"))?;
+                self.message = Some(format!("Quick Notes was recovered, but native editing history or caret state could not be transferred: {error}"));
+            }
+        }
+        self.commit_editor_transfer(ticket, source, restored, false, destination_native, window, cx)?;
+        Ok(true)
+    }
+
+    pub(super) fn transfer_requires_activation(&self) -> bool {
+        true
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_mounted_in(window.window_handle().window_id(), self.popout) {
+            return;
+        }
+        self.focus_transition_target(self.requested_focus.unwrap_or_else(|| {
+            if self.draft.is_some() { quick_notes_host::FocusTarget::DraftBody } else { quick_notes_host::FocusTarget::Filter }
+        }), window, cx);
+    }
+
+    pub(super) fn focus_transition_target(
+        &mut self,
+        target: quick_notes_host::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target_id = window.window_handle().window_id();
+        let (filter, body, prepared_target) = self.pending_editors.as_ref().map_or(
+            (self.filter.clone(), self.body.clone(), None),
+            |prepared| (prepared.filter.clone(), prepared.body.clone(), Some(prepared.destination_window.window_id())),
+        );
+        if prepared_target.is_some_and(|id| id != target_id)
+            || prepared_target.is_none() && self.host.window_id() != target_id
+        {
+            return false;
+        }
+        match target {
+            quick_notes_host::FocusTarget::Filter => filter.focus_handle(cx).focus(window, cx),
+            quick_notes_host::FocusTarget::DraftBody => body.focus_handle(cx).focus(window, cx),
+        }
+        true
+    }
+
+    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        let target_window = window.window_handle().window_id();
+        let (filter, body, prepared_target) = self.pending_editors.as_ref().map_or(
+            (self.filter.clone(), self.body.clone(), None),
+            |prepared| (prepared.filter.clone(), prepared.body.clone(), Some(prepared.destination_window.window_id())),
+        );
+        let entity_host_matches = prepared_target.map_or(self.host.window_id() == target_window, |id| id == target_window);
+        entity_host_matches
+            && (filter.focus_handle(cx).is_focused(window)
+                || body.focus_handle(cx).is_focused(window)
+                || self.owns_floating_focus(window, cx))
+    }
+
+    pub(super) fn set_host_error(&mut self, message: Option<String>) {
+        if let Some(message) = message {
+            self.message = Some(match self.message.as_deref() {
+                Some(detail) if detail.contains("editing history or caret state could not be transferred") => {
+                    format!("{message} {detail}")
+                }
+                _ => message,
+            });
+        }
+    }
+
+    pub(super) fn set_host_geometry_error(&mut self, message: Option<String>) {
+        if let Some(message) = message {
+            self.message = Some(message);
+        }
+    }
+
+    pub(super) fn report_host_message(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    pub(super) fn report_lost_recovery_message(&mut self, cx: &mut Context<Self>) {
+        if self.message.is_none() {
+            self.message = Some("Quick Notes was recovered into the launcher after its native window closed.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn shutdown_host(&mut self, cx: &mut Context<Self>) {
+        self.cancel_preferred_popout();
+        self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        if let Some(receipt) = self.host_receipt.take() {
+            self.host_authority.retire(&receipt);
+        }
+        if let Some(liveness) = self.host_liveness.take() {
+            liveness.store(false, Ordering::Release);
+        }
+        self.open = false;
+        self.rehosting = false;
+        self.transition_pending = false;
+        self.lost_recovery_pending = false;
+        self.transfer_ticket = None;
+        self.pending_editors = None;
+        self.owner.retire();
+        self.draft = None;
+        cx.notify();
+    }
+
+    fn request_rehost(&mut self, target_popout: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx)
+            || self.pending
+            || self.loading
+            || self.rehosting
+            || self.transition_pending
+            || self.popout == target_popout
+        {
+            return;
+        }
+        self.cancel_preferred_popout();
+        self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        self.requested_focus = Some(self.focus_target(window, cx));
+        self.queue_rehost(target_popout, self.requested_focus.unwrap_or(quick_notes_host::FocusTarget::Filter), cx);
+    }
+
+    pub(super) fn request_preferred_popout(
+        &mut self,
+        window: &mut Window,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rehosting || self.popout || self.pending || self.admission.is_fenced() {
+            return;
+        }
+        let target = if self.draft.is_some() {
+            quick_notes_host::FocusTarget::DraftBody
+        } else {
+            quick_notes_host::FocusTarget::Filter
+        };
+        let focus = match target {
+            quick_notes_host::FocusTarget::Filter => self.filter.focus_handle(cx),
+            quick_notes_host::FocusTarget::DraftBody => self.body.focus_handle(cx),
+        };
+        if !focus.is_focused(window) {
+            return;
+        }
+        let owner_ready = self.note_owner.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if self.loading || !owner_ready {
+            self.cancel_preferred_popout();
+            let lease = Arc::new(AtomicBool::new(true));
+            let focus_lease = lease.clone();
+            let focus_guard = cx.on_focus_out(&focus, window, move |_, _, _, _| {
+                focus_lease.store(false, Ordering::Release);
+            });
+            self.requested_popout_after_refresh = Some(quick_notes_host::PreferredPopoutOrigin {
+                mount: self.mount.clone(),
+                host: self.host.clone(),
+                native: self.native,
+                visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+                query,
+                focus,
+                target,
+                lease,
+            });
+            self.requested_popout_focus_guard = Some(focus_guard);
+            return;
+        }
+        self.queue_rehost(true, target, cx);
+    }
+
+    fn defer_preferred_popout(
+        &self,
+        origin: quick_notes_host::PreferredPopoutOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        let host = origin.host.clone();
+        let root = self.root.clone();
+        let weak = cx.entity().downgrade();
+        let view_id = cx.entity_id();
+        cx.spawn(async move |_, cx| {
+            let _ = host.update(cx, |_, window, cx| {
+                let root = root.clone();
+                let weak = weak.clone();
+                let origin = origin.clone();
+                window.defer(cx, move |window, app| {
+                    let root_current = root.update(app, |root, cx| {
+                        let Some(native) = origin.native else { return false; };
+                        root.quick_notes_view.as_ref().is_some_and(|view| view.entity_id() == view_id)
+                            && root.root_window.is_some_and(|root_window| {
+                                root_window.window_id() == origin.host.window_id()
+                                    && window.window_handle().window_id() == origin.host.window_id()
+                            })
+                            && root.native_window == Some(native)
+                            && root.root_visibility.request_revision.load(Ordering::Acquire)
+                                == origin.visibility_revision
+                            && root.query.read(cx).value().as_str() == origin.query.as_str()
+                            && !root.restart_admission.is_fenced()
+                            && window.is_window_active()
+                            && !window.has_active_dialog(cx)
+                            && native_window_is_valid(native)
+                            && current_foreground_identity() == Some(native.identity)
+                            && json_utility::native_host_current(
+                                &root.root_visibility,
+                                origin.visibility_revision,
+                                Some(native),
+                                false,
+                            )
+                            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                    }).unwrap_or(false);
+                    if !root_current {
+                        let _ = weak.update(app, |view, _| {
+                            view.clear_preferred_popout_if_current(&origin);
+                        });
+                        return;
+                    }
+                    let _ = weak.update(app, |view, cx| {
+                        if view.preferred_popout_origin_current(&origin, window, cx) {
+                            view.clear_preferred_popout_if_current(&origin);
+                            view.queue_rehost(true, origin.target, cx);
+                        } else {
+                            view.clear_preferred_popout_if_current(&origin);
+                        }
+                    });
+                });
+            });
+        }).detach();
+    }
+
+    fn queue_rehost(
+        &mut self,
+        target_popout: bool,
+        focus: quick_notes_host::FocusTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_preferred_popout();
+        self.requested_focus = Some(focus);
+        self.advance_open_projection_generation();
+        self.rehosting = true;
+        let source = self.mount.clone();
+        let gesture = self.native.map(|native| hash_dock::Gesture {
+            source: native,
+            foreground_authorized: native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity),
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+        });
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_quick_notes_rehost(target_popout, gesture, source, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn request_popout_button(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Button::new("quick-notes-popout")
+            .label("Pop Out")
+            .disabled(self.rehosting || self.pending || self.loading)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.floating_workspace_key() == key && view.floating_mount_is_current(mount) {
+                    view.request_rehost(true, window, cx);
+                }
+            }))
+            .into_any_element()
+    }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
-        draft_blocks(
+        self.rehosting
+            || self.transition_pending
+            || self.lost_recovery_pending
+            || draft_blocks(
             self.pending,
             self.draft.as_ref().map(|draft| draft.baseline.as_str()),
             self.body.read(cx).value().as_str(),
         )
+    }
+    pub(super) fn lost_recovery_pending(&self) -> bool {
+        self.lost_recovery_pending
     }
     pub(super) fn floating_workspace_key(&self) -> floating_workspace::FloatingWindowKey {
         floating_workspace_key(&self.mount)
@@ -268,7 +1378,17 @@ impl QuickNotesView {
         &self,
         mount: floating_workspace::MountIdentity,
     ) -> bool {
-        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+        self.open
+            && !self.popout
+            && self.mount.is_current()
+            && self.floating_mount_identity() == mount
+            && (!self.rehosting
+                || self.transition_pending
+                    && self.pending_editors.as_ref().is_some_and(|prepared| {
+                        prepared.destination.is_current()
+                            && prepared.destination.matches(&self.mount)
+                            && prepared.destination_window.window_id() == self.host.window_id()
+                    }))
     }
     pub(super) fn resize_focus_handle(&self) -> FocusHandle {
         self.resize_focus.clone()
@@ -281,14 +1401,18 @@ impl QuickNotesView {
             || self.title_close_focus.is_focused(window)
             || self.resize_focus.is_focused(window)
     }
-    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.owns_floating_focus(window, cx)
-    }
     pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (filter, body, pending_window) = self.pending_editors.as_ref().map_or(
+            (self.filter.clone(), self.body.clone(), None),
+            |prepared| (prepared.filter.clone(), prepared.body.clone(), Some(prepared.destination_window.window_id())),
+        );
+        if pending_window.is_some_and(|id| id != window.window_handle().window_id()) {
+            return;
+        }
         if self.draft.is_some() {
-            self.body.focus_handle(cx).focus(window, cx);
+            body.focus_handle(cx).focus(window, cx);
         } else {
-            self.filter.focus_handle(cx).focus(window, cx);
+            filter.focus_handle(cx).focus(window, cx);
         }
     }
     fn floating_close_button(
@@ -305,6 +1429,15 @@ impl QuickNotesView {
                 if view.floating_workspace_key() == key && view.floating_mount_is_current(mount) {
                     view.close(window, cx);
                 }
+            }))
+            .into_any_element()
+    }
+    fn native_dock_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("quick-notes-native-dock")
+            .label("Dock")
+            .disabled(self.rehosting || self.pending || self.loading)
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.request_rehost(false, window, cx);
             }))
             .into_any_element()
     }
@@ -342,6 +1475,11 @@ impl QuickNotesView {
                 })
                 .collect(),
         );
+        self.advance_open_projection_generation();
+    }
+
+    fn advance_open_projection_generation(&self) {
+        self.projection_generation.fetch_add(1, Ordering::AcqRel);
     }
     pub(super) fn open_receipt_current(
         &self,
@@ -365,6 +1503,113 @@ impl QuickNotesView {
                 note,
             )
     }
+
+    pub(super) fn begin_native_note_open_receipt(
+        &mut self,
+        note: Note,
+        version: u64,
+        filter: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(quick_notes_host::NativeNoteOpenReceipt, Subscription)> {
+        if !self.popout
+            || self.loading
+            || self.pending
+            || self.rehosting
+            || self.transition_pending
+            || self.lost_recovery_pending
+            || self.draft.is_some()
+            || !self.open_receipt_current(&self.mount, version, &filter, &note, cx)
+            || !self.current(window, cx)
+        {
+            return None;
+        }
+        let host = self.host_receipt.clone()?;
+        let native = self.native?;
+        let focus = window.focused(cx)?;
+        if host.window != window.window_handle().window_id()
+            || !host.mount.matches(&self.mount)
+            || !self.host_authority.current(&host, host.window)
+            || !native_window_is_valid(native)
+            || current_foreground_identity() != Some(native.identity)
+        {
+            return None;
+        }
+        let focus_lease = Arc::new(AtomicBool::new(true));
+        let leased = focus_lease.clone();
+        let focus_guard = cx.on_focus_out(&focus, window, move |_, _, _, _| {
+            leased.store(false, Ordering::Release);
+        });
+        Some((
+            quick_notes_host::NativeNoteOpenReceipt {
+                view: cx.entity_id(),
+                mount: self.mount.clone(),
+                host,
+                window: self.host.clone(),
+                native,
+                focus,
+                focus_lease,
+                projection_generation: self.projection_generation.clone(),
+                issued_projection_generation: self.projection_generation.load(Ordering::Acquire),
+                open_attempt: 0,
+                note,
+                version,
+                filter,
+            },
+            focus_guard,
+        ))
+    }
+
+    pub(super) fn native_note_open_current(
+        &self,
+        receipt: &quick_notes_host::NativeNoteOpenReceipt,
+        window: Option<&Window>,
+        cx: &App,
+        require_focus: bool,
+        require_foreground: bool,
+    ) -> bool {
+        self.open
+            && self.popout
+            && !self.loading
+            && !self.pending
+            && !self.rehosting
+            && !self.transition_pending
+            && !self.lost_recovery_pending
+            && self.draft.is_none()
+            && receipt.mount.is_current()
+            && receipt.mount.matches(&self.mount)
+            && receipt.host.mount.matches(&receipt.mount)
+            && receipt.host.window == receipt.window.window_id()
+            && self.host.window_id() == receipt.window.window_id()
+            && self.native == Some(receipt.native)
+            && self.host_receipt.as_ref().is_some_and(|host| host.matches(&receipt.host))
+            && self.host_authority.current(&receipt.host, receipt.host.window)
+            && native_window_is_valid(receipt.native)
+            && note::note_version() == receipt.version
+            && self.open_receipt_current(
+                &receipt.mount,
+                receipt.version,
+                &receipt.filter,
+                &receipt.note,
+                cx,
+            )
+            && receipt.projection_generation.load(Ordering::Acquire)
+                == receipt.issued_projection_generation
+            && ((!require_focus && !require_foreground)
+                || receipt.focus_lease.load(Ordering::Acquire))
+            && (!require_focus
+                || window.is_some_and(|window| {
+                        window.window_handle().window_id() == receipt.window.window_id()
+                            && window.is_window_active()
+                            && receipt.focus.is_focused(window)
+                            && window.focused(cx).is_some_and(|focus| {
+                                receipt.focus.contains(&focus, window)
+                            })
+                    }))
+            && (!require_foreground
+                || current_foreground_identity() == Some(receipt.native.identity))
+    }
+
     pub(super) fn handle_escape(
         &mut self,
         window: &mut Window,
@@ -404,13 +1649,20 @@ impl QuickNotesView {
             cx.notify();
             return;
         }
+        self.cancel_preferred_popout();
         let owns = self.owns_floating_focus(window, cx);
         let focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let root = self.root.clone();
         let entity = cx.entity_id();
         let native = self.native;
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        if self.popout {
+            self.shutdown_host(cx);
+            window.remove_window();
+            return;
+        }
         self.open = false;
+        self.advance_open_projection_generation();
         self.owner.retire();
         self.draft = None;
         if owns {
@@ -449,25 +1701,32 @@ impl QuickNotesView {
         cx.notify();
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open
+        let window_id = window.window_handle().window_id();
+        let common = self.open
             && self.mount.is_current()
             && !self.admission.is_fenced()
-            && self.host.window_id() == window.window_handle().window_id()
+            && !self.rehosting
+            && !self.transition_pending
+            && self.host.window_id() == window_id
             && window.is_window_active()
             && !window.has_active_dialog(cx)
-            && self.native.is_some_and(|native| {
-                current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(
-                        &self.visibility,
-                        self.visibility.request_revision.load(Ordering::Acquire),
-                        Some(native),
-                        false,
-                    )
+            && self.native.is_some_and(|native| native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity));
+        common && if self.popout {
+            self.host_receipt.as_ref().is_some_and(|receipt| {
+                self.host_authority.current(receipt, window_id)
             })
-            && self.root.upgrade().is_some_and(|root| {
+        } else {
+            self.native.is_some_and(|native| json_utility::native_host_current(
+                &self.visibility,
+                self.visibility.request_revision.load(Ordering::Acquire),
+                Some(native),
+                false,
+            )) && self.root.upgrade().is_some_and(|root| {
                 root.read(cx)
                     .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             })
+        }
     }
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.open {
@@ -488,6 +1747,7 @@ impl QuickNotesView {
             return;
         }
         self.loading = true;
+        self.advance_open_projection_generation();
         let mount = self.mount.clone();
         let task = cx.background_executor().spawn(async move {
             note::note_cache_snapshot_with_version().map(|(version, notes)| {
@@ -534,6 +1794,8 @@ impl QuickNotesView {
                 }
                 if std::mem::take(&mut view.reload_requested) {
                     view.refresh(cx);
+                } else if let Some(origin) = view.requested_popout_after_refresh.clone() {
+                    view.defer_preferred_popout(origin, cx);
                 }
                 cx.notify();
             });
@@ -555,6 +1817,7 @@ impl QuickNotesView {
         self.body
             .update(cx, |body, cx| body.set_value(baseline.clone(), window, cx));
         self.draft = Some(Draft { original, baseline });
+        self.advance_open_projection_generation();
         self.body.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -572,6 +1835,7 @@ impl QuickNotesView {
         };
         self.body.focus_handle(cx).focus(window, cx);
         self.pending = true;
+        self.advance_open_projection_generation();
         self.body.update(cx, |body, cx| body.set_readonly(true, cx));
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone();
@@ -589,6 +1853,10 @@ impl QuickNotesView {
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         let visibility = self.visibility.clone();
         let native = self.native;
+        let host_window = self.host.window_id();
+        let source_popout = self.popout;
+        let source_host_receipt = self.host_receipt.clone();
+        let host_authority = self.host_authority.clone();
         let task = cx.background_executor().spawn(async move {
             let draft = match original.as_ref() {
                 Some(original) => QuickNoteDraft::Edit {
@@ -597,14 +1865,29 @@ impl QuickNotesView {
                 },
                 None => QuickNoteDraft::New(&content),
             };
+            let current_host = || {
+                if source_popout {
+                    source_host_receipt.as_ref().is_some_and(|receipt| {
+                        receipt.window == host_window
+                            && receipt.mount.matches(&mount)
+                            && host_authority.current(receipt, host_window)
+                            && native.is_some_and(|native| {
+                                native_window_is_valid(native)
+                                    && current_foreground_identity() == Some(native.identity)
+                            })
+                    })
+                } else {
+                    native.is_some_and(|native| {
+                        json_utility::native_host_current(&visibility, revision, Some(native), false)
+                            && current_foreground_identity() == Some(native.identity)
+                    })
+                }
+            };
             let result = note::write_quick_note_if(draft, || {
                 mount.is_current()
                     && !admission.is_fenced()
-                    && json_utility::native_host_current(&visibility, revision, native, false)
+                    && current_host()
                     && lease.load(Ordering::Acquire)
-                    && native.is_some_and(|native| {
-                        current_foreground_identity() == Some(native.identity)
-                    })
             });
             (permit, result)
         });
@@ -681,6 +1964,7 @@ pub(super) fn floating_frame(
     let resize_mouse_down = resize_payload.clone();
     let resize_drag = resize_payload;
     let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let popout_button = view.update(cx, |view, cx| view.request_popout_button(key, mount, cx));
     let title_bar = div()
         .id("quick-notes-floating-titlebar")
         .role(Role::Group)
@@ -718,6 +2002,7 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("Quick Notes").text_size(px(metrics.heading_text_size))),
         )
+        .child(popout_button)
         .child(close_button);
     let resize_handle = div()
         .id("quick-notes-floating-resize-handle")
@@ -818,7 +2103,19 @@ impl Drop for QuickNotesView {
 }
 
 impl Render for QuickNotesView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let staged = self.pending_editors.as_ref().filter(|prepared| {
+            self.rehosting
+                && self.transition_pending
+                && prepared.destination.is_current()
+                && prepared.destination.matches(&self.mount)
+                && prepared.destination_window.window_id() == window.window_handle().window_id()
+                && prepared.destination_window.window_id() == self.host.window_id()
+        });
+        let filter = staged.map_or_else(|| self.filter.clone(), |prepared| prepared.filter.clone());
+        let body = staged.map_or_else(|| self.body.clone(), |prepared| prepared.body.clone());
+        let list_scroll = staged.map_or_else(|| self.scroll.clone(), |prepared| prepared.scroll.clone());
+        let controls_enabled = !self.rehosting;
         let mut panel = div()
             .id("quick-notes-pane")
             .key_context("QuickNotesPane")
@@ -850,6 +2147,17 @@ impl Render for QuickNotesView {
             .min_w(px(0.0))
             .p_3()
             .overflow_hidden();
+        if self.popout {
+            let dock = self.native_dock_button(cx);
+            panel = panel.child(
+                div()
+                    .id("quick-notes-native-actions")
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .child(dock),
+            );
+        }
         if let Some(message) = &self.message {
             panel = panel.child(
                 div()
@@ -867,7 +2175,7 @@ impl Render for QuickNotesView {
         if self.draft.is_some() {
             panel = panel
                 .child(
-                    Textarea::new(&self.body)
+                    Textarea::new(&body)
                         .flex_1()
                         .min_h(px(0.0))
                         .aria_label("Note text"),
@@ -880,13 +2188,13 @@ impl Render for QuickNotesView {
                         .child(
                             Button::new("quick-notes-save")
                                 .label("Save")
-                                .disabled(self.pending)
+                                .disabled(self.pending || self.rehosting)
                                 .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
                         )
                         .child(
                             Button::new("quick-notes-cancel")
                                 .label("Cancel")
-                                .disabled(self.pending)
+                                .disabled(self.pending || self.rehosting)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     if view.current(window, cx) && !view.pending {
                                         view.draft = None;
@@ -906,7 +2214,7 @@ impl Render for QuickNotesView {
             let filtered = self.filtered.clone();
             let count = filtered.len();
             let weak = cx.entity().downgrade();
-            let issuing_filter = self.filter.read(cx).value().to_string();
+            let issuing_filter = filter.read(cx).value().to_string();
             let mount = self.mount.clone();
             let version = self.version;
             panel = panel
@@ -915,11 +2223,15 @@ impl Render for QuickNotesView {
                         .flex()
                         .flex_shrink_0()
                         .gap_2()
-                        .child(Input::new(&self.filter).flex_1().aria_label("Filter notes"))
-                        .child(Button::new("quick-notes-add").label("Add note").on_click(
-                            cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx)),
-                        )),
+                        .child(Input::new(&filter).flex_1().aria_label("Filter notes"))
+                        .child(
+                            Button::new("quick-notes-add")
+                                .label("Add note")
+                                .disabled(!controls_enabled)
+                                .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
+                        ),
                 );
+            let controls_enabled = controls_enabled;
             let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, _, _| {
                 range
                     .filter_map(|index| {
@@ -942,6 +2254,7 @@ impl Render for QuickNotesView {
                                 .child(
                                     Button::new(SharedString::from(format!("quick-note-{index}")))
                                         .label(title)
+                                        .disabled(!controls_enabled)
                                         .on_click(move |_, window, cx| {
                                             let _ = owner.update(cx, |view, cx| {
                                                 if row_receipt_current(
@@ -975,6 +2288,7 @@ impl Render for QuickNotesView {
                                         "quick-note-open-{index}"
                                     )))
                                     .label("Open")
+                                    .disabled(!controls_enabled)
                                     .on_click(
                                         move |_, window, cx| {
                                             let owner = open_owner.clone();
@@ -989,6 +2303,28 @@ impl Render for QuickNotesView {
                                                     return;
                                                 }
                                                 let root = view.root.clone();
+                                                if view.popout {
+                                                    let Some((source, focus_guard)) = view.begin_native_note_open_receipt(
+                                                        note.clone(),
+                                                        version,
+                                                        filter,
+                                                        window,
+                                                        cx,
+                                                    ) else {
+                                                        return;
+                                                    };
+                                                    window.defer(cx, move |window, app| {
+                                                        let _ = root.update(app, |root, cx| {
+                                                            root.open_checked_native_quick_note(
+                                                                source,
+                                                                focus_guard,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    });
+                                                    return;
+                                                }
                                                 window.defer(cx, move |window, app| {
                                                     let _ = root.update(app, |root, cx| {
                                                         root.open_checked_note(
@@ -1013,7 +2349,7 @@ impl Render for QuickNotesView {
                     })
                     .collect::<Vec<_>>()
             })
-            .track_scroll(&self.scroll)
+            .track_scroll(&list_scroll)
             .flex_1()
             .min_h(px(0.0))
             .w_full();
@@ -1024,6 +2360,174 @@ impl Render for QuickNotesView {
 }
 
 impl RootWindow {
+    pub(super) fn quick_notes_native_note_open_current(
+        &self,
+        receipt: &quick_notes_host::NativeNoteOpenReceipt,
+        window: Option<&Window>,
+        cx: &App,
+        require_focus: bool,
+        require_foreground: bool,
+    ) -> bool {
+        (receipt.open_attempt == 0
+            || quick_notes_host::native_note_open_generations_current(
+                receipt.open_attempt,
+                self.note_open_epoch.load(Ordering::Acquire),
+                receipt.issued_projection_generation,
+                receipt.projection_generation.load(Ordering::Acquire),
+            ))
+            && receipt.host.window == receipt.window.window_id()
+            && self.quick_notes_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == receipt.host.window
+                    && popup.native == Some(receipt.native)
+            })
+            && self.quick_notes_view.as_ref().is_some_and(|view| {
+                view.entity_id() == receipt.view
+                    && view.read(cx).native_note_open_current(
+                        receipt,
+                        window,
+                        cx,
+                        require_focus,
+                        require_foreground,
+                    )
+            })
+    }
+
+    pub(super) fn report_quick_notes_native_open_error(
+        &mut self,
+        receipt: &quick_notes_host::NativeNoteOpenReceipt,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if receipt.open_attempt != 0
+            && quick_notes_host::native_note_open_generations_current(
+                receipt.open_attempt,
+                self.note_open_epoch.load(Ordering::Acquire),
+                receipt.issued_projection_generation,
+                receipt.projection_generation.load(Ordering::Acquire),
+            )
+            && self.quick_notes_native_note_open_current(receipt, None, cx, false, false)
+        {
+            if let Some(view) = self.quick_notes_view.clone() {
+                view.update(cx, |view, cx| view.report_host_message(message, cx));
+            }
+        }
+    }
+
+    pub(super) fn reveal_quick_notes_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(root_window), Some(popup), Some(view), Some(root_native)) = (
+            self.root_window,
+            self.quick_notes_popup.as_ref(),
+            self.quick_notes_view.clone(),
+            self.native_window,
+        ) else {
+            return false;
+        };
+        let Some(native) = popup.native else { return false; };
+        let popup_window = popup.window;
+        let receipt = view.read(cx).host_receipt();
+        let Some(receipt) = receipt else { return false; };
+        let view_is_current = {
+            let view = view.read(cx);
+            view.open
+                && view.popout
+                && !view.rehosting
+                && !view.transition_pending
+                && view.native_host_current(popup_window.window_id())
+                && view.host_receipt().is_some_and(|current| receipt.matches(&current))
+        };
+        let visibility = self.root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let Some(permit) = admission.admit() else { return true; };
+        if !view_is_current
+            || !native_window_is_valid(native)
+            || current_foreground_identity() != Some(root_native.identity)
+            || !json_utility::native_host_current(
+                &visibility,
+                visibility_revision,
+                Some(root_native),
+                false,
+            )
+            || window.window_handle().window_id() != root_window.window_id()
+            || window.has_active_dialog(cx)
+        {
+            return true;
+        }
+
+        let root = cx.entity().downgrade();
+        let authority = self.quick_notes_host_authority.clone();
+        let worker_authority = authority.clone();
+        let activation = view.read(cx).activation_revision.clone();
+        let request = activation.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
+        let worker = activation.clone();
+        let worker_receipt = receipt.clone();
+        let worker_visibility = visibility.clone();
+        let worker_admission = admission.clone();
+        let entity = view.entity_id();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let activated = cx.background_executor().spawn(async move {
+                activate_for_secondary_window_if(
+                    &worker,
+                    request,
+                    native,
+                    Some(root_native.identity),
+                    &|| {
+                        worker_receipt.mount.is_current()
+                            && !worker_admission.is_fenced()
+                            && native_window_is_valid(native)
+                            && json_utility::native_host_current(
+                                &worker_visibility,
+                                visibility_revision,
+                                Some(root_native),
+                                false,
+                            )
+                            && worker_authority.current(&worker_receipt, popup_window.window_id())
+                    },
+                )
+            }).await;
+            if !activated
+                || activation.load(Ordering::Acquire) != request
+                || current_foreground_identity() != Some(native.identity)
+            {
+                return;
+            }
+            let exact = root.update(cx, |root, _| {
+                root.quick_notes_view.as_ref().is_some_and(|current| current.entity_id() == entity)
+                    && root.quick_notes_popup.as_ref().is_some_and(|current| {
+                        current.window.window_id() == popup_window.window_id()
+                            && current.native == Some(native)
+                    })
+                    && !root.restart_admission.is_fenced()
+                    && root.quick_notes_host_authority.current(&receipt, popup_window.window_id())
+                    && json_utility::native_host_current(
+                        &root.root_visibility,
+                        visibility_revision,
+                        Some(root_native),
+                        false,
+                    )
+                    && current_foreground_identity() == Some(native.identity)
+            }).unwrap_or(false);
+            if exact {
+                let _ = update_kit_window_content(popup_window, &view, cx, |view, window, cx| {
+                    if receipt.mount.is_current()
+                        && view.native_host_current(window.window_handle().window_id())
+                        && !view.rehosting
+                        && !window.has_active_dialog(cx)
+                        && current_foreground_identity() == Some(native.identity)
+                    {
+                        view.focus_host(window, cx);
+                    }
+                });
+            }
+        }).detach();
+        true
+    }
+
     pub(super) fn ensure_notes_owner(&mut self, _cx: &mut Context<Self>) {
         let direct = self
             .enabled_plugins
@@ -1121,13 +2625,26 @@ impl RootWindow {
         {
             return;
         }
+        let attached_native = self.native_window;
+        if self.quick_notes_popup.is_some()
+            && self.quick_notes_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.open && view.popout && !view.rehosting
+            })
+        {
+            self.reveal_quick_notes_popup(window, cx);
+            return;
+        }
+        if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).lost_recovery_pending()) {
+            return;
+        }
+        let mut fresh = false;
         let view = if let Some(view) = &self.quick_notes_view {
             let view = view.clone();
             view.update(cx, |view, cx| {
                 if !view.open {
-                    view.open = true;
-                    view.mount = view.owner.attach();
-                    view.refresh(cx);
+                    view.reopen_attached(window, attached_native, cx);
+                    fresh = true;
                 }
                 if view.draft.is_some() {
                     view.body.focus_handle(cx).focus(window, cx);
@@ -1141,6 +2658,7 @@ impl RootWindow {
             let native = self.native_window;
             let visibility = self.root_visibility.clone();
             let admission = self.restart_admission.clone();
+            let host_authority = self.quick_notes_host_authority.clone();
             let note_owner = self.search_catalog.providers.notes_owner();
             let reload_error = self.search_catalog.providers.notes_error.clone();
             let notes_wake = self.search_catalog.providers.notes_wake.clone();
@@ -1150,6 +2668,7 @@ impl RootWindow {
                     cx,
                     root,
                     native,
+                    host_authority,
                     visibility,
                     admission,
                     note_owner,
@@ -1161,8 +2680,20 @@ impl RootWindow {
                 view.filter.focus_handle(cx).focus(window, cx)
             });
             self.quick_notes_view = Some(view.clone());
+            fresh = true;
             view
         };
+        let prefers_popout = fresh
+            && UtilityToolKey::parse("quick-notes").ok().is_some_and(|key| {
+                self.utility_presentations.preference(key)
+                    == Some(RememberedPresentation::Popout)
+            });
+        if prefers_popout {
+            let query = self.query.read(cx).value().to_string();
+            view.update(cx, |view, cx| view.request_preferred_popout(window, query, cx));
+            cx.notify();
+            return;
+        }
         let (key, mount) = {
             let view = view.read(cx);
             (view.floating_workspace_key(), view.floating_mount_identity())
@@ -1177,9 +2708,23 @@ impl RootWindow {
 mod tests {
     use super::{
         current_provider, draft_blocks, notes_owner_needed, notes_wake_reprojects,
-        row_receipt_current,
+        row_receipt_current, stage_list_scroll,
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn staged_list_scroll_does_not_share_prepaint_clamping_with_source() {
+        let source = gpui_kit::UniformListScrollHandle::default();
+        source.scroll_to_item(7, gpui_kit::ScrollStrategy::Top);
+        let staged = stage_list_scroll(&source);
+        assert!(!std::rc::Rc::ptr_eq(&source.0, &staged.0));
+        assert_eq!(
+            source.0.borrow().deferred_scroll_to_item.unwrap().item_index,
+            staged.0.borrow().deferred_scroll_to_item.unwrap().item_index,
+        );
+        staged.scroll_to_item(2, gpui_kit::ScrollStrategy::Top);
+        assert_eq!(source.0.borrow().deferred_scroll_to_item.unwrap().item_index, 7);
+    }
 
     #[test]
     fn bare_notes_admission_rejects_typed_disabled_and_forged_rows() {

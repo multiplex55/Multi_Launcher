@@ -12,6 +12,7 @@ pub(super) enum UtilityKind {
     ClipboardHistory,
     ClipboardModify,
     Snippets,
+    QuickNotes,
     FileSearch,
     FolderSize,
     FileLock,

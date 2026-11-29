@@ -115,12 +115,21 @@ trait HostedUtility: Render + Sized + 'static {
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
     fn begin_editor_transfer(&mut self, _: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { Ok(None) }
-    fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
+    fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
     fn commit_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
     fn restore_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
     fn recover_lost_source_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<bool, String> { Ok(false) }
     fn cancel_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt) {}
     fn close_blocked(&self, _: &App) -> bool { false }
+    fn close_observer_current(
+        _: &RootWindow,
+        _: WindowId,
+        _: Option<NativeWindow>,
+        _: &App,
+    ) -> bool { false }
+    fn allow_native_close(&mut self, _: WindowId, cx: &mut Context<Self>) -> bool {
+        !self.close_blocked(cx)
+    }
     fn activation_lost(&mut self, _: &mut Context<Self>) {}
     fn activated(&mut self, _: &mut Window, _: &mut Context<Self>) {}
     fn outer_scroll(&self) -> Option<ScrollHandle> { None }
@@ -469,7 +478,7 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
     fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { super::clipboard_modify_view::ClipboardModifyView::begin_editor_transfer(self, source, target_popout) }
-    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let result = super::clipboard_modify_view::ClipboardModifyView::prepare_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx);
         if let Err(error) = &result { self.set_transfer_feedback(error.clone(), cx); }
         result
@@ -546,7 +555,7 @@ impl HostedUtility for super::snippets::SnippetsView {
     fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
         super::snippets::SnippetsView::begin_editor_transfer(self, source, target_popout, cx)
     }
-    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         super::snippets::SnippetsView::prepare_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx)
     }
     fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
@@ -698,6 +707,134 @@ impl HostedUtility for super::file_lock::FileLockView {
     }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
+impl HostedUtility for super::quick_notes::QuickNotesView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::QuickNotes;
+    const PANEL: Panel = Panel::NotesDialog;
+    const KEY: &'static str = "quick-notes";
+    const TITLE: &'static str = "Quick Notes";
+    const INITIAL: (f32, f32) = (360.0, 240.0);
+    const MINIMUM: (f32, f32) = (200.0, 150.0);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.quick_notes_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.quick_notes_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.quick_notes_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.quick_notes_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.quick_notes_view.clone() {
+            let view = view.read(cx);
+            if let Some((receipt, live)) = view.host_receipt().zip(view.host_liveness()) {
+                root.quick_notes_host_authority.install(receipt, live);
+            }
+        }
+        root.reattach_host_geometry::<Self>(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.quick_notes_view.clone() {
+            view.update(cx, |view, cx| {
+                if let Some(message) = message { view.report_host_message(message, cx); }
+            });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        root.remember_host_presentation(Self::KEY, mode, cx);
+        if mode == RememberedPresentation::Popout {
+            if let Some(view) = root.quick_notes_view.clone() {
+                if let (Some(receipt), Some(live)) = (view.read(cx).host_receipt(), view.read(cx).host_liveness()) {
+                    root.quick_notes_host_authority.install(receipt, live);
+                }
+            }
+        } else {
+            root.quick_notes_host_authority.clear();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        let Some(view) = root.quick_notes_view.clone() else { return; };
+        let (open, popout, rehosting, receipt, key, native) = {
+            let view = view.read(cx);
+            (view.open, view.popout(), view.rehosting(), view.host_receipt(), view.floating_workspace_key(), view.native_window())
+        };
+        if !open {
+            root.quick_notes_host_authority.clear();
+            root.retire_quick_notes_workspace_key(key, cx);
+            return;
+        }
+        if popout && !rehosting {
+            if let Some(receipt) = receipt {
+                if root.quick_notes_host_authority.retire(&receipt) {
+                    root.schedule_quick_notes_lost_recovery(view, receipt, native, cx);
+                }
+            }
+        }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root_handle() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting() }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        super::quick_notes::QuickNotesView::transfer_source_current(self, root, window, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        super::quick_notes::QuickNotesView::transfer_commit_current(self, root)
+    }
+    fn transfer_requires_activation(&self) -> bool {
+        super::quick_notes::QuickNotesView::transfer_requires_activation(self)
+    }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        super::quick_notes::QuickNotesView::begin_editor_transfer(self, source)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::quick_notes::QuickNotesView::prepare_editor_transfer(self, ticket, source, destination, target_popout, true, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::quick_notes::QuickNotesView::commit_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::quick_notes::QuickNotesView::restore_editor_transfer(self, ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, source_host_lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        super::quick_notes::QuickNotesView::recover_lost_source_editor_transfer(self, ticket, source, restored, source_host_lost, source_native, native, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_editor_transfer(ticket, source);
+    }
+    fn close_blocked(&self, cx: &App) -> bool { self.blocks_close(cx) }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.quick_notes_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.is_mounted_in(id, true)
+                && view.host_receipt().is_some_and(|receipt| {
+                    receipt.window == id
+                        && root.quick_notes_host_authority.current(&receipt, id)
+                        && root.quick_notes_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == id && popup.native == native
+                        })
+                })
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.is_mounted_in(id, true) && self.blocks_close(cx) {
+            self.report_host_message(super::quick_notes::WAIT, cx);
+            return false;
+        }
+        true
+    }
+    fn popout(&self) -> bool { self.popout() }
+    fn fenced(&self) -> bool { self.host_is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.set_hosted_popout(value); }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.set_hosted_rehosting(value); }
+    fn set_error(&mut self, value: Option<String>) { self.set_host_error(value); }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.set_host_geometry_error(value); }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.shutdown_host(cx); }
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
@@ -955,6 +1092,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::ClipboardHistory => &mut root.clipboard_retiring,
         utility_mount::UtilityKind::ClipboardModify => &mut root.clipboard_modify_retiring,
         utility_mount::UtilityKind::Snippets => &mut root.snippets_retiring,
+        utility_mount::UtilityKind::QuickNotes => &mut root.quick_notes_retiring,
     }
 }
 
@@ -1319,6 +1457,141 @@ impl RootWindow {
     pub(super) fn start_file_search_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::file_search::FileSearchView>(popout, gesture, source, None, None, cx);
     }
+    pub(super) fn drain_quick_notes_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::quick_notes::QuickNotesView>(cx, detach);
+    }
+    pub(super) fn start_quick_notes_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::quick_notes::QuickNotesView>(popout, gesture, source, None, None, cx);
+    }
+    pub(super) fn schedule_quick_notes_lost_recovery(
+        &mut self,
+        workspace: Entity<super::quick_notes::QuickNotesView>,
+        receipt: super::quick_notes_host::HostReceipt,
+        source_native: Option<NativeWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_window) = self.root_window else { return; };
+        let Some(root_native) = self.native_window else { return; };
+        let Some(source) = workspace.update(cx, |view, _| view.mark_lost_host_pending(&receipt)) else {
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let entity = workspace.entity_id();
+        let admission = self.restart_admission.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                let ready = root.update(cx, |root, cx| {
+                    if root.root_window.is_none_or(|window| window.window_id() != root_window.window_id())
+                        || root.native_window != Some(root_native)
+                        || root.restart_admission.is_fenced()
+                        || root.quick_notes_popup.is_some()
+                        || root.quick_notes_view.as_ref().is_none_or(|view| view.entity_id() != entity)
+                        || !native_window_is_valid(root_native)
+                    {
+                        return None;
+                    }
+                    let view = workspace.read(cx);
+                    if !view.lost_host_still_current(&receipt) {
+                        return None;
+                    }
+                    Some(view.lost_host_recovery_ready(&receipt, !root.restart_admission.is_fenced()))
+                }).ok().flatten();
+                let Some(ready) = ready else { break; };
+                if !ready {
+                    cx.background_executor().timer(Duration::from_millis(40)).await;
+                    continue;
+                }
+                let permit = admission.admit();
+                let Some(permit) = permit else {
+                    cx.background_executor().timer(Duration::from_millis(40)).await;
+                    continue;
+                };
+                let attempt = {
+                    let _permit = permit;
+                    update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
+                        if !view.lost_host_still_current(&receipt)
+                            || !view.lost_host_recovery_ready(&receipt, !admission.is_fenced())
+                            || admission.is_fenced()
+                            || window.window_handle().window_id() != root_window.window_id()
+                        {
+                            return Err("Quick Notes lost-host recovery was superseded.".to_owned());
+                        }
+                        let existing = view.lost_recovery_ticket_id(&receipt);
+                        let ticket = if let Some(ticket) = existing {
+                            ticket
+                        } else {
+                            if !source.is_current() {
+                                return Err("Quick Notes source mount changed before lost-host recovery.".to_owned());
+                            }
+                            let ticket = view.begin_lost_host_recovery(&source, cx)?;
+                            view.replace_mount(root_window, Some(root_native), window, cx);
+                            view.set_hosted_popout(false);
+                            ticket
+                        };
+                        let destination = view.receipt();
+                        if !destination.is_current()
+                            || !view.is_mounted_in(root_window.window_id(), false)
+                        {
+                            return Err("Quick Notes attached recovery mount is unavailable.".to_owned());
+                        }
+                        view.recover_lost_source_editor_transfer(
+                            Some(ticket),
+                            &source,
+                            &destination,
+                            true,
+                            source_native,
+                            Some(root_native),
+                            window,
+                            cx,
+                        )?;
+                        view.set_hosted_rehosting(false);
+                        view.report_lost_recovery_message(cx);
+                        Ok((view.floating_workspace_key(), view.floating_mount_identity()))
+                    })
+                };
+                match attempt {
+                    Ok(Ok((key, mount))) => {
+                        let mounted = root.update(cx, |root, cx| {
+                            if root.root_window.is_none_or(|window| window.window_id() != root_window.window_id())
+                                || root.native_window != Some(root_native)
+                                || root.quick_notes_view.as_ref().is_none_or(|view| {
+                                    view.entity_id() != entity
+                                        || !view.read(cx).open
+                                        || view.read(cx).floating_mount_identity() != mount
+                                })
+                            {
+                                return false;
+                            }
+                            root.quick_notes_host_authority.clear();
+                            root.floating_workspace.mount_preserving_focus(key, mount);
+                            root.remember_host_presentation("quick-notes", RememberedPresentation::Docked, cx);
+                            cx.notify();
+                            true
+                        }).unwrap_or(false);
+                        if mounted {
+                            break;
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let _ = workspace.update(cx, |view, cx| {
+                            if view.lost_host_still_current(&receipt) {
+                                view.report_host_message(error, cx);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        let _ = workspace.update(cx, |view, cx| {
+                            if view.lost_host_still_current(&receipt) {
+                                view.report_host_message(message, cx);
+                            }
+                        });
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+            }
+        }).detach();
+    }
     pub(super) fn start_json_rehost(
         &mut self,
         popout: bool,
@@ -1485,7 +1758,7 @@ impl RootWindow {
                                 if !view.mounted(local_id, true) {
                                     return true;
                                 }
-                                if view.rehosting() || view.close_blocked(cx) {
+                                if view.rehosting() || !view.allow_native_close(local_id, cx) {
                                     return false;
                                 }
                                 let _ = view.root().update(cx, |root, cx| T::drain(root, cx, true));
@@ -1660,7 +1933,8 @@ impl RootWindow {
                                     && (receipt.is_current()
                                         || T::workspace(root)
                                             .as_ref()
-                                            .is_some_and(|view| !view.read(cx).open()))
+                                            .is_some_and(|view| !view.read(cx).open())
+                                        || T::close_observer_current(root, id, native, cx))
                                 {
                                     T::drain(root, cx, true);
                                     *T::popup_mut(root) = None;
