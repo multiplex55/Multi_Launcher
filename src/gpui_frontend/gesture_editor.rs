@@ -1,6 +1,7 @@
 //! Retained checked editor for the supported Mouse Gestures subset.
 use super::*;
 pub(super) mod host;
+use gpui_kit::base::Selectable;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
@@ -730,10 +731,30 @@ impl Render for GestureEditor {
         if self.host_popout {
             panel = self.render_native_controls(panel, busy, cx);
         }
-        panel = self.render_catalog_controls(panel, busy, cx);
-        if let Some((index, row)) = self.selected.zip(self.selected_basis.clone()) {
-            panel = self.render_selected_controls(panel, index, row, busy, window, cx);
+        let toolbar = self.render_toolbar(
+            div().id("gesture-toolbar").flex().flex_wrap().items_center().gap_2(),
+            busy,
+            cx,
+        );
+        let selected = self.selected.zip(self.selected_basis.clone());
+        let mut catalog = self.render_catalog_controls(
+            div().id("gesture-catalog").flex().flex_col().gap_1().max_h(px(240.)).overflow_y_scroll(),
+            busy,
+            cx,
+        );
+        let mut detail = div().id("gesture-details").flex().flex_col().gap_2();
+        if let Some((index, row)) = selected {
+            catalog = self.render_selected_catalog_controls(catalog, index, &row, busy, window, cx);
+            detail = self.render_selected_controls(detail, index, row, busy, cx);
         }
+        let split = div().flex().flex_wrap().gap_3()
+            .child(div().flex().flex_col().gap_1().flex_basis(px(230.)).flex_grow(2.).min_w(px(0.0))
+                .child(Label::new("Gestures"))
+                .child(catalog))
+            .child(div().flex().flex_col().gap_1().flex_basis(px(280.)).flex_grow(3.).min_w(px(0.0))
+                .child(detail));
+        panel = panel.child(toolbar).child(split);
+        panel = self.render_preferences(panel, busy, cx);
         self.render_feedback(panel, busy, cx)
     }
 }
@@ -773,29 +794,50 @@ impl GestureEditor {
     }
 
     #[inline(never)]
+    fn render_preferences(
+        &self,
+        panel: Stateful<Div>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut toolbar = div().flex().flex_wrap().items_center().gap_2();
+        let receipt = self.mount.clone();
+        toolbar = toolbar.child(Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+            if !view.busy && receipt.is_current() && view.current(window, cx) { view.enabled = !view.enabled; cx.notify(); }
+        })));
+        let receipt = self.mount.clone();
+        toolbar = toolbar.child(Button::new("gesture-practice").label(format!("Practice: {}", self.practice)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+            if !view.busy && receipt.is_current() && view.current(window, cx) { view.practice = !view.practice; cx.notify(); }
+        })));
+        toolbar = toolbar.child(Button::new("gesture-save-settings").label("Save settings / retry capture").disabled(busy || self.snapshot.is_none() || !self.settings_baseline_valid).on_click(cx.listener(|view, _, window, cx| view.save_preferences(window, cx))));
+        panel.child(toolbar)
+    }
+
+    #[inline(never)]
+    fn render_toolbar(
+        &self,
+        mut panel: Stateful<Div>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        panel = panel.child(Button::new("gesture-add").label("Add gesture").disabled(busy || self.snapshot.is_none()).on_click(cx.listener(|view, _, window, cx| view.run(Some(GestureEdit::Add), window, cx))));
+        panel = panel.child(Button::new("gesture-reload").label("Reload gestures").disabled(busy).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))));
+        panel
+    }
+
+    #[inline(never)]
     fn render_catalog_controls(
         &self,
         mut panel: Stateful<Div>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let receipt = self.mount.clone();
-        panel = panel.child(Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if !view.busy && receipt.is_current() && view.current(window, cx) { view.enabled = !view.enabled; cx.notify(); }
-        })));
-        let receipt = self.mount.clone();
-        panel = panel.child(Button::new("gesture-practice").label(format!("Practice: {}", self.practice)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if !view.busy && receipt.is_current() && view.current(window, cx) { view.practice = !view.practice; cx.notify(); }
-        })));
-        panel = panel.child(Button::new("gesture-save-settings").label("Save settings / retry capture").disabled(busy || self.snapshot.is_none() || !self.settings_baseline_valid).on_click(cx.listener(|view, _, window, cx| view.save_preferences(window, cx))));
-        panel = panel.child(Button::new("gesture-reload").label("Reload gestures").disabled(busy).on_click(cx.listener(|view, _, window, cx| view.run(None, window, cx))));
-        panel = panel.child(Button::new("gesture-add").label("Add gesture").disabled(busy || self.snapshot.is_none()).on_click(cx.listener(|view, _, window, cx| view.run(Some(GestureEdit::Add), window, cx))));
         if let Some(snapshot) = &self.snapshot {
             for (index, row) in snapshot.database.gestures.iter().enumerate() {
                 let label = multi_launcher::mouse_gestures::db::format_gesture_label(row);
                 let mount = self.mount.clone();
                 let expected = row.clone();
-                panel = panel.child(Button::new(SharedString::from(format!("gesture-row-{index}"))).label(label).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+                panel = panel.child(Button::new(SharedString::from(format!("gesture-row-{index}"))).label(label).selected(self.selected == Some(index)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
                     if !view.busy && mount.is_current() && view.current(window, cx) && view.snapshot.as_ref().is_some_and(|snapshot| view.owner.editor_snapshot_is_current(snapshot) && snapshot.database.gestures.get(index) == Some(&expected)) {
                         if view.selected == Some(index) { return; }
                         if view.dirty(cx) { view.status = Some("Save or discard the current draft before selecting another gesture.".into()); cx.notify(); }
@@ -814,7 +856,6 @@ impl GestureEditor {
         index: usize,
         row: multi_launcher::mouse_gestures::db::GestureEntry,
         busy: bool,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let editable_execute = (row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four)
@@ -822,19 +863,35 @@ impl GestureEditor {
         for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(binding_index, binding)| binding.kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery && Some(*binding_index) != editable_execute) {
             panel = panel.child(div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}"))).child(Label::new(format!("{} (read-only)", binding.label))));
         }
-        let rename_row = row.clone();
-        let rename_mount = self.mount.clone();
-        panel = panel.child(Button::new("gesture-rename").label("Rename").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if rename_mount.is_current() && rename_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&rename_row) { view.present_rename(window, cx); }
-        })));
         if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
-            panel = self.render_enablement(panel, index, &row, busy, window, cx);
             panel = self.render_directions_and_query(panel, index, &row, busy, cx);
             panel = self.render_executable(panel, index, row, editable_execute, busy, cx);
         } else {
             panel = panel.child(Label::new("This direction mode is read-only."));
         }
         panel
+    }
+
+    #[inline(never)]
+    fn render_selected_catalog_controls(
+        &self,
+        panel: Stateful<Div>,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        busy: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut controls = div().id("gesture-selected-actions").flex().flex_wrap().items_center().gap_2();
+        let rename_row = row.clone();
+        let rename_mount = self.mount.clone();
+        controls = controls.child(Button::new("gesture-rename").label("Rename").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+            if rename_mount.is_current() && rename_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&rename_row) { view.present_rename(window, cx); }
+        })));
+        if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
+            controls = self.render_enablement(controls, index, row, busy, window, cx);
+        }
+        panel.child(controls)
     }
 
     #[inline(never)]
