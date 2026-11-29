@@ -2770,3 +2770,7 @@ PID 11356 replayed the dirty attached-to-native-to-attached round trip on the ca
 ### P0.18 confirmed Delete action
 
 The GPUI catalog now offers Delete alongside Rename for the selected gesture. Cancel leaves the draft and database untouched. Confirmation rechecks the retained mount and selected row before the existing checked transaction validates the published revision and exact database bytes. Unsaved drafts must be resolved before deletion. A successful delete clears selection so a shifted row cannot inherit the deleted gesture's draft. The locked fast-dev launcher check passed. Focused Nextest run 8796610c-839e-4f41-a97b-01513e3bdb58 passed the stale-row and sibling-preservation regression. Live confirmation and cancel replay remain open.
+
+### P0.18 Bind Set Query dialog
+
+A selected four-direction gesture can create its first Set Query binding through a private Bind action draft. Cancel does not commit. Save checks the selected row and mount and uses the existing checked database transaction. The locked launcher check and build passed. In the disposable attached Windows replay, Cancel left the create action available, then Save projected TEST and HASH into the retained editor. The database contained one enabled Set Query binding and PID 1852 exited 0. Native modal replay, the stock Search route, additional bindings, and the other Bind action modes remain open.

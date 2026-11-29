@@ -127,6 +127,7 @@ impl GestureOperationReceipt {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowProjection {
+    Query,
     Selection,
     Directions,
     Execute,
@@ -422,6 +423,8 @@ impl GestureEditor {
         let Some(row) = &self.selected_basis else { return; };
         if projection == RowProjection::Selection {
             self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
+        }
+        if matches!(projection, RowProjection::Selection | RowProjection::Query) {
             let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
             self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
             self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
@@ -459,8 +462,9 @@ impl GestureEditor {
             projection != Some(RowProjection::Selection)
                 && ((projection != Some(RowProjection::Directions)
                 && self.tokens.read(cx).value().as_str() != row.tokens)
-                || self.binding.read(cx).value().as_str() != binding.map_or("", |item| item.label.as_str())
-                || self.query.read(cx).value().as_str() != binding.map_or("", |item| item.action.as_str())
+                || (projection != Some(RowProjection::Query)
+                    && (self.binding.read(cx).value().as_str() != binding.map_or("", |item| item.label.as_str())
+                        || self.query.read(cx).value().as_str() != binding.map_or("", |item| item.action.as_str())))
                 || (projection != Some(RowProjection::Execute)
                     && (self.execute_label.read(cx).value().as_str() != executable.map_or("", |item| item.label.as_str())
                         || self.execute_target.read(cx).value().as_str() != executable.map_or("", |item| item.action.as_str())
@@ -532,6 +536,50 @@ impl GestureEditor {
         if self.mount.is_current() && self.current(window, cx) && window.has_active_dialog(cx) { self.name.focus_handle(cx).focus(window, cx); }
     }
 
+    fn open_query_binding(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let label = cx.new(|cx| InputState::new(window, cx).placeholder("Binding name"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search query"));
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let label = label.clone();
+            let query = query.clone();
+            let owner = owner.clone();
+            let mount = mount.clone();
+            let expected = expected.clone();
+            alert.title(Label::new("Bind action"))
+                .description(div().flex().flex_col().gap_2()
+                    .child(Label::new("Set Query"))
+                    .child(Input::new(&label).aria_label("Binding name"))
+                    .child(Input::new(&query).aria_label("Search query")))
+                .close_button(true).keyboard(false).confirm()
+                .on_ok(move |_, window, app| {
+                    let label = label.read(app).value().to_string();
+                    let query = query.read(app).value().to_string();
+                    if label.trim().is_empty() || query.trim().is_empty() || query.contains(['\r', '\n']) {
+                        return false;
+                    }
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    let expected = expected.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if mount.is_current() && mount.matches(&view.mount)
+                                && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+                                && !view.dirty(cx)
+                            {
+                                view.run(Some(GestureEdit::SetQuery { index, expected, binding: None, label, query }), window, cx);
+                            }
+                        });
+                    });
+                    true
+                })
+        });
+    }
+
     fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let owner = cx.weak_entity();
@@ -580,6 +628,7 @@ impl GestureEditor {
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
+        let new_query = matches!(edit, Some(GestureEdit::SetQuery { binding: None, .. }));
         let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
         let edited = edit.is_some();
         if added && self.dirty(cx) { self.status = Some("Save or discard the current draft before adding a gesture.".into()); cx.notify(); return; }
@@ -646,6 +695,8 @@ impl GestureEditor {
                                     Some(RowProjection::Selection)
                                 } else if directions {
                                     Some(RowProjection::Directions)
+                                } else if new_query {
+                                    Some(RowProjection::Query)
                                 } else if execute && view.selected_basis.as_ref().is_some_and(|row| row.bindings.iter().any(editable_executable)) {
                                     Some(RowProjection::Execute)
                                 } else {
@@ -663,7 +714,7 @@ impl GestureEditor {
                     Some(add_rename)
                 });
                 let Some(add_rename) = add_rename else { return; };
-                if !added && !directions && !execute { return; }
+                if !added && !directions && !execute && !new_query { return; }
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if !view.open || view.operation_generation != receipt.generation
                         || view.host.window_id() != receipt.host.window
@@ -1012,11 +1063,18 @@ impl GestureEditor {
             let tokens = view.tokens.read(cx).value().to_string();
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
         })));
-        panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
-        panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
         let binding = row.bindings.iter().position(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
         let query_mount = self.mount.clone();
         let query_row = row.clone();
+        if binding.is_none() {
+            return panel.child(Button::new("gesture-bind-query").label("Bind Set Query").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
+                if query_mount.is_current() && query_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&query_row) {
+                    view.open_query_binding(index, query_row.clone(), window, cx);
+                }
+            })));
+        }
+        panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
+        panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
         panel = panel.child(Button::new("gesture-save-query").label("Save Set Query").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) { return; }
             let label = view.binding.read(cx).value().to_string();
