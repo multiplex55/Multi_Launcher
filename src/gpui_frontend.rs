@@ -71,6 +71,7 @@ mod tempfile_view;
 mod tempfile_alias;
 mod tempfile_floating;
 mod timer_view;
+mod timer_host;
 mod todo_view;
 mod calendar_view;
 mod calendar_results;
@@ -2616,6 +2617,8 @@ struct RootWindow {
     calculation_pad_native_host: calculation_pad_host::HostOwner,
     calculation_pad_retiring_windows: Vec<RetiringHashWindow>,
     timer_view: Option<Entity<timer_view::TimerView>>,
+    timer_popup: Option<utility_mount::UtilityPopup>,
+    timer_retiring: Vec<RetiringHashWindow>,
     todo_view: Option<Entity<todo_view::TodoView>>,
     todo_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>,
     todo_wake: Arc<HashWakeSignal>,
@@ -3870,6 +3873,7 @@ enum RootCloseBlocker {
     TempfileSave,
     TempfileAlias,
     TimerOperation,
+    TimerRehost,
     GestureEditor,
     DashboardEditor,
     FileSearchEffect,
@@ -7396,6 +7400,7 @@ impl RootWindow {
         self.drain_hash_native_geometry(cx, false);
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
+        self.drain_timer_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
         self.drain_regex_native_geometry(cx, false);
@@ -7562,6 +7567,23 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Quick Notes window has no checked native handle.".to_owned()); }
+        }
+
+        if self.timer_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.rehosting || view.recovery_pending()
+                || (view.open && view.host_popout && self.timer_popup.is_none())
+        }) {
+            return Err("Timer or Alarm is changing presentation or recovering its native window.".to_owned());
+        }
+        self.timer_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.timer_retiring.is_empty() {
+            return Err("A previous Timer or Alarm window has not retired yet.".to_owned());
+        }
+        if let Some(popup) = &self.timer_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Timer or Alarm window has no checked native handle.".to_owned()); }
         }
 
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
@@ -7877,6 +7899,7 @@ impl RootWindow {
         self.drain_hash_native_geometry(cx, true);
         self.drain_settings_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
+        self.drain_timer_geometry(cx, true);
 
         self.query
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -7907,6 +7930,7 @@ impl RootWindow {
             session.set_algorithm(snapshot.drafts.hash.algorithm);
         }
         self.root_visibility.deactivate();
+        if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         self.snippets_search.wake.close();
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
@@ -12957,6 +12981,7 @@ impl RootWindow {
             Some(RootCloseBlocker::TempfileAlias) => { self.restart_status = Some(tempfile_alias::WAIT.to_owned()); }
             Some(RootCloseBlocker::TempfileSave) => { self.restart_status = Some(tempfile_view::WAIT.to_owned()); }
             Some(RootCloseBlocker::TimerOperation) => { self.restart_status = Some(timer_view::WAIT.to_owned()); }
+            Some(RootCloseBlocker::TimerRehost) => { self.restart_status = Some("Wait for the Timer or Alarm window transition and native window retirement to finish before closing.".to_owned()); }
             Some(RootCloseBlocker::GestureEditor) => { self.restart_status = Some("Finish the Mouse Gestures operation, or save or discard its draft before closing.".into()); }
             Some(RootCloseBlocker::DashboardEditor) => { self.restart_status = Some(dashboard_editor::WAIT.into()); }
             Some(RootCloseBlocker::SnippetsSave) => { self.restart_status = Some(snippets::SAVE_WAIT.to_owned()); }
@@ -13052,6 +13077,7 @@ impl RootWindow {
         self.hash_docked_resize.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         self.drain_hash_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
+        self.drain_timer_geometry(cx, true);
         self.drain_xml_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -13064,8 +13090,11 @@ impl RootWindow {
         if let Some(popup) = self.snippets_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_clipboard.extend(std::mem::take(&mut self.quick_notes_retiring));
         if let Some(popup) = self.quick_notes_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        let mut retiring_timer = std::mem::take(&mut self.timer_retiring);
+        if let Some(popup) = self.timer_popup.take() { retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+        if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
@@ -13097,6 +13126,7 @@ impl RootWindow {
             }).await;
             if let Err(error) = stopped { tracing::warn!(%error, "Mouse Gestures teardown will be retried after the GPUI loop"); }
             for retiring in retiring_clipboard { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
+            for retiring in retiring_timer { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_search { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_regex { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_calculation_pad { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
@@ -13119,6 +13149,9 @@ impl RootWindow {
         cx: &App,
     ) -> Option<RootCloseBlocker> {
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
+        if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
+            || self.timer_retiring.iter().any(|window| window.native_window.is_none())
+        { return Some(RootCloseBlocker::TimerRehost); }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::DashboardEditor); }
         if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) { return Some(RootCloseBlocker::GestureEditor); }
         if self.clipboard_modify_startup.pending || self.clipboard_modify_startup.refresh_pending || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close() || view.read(cx).rehosting) { return Some(RootCloseBlocker::ClipboardModifyBlocked); }
@@ -16960,6 +16993,9 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.dock_destination_current(receipt, window) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::Timer => self.timer_view.as_ref().is_some_and(|view| {
+                view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::Settings => {
                 self.settings_dock_destination_current(receipt, window, cx)
             }
@@ -17794,9 +17830,11 @@ pub(crate) fn run_foundation_window(
                     root.drain_clipboard_modify_geometry(cx, true);
                     root.drain_snippets_geometry(cx, true);
                     root.drain_quick_notes_geometry(cx, true);
+                    root.drain_timer_geometry(cx, true);
                     root.drain_settings_native_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+                    if let Some(view) = &root.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -18080,6 +18118,8 @@ pub(crate) fn run_foundation_window(
                 calculation_pad_native_host: calculation_pad_host::HostOwner::default(),
                 calculation_pad_retiring_windows: Vec::new(),
                 timer_view: None,
+                timer_popup: None,
+                timer_retiring: Vec::new(),
                 todo_view: None,
                 todo_owner: todo_slot_for_root.clone(),
                 todo_wake: todo_wake_for_root.clone(),
@@ -18523,7 +18563,7 @@ pub(crate) fn run_foundation_window(
                 match blocker {
                     None => {
                         let deferred = root_for_window_close.update(app, |root, cx| {
-                            if root.gesture_owner.is_some() || root.timer_session.is_some() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
+                            if root.gesture_owner.is_some() || root.timer_session.is_some() || root.timer_popup.is_some() || !root.timer_retiring.is_empty() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
                         }).unwrap_or(true);
                         if deferred { return false; }
                         let _ = root_for_window_close.update(app, |root, cx| {
@@ -18559,7 +18599,7 @@ pub(crate) fn run_foundation_window(
                             .unwrap_or(false);
                         if close_now {
                             let deferred = root_for_window_close.update(app, |root, cx| {
-                                if root.gesture_owner.is_some() || root.timer_session.is_some() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
+                                if root.gesture_owner.is_some() || root.timer_session.is_some() || root.timer_popup.is_some() || !root.timer_retiring.is_empty() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
                             }).unwrap_or(true);
                             if deferred { return false; }
                             let _ = root_for_window_close.update(app, |root, cx| {
@@ -18655,6 +18695,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::TempfileAlias) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(tempfile_alias::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TempfileSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(tempfile_view::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TimerOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(timer_view::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::TimerRehost) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Timer or Alarm window transition and native window retirement to finish before closing.".to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::GestureEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Finish the Mouse Gestures operation, or save or discard its draft before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DashboardEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(dashboard_editor::WAIT.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SnippetsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(snippets::SAVE_WAIT.to_owned()); cx.notify(); }); false }
@@ -18755,6 +18796,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_hash_native_geometry(cx, true);
                         root.drain_settings_native_geometry(cx, true);
                         root.drain_quick_notes_geometry(cx, true);
+                        root.drain_timer_geometry(cx, true);
                     });
                     hash_wake_signal_for_root_close.close();
                     hash_window_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
@@ -18775,6 +18817,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_hash_native_geometry(cx, false);
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
+                        root.drain_timer_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
@@ -19322,8 +19365,10 @@ pub(crate) fn run_foundation_window(
                                 let snippets_view = snippets_receipt.as_ref().and_then(|_| root.snippets_view.as_ref()).cloned();
                                 let quick_notes_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::QuickNotes).map(|(mount, _)| mount.clone());
                                 let quick_notes_view = quick_notes_receipt.as_ref().and_then(|_| root.quick_notes_view.as_ref()).cloned();
+                                let timer_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Timer).map(|(mount, _)| mount.clone());
+                                let timer_view = timer_receipt.as_ref().and_then(|_| root.timer_view.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
+                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19375,6 +19420,22 @@ pub(crate) fn run_foundation_window(
                                                 && receipt.is_current()
                                                 && root.floating_workspace.is_mounted(key, mount)
                                                 && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (timer_view, timer_receipt) {
+                                    if root.utility_destination_current(utility_mount::UtilityKind::Timer, &receipt, window.window_handle().window_id(), cx) {
+                                        let mount = view.read(cx).floating_mount_identity();
+                                        let key = floating_workspace::FloatingWindowKey::Timer;
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            utility_focus_delivered = view.update(cx, |tool, cx| {
+                                                tool.focus_host(window, cx);
+                                                tool.contains_focus(window, cx)
+                                            }) && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key)
+                                                && root.utility_destination_current(utility_mount::UtilityKind::Timer, &receipt, window.window_handle().window_id(), cx);
                                             cx.notify();
                                         }
                                     }

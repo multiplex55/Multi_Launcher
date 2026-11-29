@@ -106,6 +106,8 @@ trait HostedUtility: Render + Sized + 'static {
     fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>);
     fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>);
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>);
+    fn rollback_staged_dock(_: &mut RootWindow, _: &mut Context<RootWindow>) {}
+    fn recover_to_dock(_: &mut RootWindow, _: &mut Context<RootWindow>) {}
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>);
     fn observe(root: &mut RootWindow, id: WindowId, cx: &mut Context<RootWindow>);
     fn root(&self) -> WeakEntity<RootWindow>;
@@ -114,6 +116,7 @@ trait HostedUtility: Render + Sized + 'static {
     fn transfer_source_current(&self, _: &RootWindow, _: &Window, _: &App, _: bool) -> bool { true }
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
+    fn accept_dock_visibility_revision(&mut self, _: u64) {}
     fn begin_editor_transfer(&mut self, _: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { Ok(None) }
     fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
     fn commit_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
@@ -133,6 +136,7 @@ trait HostedUtility: Render + Sized + 'static {
     fn activation_lost(&mut self, _: &mut Context<Self>) {}
     fn activated(&mut self, _: &mut Window, _: &mut Context<Self>) {}
     fn outer_scroll(&self) -> Option<ScrollHandle> { None }
+    fn outer_scroll_in(&self, _: WindowId) -> Option<ScrollHandle> { self.outer_scroll() }
     fn popout(&self) -> bool;
     fn fenced(&self) -> bool;
     fn receipt(&self) -> utility_mount::MountReceipt;
@@ -838,6 +842,131 @@ impl HostedUtility for super::quick_notes::QuickNotesView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::timer_view::TimerView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Timer;
+    const PANEL: Panel = Panel::TimerDialog;
+    const KEY: &'static str = "timer";
+    const TITLE: &'static str = "Timer";
+    const INITIAL: (f32, f32) = (480.0, 320.0);
+    const MINIMUM: (f32, f32) = (300.0, 220.0);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.timer_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.timer_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.timer_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.timer_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) {
+        root.drain_timer_geometry(cx, detach);
+    }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.reattach_host_geometry::<Self>(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.timer_view.clone() {
+            view.update(cx, |view, cx| {
+                if let Some(message) = message { view.feedback = Some(message); }
+                cx.notify();
+            });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, _: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(timer_view::FLOATING_KEY);
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.timer_view.as_ref() {
+            let view = view.read(cx);
+            if view.open { root.floating_workspace.mount_preserving_focus(timer_view::FLOATING_KEY, view.floating_mount_identity()); }
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        let Some(view) = root.timer_view.clone() else { return; };
+        let lost = view.update(cx, |view, cx| view.host_retired(cx));
+        if let Some(receipt) = lost {
+            root.schedule_timer_lost_recovery(view, receipt, cx);
+        } else {
+            let key = timer_view::FLOATING_KEY;
+            root.floating_workspace.unmount(key);
+        }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        self.transfer_source_current(root, window, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.transfer_commit_current(root, cx)
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn accept_dock_visibility_revision(&mut self, revision: u64) {
+        self.record_dock_visibility_revision(revision);
+    }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_editor_transfer(source, target_popout, cx)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_editor_transfer(ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_editor_transfer(ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.restore_editor_transfer(ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, source_lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.recover_lost_source_editor_transfer(ticket, source, restored, source_lost, source_native, native, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_editor_transfer(ticket, source);
+    }
+    fn close_blocked(&self, _: &App) -> bool { self.is_busy() || self.rehosting || self.recovery_pending() }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.timer_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.is_mounted_in(id, true)
+                && view.host_native == native
+                && root.timer_popup.as_ref().is_some_and(|popup| {
+                    popup.window.window_id() == id && popup.native == native
+                })
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.is_mounted_in(id, true) {
+            if self.is_busy() || self.rehosting {
+                self.feedback = Some(super::timer_view::WAIT.to_owned());
+                cx.notify();
+                return false;
+            }
+            self.close_from_native(id);
+        }
+        true
+    }
+    fn popout(&self) -> bool { self.host_popout }
+    fn fenced(&self) -> bool { self.is_busy() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_mount(host, native, window, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.host_popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.feedback = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.feedback = value; }
+    fn after_dock(&mut self, _window: &mut Window, _cx: &mut Context<Self>) { }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.body_scroll_handle()) }
+    fn outer_scroll_in(&self, window: WindowId) -> Option<ScrollHandle> { self.outer_scroll_for_window(window) }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.shutdown_host(cx); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 struct UtilityShell<T: HostedUtility> {
     workspace: Entity<T>,
     _activation: Subscription,
@@ -845,6 +974,64 @@ struct UtilityShell<T: HostedUtility> {
 
 fn native_popup_is_lost(native: Option<NativeWindow>) -> bool {
     native.is_some_and(|native| !native_window_is_valid(native))
+}
+
+fn timer_native_fresh_open_current_in_root(
+    root: &RootWindow,
+    workspace: &Entity<super::timer_view::TimerView>,
+    popup: AnyWindowHandle,
+    native: NativeWindow,
+    source: &super::timer_host::HostReceipt,
+    attempt: u64,
+    cx: &App,
+) -> bool {
+    !root.restart_admission.is_fenced()
+        && root.timer_view.as_ref().is_some_and(|view| view.entity_id() == workspace.entity_id())
+        && root.timer_popup.as_ref().is_some_and(|tracked| {
+            tracked.window.window_id() == popup.window_id() && tracked.native == Some(native)
+        })
+        && workspace.read(cx).native_fresh_open_current(source, attempt, popup.window_id(), native)
+}
+
+fn timer_native_fresh_open_current(
+    root: &WeakEntity<RootWindow>,
+    workspace: &Entity<super::timer_view::TimerView>,
+    popup: AnyWindowHandle,
+    native: NativeWindow,
+    source: &super::timer_host::HostReceipt,
+    attempt: u64,
+    cx: &mut AsyncApp,
+) -> bool {
+    root.update(cx, |root, cx| {
+        timer_native_fresh_open_current_in_root(root, workspace, popup, native, source, attempt, cx)
+    }).unwrap_or(false)
+}
+
+fn timer_native_fresh_open_source_current(
+    root: &WeakEntity<RootWindow>,
+    workspace: &Entity<super::timer_view::TimerView>,
+    popup: AnyWindowHandle,
+    native: NativeWindow,
+    source: &super::timer_host::HostReceipt,
+    attempt: u64,
+    source_root_window: WindowId,
+    source_native: NativeWindow,
+    source_visibility_revision: u64,
+    cx: &mut AsyncApp,
+) -> bool {
+    root.update(cx, |root, cx| {
+        timer_native_fresh_open_current_in_root(root, workspace, popup, native, source, attempt, cx)
+            && root.root_window.is_some_and(|window| window.window_id() == source_root_window)
+            && root.native_window == Some(source_native)
+            && root.root_visibility.request_revision.load(Ordering::Acquire) == source_visibility_revision
+            && super::json_utility::native_host_current(
+                &root.root_visibility,
+                source_visibility_revision,
+                Some(source_native),
+                false,
+            )
+            && current_foreground_identity() == Some(source_native.identity)
+    }).unwrap_or(false)
 }
 
 fn recover_lost_dock_source<T: HostedUtility>(
@@ -914,7 +1101,7 @@ fn recover_lost_dock_source<T: HostedUtility>(
         return false;
     }
 
-    update_kit_window_content(root_window, workspace, cx, |view, window, cx| {
+    let recovered = update_kit_window_content(root_window, workspace, cx, |view, window, cx| {
         if window.window_handle().window_id() != root_window.window_id()
             || !view.open()
             || !view.rehosting()
@@ -960,7 +1147,11 @@ fn recover_lost_dock_source<T: HostedUtility>(
         }
     })
     .ok()
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if recovered {
+        let _ = root.update(cx, |root, cx| T::recover_to_dock(root, cx));
+    }
+    recovered
 }
 
 fn restore_or_recover_dock_source<T: HostedUtility>(
@@ -1033,6 +1224,7 @@ fn restore_or_recover_dock_source<T: HostedUtility>(
             if T::popup(root).is_some_and(|old| old.window.window_id() == popup.window_id()) {
                 T::reattach(root, cx);
             }
+            T::rollback_staged_dock(root, cx);
         });
         return true;
     }
@@ -1068,7 +1260,7 @@ impl<T: HostedUtility> Render for UtilityShell<T> {
             .id(SharedString::from(format!("{}-popout-scroll", T::KEY)))
             .size_full()
             .overflow_y_scroll()
-            .when_some(self.workspace.read(cx).outer_scroll(), |div, scroll| div.track_scroll(&scroll))
+            .when_some(self.workspace.read(cx).outer_scroll_in(window.window_handle().window_id()), |div, scroll| div.track_scroll(&scroll))
             .when(
                 self.workspace
                     .read(cx)
@@ -1093,6 +1285,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::ClipboardModify => &mut root.clipboard_modify_retiring,
         utility_mount::UtilityKind::Snippets => &mut root.snippets_retiring,
         utility_mount::UtilityKind::QuickNotes => &mut root.quick_notes_retiring,
+        utility_mount::UtilityKind::Timer => &mut root.timer_retiring,
         utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
     }
 }
@@ -1461,6 +1654,90 @@ impl RootWindow {
     pub(super) fn drain_quick_notes_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::quick_notes::QuickNotesView>(cx, detach);
     }
+    pub(super) fn drain_timer_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::timer_view::TimerView>(cx, detach);
+    }
+    pub(super) fn reattach_timer_geometry(&mut self, cx: &mut Context<Self>) {
+        self.reattach_host_geometry::<super::timer_view::TimerView>(cx);
+    }
+    pub(super) fn request_native_timer_fresh_open(
+        &mut self,
+        workspace: Entity<super::timer_view::TimerView>,
+        popup: AnyWindowHandle,
+        native: NativeWindow,
+        source_root_window: WindowId,
+        source_native: NativeWindow,
+        source_visibility_revision: u64,
+        alarm: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((source, attempt)) = workspace.update(cx, |view, _| {
+            view.claim_native_fresh_open(popup.window_id(), native)
+        }) else {
+            return false;
+        };
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if !timer_native_fresh_open_source_current(
+                &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
+            ) {
+                return;
+            }
+            if !native_window_is_valid(native)
+                || set_native_window_visible(native, true).is_err()
+                || !timer_native_fresh_open_source_current(
+                    &root, &workspace, popup, native, &source, attempt, source_root_window, source_native, source_visibility_revision, cx,
+                )
+                || activate_native_window(native).is_err()
+                || current_foreground_identity() != Some(native.identity)
+                || !timer_native_fresh_open_current(&root, &workspace, popup, native, &source, attempt, cx)
+            {
+                return;
+            }
+            let geometry_drained = root.update(cx, |root, cx| {
+                if !timer_native_fresh_open_current_in_root(root, &workspace, popup, native, &source, attempt, cx) {
+                    return false;
+                }
+                root.drain_timer_geometry(cx, false);
+                true
+            }).unwrap_or(false);
+            if !geometry_drained { return; }
+            let reset = update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
+                if window.window_handle().window_id() != popup.window_id()
+                    || !window.is_window_active()
+                    || window.has_active_dialog(cx)
+                    || current_foreground_identity() != Some(native.identity)
+                    || !view.native_fresh_open_current(&source, attempt, popup.window_id(), native)
+                {
+                    return false;
+                }
+                view.reset_fresh_form(alarm, window, cx);
+                true
+            }).is_ok_and(|reset| reset);
+            if !reset { return; }
+            let _ = root.update(cx, |root, cx| {
+                if root.timer_popup.as_ref().is_some_and(|tracked| {
+                    tracked.window.window_id() == popup.window_id() && tracked.native == Some(native)
+                }) && root.timer_view.as_ref().is_some_and(|current| current.entity_id() == workspace.entity_id())
+                    && workspace.read(cx).is_mounted_in(popup.window_id(), true)
+                {
+                    root.reattach_timer_geometry(cx);
+                    root.remember_host_presentation("timer", RememberedPresentation::Popout, cx);
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+    pub(super) fn start_timer_rehost(
+        &mut self,
+        popout: bool,
+        gesture: Option<hash_dock::Gesture>,
+        source: utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_hosted_rehost::<super::timer_view::TimerView>(popout, gesture, source, None, None, cx);
+    }
     pub(super) fn start_quick_notes_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::quick_notes::QuickNotesView>(popout, gesture, source, None, None, cx);
     }
@@ -1586,6 +1863,89 @@ impl RootWindow {
                             if view.lost_host_still_current(&receipt) {
                                 view.report_host_message(message, cx);
                             }
+                        });
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+            }
+        }).detach();
+    }
+    pub(super) fn schedule_timer_lost_recovery(
+        &mut self,
+        workspace: Entity<super::timer_view::TimerView>,
+        receipt: super::timer_host::HostReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else { return; };
+        let Some(source) = workspace.update(cx, |view, _| view.lost_host_still_current(&receipt).then(|| view.mount_receipt())) else {
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let entity = workspace.entity_id();
+        let admission = self.restart_admission.clone();
+        cx.spawn(async move |_, cx| {
+            loop {
+                let ready = root.update(cx, |root, cx| {
+                    if root.root_window.is_none_or(|window| window.window_id() != root_window.window_id())
+                        || root.native_window != Some(root_native)
+                        || root.restart_admission.is_fenced()
+                        || root.timer_popup.is_some()
+                        || root.timer_view.as_ref().is_none_or(|view| view.entity_id() != entity)
+                        || !native_window_is_valid(root_native)
+                    { return None; }
+                    let view = workspace.read(cx);
+                    if !view.lost_host_still_current(&receipt) {
+                        return None;
+                    }
+                    Some(view.lost_host_recovery_ready(&receipt))
+                }).ok().flatten();
+                let Some(ready) = ready else { break; };
+                if !ready {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let Some(permit) = admission.admit() else {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let result = update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
+                    if !view.lost_host_recovery_ready(&receipt)
+                        || !receipt.mount.is_current()
+                        || admission.is_fenced()
+                        || window.window_handle().window_id() != root_window.window_id()
+                    { return Err("Timer lost-host recovery was superseded.".to_owned()); }
+                    let ticket = view.begin_lost_host_recovery(&receipt, cx)?;
+                    view.replace_mount(root_window, Some(root_native), window, cx);
+                    view.set_hosted_popout(false);
+                    let destination = view.receipt();
+                    view.recover_lost_source_editor_transfer(Some(ticket), &source, &destination, true, receipt.native, Some(root_native), window, cx)?;
+                    view.set_hosted_rehosting(false, cx);
+                    Ok(view.floating_mount_identity())
+                });
+                drop(permit);
+                match result {
+                    Ok(Ok(mount)) => {
+                        let attached = root.update(cx, |root, cx| {
+                            if root.root_window.is_none_or(|window| window.window_id() != root_window.window_id())
+                                || root.native_window != Some(root_native)
+                                || root.timer_view.as_ref().is_none_or(|view| view.entity_id() != entity
+                                    || view.read(cx).floating_mount_identity() != mount)
+                            { return false; }
+                            root.floating_workspace.mount_preserving_focus(super::timer_view::FLOATING_KEY, mount);
+                            root.remember_host_presentation("timer", RememberedPresentation::Docked, cx);
+                            cx.notify();
+                            true
+                        }).unwrap_or(false);
+                        if attached { break; }
+                    }
+                    Ok(Err(error)) => {
+                        let _ = workspace.update(cx, |view, cx| {
+                            if view.lost_host_still_current(&receipt) { view.feedback = Some(error); cx.notify(); }
+                        });
+                    }
+                    Err(error) => {
+                        let _ = workspace.update(cx, |view, cx| {
+                            if view.lost_host_still_current(&receipt) { view.feedback = Some(format!("{error:#}")); cx.notify(); }
                         });
                     }
                 }
@@ -2286,6 +2646,7 @@ impl RootWindow {
                         });
                     let accepted = if accepted && transfer_ticket.is_some() {
                         let committed = update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
+                            T::accept_dock_visibility_revision(view, revision);
                             let result = T::commit_editor_transfer(
                                 view,
                                 transfer_ticket,

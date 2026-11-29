@@ -46,7 +46,9 @@ pub(super) fn render_current_frame(
     }
     let key = FLOATING_KEY;
     let mount = view.read(cx).floating_mount_identity();
-    if !root.floating_workspace_mount_is_current(key, mount, cx) {
+    if !view.read(cx).frame_should_render(window.window_handle().window_id())
+        || !root.floating_workspace_mount_is_current(key, mount, cx)
+    {
         return None;
     }
     let available = root

@@ -17,7 +17,7 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 };
 
 pub(super) struct TypedTimerLane {
-    busy: Arc<AtomicBool>,
+    pub(super) busy: Arc<AtomicBool>,
     wake: Arc<HashWakeSignal>,
     released: AtomicBool,
 }
@@ -76,10 +76,26 @@ pub(super) struct TimerView {
     pub session: Arc<TimerSession>,
     busy: Arc<AtomicBool>,
     alarm: bool,
-    root: WeakEntity<RootWindow>,
+    view_id: gpui::EntityId,
+    pub(super) root: WeakEntity<RootWindow>,
+    visibility: RootVisibility,
     host: AnyWindowHandle,
+    pub(super) host_native: Option<NativeWindow>,
+    pub(super) host_popout: bool,
+    pub(super) rehosting: bool,
+    transition_generation: u64,
+    accepted_dock_visibility_revision: Option<u64>,
+    transfer_ticket: Option<timer_host::TransferTicket>,
+    pending_transfer: Option<timer_host::PreparedTransfer>,
+    lost_recovery_pending: bool,
+    native_close_requested: bool,
+    lost_host: Option<timer_host::HostReceipt>,
+    requested_focus: Option<timer_host::FocusTarget>,
+    operation_generation: u64,
+    tick_running: bool,
+    host_visibility_revision: u64,
     owner: utility_mount::MountOwner,
-    mount: utility_mount::MountReceipt,
+    pub(super) mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     frame_focus: FocusHandle,
     title_focus: FocusHandle,
@@ -97,7 +113,7 @@ pub(super) struct TimerView {
     observed_duration: Option<String>,
     label: Entity<InputState>,
     sound: usize,
-    feedback: Option<String>,
+    pub(super) feedback: Option<String>,
     pause_lease: Option<Arc<AtomicBool>>,
     pause_focus_guard: Option<Subscription>,
     pause_active_guard: Option<Subscription>,
@@ -110,35 +126,39 @@ impl TimerView {
         session: Arc<TimerSession>,
         busy: Arc<AtomicBool>,
         alarm: bool,
+        visibility: RootVisibility,
+        host_native: Option<NativeWindow>,
+        host_visibility_revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let duration = cx.new(|cx| InputState::new(window, cx).placeholder("Duration (for example 5m)"));
-        let duration_sub = cx.subscribe_in(&duration, window, |view: &mut Self, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) { view.sync_picker(window, cx); cx.notify(); }
-        });
-        let picker_hours = cx.new(|cx| InputState::new(window, cx).placeholder("Hours"));
-        let picker_minutes = cx.new(|cx| InputState::new(window, cx).placeholder("Minutes"));
-        let picker_seconds = cx.new(|cx| InputState::new(window, cx).placeholder("Seconds"));
-        let picker_subs = [&picker_hours, &picker_minutes, &picker_seconds].into_iter().enumerate().map(|(index, input)|
-            cx.subscribe_in(input, window, move |view: &mut Self, input, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) { return; }
-                if (index != 2 || !view.alarm) && input.focus_handle(cx).is_focused(window)
-                    && view.picker_changed(cx) {
-                    view.sync_picker(window, cx);
-                    if view.picker_changed(cx) { view.apply_picker(window, cx, false); }
-                }
-                cx.notify();
-            })).collect();
+        let inputs = Self::create_inputs(window, cx, ["", "", "", "", ""]);
+        let (duration_sub, picker_subs) = Self::subscribe_inputs(&inputs, window, cx);
         Self {
             open: true,
             session,
             busy,
             alarm,
+            view_id: cx.entity_id(),
             root,
+            visibility,
             host: window.window_handle(),
+            host_native,
+            host_popout: false,
+            rehosting: false,
+            transition_generation: 0,
+            accepted_dock_visibility_revision: None,
+            transfer_ticket: None,
+            pending_transfer: None,
+            lost_recovery_pending: false,
+            native_close_requested: false,
+            lost_host: None,
+            requested_focus: None,
+            operation_generation: 0,
+            tick_running: false,
+            host_visibility_revision,
             owner,
             mount,
             focus: cx.focus_handle(),
@@ -147,22 +167,201 @@ impl TimerView {
             resize_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::default(),
             collapsed: false,
-            duration,
+            duration: inputs.duration,
             _duration_sub: duration_sub,
-            picker_hours,
-            picker_minutes,
-            picker_seconds,
+            picker_hours: inputs.hours,
+            picker_minutes: inputs.minutes,
+            picker_seconds: inputs.seconds,
             _picker_subs: picker_subs,
             picker_parts: picker::Parts::default(),
             picker_projection: Default::default(),
             observed_duration: None,
-            label: cx.new(|cx| InputState::new(window, cx).placeholder("Label (optional)")),
+            label: inputs.label,
             sound: default_sound(),
             feedback: None,
             pause_lease: None,
             pause_focus_guard: None,
             pause_active_guard: None,
             painted_rows: Vec::new(),
+        }
+    }
+
+    fn create_inputs(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        values: [&str; 5],
+    ) -> timer_host::Inputs {
+        let duration = cx.new(|cx| InputState::new(window, cx).default_value(values[0]).placeholder("Duration (for example 5m)"));
+        let label = cx.new(|cx| InputState::new(window, cx).default_value(values[1]).placeholder("Label (optional)"));
+        let hours = cx.new(|cx| InputState::new(window, cx).default_value(values[2]).placeholder("Hours"));
+        let minutes = cx.new(|cx| InputState::new(window, cx).default_value(values[3]).placeholder("Minutes"));
+        let seconds = cx.new(|cx| InputState::new(window, cx).default_value(values[4]).placeholder("Seconds"));
+        timer_host::Inputs { duration, label, hours, minutes, seconds }
+    }
+
+    pub(super) fn reset_fresh_form(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.mount = self.owner.attach();
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        self.open = true;
+        self.alarm = alarm;
+        self.collapsed = false;
+        self.picker_parts = picker::Parts::default();
+        self.picker_projection = Default::default();
+        self.observed_duration = None;
+        self.duration.update(cx, |input, cx| input.set_value("", window, cx));
+        self.label.update(cx, |input, cx| input.set_value("", window, cx));
+        self.picker_hours.update(cx, |input, cx| input.set_value("", window, cx));
+        self.picker_minutes.update(cx, |input, cx| input.set_value("", window, cx));
+        self.picker_seconds.update(cx, |input, cx| input.set_value("", window, cx));
+        self.sound = default_sound();
+        self.feedback = None;
+        self.body_scroll.scroll_to_top_of_item(0);
+        self.requested_focus = Some(timer_host::FocusTarget::Duration);
+        self.lost_host = None;
+        self.lost_recovery_pending = false;
+        self.native_close_requested = false;
+        self.pending_transfer = None;
+        self.transfer_ticket = None;
+        self.accepted_dock_visibility_revision = None;
+        self.rehosting = false;
+        self.revoke_pause();
+        self.pause_lease = None;
+        self.pause_focus_guard = None;
+        self.pause_active_guard = None;
+        self.duration.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn reopen_attached_fresh(
+        &mut self,
+        alarm: bool,
+        native: Option<NativeWindow>,
+        visibility_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A closed native editor's InputStates retain subscriptions and focus
+        // handles owned by its destroyed Window. A fresh Open starts a new
+        // draft, so recreate only those controls while keeping the session and
+        // its active rows in this retained TimerView.
+        let inputs = Self::create_inputs(window, cx, ["", "", "", "", ""]);
+        let (duration_sub, picker_subs) = Self::subscribe_inputs(&inputs, window, cx);
+        self.duration = inputs.duration;
+        self.label = inputs.label;
+        self.picker_hours = inputs.hours;
+        self.picker_minutes = inputs.minutes;
+        self.picker_seconds = inputs.seconds;
+        self._duration_sub = duration_sub;
+        self._picker_subs = picker_subs;
+        self.host = window.window_handle();
+        self.host_native = native;
+        self.host_popout = false;
+        self.host_visibility_revision = visibility_revision;
+        self.focus = cx.focus_handle();
+        self.frame_focus = cx.focus_handle();
+        self.title_focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+        self.body_scroll = ScrollHandle::default();
+        self.reset_fresh_form(alarm, window, cx);
+    }
+
+    pub(super) fn claim_native_fresh_open(
+        &mut self,
+        host: WindowId,
+        native: NativeWindow,
+    ) -> Option<(timer_host::HostReceipt, u64)> {
+        if self.host.window_id() != host
+            || self.host_native != Some(native)
+            || !self.host_popout
+            || (self.open && !self.mount.is_current())
+            || self.rehosting
+            || self.busy.load(Ordering::Acquire)
+            || self.lost_recovery_pending
+            || self.native_close_requested
+        {
+            return None;
+        }
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        Some((self.host_receipt(self.host_visibility_revision), self.operation_generation))
+    }
+
+    pub(super) fn native_fresh_open_current(
+        &self,
+        source: &timer_host::HostReceipt,
+        attempt: u64,
+        host: WindowId,
+        native: NativeWindow,
+    ) -> bool {
+        timer_host::native_fresh_open_current(
+            source,
+            &self.host_receipt(self.host_visibility_revision),
+            attempt,
+            self.operation_generation,
+            self.open,
+            self.mount.is_current(),
+            self.busy.load(Ordering::Acquire),
+            self.rehosting,
+            self.lost_recovery_pending,
+            self.native_close_requested,
+        ) && self.host.window_id() == host && self.host_native == Some(native)
+    }
+
+    fn subscribe_inputs(
+        inputs: &timer_host::Inputs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Subscription, Vec<Subscription>) {
+        let duration_id = inputs.duration.entity_id();
+        let duration_sub = cx.subscribe_in(&inputs.duration, window, move |view: &mut Self, input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change)
+                && !view.rehosting
+                && view.duration.entity_id() == duration_id
+                && input.entity_id() == duration_id
+                && view.host.window_id() == window.window_handle().window_id()
+            {
+                view.sync_picker(window, cx);
+                cx.notify();
+            }
+        });
+        let ids = [inputs.hours.entity_id(), inputs.minutes.entity_id(), inputs.seconds.entity_id()];
+        let picker_subs = [&inputs.hours, &inputs.minutes, &inputs.seconds]
+            .into_iter()
+            .enumerate()
+            .map(|(index, input)| {
+                let expected_id = ids[index];
+                cx.subscribe_in(input, window, move |view: &mut Self, input, event: &InputEvent, window, cx| {
+                    if !matches!(event, InputEvent::Change)
+                        || view.rehosting
+                        || input.entity_id() != expected_id
+                        || view.host.window_id() != window.window_handle().window_id()
+                    { return; }
+                    let live_id = match index {
+                        0 => view.picker_hours.entity_id(),
+                        1 => view.picker_minutes.entity_id(),
+                        _ => view.picker_seconds.entity_id(),
+                    };
+                    if live_id == expected_id
+                        && (index != 2 || !view.alarm)
+                        && input.focus_handle(cx).is_focused(window)
+                        && view.picker_changed(cx)
+                    {
+                        view.sync_picker(window, cx);
+                        if view.picker_changed(cx) { view.apply_picker(window, cx, false); }
+                    }
+                    cx.notify();
+                })
+            })
+            .collect();
+        (duration_sub, picker_subs)
+    }
+
+    fn inputs(&self) -> timer_host::Inputs {
+        timer_host::Inputs {
+            duration: self.duration.clone(),
+            label: self.label.clone(),
+            hours: self.picker_hours.clone(),
+            minutes: self.picker_minutes.clone(),
+            seconds: self.picker_seconds.clone(),
         }
     }
     fn sync_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,22 +404,670 @@ impl TimerView {
         picker::fields_changed(&self.picker_projection, [self.picker_hours.read(cx).value().as_str(),
             self.picker_minutes.read(cx).value().as_str(), self.picker_seconds.read(cx).value().as_str()], self.alarm)
     }
-    fn current(&self, window: &Window, cx: &App) -> bool {
-        self.open
-            && self.mount.is_current()
-            && self.host.window_id() == window.window_handle().window_id()
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.host_popout
+            && (window.has_active_dialog(cx)
+                || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                || context_stack_has_primary(&window.context_stack(), "Dialog")
+                || context_stack_has_primary(&window.context_stack(), "AlertDialog"))
+        {
+            return false;
+        }
+        self.host_current(window, cx, true)
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.floating_workspace
-                    .is_mounted(FLOATING_KEY, self.floating_mount_identity())
-                    && !root.restart_admission.is_fenced()
-                    && root.action_sheet.is_none()
-                    && root.root_visibility.active.load(Ordering::Acquire)
-                    && root.root_visibility.visible.load(Ordering::Acquire)
-                    && root.native_window.is_some_and(|native| {
-                        current_foreground_identity() == Some(native.identity)
-                    })
+                !root.restart_admission.is_fenced()
+                    && (self.host_popout || root.action_sheet.is_none())
             })
+    }
+
+    fn host_receipt(&self, visibility_revision: u64) -> timer_host::HostReceipt {
+        timer_host::HostReceipt {
+            mount: self.mount.clone(),
+            window: self.host.window_id(),
+            native: self.host_native,
+            popout: self.host_popout,
+            transition: self.transition_generation,
+            visibility_revision,
+        }
+    }
+
+    pub(super) fn transfer_source_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        modal: bool,
+    ) -> bool {
+        let Some(ticket) = self.transfer_ticket.as_ref() else { return false; };
+        let Some(prepared) = self.pending_transfer.as_ref() else { return false; };
+        if !self.open || !self.rehosting || self.busy.load(Ordering::Acquire) || modal
+            || ticket.id != prepared.ticket
+            || !ticket.source.mount.matches(&prepared.source.mount)
+            || !prepared.destination.is_current()
+            || !prepared.destination.matches(&self.mount)
+            || prepared.destination_window.window_id() != self.host.window_id()
+            || prepared.target_popout != ticket.target_popout
+        {
+            return false;
+        }
+        if ticket.source.popout {
+            let Some(native) = ticket.source.native else { return false; };
+            root.timer_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == ticket.source.window && popup.native == Some(native)
+            }) && native_window_is_valid(native)
+                && checked_hash_popup_visible(native)
+                && current_foreground_identity() == Some(native.identity)
+        } else {
+            ticket.source.window == window.window_handle().window_id()
+                && root.root_window.is_some_and(|host| host.window_id() == ticket.source.window)
+                && root.native_window == ticket.source.native
+                && ticket.source.native.is_some_and(|native| {
+                    native_window_is_valid(native)
+                        && current_foreground_identity() == Some(native.identity)
+                        && json_utility::native_host_current(
+                            &self.visibility,
+                            ticket.source.visibility_revision,
+                            Some(native),
+                            false,
+                        )
+                })
+                && window.is_window_active()
+        }
+    }
+
+    pub(super) fn transfer_commit_current(&self, root: &RootWindow, _cx: &App) -> bool {
+        let (Some(ticket), Some(prepared)) = (&self.transfer_ticket, &self.pending_transfer) else {
+            return false;
+        };
+        if !self.open || !self.rehosting || self.busy.load(Ordering::Acquire)
+            || ticket.id != prepared.ticket
+            || !prepared.destination.is_current()
+            || !prepared.destination.matches(&self.mount)
+            || prepared.destination_window.window_id() != self.host.window_id()
+            || prepared.target_popout != ticket.target_popout
+        {
+            return false;
+        }
+        if prepared.target_popout {
+            let Some(native) = prepared.native else { return !cfg!(windows); };
+            let source_attached_current = !ticket.source.popout
+                && ticket.source.mount.is_current()
+                && root.root_window.is_some_and(|host| host.window_id() == ticket.source.window)
+                && root.native_window == ticket.source.native
+                && ticket.source.native.is_some_and(|source_native| {
+                    json_utility::native_host_current(
+                        &self.visibility,
+                        ticket.source.visibility_revision,
+                        Some(source_native),
+                        false,
+                    )
+                });
+            source_attached_current && root.timer_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host.window_id() && popup.native == Some(native)
+            }) && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity)
+        } else {
+            let Some(native) = prepared.native else { return false; };
+            root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+                && root.native_window == Some(native)
+                && root.floating_workspace.is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                && self.visibility.request_revision.load(Ordering::Acquire) != 0
+                && json_utility::native_host_current(
+                    &self.visibility,
+                    self.visibility.request_revision.load(Ordering::Acquire),
+                    Some(native),
+                    false,
+                )
+                && current_foreground_identity() == Some(native.identity)
+                && root.timer_view.as_ref().is_some_and(|view| view.entity_id() == self.view_id)
+                && self.mount.is_current()
+                && root.floating_workspace.is_mounted(FLOATING_KEY, self.floating_mount_identity())
+        }
+    }
+
+    pub(super) fn dock_destination_current(&self, receipt: &utility_mount::MountReceipt, window: WindowId) -> bool {
+        self.open && self.rehosting && self.host_popout == false
+            && self.host.window_id() == window
+            && self.mount.is_current() && receipt.matches(&self.mount)
+            && self.pending_transfer.as_ref().is_some_and(|prepared| {
+                prepared.destination.is_current()
+                    && prepared.destination.matches(receipt)
+                    && prepared.destination_window.window_id() == window
+                    && !prepared.target_popout
+            })
+    }
+
+    pub(super) fn record_dock_visibility_revision(&mut self, revision: u64) {
+        if revision != 0 && self.pending_transfer.as_ref().is_some_and(|prepared| {
+            !prepared.target_popout
+                && prepared.destination.is_current()
+                && prepared.destination.matches(&self.mount)
+                && prepared.destination_window.window_id() == self.host.window_id()
+        }) {
+            self.accepted_dock_visibility_revision = Some(revision);
+        }
+    }
+
+    pub(super) fn begin_editor_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+        target_popout: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<u64>, String> {
+        if !self.open || !self.rehosting || self.busy.load(Ordering::Acquire)
+            || self.transfer_ticket.is_some() || !source.is_current() || !source.matches(&self.mount)
+        {
+            return Err("Timer cannot change windows while an operation or transition is active.".into());
+        }
+        self.transition_generation = self.transition_generation.wrapping_add(1).max(1);
+        let id = self.transition_generation;
+        self.accepted_dock_visibility_revision = None;
+        let inputs = self.inputs();
+        let ordered = inputs.ordered();
+        let readonly = ordered.each_ref().map(|input| input.read(cx).presentation().is_readonly());
+        let focus = self.requested_focus.take().unwrap_or(timer_host::FocusTarget::Duration);
+        let source_host = self.host_receipt(self.visibility.request_revision.load(Ordering::Acquire));
+        self.transfer_ticket = Some(timer_host::TransferTicket {
+            id,
+            source: source_host,
+            target_popout,
+            focus,
+            inputs,
+            readonly,
+            scroll_offset: self.body_scroll.offset(),
+        });
+        Ok(Some(id))
+    }
+
+    pub(super) fn prepare_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = ticket.ok_or_else(|| "Timer transition ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_ref().ok_or_else(|| "Timer transition was superseded.".to_owned())?;
+        if active.id != id || !active.source.mount.matches(source)
+            || !destination.is_current() || !destination.matches(&self.mount)
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.host_popout != target_popout
+            || cfg!(windows) && target_popout && native.is_none()
+        {
+            return Err("Timer changed while preparing the destination window.".into());
+        }
+        let values = active.inputs.ordered().map(|input| input.read(cx).value().to_string());
+        let inputs = Self::create_inputs(window, cx, [
+            values[0].as_str(), values[1].as_str(), values[2].as_str(), values[3].as_str(), values[4].as_str(),
+        ]);
+        for (index, input) in inputs.ordered().into_iter().enumerate() {
+            let readonly = active.readonly[index];
+            input.update(cx, |input, cx| input.set_readonly(readonly, cx));
+        }
+        let scroll = ScrollHandle::new();
+        scroll.set_offset(active.scroll_offset);
+        let subscriptions = Self::subscribe_inputs(&inputs, window, cx);
+        let prepared = timer_host::prepare_transfer(
+            id,
+            active.source.clone(),
+            destination.clone(),
+            window.window_handle(),
+            target_popout,
+            native,
+            active.inputs.clone(),
+            inputs,
+            scroll,
+            subscriptions,
+            true,
+            cx,
+        )?;
+        self.pending_transfer = Some(prepared);
+        Ok(())
+    }
+
+    pub(super) fn commit_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = ticket.ok_or_else(|| "Timer transition ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_ref().ok_or_else(|| "Timer transition was superseded.".to_owned())?;
+        let prepared = self.pending_transfer.as_ref().ok_or_else(|| "Timer destination controls were not prepared.".to_owned())?;
+        if !self.open || !self.rehosting || self.busy.load(Ordering::Acquire)
+            || active.id != id || prepared.ticket != id
+            || !active.source.mount.matches(source)
+            || !prepared.destination.is_current() || !prepared.destination.matches(destination)
+            || !destination.is_current() || !destination.matches(&self.mount)
+            || prepared.destination_window.window_id() != window.window_handle().window_id()
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.host_popout != target_popout || prepared.target_popout != target_popout
+            || prepared.native != native
+            || cfg!(windows) && target_popout && native.is_none()
+            || native.is_some_and(|native| !native_window_is_valid(native))
+            || target_popout && native.is_some_and(|native| current_foreground_identity() != Some(native.identity))
+        {
+            return Err("Timer transition no longer owns its checked destination.".into());
+        }
+        let recovering_lost_host = self.lost_recovery_pending;
+        if !target_popout {
+            let Some(native) = native else { return Err("The launcher HWND is unavailable for Dock.".into()); };
+            if !recovering_lost_host {
+                let Some(revision) = self.accepted_dock_visibility_revision else {
+                    return Err("The launcher did not accept the Timer Dock destination.".into());
+                };
+                if !timer_host::positive_dock_ack_current(
+                    revision,
+                    self.visibility.request_revision.load(Ordering::Acquire),
+                    json_utility::native_host_current(&self.visibility, revision, Some(native), false),
+                    current_foreground_identity() == Some(native.identity),
+                ) {
+                    return Err("The launcher Dock acknowledgement is no longer current.".into());
+                }
+            }
+        }
+        let readonly = active.readonly;
+        let focus = active.focus;
+        let Some(prepared) = self.pending_transfer.take() else {
+            return Err("Timer destination controls were retired before commit.".into());
+        };
+        let transfer = timer_host::validate_transfer(prepared, cx)?;
+        let applied = timer_host::apply_transfer(transfer, cx)?;
+        for (index, input) in applied.inputs.ordered().into_iter().enumerate() {
+            let readonly = readonly[index];
+            input.update(cx, |input, cx| input.set_readonly(readonly, cx));
+        }
+        self.duration = applied.inputs.duration;
+        self.label = applied.inputs.label;
+        self.picker_hours = applied.inputs.hours;
+        self.picker_minutes = applied.inputs.minutes;
+        self.picker_seconds = applied.inputs.seconds;
+        self._duration_sub = applied.subscriptions.0;
+        self._picker_subs = applied.subscriptions.1;
+        self.body_scroll = applied.scroll;
+        self.host = window.window_handle();
+        self.host_native = native;
+        self.host_popout = target_popout;
+        if !target_popout {
+            self.host_visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
+        }
+        self.requested_focus = Some(focus);
+        self.transfer_ticket = None;
+        self.lost_host = None;
+        self.lost_recovery_pending = false;
+        if !target_popout && !recovering_lost_host {
+            self.focus_host(window, cx);
+        }
+        self.accepted_dock_visibility_revision = None;
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn restore_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = ticket.ok_or_else(|| "Timer rollback ticket is missing.".to_owned())?;
+        let active = self.transfer_ticket.as_ref().ok_or_else(|| "Timer rollback was superseded.".to_owned())?;
+        if active.id != id || !active.source.mount.matches(source)
+            || active.source.window != window.window_handle().window_id()
+            || !restored.is_current() || !restored.matches(&self.mount)
+        {
+            return Err("Timer rollback no longer owns its original window.".into());
+        }
+        self.pending_transfer = None;
+        self.host = window.window_handle();
+        self.host_popout = active.source.popout;
+        self.host_native = active.source.native;
+        self.host_visibility_revision = active.source.visibility_revision;
+        self.accepted_dock_visibility_revision = None;
+        self.requested_focus = Some(active.focus);
+        self.transfer_ticket = None;
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn recover_lost_source_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        source_host_lost: bool,
+        source_native: Option<NativeWindow>,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if !source_host_lost || !self.transfer_ticket.as_ref().is_some_and(|active| {
+            active.source.popout && active.source.native == source_native
+                && active.source.mount.matches(source)
+        }) || !restored.matches(&self.mount) || self.host_popout
+        {
+            return Err("Timer lost-host recovery no longer owns the exact native source.".into());
+        }
+        if source_host_lost { self.lost_recovery_pending = true; }
+        if self.prepare_editor_transfer(ticket, source, restored, false, native, window, cx).is_err() {
+            let active = self.transfer_ticket.as_ref().ok_or_else(|| "Timer recovery ticket was superseded.".to_owned())?;
+            let values = active.inputs.ordered().map(|input| input.read(cx).value().to_string());
+            let inputs = Self::create_inputs(window, cx, [values[0].as_str(), values[1].as_str(), values[2].as_str(), values[3].as_str(), values[4].as_str()]);
+            let scroll = ScrollHandle::new();
+            scroll.set_offset(active.scroll_offset);
+            let subscriptions = Self::subscribe_inputs(&inputs, window, cx);
+            self.pending_transfer = Some(timer_host::prepare_transfer(
+                ticket.unwrap_or_default(), active.source.clone(), restored.clone(), window.window_handle(),
+                false, native, active.inputs.clone(), inputs, scroll, subscriptions, false, cx,
+            )?);
+            self.feedback = Some("Timer was recovered, but a native editor receipt was stale; its visible field text was kept without the previous undo history or caret.".into());
+        }
+        self.commit_editor_transfer(ticket, source, restored, false, native, window, cx)?;
+        Ok(true)
+    }
+
+    pub(super) fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        if self.transfer_ticket.as_ref().is_some_and(|active| Some(active.id) == ticket && active.source.mount.matches(source)) {
+            self.pending_transfer = None;
+            self.transfer_ticket = None;
+            self.accepted_dock_visibility_revision = None;
+            self.rehosting = false;
+        }
+    }
+
+    fn host_current(&self, window: &Window, cx: &App, foreground: bool) -> bool {
+        if !self.open
+            || self.rehosting
+            || !self.mount.is_current()
+            || self.host.window_id() != window.window_handle().window_id()
+        {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        if !root.timer_view.as_ref().is_some_and(|view| view.entity_id() == self.view_id) {
+            return false;
+        }
+        if self.host_popout {
+            let Some(native) = self.host_native else { return false; };
+            root.timer_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host.window_id()
+                    && popup.native == Some(native)
+            })
+                && native_window_is_valid(native)
+                && checked_hash_popup_visible(native)
+                && (!foreground || current_foreground_identity() == Some(native.identity))
+        } else {
+            root.root_window.is_some_and(|handle| handle.window_id() == self.host.window_id())
+                && root.native_window == self.host_native
+                && root.floating_workspace
+                    .is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                && self.host_native.is_some_and(|native| {
+                    json_utility::native_host_current(
+                        &root.root_visibility,
+                        root.root_visibility.request_revision.load(Ordering::Acquire),
+                        Some(native),
+                        false,
+                    ) && (!foreground || current_foreground_identity() == Some(native.identity))
+                })
+        }
+    }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host_popout == popout
+            && self.host.window_id() == id
+    }
+
+    pub(super) fn replace_mount(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.host_native = native;
+        self.host_visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
+        self.focus = cx.focus_handle();
+        self.frame_focus = cx.focus_handle();
+        self.title_focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+    }
+
+    pub(super) fn set_hosted_popout(&mut self, value: bool) { self.host_popout = value; }
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        cx.notify();
+    }
+    pub(super) fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    pub(super) fn is_busy(&self) -> bool { self.busy.load(Ordering::Acquire) }
+    pub(super) fn recovery_pending(&self) -> bool { self.lost_recovery_pending }
+
+    pub(super) fn outer_scroll_for_window(&self, window: WindowId) -> Option<ScrollHandle> {
+        if let Some(prepared) = self.pending_transfer.as_ref()
+            && prepared.destination_window.window_id() == window
+            && prepared.destination.is_current()
+        {
+            return Some(prepared.scroll.clone());
+        }
+        (self.host.window_id() == window && self.mount.is_current()).then(|| self.body_scroll.clone())
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = window.window_handle().window_id();
+        let staged = self.rehosting && self.pending_transfer.as_ref().is_some_and(|prepared| {
+            prepared.destination_window.window_id() == window_id && prepared.destination.is_current()
+        });
+        if !staged && !self.is_mounted_in(window_id, self.host_popout) { return; }
+        if !window.is_window_active() || self.host_native.is_none_or(|native| {
+            !native_window_is_valid(native) || current_foreground_identity() != Some(native.identity)
+        }) { return; }
+        let target = if staged {
+            self.transfer_ticket.as_ref().map(|ticket| ticket.focus)
+                .unwrap_or(timer_host::FocusTarget::Duration)
+        } else {
+            self.requested_focus.take().unwrap_or(timer_host::FocusTarget::Duration)
+        };
+        if let Some(prepared) = self.pending_transfer.as_ref().filter(|_| staged) {
+            self.focus_input_target(target, &prepared.inputs, window, cx);
+        } else {
+            self.focus_input_target(target, &self.inputs(), window, cx);
+        }
+    }
+
+    fn focus_input_target(
+        &self,
+        target: timer_host::FocusTarget,
+        inputs: &timer_host::Inputs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if self.host_popout
+            && matches!(target, timer_host::FocusTarget::Title | timer_host::FocusTarget::Resize)
+        {
+            timer_host::FocusTarget::Panel
+        } else {
+            target
+        };
+        match target {
+            timer_host::FocusTarget::Duration => inputs.duration.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Label => inputs.label.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Hours => inputs.hours.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Minutes => inputs.minutes.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Seconds => inputs.seconds.read(cx).focus_handle(cx).focus(window, cx),
+            timer_host::FocusTarget::Panel => self.focus.focus(window, cx),
+            timer_host::FocusTarget::Title => self.title_focus.focus(window, cx),
+            timer_host::FocusTarget::Resize => self.resize_focus.focus(window, cx),
+        }
+    }
+
+    fn focus_target(&self, window: &Window, cx: &App) -> timer_host::FocusTarget {
+        if self.duration.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Duration }
+        else if self.label.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Label }
+        else if self.picker_hours.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Hours }
+        else if self.picker_minutes.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Minutes }
+        else if self.picker_seconds.read(cx).focus_handle(cx).is_focused(window) { timer_host::FocusTarget::Seconds }
+        else if self.resize_focus.is_focused(window) { timer_host::FocusTarget::Resize }
+        else if self.title_focus.is_focused(window) { timer_host::FocusTarget::Title }
+        else { timer_host::FocusTarget::Panel }
+    }
+
+    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        if self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
+            || self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
+            || self.title_focus.is_focused(window) || self.title_focus.contains_focused(window, cx)
+            || self.resize_focus.is_focused(window)
+        { return true; }
+        let inputs = self.pending_transfer.as_ref().filter(|prepared| {
+            prepared.destination_window.window_id() == window.window_handle().window_id()
+                && prepared.destination.is_current()
+        }).map(|prepared| prepared.inputs.clone()).unwrap_or_else(|| self.inputs());
+        inputs.ordered().iter().any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn frame_should_render(&self, root_window: WindowId) -> bool {
+        (self.open && !self.host_popout && self.host.window_id() == root_window)
+            || (self.open && self.rehosting && self.pending_transfer.as_ref().is_some_and(|prepared| {
+                !prepared.target_popout && prepared.destination_window.window_id() == root_window
+            }))
+    }
+
+    pub(super) fn host_retired(&mut self, cx: &mut Context<Self>) -> Option<timer_host::HostReceipt> {
+        if self.native_close_requested {
+            self.native_close_requested = false;
+            return None;
+        }
+        if !self.open || !self.host_popout || self.rehosting { return None; }
+        let receipt = self.host_receipt(self.host_visibility_revision);
+        self.lost_host = Some(receipt.clone());
+        self.lost_recovery_pending = true;
+        cx.notify();
+        Some(receipt)
+    }
+
+    pub(super) fn lost_host_still_current(&self, receipt: &timer_host::HostReceipt) -> bool {
+        self.open && self.lost_recovery_pending && self.host_popout
+            && self.lost_host.as_ref().is_some_and(|current| current.matches(receipt))
+            && self.host.window_id() == receipt.window && self.host_native == receipt.native
+    }
+
+    pub(super) fn lost_host_recovery_ready(&self, receipt: &timer_host::HostReceipt) -> bool {
+        self.lost_host_still_current(receipt) && !self.busy.load(Ordering::Acquire) && !self.rehosting
+    }
+
+    pub(super) fn begin_lost_host_recovery(
+        &mut self,
+        receipt: &timer_host::HostReceipt,
+        cx: &mut Context<Self>,
+    ) -> Result<u64, String> {
+        if !self.lost_host_recovery_ready(receipt) {
+            return Err("Timer is still using its native window or recovery was superseded.".into());
+        }
+        self.transition_generation = self.transition_generation.wrapping_add(1).max(1);
+        let id = self.transition_generation;
+        self.accepted_dock_visibility_revision = None;
+        let inputs = self.inputs();
+        let readonly = inputs.ordered().each_ref().map(|input| input.read(cx).presentation().is_readonly());
+        self.transfer_ticket = Some(timer_host::TransferTicket {
+            id, source: receipt.clone(), target_popout: false,
+            focus: timer_host::FocusTarget::Duration, inputs, readonly,
+            scroll_offset: self.body_scroll.offset(),
+        });
+        self.rehosting = true;
+        self.pending_transfer = None;
+        Ok(id)
+    }
+
+    pub(super) fn close_from_native(&mut self, id: WindowId) {
+        if !self.is_mounted_in(id, true) { return; }
+        self.native_close_requested = true;
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        self.open = false;
+        self.owner.retire();
+        self.revoke_pause();
+    }
+
+    pub(super) fn shutdown_host(&mut self, _cx: &mut Context<Self>) {
+        self.native_close_requested = self.host_popout;
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        self.open = false;
+        self.owner.retire();
+        self.revoke_pause();
+    }
+
+    fn request_rehost(&mut self, target_popout: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.load(Ordering::Acquire) || self.rehosting || !self.current(window, cx)
+            || !window.is_window_active() { return; }
+        let inputs = self.inputs().ordered();
+        if inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) {
+            self.feedback = Some("Finish the active Timer field composition before changing windows.".into());
+            cx.notify();
+            return;
+        }
+        let Some(source_native) = self.host_native else {
+            self.feedback = Some("The current Timer window cannot be checked.".into());
+            cx.notify();
+            return;
+        };
+        if !native_window_is_valid(source_native)
+            || current_foreground_identity() != Some(source_native.identity) { return; }
+        let gesture = hash_dock::Gesture {
+            source: source_native,
+            foreground_authorized: true,
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+        };
+        let source = self.mount.clone();
+        self.requested_focus = Some(self.requested_focus.take().unwrap_or_else(|| self.focus_target(window, cx)));
+        self.rehosting = true;
+        self.feedback = None;
+        let root = self.root.clone();
+        let view_id = self.view_id;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                if root.timer_view.as_ref().is_some_and(|view| {
+                    view.entity_id() == view_id && view.read(cx).mount.matches(&source)
+                        && view.read(cx).rehosting
+                }) {
+                    root.start_timer_rehost(target_popout, Some(gesture), source, cx);
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn presentation_visible(&self, cx: &App) -> bool {
+        if !self.open || !self.mount.is_current() || self.rehosting {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        if !root.timer_view.as_ref().is_some_and(|view| view.entity_id() == self.view_id) {
+            return false;
+        }
+        if self.host_popout {
+            let Some(native) = self.host_native else { return false; };
+            root.timer_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host.window_id()
+                    && popup.native == Some(native)
+            }) && native_window_is_valid(native) && checked_hash_popup_visible(native)
+        } else {
+            root.root_window.is_some_and(|handle| handle.window_id() == self.host.window_id())
+                && root.native_window == self.host_native
+                && root.floating_workspace
+                    .is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                && root.root_visibility.active.load(Ordering::Acquire)
+                && root.root_visibility.visible.load(Ordering::Acquire)
+        }
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.load(Ordering::Acquire) || !self.current(window, cx) {
@@ -232,6 +1079,21 @@ impl TimerView {
     fn retire_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mount = self.floating_mount_identity();
         let focused = self.owns_floating_focus(window, cx);
+        let retire_native_host = self.host_popout
+            && self.host.window_id() == window.window_handle().window_id()
+            && self.host_native.is_some_and(|native| {
+                native_window_is_valid(native)
+                    && self.root.upgrade().is_some_and(|root| {
+                        root.read(cx).timer_popup.as_ref().is_some_and(|popup| {
+                            popup.window.window_id() == self.host.window_id()
+                                && popup.native == Some(native)
+                        })
+                    })
+            });
+        if retire_native_host {
+            self.native_close_requested = true;
+        }
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
         self.open = false;
         self.owner.retire();
         self.revoke_pause();
@@ -253,6 +1115,9 @@ impl TimerView {
             }
             cx.notify();
         });
+        if retire_native_host {
+            window.remove_window();
+        }
         cx.notify();
     }
 
@@ -329,6 +1194,7 @@ impl TimerView {
             return None;
         }
         let owns_focus = self.owns_floating_focus(window, cx);
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
         self.open = false;
         self.owner.retire();
         self.revoke_pause();
@@ -378,16 +1244,26 @@ impl TimerView {
             && row.kind == TimerKind::Countdown && row.paused == paused) {
             return;
         }
+        if !self.focus.contains_focused(window, cx)
+            && !self.frame_focus.contains_focused(window, cx)
+        {
+            return;
+        }
         let Some(focus) = window.focused(cx) else { return; };
         let Some(root) = self.root.upgrade() else { return; };
         let state = root.read(cx);
-        if !state.external_owner_is_current(Some(&focus), window, cx) { return; }
-        let Some(native) = state.native_window else { return; };
+        let Some(native) = self.host_native else { return; };
+        if !self.host_popout && !state.external_owner_is_current(Some(&focus), window, cx) {
+            return;
+        }
         let visibility = state.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let host = self.host_receipt(
+            state.root_visibility.request_revision.load(Ordering::Acquire),
+        );
+        let revision = host.visibility_revision;
         let admission = state.restart_admission.clone();
         let wake = state.timer_wake.clone();
-        if !json_utility::native_host_current(&visibility, revision, Some(native), false) {
+        if !json_utility::native_host_current(&visibility, revision, Some(native), host.popout) {
             return;
         }
         let Some(permit) = admission.admit() else { return; };
@@ -405,40 +1281,56 @@ impl TimerView {
         }));
         self.pause_lease = Some(lease.clone());
         self.feedback = None;
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        let operation_generation = self.operation_generation;
+        let operation = timer_host::OperationReceipt {
+            host: host.clone(),
+            operation: operation_generation,
+        };
+        let worker_operation = operation.clone();
         let mount = self.mount.clone();
-        let worker_mount = mount.clone();
+        let transition = self.transition_generation;
         let worker_lease = lease.clone();
         let session = self.session.clone();
         let busy = self.busy.clone();
-        let host = self.host;
         let task = cx.background_executor().spawn(async move {
             session.set_countdown_paused_if(id, generation, paused, || {
-                worker_mount.is_current() && worker_lease.load(Ordering::Acquire)
+                worker_operation.host.mount.is_current()
+                    && worker_operation.host.mount.matches(&mount)
+                    && worker_operation.host.transition == transition
+                    && worker_lease.load(Ordering::Acquire)
                     && !admission.is_fenced()
                     && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                    && json_utility::native_host_current(&visibility, revision, Some(native), worker_operation.host.popout)
             })
         });
-        cx.spawn(async move |weak, cx| {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
             let _permit = permit;
             let result = task.await;
             busy.store(false, Ordering::Release);
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    if !mount.is_current() || !mount.matches(&view.mount) { return; }
-                    view.pause_lease = None;
-                    view.pause_focus_guard = None;
-                    view.pause_active_guard = None;
-                    if lease.load(Ordering::Acquire) && view.current(window, cx) {
-                        match result {
-                            Ok(true) => view.feedback = None,
-                            Ok(false) => view.feedback = Some("Timer changed; try again.".into()),
-                            Err(error) => view.feedback = Some(error),
-                        }
+            let _ = weak.update(cx, |view, cx| {
+                if !timer_host::operation_settlement_current(
+                    &operation,
+                    &view.mount,
+                    view.operation_generation,
+                    view.transition_generation,
+                ) {
+                    return;
+                }
+                view.pause_lease = None;
+                view.pause_focus_guard = None;
+                view.pause_active_guard = None;
+                match result {
+                    Ok(true) if lease.load(Ordering::Acquire) => view.feedback = None,
+                    Ok(false) if lease.load(Ordering::Acquire) => {
+                        view.feedback = Some("Timer changed; try again.".into())
                     }
-                    cx.notify();
-                });
-            }
+                    Err(error) => view.feedback = Some(error),
+                    _ => {}
+                }
+                cx.notify();
+            });
             wake.notify();
         }).detach();
         cx.notify();
@@ -467,8 +1359,20 @@ impl TimerView {
             .root
             .upgrade()
             .map(|root| root.read(cx).timer_wake.clone());
-        let receipt = self.mount.clone();
-        let host = self.host;
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        let operation_generation = self.operation_generation;
+        let visibility_revision = self.root.upgrade().map_or(self.host_visibility_revision, |root| {
+            root.read(cx).root_visibility.request_revision.load(Ordering::Acquire)
+        });
+        let operation_receipt = timer_host::OperationReceipt {
+            host: self.host_receipt(visibility_revision),
+            operation: operation_generation,
+        };
+        let settlement_receipt = operation_receipt.clone();
+        let view_id = self.view_id;
+        let floating_mount = self.floating_mount_identity();
+        let host_handle = self.host;
+        let outcome_is_start = matches!(&operation, TimerOperation::Start { .. });
         let task = cx.background_executor().spawn(async move {
             match operation {
                 TimerOperation::Start {
@@ -488,26 +1392,104 @@ impl TimerView {
                 }
             }
         });
-        cx.spawn(async move |weak, cx| {
+        let weak = cx.entity().downgrade();
+        let root = self.root.clone();
+        let wake = wake.clone();
+        cx.spawn(async move |_, cx| {
             let _permit = permit;
             let outcome = task.await;
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) {
-                        return;
+            let retired_start = weak.update(cx, |view, cx| {
+                if !timer_host::operation_settlement_current(
+                    &settlement_receipt,
+                    &view.mount,
+                    view.operation_generation,
+                    view.transition_generation,
+                ) {
+                    return None;
+                }
+                match outcome {
+                    Ok(true) if outcome_is_start => {
+                        view.feedback = None;
+                        view.open = false;
+                        view.owner.retire();
+                        view.revoke_pause();
+                        cx.notify();
+                        Some(true)
                     }
-                    match outcome {
-                        Ok(true) => {
-                            view.feedback = None;
-                            view.retire_form(window, cx);
-                        }
-                        Ok(false) => {}
-                        Err(error) => view.feedback = Some(error),
+                    Ok(false) | Ok(true) => {
+                        cx.notify();
+                        Some(false)
                     }
-                    cx.notify();
-                });
-            }
+                    Err(error) => {
+                        view.feedback = Some(error);
+                        cx.notify();
+                        Some(false)
+                    }
+                }
+            }).ok().flatten().unwrap_or(false);
             busy.store(false, Ordering::Release);
+            if retired_start && outcome_is_start {
+                let _ = root.update(cx, |root, cx| {
+                    if root.timer_view.as_ref().is_some_and(|view| view.entity_id() == view_id)
+                        && root.floating_workspace.is_mounted(FLOATING_KEY, floating_mount)
+                    {
+                        root.floating_workspace.unmount(FLOATING_KEY);
+                        cx.notify();
+                    }
+                });
+                // Closing the native shell is presentation-only. The retained
+                // TimerView has already committed its success above, so a lost
+                // or inactive popup cannot strand the completed operation.
+                if let Some(view) = weak.upgrade() {
+                    let _ = update_kit_window_content(host_handle, &view, cx, |view, window, cx| {
+                        let source_still_owns_host = view.view_id == view_id
+                            && view.operation_generation == operation_generation
+                            && !view.open
+                            && view.host.window_id() == operation_receipt.host.window
+                            && view.host_native == operation_receipt.host.native
+                            && view.host_popout == operation_receipt.host.popout
+                            && view.transition_generation == operation_receipt.host.transition
+                            && window.window_handle().window_id() == operation_receipt.host.window;
+                        if !source_still_owns_host || window.has_active_dialog(cx) {
+                            return;
+                        }
+                        if operation_receipt.host.popout {
+                            if operation_receipt.host.native.is_some_and(|native| {
+                                native_window_is_valid(native)
+                            }) {
+                                view.native_close_requested = true;
+                                window.remove_window();
+                            }
+                        } else if view.owns_floating_focus(window, cx)
+                            && window.is_window_active()
+                            && operation_receipt.host.native.is_some_and(|native| {
+                                current_foreground_identity() == Some(native.identity)
+                            })
+                        {
+                            let _ = root.update(cx, |root, cx| {
+                                let Some(native) = operation_receipt.host.native else { return; };
+                                let visibility = root.root_visibility.clone();
+                                if root.timer_view.as_ref().is_some_and(|view| view.entity_id() == view_id)
+                                    && root.root_window.is_some_and(|handle| handle.window_id() == operation_receipt.host.window)
+                                    && root.native_window == Some(native)
+                                    && root.root_visibility.request_revision.load(Ordering::Acquire)
+                                        == operation_receipt.host.visibility_revision
+                                    && root.action_sheet.is_none()
+                                    && json_utility::native_host_current(
+                                        &visibility,
+                                        operation_receipt.host.visibility_revision,
+                                        Some(native),
+                                        false,
+                                    )
+                                    && current_foreground_identity() == Some(native.identity)
+                                {
+                                    root.query.focus_handle(cx).focus(window, cx);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
             if let Some(wake) = wake {
                 wake.notify();
             }
@@ -559,7 +1541,13 @@ fn pause_button_id(id: u64) -> SharedString {
 
 impl Render for TimerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_picker(window, cx);
+        if !self.rehosting { self.sync_picker(window, cx); }
+        let staged_inputs = self.pending_transfer.as_ref().and_then(|prepared| {
+            (prepared.destination_window.window_id() == window.window_handle().window_id()
+                && prepared.destination.is_current())
+                .then(|| prepared.inputs.clone())
+        });
+        let inputs = staged_inputs.unwrap_or_else(|| self.inputs());
         let keys = self.mount.clone();
         let input_escape = self.mount.clone();
         let mut panel = div()
@@ -622,8 +1610,11 @@ impl Render for TimerView {
             let sound = self.mount.clone();
             let preview = self.mount.clone();
             let picker_mount = self.mount.clone();
-            let current_text = self.duration.read(cx).value().to_string();
-            let picker_disabled = busy || (self.alarm && !current_text.trim().is_empty()
+            let rehost_mount = self.mount.clone();
+            let rehost_click_mount = rehost_mount.clone();
+            let rehost_source_popout = self.host_popout;
+            let current_text = inputs.duration.read(cx).value().to_string();
+            let picker_disabled = busy || self.rehosting || (self.alarm && !current_text.trim().is_empty()
                 && multi_launcher::plugins::timer::parse_alarm_spec(&current_text).is_err());
             panel = panel
                 .child(Label::new(if self.alarm { "Alarm" } else { "Timer" }))
@@ -632,21 +1623,21 @@ impl Render for TimerView {
                         .then(|| Label::new("Time: HH:MM, 1d HH:MM, or YYYY-MM-DD HH:MM")),
                 )
                 .child(
-                    Input::new(&self.duration)
-                        .readonly(busy)
+                    Input::new(&inputs.duration)
+                        .readonly(busy || self.rehosting)
                         .aria_label(if self.alarm {
                             "Alarm date and time"
                         } else {
                             "Duration"
                         }),
                 )
-                .child(div().flex().flex_wrap().gap_2()
+                    .child(div().flex().flex_wrap().gap_2()
                     .child(Label::new(if self.alarm { "Hour (0–23)" } else { "Hours" }))
-                    .child(div().w(px(100.0)).child(Input::new(&self.picker_hours).readonly(picker_disabled).aria_label(if self.alarm { "Alarm hour" } else { "Timer hours" })))
+                    .child(div().w(px(100.0)).child(Input::new(&inputs.hours).readonly(picker_disabled).aria_label(if self.alarm { "Alarm hour" } else { "Timer hours" })))
                     .child(Label::new("Minutes (0–59)"))
-                    .child(div().w(px(75.0)).child(Input::new(&self.picker_minutes).readonly(picker_disabled).aria_label(if self.alarm { "Alarm minute" } else { "Timer minutes" })))
+                    .child(div().w(px(75.0)).child(Input::new(&inputs.minutes).readonly(picker_disabled).aria_label(if self.alarm { "Alarm minute" } else { "Timer minutes" })))
                     .children((!self.alarm).then(|| div().flex().gap_2().child(Label::new("Seconds (0–59)"))
-                        .child(div().w(px(75.0)).child(Input::new(&self.picker_seconds).readonly(picker_disabled).aria_label("Timer seconds")))))
+                        .child(div().w(px(75.0)).child(Input::new(&inputs.seconds).readonly(picker_disabled).aria_label("Timer seconds")))))
                     .child(Button::new("timer-apply-picker").label(if self.alarm { "Set time" } else { "Set duration" }).disabled(picker_disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if picker_mount.is_current() && picker_mount.matches(&view.mount) { view.apply_picker(window, cx, true); }
@@ -655,13 +1646,14 @@ impl Render for TimerView {
                     use chrono::TimeZone;
                     Label::new(picker::alarm_preview(&current_text, chrono::Local::now(), |time| chrono::Local.from_local_datetime(&time)))
                 }))
-                .child(Input::new(&self.label).readonly(busy).aria_label("Label"))
+                .child(Input::new(&inputs.label).readonly(busy || self.rehosting).aria_label("Label"))
                 .child(
                     Button::new("timer-sound")
                         .label(format!(
                             "Sound: {}",
                             multi_launcher::sound::SOUND_NAMES[self.sound]
                         ))
+                        .disabled(busy || self.rehosting)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.busy.load(Ordering::Acquire)
                                 && sound.is_current()
@@ -678,6 +1670,7 @@ impl Render for TimerView {
                 .child(
                     Button::new("timer-preview")
                         .label("Preview sound")
+                        .disabled(busy || self.rehosting)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if !view.busy.load(Ordering::Acquire)
                                 && preview.is_current()
@@ -699,7 +1692,7 @@ impl Render for TimerView {
                         .child(
                             Button::new("timer-start")
                                 .label("Start")
-                                .disabled(busy)
+                                .disabled(busy || self.rehosting)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if start.is_current() && start.matches(&view.mount) {
                                         view.start(window, cx);
@@ -709,10 +1702,29 @@ impl Render for TimerView {
                         .child(
                             Button::new("timer-close")
                                 .label("Close")
-                                .disabled(busy)
+                                .disabled(busy || self.rehosting)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     if close.is_current() && close.matches(&view.mount) {
                                         view.close(window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("timer-rehost")
+                                .label(if rehost_source_popout { "Dock" } else { "Pop Out" })
+                                .disabled(busy || self.rehosting)
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |view, _, window, cx| {
+                                    if rehost_mount.is_current() && rehost_mount.matches(&view.mount)
+                                        && view.host_popout == rehost_source_popout
+                                    {
+                                        view.requested_focus = Some(view.focus_target(window, cx));
+                                    }
+                                }))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if rehost_click_mount.is_current() && rehost_click_mount.matches(&view.mount)
+                                        && view.host_popout == rehost_source_popout
+                                    {
+                                        view.request_rehost(!rehost_source_popout, window, cx);
                                     }
                                 })),
                         ),
@@ -825,28 +1837,60 @@ impl RootWindow {
     pub(super) fn open_timer(&mut self, alarm: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || (self.timer_view.is_some() && self.timer_busy.load(Ordering::Acquire))
+            || self.timer_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.rehosting || view.recovery_pending()
+            })
         {
             return;
         }
+        let host_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let root_native = self.native_window;
         let mut initial_size = None;
-        if let Some(view) = &self.timer_view {
-            view.update(cx, |view, cx| {
-                view.mount = view.owner.attach();
-                view.open = true;
-                view.alarm = alarm;
-                view.collapsed = false;
-                view.picker_parts = picker::Parts::default();
-                view.observed_duration = None;
-                view.duration
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                view.label
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                view.sound = default_sound();
-                view.feedback = None;
-                view.body_scroll.scroll_to_top_of_item(0);
-                view.duration.focus_handle(cx).focus(window, cx);
-                cx.notify();
-            });
+        if let Some(view) = self.timer_view.clone() {
+            let popout = view.read(cx).host_popout;
+            let popup = if popout {
+                self.timer_popup.as_ref().map(|popup| (popup.window, popup.native))
+            } else { None };
+            if popout && popup.is_none() && self.timer_retiring.iter().any(|retiring| {
+                retiring.window.window_id() == view.read(cx).host.window_id()
+            }) {
+                return;
+            }
+            if let Some((popup_window, popup_native)) = popup {
+                if let Some(native) = popup_native
+                    && let Some(source_native) = root_native
+                    && native_window_is_valid(native)
+                    && view.read(cx).host.window_id() == popup_window.window_id()
+                    && view.read(cx).host_native == Some(native)
+                {
+                    self.request_native_timer_fresh_open(
+                        view,
+                        popup_window,
+                        native,
+                        window.window_handle().window_id(),
+                        source_native,
+                        host_visibility_revision,
+                        alarm,
+                        cx,
+                    );
+                    return;
+                }
+                // A popup that has not completed its exact close/recovery path
+                // cannot be rebound from the launcher window.
+                return;
+            }
+            if popout {
+                view.update(cx, |view, cx| {
+                    view.reopen_attached_fresh(alarm, root_native, host_visibility_revision, window, cx);
+                });
+            } else {
+                view.update(cx, |view, cx| {
+                    view.host_native = root_native;
+                    view.host_visibility_revision = host_visibility_revision;
+                    view.reset_fresh_form(alarm, window, cx);
+                });
+            }
         } else {
             let Some(session) = self.timer_session.clone() else {
                 self.restart_status = Some("Timer notifications are unavailable.".into());
@@ -869,41 +1913,59 @@ impl RootWindow {
                 .unwrap_or(FLOATING_DEFAULT_SIZE);
             let root = cx.entity().downgrade();
             let busy = self.timer_busy.clone();
-            let view = cx.new(|cx| TimerView::new(root, session, busy, alarm, window, cx));
+            let view = cx.new(|cx| {
+                TimerView::new(
+                    root,
+                    session,
+                    busy,
+                    alarm,
+                    self.root_visibility.clone(),
+                    root_native,
+                    host_visibility_revision,
+                    window,
+                    cx,
+                )
+            });
             view.read(cx).duration.focus_handle(cx).focus(window, cx);
             self.timer_view = Some(view);
             initial_size = Some(preferred_size);
         }
         if let Some(view) = &self.timer_view {
-            let receipt = view.read(cx).mount.clone();
-            let weak = view.downgrade();
-            let visibility = self.root_visibility.clone();
-            cx.spawn(async move |_, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    let keep = weak
-                        .update(cx, |view, cx| {
-                            if !view.open || !receipt.is_current() || !receipt.matches(&view.mount)
-                            {
-                                return false;
-                            }
-                            if view.busy.load(Ordering::Acquire) {
-                                return true;
-                            }
-                            if visibility.active.load(Ordering::Acquire)
-                                && visibility.visible.load(Ordering::Acquire)
-                            {
-                                cx.notify();
-                            }
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
-                    }
+            let start_tick = view.update(cx, |view, _| {
+                if view.tick_running {
+                    false
+                } else {
+                    view.tick_running = true;
+                    true
                 }
-            })
-            .detach();
+            });
+            if start_tick {
+                let weak = view.downgrade();
+                cx.spawn(async move |_, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        let keep = weak
+                            .update(cx, |view, cx| {
+                                if !view.open {
+                                    view.tick_running = false;
+                                    return false;
+                                }
+                                if view.busy.load(Ordering::Acquire) {
+                                    return true;
+                                }
+                                if view.presentation_visible(cx) {
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
         }
         if let Some(view) = &self.timer_view {
             let mount = view.read(cx).floating_mount_identity();
