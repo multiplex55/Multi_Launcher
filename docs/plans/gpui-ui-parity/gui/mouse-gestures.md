@@ -13,3 +13,5 @@ Select `gesture_delete_is_queued_until_confirmed`, `cancelling_gesture_delete_ke
 ## Retained GPUI catalog
 
 Stock `mg edit` opens the retained catalog. Checked Add, Rename, Four-direction tokens, Set Query and ordinary local application Execute, individual gesture enablement, global Enabled and Practice use the canonical gesture and Settings owners. [Gesture Execute checkpoint](../CHECKPOINTS.md#p018-checked-local-application-gesture-execute) [Individual gesture enablement](../CHECKPOINTS.md#p018-checked-individual-mouse-gesture-enablement) The retained manager now uses an independent attached workspace frame. Native rehosting, stock child presentations and matched Windows replay remain open, including physical gesture, foreground, click pass-through and retirement. [Manager attachment checkpoint](../CHECKPOINTS.md#p018-attached-mouse-gestures-manager) [Mouse Gestures checkpoint](../CHECKPOINTS.md#p018-checked-ordinary-mouse-gestures)
+
+[Matched stock egui and current GPUI attached manager captures](../evidence/visual/mouse-gestures/README.md) document the pending structural reconciliation.
