@@ -77,6 +77,18 @@ impl Target {
     }
 }
 
+fn section_scroll_item(target: Target) -> usize {
+    if target == Target::LauncherHotkey {
+        1
+    } else if target.search_section() {
+        2
+    } else if target == Target::OmniCategories {
+        4
+    } else {
+        3
+    }
+}
+
 pub(super) fn current_provider(
     query: &str,
     action: &Action,
@@ -118,6 +130,7 @@ fn navigation_receipt_current(
 
 pub(super) struct SettingsNavigation {
     root: WeakEntity<RootWindow>,
+    frame_mount: floating_workspace::MountIdentity,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     input: Entity<InputState>,
@@ -132,6 +145,7 @@ pub(super) struct SettingsNavigation {
 impl SettingsNavigation {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
+        frame_mount: floating_workspace::MountIdentity,
         search: Option<Entity<settings_search::SearchSettings>>,
         actions: Option<Entity<settings_actions::ActionsSettings>>,
         hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
@@ -161,6 +175,7 @@ impl SettingsNavigation {
         if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
+            frame_mount,
             owner,
             mount,
             input,
@@ -226,13 +241,14 @@ impl SettingsNavigation {
             return true;
         };
         let root = self.root.clone();
+        let frame_mount = self.frame_mount;
         let weak = cx.entity().downgrade();
         let issued = self.mount.clone();
         let epoch = self.query_epoch;
         let query = self.input.read(cx).value().to_string();
         let focus = self.input.focus_handle(cx);
         window.defer(cx, move |window, app| {
-            navigate(root, weak, issued, epoch, query, target, focus, window, app)
+            navigate(root, weak, frame_mount, issued, epoch, query, target, focus, window, app)
         });
         true
     }
@@ -242,6 +258,13 @@ impl SettingsNavigation {
             return Vec::new();
         };
         let root = root.read(cx);
+        if !root.settings_editor.is_current(self.frame_mount)
+            || !root
+                .floating_workspace
+                .is_mounted(super::settings_editor::FLOATING_KEY, self.frame_mount)
+        {
+            return Vec::new();
+        }
         let query = self.input.read(cx).value();
         let mut seen = HashSet::new();
         self.catalog
@@ -271,6 +294,7 @@ impl SettingsNavigation {
 fn navigate(
     root: WeakEntity<RootWindow>,
     weak: WeakEntity<SettingsNavigation>,
+    frame_mount: floating_workspace::MountIdentity,
     issued: utility_mount::MountReceipt,
     epoch: u64,
     expected_query: String,
@@ -322,7 +346,10 @@ fn navigate(
     };
     if !target_live
         || !issued.is_current()
-        || !state.settings_editor.open
+        || !state.settings_editor.is_current(frame_mount)
+        || !state
+            .floating_workspace
+            .is_mounted(super::settings_editor::FLOATING_KEY, frame_mount)
         || state.restart_admission.is_fenced()
         || state
             .root_window
@@ -346,7 +373,10 @@ fn navigate(
             return;
         };
         let _ = root.update(app, |root, cx| {
-            let valid = root.settings_editor.open
+            let valid = root.settings_editor.is_current(frame_mount)
+                && root
+                    .floating_workspace
+                    .is_mounted(super::settings_editor::FLOATING_KEY, frame_mount)
                 && root
                     .settings_navigation
                     .as_ref()
@@ -395,7 +425,7 @@ fn navigate(
             };
             if focused {
                 root.settings_panel_scroll
-                    .scroll_to_top_of_item(if target == Target::LauncherHotkey { 2 } else if target.search_section() { 3 } else if target == Target::OmniCategories { 5 } else { 4 });
+                    .scroll_to_top_of_item(section_scroll_item(target));
                 cx.notify();
             }
         });
@@ -450,6 +480,7 @@ impl Render for SettingsNavigation {
             let expected_query = query.clone();
             let weak = cx.entity().downgrade();
             let root = self.root.clone();
+            let frame_mount = self.frame_mount;
             panel = panel.child(
                 Button::new(SharedString::from(format!("settings-result-{target:?}")))
                     .label(label)
@@ -459,6 +490,7 @@ impl Render for SettingsNavigation {
                         navigate(
                             root.clone(),
                             weak.clone(),
+                            frame_mount,
                             issued.clone(),
                             epoch,
                             expected_query.clone(),
@@ -476,7 +508,7 @@ impl Render for SettingsNavigation {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, current_provider, navigation_receipt_current};
+    use super::{Target, current_provider, navigation_receipt_current, section_scroll_item};
     use multi_launcher::plugin::Plugin;
     use std::collections::{HashMap, HashSet};
     #[test]
@@ -577,5 +609,13 @@ mod tests {
     fn real_catalog_routes_launcher_hotkey_control() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         assert!(catalog.search("launcher hotkey").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::LauncherHotkey)));
+    }
+
+    #[test]
+    fn typed_target_scroll_indexes_match_floating_settings_body_children() {
+        assert_eq!(section_scroll_item(Target::LauncherHotkey), 1);
+        assert_eq!(section_scroll_item(Target::Autocomplete), 2);
+        assert_eq!(section_scroll_item(Target::PreserveCommand), 3);
+        assert_eq!(section_scroll_item(Target::OmniCategories), 4);
     }
 }

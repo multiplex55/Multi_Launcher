@@ -61,6 +61,8 @@ pub(super) struct Editor {
     lease: Option<Arc<AtomicBool>>,
     blur: Option<Subscription>,
     activation: Option<Subscription>,
+    last_closed_mount: Option<utility_mount::MountReceipt>,
+    last_close_owned_focus: bool,
 }
 
 impl Editor {
@@ -86,6 +88,8 @@ impl Editor {
             lease: None,
             blur: None,
             activation: None,
+            last_closed_mount: None,
+            last_close_owned_focus: false,
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
@@ -95,6 +99,19 @@ impl Editor {
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
         }
+    }
+    pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
+        self.mount.clone()
+    }
+    pub(super) fn mount_is_current(&self, receipt: &utility_mount::MountReceipt) -> bool {
+        self.open && self.mount.is_current() && self.mount.matches(receipt)
+    }
+    pub(super) fn closed_mount_owned_focus(&self, receipt: &utility_mount::MountReceipt) -> bool {
+        !self.open
+            && self.last_close_owned_focus
+            && self.last_closed_mount
+                .as_ref()
+                .is_some_and(|closed| closed.matches(receipt))
     }
     fn current(&self, window: &Window, cx: &App) -> bool {
         self.open
@@ -444,6 +461,8 @@ impl Editor {
     }
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.contains_focused(window, cx);
+        self.last_closed_mount = Some(self.mount.clone());
+        self.last_close_owned_focus = focused;
         self.open = false;
         self.owner.retire();
         self.draft = None;

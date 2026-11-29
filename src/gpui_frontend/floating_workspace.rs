@@ -24,6 +24,7 @@ pub(super) enum FloatingWindowKey {
     Snippets(SnippetsWindowId),
     MultiManager,
     MultiManagerPaths,
+    Settings,
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
@@ -809,6 +810,43 @@ mod tests {
         assert_eq!((reopened.requested.x, reopened.requested.y), (requested.x, requested.y));
         assert_eq!(workspace.focused_window(), Some(paths));
         assert_eq!(workspace.mounted_order(), [note, paths]);
+        assert!(!workspace.begin_capture(stale, 70.0, 82.0, reopened));
+    }
+
+    #[test]
+    fn settings_reopen_keeps_geometry_coexists_and_rejects_old_frame_capture() {
+        let mut workspace = FloatingWorkspace::default();
+        let settings = FloatingWindowKey::Settings;
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(83));
+        let viewport = AppliedWindowSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let default = PreferredWindowSize {
+            width: 640.0,
+            height: 450.0,
+        };
+        workspace.mount(settings, mount(1));
+        workspace.mount(note, mount(2));
+        assert_eq!(workspace.mounted_order(), [settings, note]);
+
+        let stale = workspace
+            .reserve_capture(settings, mount(1), PointerKind::Move)
+            .unwrap();
+        let geometry = workspace.fitted_rect(settings, default, viewport).unwrap();
+        assert!(workspace.begin_capture(stale, 10.0, 12.0, geometry));
+        assert!(workspace.update_move(stale, 70.0, 82.0, viewport));
+        let requested = workspace.fitted_rect(settings, default, viewport).unwrap().requested;
+
+        workspace.unmount(settings);
+        assert!(!workspace.capture_is_current(stale));
+        assert!(!workspace.finish_capture(stale));
+        workspace.mount(settings, mount(3));
+
+        let reopened = workspace.fitted_rect(settings, default, viewport).unwrap();
+        assert_eq!((reopened.requested.x, reopened.requested.y), (requested.x, requested.y));
+        assert_eq!(workspace.mounted_order(), [note, settings]);
+        assert_eq!(workspace.focused_window(), Some(settings));
         assert!(!workspace.begin_capture(stale, 70.0, 82.0, reopened));
     }
 

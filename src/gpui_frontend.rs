@@ -33,6 +33,7 @@ mod settings_omni;
 mod settings_search;
 mod settings_hotkey;
 mod settings_navigation;
+mod settings_editor;
 mod date_search;
 mod calculator_search;
 mod calculation_pad;
@@ -113,6 +114,7 @@ use jump_mode::{
     JumpGeometryDraft, JumpGeometryElement, JumpGeometryFrame, JumpModeController,
     jump_geometry_publisher, jump_hint_badge,
 };
+use settings_editor::{SettingsEditorState, SettingsOpenOrigin};
 #[cfg(test)]
 use jump_mode::{
     JumpTargetGeometry, bounds_are_contained_by, clipped_jump_geometry, jump_badge_placement,
@@ -798,15 +800,6 @@ struct PendingCompletionChange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsOpenOrigin {
-    Search,
-    Menu,
-}
-
-#[derive(Default)]
-struct SettingsEditorState { open: bool, status: Option<String> }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandHelpSaveAttempt {
     id: u64,
     expected_baseline: bool,
@@ -1359,23 +1352,6 @@ impl RenderOnce for ToastLogViewerPanel {
 }
 
 #[derive(IntoElement)]
-struct SettingsEditorPanel {
-    root: WeakEntity<RootWindow>,
-    navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
-    scroll: ScrollHandle,
-    search: Option<Entity<settings_search::SearchSettings>>,
-    actions: Option<Entity<settings_actions::ActionsSettings>>,
-    omni: Option<Entity<settings_omni::SettingsOmni>>,
-    hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
-    busy: bool,
-    status: Option<String>, index_busy: bool, index_status: Option<String>, width: f32,
-    metrics: multi_launcher::gui::theme::ThemeMetrics,
-    palette: multi_launcher::gui::theme::SemanticPalette,
-    settings_owner_focus_handle: FocusHandle,
-    visibility_revision: u64,
-}
-
-#[derive(IntoElement)]
 struct CommandHelpPanel {
     root: WeakEntity<RootWindow>,
     providers: Arc<[CommandHelpProvider]>,
@@ -1795,66 +1771,6 @@ impl RenderOnce for QuickHelpPanel {
                         });
                     }),
             )
-    }
-}
-
-impl RenderOnce for SettingsEditorPanel {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let reload_root = self.root.clone();
-        let dashboard_root = self.root.clone();
-        let settings_focus = self.settings_owner_focus_handle.clone();
-        let navigation_id = self.navigation.as_ref().map(|view| view.entity_id());
-        let visibility_revision = self.visibility_revision;
-        let cancel_root = self.root;
-        let scroll = self.scroll.clone();
-        let line_height = px(self.metrics.line_height);
-        div().id("settings-editor").track_focus(&self.settings_owner_focus_handle).key_context("SettingsEditor")
-            .flex().flex_col().gap_y(px(self.metrics.item_spacing_y)).w(px(self.width)).max_w_full()
-            .max_h(px(650.0)).overflow_y_scroll().track_scroll(&self.scroll)
-            .on_scroll(move |event, _, cx| {
-                let pixels = event.delta.pixel_delta(line_height);
-                let delta = if pixels.y.is_zero() { pixels.x } else { pixels.y }.as_f32();
-                let offset = scroll.offset(); let maximum = scroll.max_offset().y.as_f32();
-                let previous = (offset.y.as_f32() - delta).clamp(-maximum, 0.0);
-                scroll.set_offset(point(offset.x, px(offset.y.as_f32().clamp(-maximum, 0.0))));
-                if inner_results_consumed_scroll(previous, maximum, delta) { cx.stop_propagation(); }
-            })
-            .p(px(self.metrics.panel_padding)).bg(appearance::to_hsla(self.palette.panel_surface))
-            .rounded(px(self.metrics.corner_radius)).text_color(appearance::to_hsla(self.palette.primary_text))
-            .text_size(px(self.metrics.body_text_size)).line_height(px(self.metrics.line_height))
-            .child(Label::new("Settings").text_size(px(self.metrics.heading_text_size)))
-            .when_some(self.navigation, |panel, navigation| panel.child(navigation))
-            .when_some(self.hotkey, |panel, hotkey| panel.child(hotkey))
-            .when_some(self.search, |panel, search| panel.child(search))
-            .when_some(self.actions, |panel, actions| panel.child(actions))
-            .when_some(self.omni, |panel, omni| panel.child(omni))
-            .child(Button::new("settings-customize-dashboard").label("Customize Dashboard")
-                .disabled(self.busy).on_click(move |_, window, app| {
-                    let _ = dashboard_root.update(app, |root, cx| {
-                        if !root.settings_editor.open
-                            || root.settings_navigation.as_ref().map(|view| view.entity_id()) != navigation_id
-                            || !settings_focus.contains_focused(window, cx)
-                            || !window.is_window_active() || window.has_active_dialog(cx)
-                            || root.restart_admission.is_fenced()
-                            || !root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                            || root.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
-                            || root.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
-                            || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-                            || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
-                            || !root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)
-                                && json_utility::native_host_current(&root.root_visibility, visibility_revision, Some(native), false)) { return; }
-                        let Some(_permit) = root.restart_admission.admit() else { return; };
-                        root.open_dashboard_editor(window, cx);
-                    });
-                }))
-            .child(Button::new("settings-reload-application-index").label("Reload application index")
-                .disabled(self.index_busy || self.busy).on_click(move |_, _, app| {
-                    let _ = reload_root.update(app, |root, cx| root.reload_application_index(cx));
-                }))
-            .children(self.index_status.map(|status| Label::new(status).id("settings-index-status")))
-            .children(self.status.map(|status| Label::new(status).id("settings-save-status")))
-            .child(Button::new("settings-cancel").label("Cancel").disabled(self.busy)
-                .on_click(move |_, window, app| { let _ = cancel_root.update(app, |root, cx| root.cancel_settings_editor(window, cx, true)); }))
     }
 }
 
@@ -2553,6 +2469,8 @@ struct RootWindow {
     search_completion: SearchCompletion,
     search_completion_focus_revision: Option<u64>,
     settings_editor: SettingsEditorState,
+    settings_dashboard_handoff: Option<settings_editor::DashboardHandoff>,
+    settings_focus_intent_epoch: u64,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
     settings_navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
     settings_hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
@@ -2605,8 +2523,10 @@ struct RootWindow {
     toast_log_focus_handle: FocusHandle,
     toast_log_owner_focus_handle: FocusHandle,
     toast_log_scroll: ScrollHandle,
-    settings_focus_handle: FocusHandle,
+    settings_search_focus_handle: FocusHandle,
     settings_owner_focus_handle: FocusHandle,
+    settings_close_focus_handle: FocusHandle,
+    settings_resize_focus_handle: FocusHandle,
     settings_menu_focus_handle: FocusHandle,
     favorites_pin_focus_handle: FocusHandle,
     hash_pin_focus_handle: FocusHandle,
@@ -2618,7 +2538,6 @@ struct RootWindow {
     command_help_return_focus: Option<FocusHandle>,
     command_help_return_scroll_offset: Option<Point<Pixels>>,
     settings_return_focus: Option<FocusHandle>,
-    settings_return_scroll_offset: Option<Point<Pixels>>,
     native_window: Option<NativeWindow>,
     focus_handle: FocusHandle,
     resize_focus_handle: FocusHandle,
@@ -3904,15 +3823,13 @@ fn settings_return_focus_is_still_owned(
 }
 
 const ROOT_SCROLL_SEARCH_ITEM: usize = 0;
-const ROOT_SCROLL_SETTINGS_ITEM: usize = 1;
+const ROOT_SCROLL_AFTER_SEARCH: usize = 1;
 
 fn quick_help_root_scroll_item_index(
-    settings_open: bool,
     toast_log_open: bool,
     command_help_open: bool,
 ) -> usize {
-    ROOT_SCROLL_SETTINGS_ITEM
-        + usize::from(settings_open)
+    ROOT_SCROLL_AFTER_SEARCH
         + usize::from(toast_log_open)
         + usize::from(command_help_open)
 }
@@ -5691,6 +5608,9 @@ impl RootWindow {
                     .multi_manager_paths
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::Settings => {
+                    self.settings_editor.is_current(mount)
+                }
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5942,6 +5862,17 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::Settings => {
+                    if !settings_editor::owns_focus(
+                        &self.settings_owner_focus_handle,
+                        &self.settings_close_focus_handle,
+                        &self.settings_resize_focus_handle,
+                        window,
+                        cx,
+                    ) {
+                        self.settings_search_focus_handle.focus(window, cx);
+                    }
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5962,6 +5893,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
                 | floating_workspace::FloatingWindowKey::MultiManager
                 | floating_workspace::FloatingWindowKey::MultiManagerPaths
+                | floating_workspace::FloatingWindowKey::Settings
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -6005,6 +5937,17 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::MultiManagerPaths => {
                 if let Some(view) = &self.multi_manager_paths {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::Settings => {
+                if !settings_editor::owns_focus(
+                    &self.settings_owner_focus_handle,
+                    &self.settings_close_focus_handle,
+                    &self.settings_resize_focus_handle,
+                    window,
+                    cx,
+                ) {
+                    self.settings_search_focus_handle.focus(window, cx);
                 }
             }
             _ => return,
@@ -6124,6 +6067,22 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::Settings => match payload.capture.kind {
+                floating_workspace::PointerKind::Move => {
+                    if !settings_editor::owns_focus(
+                        &self.settings_owner_focus_handle,
+                        &self.settings_close_focus_handle,
+                        &self.settings_resize_focus_handle,
+                        window,
+                        cx,
+                    ) {
+                        self.settings_search_focus_handle.focus(window, cx);
+                    }
+                }
+                floating_workspace::PointerKind::Resize => {
+                    self.settings_resize_focus_handle.focus(window, cx)
+                }
+            },
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6226,6 +6185,17 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, multi_manager_paths::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::Settings => {
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                Some((
+                    settings_editor::FLOATING_MIN_SIZE,
+                    settings_editor::FLOATING_MAX_SIZE,
+                    self.floating_workspace
+                        .preferred_size(key, settings_editor::default_size(available)),
+                ))
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6272,6 +6242,9 @@ impl RootWindow {
                 .multi_manager_paths
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::Settings => {
+                self.settings_resize_focus_handle.is_focused(window)
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -6381,7 +6354,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_)
             | floating_workspace::FloatingWindowKey::MultiManager
-            | floating_workspace::FloatingWindowKey::MultiManagerPaths => {
+            | floating_workspace::FloatingWindowKey::MultiManagerPaths
+            | floating_workspace::FloatingWindowKey::Settings => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6427,6 +6401,17 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::MultiManagerPaths) => {
                 if let Some(view) = &self.multi_manager_paths {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::Settings) => {
+                if !settings_editor::owns_focus(
+                    &self.settings_owner_focus_handle,
+                    &self.settings_close_focus_handle,
+                    &self.settings_resize_focus_handle,
+                    window,
+                    cx,
+                ) {
+                    self.settings_search_focus_handle.focus(window, cx);
                 }
             }
             None => {
@@ -7932,11 +7917,7 @@ impl RootWindow {
     }
 
     fn toast_log_viewer_scroll_item(&self) -> usize {
-        if self.settings_editor.open {
-            ROOT_SCROLL_SETTINGS_ITEM + 1
-        } else {
-            ROOT_SCROLL_SETTINGS_ITEM
-        }
+        ROOT_SCROLL_AFTER_SEARCH
     }
 
     fn open_toast_log_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8050,7 +8031,6 @@ impl RootWindow {
 
     fn quick_help_scroll_item(&self) -> usize {
         quick_help_root_scroll_item_index(
-            self.settings_editor.open,
             self.toast_log_viewer.open,
             self.command_help.open,
         )
@@ -8215,9 +8195,7 @@ impl RootWindow {
     }
 
     fn command_help_scroll_item(&self) -> usize {
-        ROOT_SCROLL_SETTINGS_ITEM
-            + usize::from(self.settings_editor.open)
-            + usize::from(self.toast_log_viewer.open)
+        ROOT_SCROLL_AFTER_SEARCH + usize::from(self.toast_log_viewer.open)
     }
 
     fn open_command_help(
@@ -8475,18 +8453,32 @@ impl RootWindow {
     }
 
     fn open_settings_editor(&mut self, window: &mut Window, cx: &mut Context<Self>, origin: SettingsOpenOrigin) {
+        self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
         if self.settings_editor.open {
-            self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SETTINGS_ITEM);
-            self.settings_focus_handle.focus(window, cx); cx.notify(); return;
+            if let Some(mount) = self
+                .release_settings_dashboard_handoff()
+                .or_else(|| self.settings_editor.mount_identity())
+            {
+                self.raise_floating_utility_preserving_child_focus(
+                    settings_editor::FLOATING_KEY,
+                    mount,
+                    window,
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
         }
         if self.restart_admission.is_fenced() { self.restart_status = Some("GPUI is closing; Settings can no longer be opened.".into()); cx.notify(); return; }
         let return_focus = match origin { SettingsOpenOrigin::Search => self.query.focus_handle(cx),
             SettingsOpenOrigin::Menu => self.root_menu_previous_focus.clone().unwrap_or_else(|| self.settings_menu_focus_handle.clone()) };
-        self.settings_editor.open = true; self.settings_editor.status = None;
+        let mount = self.settings_editor.attach();
+        self.settings_editor.status = None;
+        self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
         panel_stack::promote(&mut self.panel_stack, Panel::Settings);
         if origin == SettingsOpenOrigin::Menu && self.settings_menu_open { self.root_menu_action_routed_focus = true; }
-        self.settings_return_focus = Some(return_focus); self.settings_return_scroll_offset = Some(self.root_scroll.offset());
-        self.fresh_search_enter = None; self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SETTINGS_ITEM);
+        self.settings_return_focus = Some(return_focus);
+        self.fresh_search_enter = None;
         self.open_search_settings(window, cx);
         self.open_actions_settings(window, cx);
         self.open_settings_hotkey(window, cx);
@@ -8496,13 +8488,27 @@ impl RootWindow {
         let actions = self.settings_actions.clone();
         let hotkey = self.settings_hotkey.clone();
         let omni = self.settings_omni.clone();
-        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, search, actions, hotkey, omni, window, cx)));
+        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, mount, search, actions, hotkey, omni, window, cx)));
         self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.settings_focus_handle.focus(window, cx); cx.notify();
+        self.settings_search_focus_handle.focus(window, cx);
+        self.raise_floating_workspace_window(settings_editor::FLOATING_KEY, mount, window, cx);
+        cx.notify();
     }
 
     fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.settings_editor.open || !self.settings_owner_focus_handle.contains_focused(window, cx) { return false; }
+        let Some(mount) = self.settings_editor.mount_identity() else { return false; };
+        if !self.settings_editor.is_current(mount)
+            || !self.floating_workspace.is_mounted(settings_editor::FLOATING_KEY, mount)
+            || !settings_editor::owns_focus(
+                &self.settings_owner_focus_handle,
+                &self.settings_close_focus_handle,
+                &self.settings_resize_focus_handle,
+                window,
+                cx,
+            )
+        {
+            return false;
+        }
         if self.pane_escape_latched { return true; }
         let cleared = self.settings_navigation.clone().is_some_and(|view| view.update(cx, |view, cx| view.clear(window, cx)));
         if cleared { self.pane_escape_latched = true; }
@@ -8512,6 +8518,17 @@ impl RootWindow {
 
     fn toggle_settings_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_editor.open {
+            if let Some(mount) = self.release_settings_dashboard_handoff() {
+                self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
+                self.raise_floating_workspace_window(
+                    settings_editor::FLOATING_KEY,
+                    mount,
+                    window,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
             if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) {
                 self.settings_editor.status = Some(settings_actions::WAIT.into()); cx.notify(); return;
             }
@@ -8519,13 +8536,25 @@ impl RootWindow {
                 self.settings_editor.status = Some(settings_search::WAIT.into()); cx.notify(); return;
             }
             let settings_owned_focus = settings_return_focus_is_still_owned(
-                self.settings_owner_focus_handle.contains_focused(window, cx),
+                settings_editor::owns_focus(
+                    &self.settings_owner_focus_handle,
+                    &self.settings_close_focus_handle,
+                    &self.settings_resize_focus_handle,
+                    window,
+                    cx,
+                ),
                 self.restart_admission.is_fenced(),
             );
             let menu_origin_was_settings = self
                 .root_menu_previous_focus
                 .as_ref()
-                .is_some_and(|focus| self.settings_owner_focus_handle.contains(focus, window));
+                .is_some_and(|focus| settings_editor::contains_focus(
+                    &self.settings_owner_focus_handle,
+                    &self.settings_close_focus_handle,
+                    &self.settings_resize_focus_handle,
+                    focus,
+                    window,
+                ));
             let focus_settings_menu_after_close = settings_menu_close_needs_trigger_focus(
                 settings_owned_focus,
                 self.settings_menu_open,
@@ -8533,8 +8562,6 @@ impl RootWindow {
             );
             self.cancel_settings_editor(window, cx, false);
             if !self.settings_editor.open && focus_settings_menu_after_close {
-                self.root_scroll
-                    .scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
                 self.settings_menu_focus_handle.focus(window, cx);
             }
         } else {
@@ -8553,7 +8580,13 @@ impl RootWindow {
         }
         let restore_origin = restore_origin
             && settings_return_focus_is_still_owned(
-                self.settings_owner_focus_handle.contains_focused(window, cx),
+                settings_editor::owns_focus(
+                    &self.settings_owner_focus_handle,
+                    &self.settings_close_focus_handle,
+                    &self.settings_resize_focus_handle,
+                    window,
+                    cx,
+                ),
                 self.restart_admission.is_fenced(),
             );
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) {
@@ -8568,8 +8601,10 @@ impl RootWindow {
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_hotkey::WAIT.into()); cx.notify(); return;
         }
-        self.settings_editor.open = false;
-        self.settings_editor.status = None;
+        self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
+        self.settings_dashboard_handoff = None;
+        self.settings_editor.retire();
+        self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
         if let Some(view) = self.settings_navigation.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_search.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_actions.take() { view.update(cx, |view, _| view.retire()); }
@@ -8578,19 +8613,10 @@ impl RootWindow {
         panel_stack::retire(&mut self.panel_stack, Panel::Settings);
         clear_stale_settings_restart_status(&mut self.restart_status, true);
         let return_focus = self.settings_return_focus.take();
-        let return_scroll_offset = self.settings_return_scroll_offset.take();
         if restore_origin {
             let return_focus_is_live = return_focus
                 .as_ref()
                 .is_some_and(|focus| self.focus_handle.contains(focus, window));
-            if return_focus_is_live {
-                if let Some(offset) = return_scroll_offset {
-                    self.root_scroll.set_offset(offset);
-                }
-            } else {
-                self.root_scroll
-                    .scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
-            }
             if return_focus_is_live {
                 if let Some(focus) = return_focus {
                     focus.focus(window, cx);
@@ -8600,7 +8626,6 @@ impl RootWindow {
             }
         } else {
             self.settings_return_focus = None;
-            self.settings_return_scroll_offset = None;
         }
         cx.notify();
     }
@@ -10279,7 +10304,7 @@ impl RootWindow {
                 self.open_settings_editor(window, cx, SettingsOpenOrigin::Search);
                 self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
                 if let Some(navigation) = self.settings_navigation.clone() { navigation.update(cx, |navigation, cx| navigation.reset(window, cx)); }
-                self.settings_focus_handle.focus(window, cx);
+                self.settings_search_focus_handle.focus(window, cx);
             }
             InstalledSearchRoute::Help => {
                 drop(operation);
@@ -12768,6 +12793,7 @@ impl RootWindow {
 
 impl Render for RootWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_settings_dashboard_handoff(window, cx);
         self.apply_pending_help_filter_sync(window, cx);
         self.retire_stale_action_sheet(window, cx);
         if self.context_favorite_popup.as_ref().is_some_and(|popup| {
@@ -12855,6 +12881,19 @@ impl Render for RootWindow {
                 None
             }
         });
+        let floating_settings_mount = match self.settings_editor.mount_identity() {
+            Some(mount)
+                if self.settings_editor.is_current(mount)
+                    && !self.settings_mount_suspended_by_dashboard(mount, cx) =>
+            {
+                self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
+                Some(mount)
+            }
+            _ => {
+                self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
+                None
+            }
+        };
         let floating_calculation_pad_view = self
             .calculation_pad_view
             .as_ref()
@@ -14291,18 +14330,60 @@ impl Render for RootWindow {
             json_pin_focus_handle: self.json_pin_focus_handle.clone(),
             xml_pin_focus_handle: self.xml_pin_focus_handle.clone(),
         };
-        let settings_editor_panel = self.settings_editor.open.then(|| SettingsEditorPanel {
-            root: cx.entity().downgrade(), navigation: self.settings_navigation.clone(), scroll: self.settings_panel_scroll.clone(),
+        let settings_editor_busy = self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy());
+        let settings_editor_panel = floating_settings_mount.filter(|_| self.settings_editor.open).map(|mount| settings_editor::SettingsEditorPanel {
+            root: cx.entity().downgrade(), mount, navigation: self.settings_navigation.clone(), scroll: self.settings_panel_scroll.clone(),
             search: self.settings_search.clone(), actions: self.settings_actions.clone(),
             hotkey: self.settings_hotkey.clone(), omni: self.settings_omni.clone(),
-            busy: self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
-                || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
-                || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-                || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()),
+            busy: settings_editor_busy,
             status: self.settings_editor.status.clone(), index_busy: self.indexed_applications.busy(),
-            index_status: self.indexed_applications.status.clone(), width: root_controls_width, metrics, palette,
+            index_status: self.indexed_applications.status.clone(), width: settings_editor::FLOATING_WIDTH, metrics, palette,
             settings_owner_focus_handle: self.settings_owner_focus_handle.clone(),
             visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+        });
+        let floating_settings_frame = settings_editor_panel.and_then(|panel| {
+            let mount = floating_settings_mount?;
+            let key = settings_editor::FLOATING_KEY;
+            if !self.floating_workspace_mount_is_current(key, mount, cx) {
+                return None;
+            }
+            let available = self
+                .root_body_viewport
+                .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+            let preferred = self.floating_workspace.preferred_size(
+                key,
+                settings_editor::default_size(available),
+            );
+            let fitted = self.floating_workspace.fitted_rect(key, preferred, available)?;
+            let title_capture = self.floating_workspace.reserve_capture(
+                key,
+                mount,
+                floating_workspace::PointerKind::Move,
+            )?;
+            let resize_capture = self.floating_workspace.reserve_capture(
+                key,
+                mount,
+                floating_workspace::PointerKind::Resize,
+            )?;
+            Some(settings_editor::floating_frame(
+                key,
+                mount,
+                fitted,
+                title_capture,
+                resize_capture,
+                self.settings_owner_focus_handle.clone(),
+                self.settings_close_focus_handle.clone(),
+                self.settings_resize_focus_handle.clone(),
+                settings_editor_busy,
+                panel,
+                palette,
+                metrics,
+                window,
+                cx,
+            ))
         });
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
@@ -14683,13 +14764,6 @@ impl Render for RootWindow {
             .overflow_y_scroll().items_center().justify_start()
             .track_scroll(&self.root_scroll)
             .child(search_body);
-        if let Some(settings_editor_panel) = settings_editor_panel {
-            root_scroll = root_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .child(settings_editor_panel),
-            );
-        }
         if let Some(toast_log_viewer_panel) = toast_log_viewer_panel {
             root_scroll = root_scroll.child(
                 div()
@@ -14800,6 +14874,7 @@ impl Render for RootWindow {
             || floating_calculation_pad_view.is_some()
             || floating_clipboard_modify.is_some()
             || floating_snippets.is_some()
+            || floating_settings_mount.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -14876,6 +14951,7 @@ impl Render for RootWindow {
         let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
         let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
         let mut floating_snippets_frame = floating_snippets_frame;
+        let mut floating_settings_frame = floating_settings_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -14903,6 +14979,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if matches!(key, floating_workspace::FloatingWindowKey::Snippets(_))
                 && let Some(frame) = floating_snippets_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == settings_editor::FLOATING_KEY
+                && let Some(frame) = floating_settings_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -17313,8 +17393,10 @@ pub(crate) fn run_foundation_window(
                 cx.new(|cx| InputState::new(window, cx).placeholder("Filter commands"));
             let quick_help_filter =
                 cx.new(|cx| InputState::new(window, cx).placeholder("Filter Quick Help providers"));
-            let settings_focus_handle = cx.focus_handle();
+            let settings_search_focus_handle = cx.focus_handle();
             let settings_owner_focus_handle = cx.focus_handle();
+            let settings_close_focus_handle = cx.focus_handle();
+            let settings_resize_focus_handle = cx.focus_handle();
             let settings_menu_focus_handle = cx.focus_handle();
             let favorites_pin_focus_handle = cx.focus_handle();
             let hash_pin_focus_handle = cx.focus_handle();
@@ -17364,6 +17446,8 @@ pub(crate) fn run_foundation_window(
                 search_completion: SearchCompletion::default(),
                 search_completion_focus_revision: None,
                 settings_editor: settings_editor_for_root,
+                settings_dashboard_handoff: None,
+                settings_focus_intent_epoch: 0,
                 settings_search: None,
                 settings_navigation: None,
                 settings_hotkey: None,
@@ -17417,8 +17501,10 @@ pub(crate) fn run_foundation_window(
                 toast_log_focus_handle,
                 toast_log_owner_focus_handle,
                 toast_log_scroll: ScrollHandle::new(),
-                settings_focus_handle,
+                settings_search_focus_handle,
                 settings_owner_focus_handle,
+                settings_close_focus_handle,
+                settings_resize_focus_handle,
                 settings_menu_focus_handle,
                 favorites_pin_focus_handle,
                 hash_pin_focus_handle,
@@ -17430,7 +17516,6 @@ pub(crate) fn run_foundation_window(
                 command_help_return_focus: None,
                 command_help_return_scroll_offset: None,
                 settings_return_focus: None,
-                settings_return_scroll_offset: None,
                 native_window: None,
                 focus_handle,
                 resize_focus_handle,
@@ -23145,8 +23230,8 @@ mod tests {
 
     #[test]
     fn quick_help_scroll_anchor_tracks_only_inline_root_panels() {
-        assert_eq!(quick_help_root_scroll_item_index(false, false, false), 1);
-        assert_eq!(quick_help_root_scroll_item_index(true, true, true), 4);
+        assert_eq!(quick_help_root_scroll_item_index(false, false), 1);
+        assert_eq!(quick_help_root_scroll_item_index(true, true), 3);
     }
 
     #[test]

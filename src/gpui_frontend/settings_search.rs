@@ -958,7 +958,7 @@ impl RootWindow {
             return;
         };
         let root = cx.entity().downgrade();
-        let focus = self.settings_focus_handle.clone();
+        let focus = self.settings_search_focus_handle.clone();
         let view = cx.new(|cx| SearchSettings::new(root, focus, window, cx));
         self.settings_search = Some(view.clone());
         let path = self.settings_path.clone();

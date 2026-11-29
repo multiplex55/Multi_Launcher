@@ -2628,3 +2628,15 @@ Raising the open form retains the current draft. A fresh mount after Cancel rere
 The locked `fast-dev` launcher check passed in 7.48 s. The focused Nextest build took 24.24 s. Run `8a3036ac-5db2-4944-9617-06fa8debbf31` passed all 33 selected cases in 8.085 s, including stale frame capture, same-session geometry, scheduled-load admission, and the MultiManager restore and workspace contracts. The existing checked source-path and Auto-reconnect transaction evidence remains applicable to the unchanged writer.
 
 Matched Windows replay remains open at 1516 × 937 and equal display scaling for compact Save and Cancel, Escape from the frame controls, workspace switching and canonical readback. The remaining stock MultiManager controls stay in the typed Settings backlog. Continue with G06/P0.14 floating Settings attachment.
+
+### G06/P0.14 Attached floating Settings
+
+The retained Settings editor now opens in an independent movable and resizable frame beneath fixed Search. It uses the stock 640 logical-pixel initial width and half the available height clamped to 360–720. GPUI uses a 480 × 360 minimum for the attached frame. The fitted body owns the Settings scroll and the frame retains same-session geometry.
+
+Menu and Search raise the same Settings session. Typed targets use the exact frame and section mounts and the section positions inside its local scroll. Escape clears the Settings filter first. Checked Cancel and Close preserve pending-work and restart guards, and return to the current entry owner only while Settings retains focus authority. Background scroll remains independent, including the revised Toast Log, Command Help and Quick Help reveal offsets.
+
+Customize Dashboard temporarily makes room for its current editor while retaining the Settings mount, draft and geometry. The exact child close may restore Settings focus if no newer action owns it. An explicit Settings entry can re-present the existing frame while the Dashboard draft remains open.
+
+The locked `fast-dev` launcher check passed in 14.60 s. The focused Nextest build took 46.11 s. Run `9934c86b-52b2-44a7-8bcc-9804182860f6` passed all 48 selected cases in 11.757 s. They include frame sizing and mount retirement, stale navigation, target scroll indices, Dashboard admission and existing checked Settings outcomes.
+
+Matched Windows verification remains open at 1516 × 937 and equal display scaling for compact typed focus, Escape and Close, sibling tools and the Dashboard handoff. Continue with a single checked Settings host receipt and native Pop Out and Dock.
