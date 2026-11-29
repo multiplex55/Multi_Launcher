@@ -35,6 +35,7 @@ mod settings_navigation;
 mod date_search;
 mod calculator_search;
 mod calculation_pad;
+mod calculation_pad_host;
 mod base_convert_search;
 mod unit_convert_search;
 mod plugin_editor;
@@ -2630,6 +2631,7 @@ struct RootWindow {
     hash_docked_resize: Arc<Mutex<Option<DockedHashResize>>>,
     hash_geometry_sequence: Arc<AtomicU64>,
     hash_tool_key: UtilityToolKey,
+    calculation_pad_tool_key: UtilityToolKey,
     hash_session: Arc<Mutex<HashSession>>,
     // The root owns the shared center independently of Hash presentation mounts.
     activity_center: multi_launcher::activity::ActivityCenter,
@@ -2680,6 +2682,8 @@ struct RootWindow {
     multi_manager_paths: Option<Entity<multi_manager_paths::PathsView>>,
     multi_manager_paths_uncertain: bool,
     calculation_pad_view: Option<Entity<calculation_pad::CalculationPadView>>,
+    calculation_pad_native_host: calculation_pad_host::HostOwner,
+    calculation_pad_retiring_windows: Vec<RetiringHashWindow>,
     timer_view: Option<Entity<timer_view::TimerView>>,
     todo_view: Option<Entity<todo_view::TodoView>>,
     todo_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>,
@@ -6855,12 +6859,45 @@ impl RootWindow {
             );
         }
 
+        self.calculation_pad_retiring_windows
+            .retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.calculation_pad_retiring_windows.is_empty() {
+            return Err("A Calculation Pad native window has not retired yet. Wait for it to close, then retry the egui restart.".into());
+        }
+        if self.calculation_pad_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.transition_pending()
+                || (view.open && view.presentation() == calculation_pad_host::Presentation::Popout
+                    && view.native_host_receipt().is_none())
+        }) {
+            return Err("Calculation Pad is changing presentation or recovering its native window.".into());
+        }
+
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
         if let Some(view) = self.file_search.clone() {
             for (host, native) in view.update(cx, |view, cx| view.preview_windows_for_restart(cx))? {
                 child_windows.push(host); native_windows.push(native);
             }
+        }
+        if let Some(host) = self.calculation_pad_native_host.get() {
+            let Some(view) = self.calculation_pad_view.as_ref() else {
+                return Err("The Calculation Pad native host has no retained editor.".into());
+            };
+            let (open, receipt) = view.update(cx, |view, _| {
+                (view.open, view.native_host_receipt())
+            });
+            if receipt.filter(|receipt| {
+                host.current(receipt, host.window.window_id())
+                    && receipt.window == host.window.window_id()
+            }).is_none() {
+                return Err("The Calculation Pad native host changed before the egui restart snapshot.".into());
+            }
+            if !open {
+                return Err("Calculation Pad's native Close decision is still settling.".into());
+            }
+            child_windows.push(host.window);
+            native_windows.push(host.native);
         }
         if let Some(popup) = &self.clipboard_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard History window has no checked native handle.".to_owned()); } }
         if let Some(popup) = &self.clipboard_modify_popup { child_windows.push(popup.window); if let Some(native) = popup.native { native_windows.push(native); } else if cfg!(windows) { return Err("The Clipboard Modify window has no checked native handle.".to_owned()); } }
@@ -12110,6 +12147,21 @@ impl RootWindow {
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         self.restart_admission.fence();
         self.root_visibility.deactivate();
+        let mut retiring_calculation_pad = std::mem::take(&mut self.calculation_pad_retiring_windows);
+        if let Some(receipt) = self
+            .calculation_pad_native_host
+            .get()
+            .map(|host| host.receipt.clone())
+        {
+            self.drain_calculation_pad_native_geometry(cx, true);
+            if let Some(host) = self.calculation_pad_native_host.remove_exact(&receipt) {
+                host.view.update(cx, |host, _| host.set_editor(None));
+                retiring_calculation_pad.push(RetiringHashWindow {
+                    window: host.window,
+                    native_window: Some(host.native),
+                });
+            }
+        }
         if let Some(view) = &self.file_search { view.read(cx).retire_explorer(); }
         self.retire_json_workspace(cx);
         self.drain_regex_native_geometry(cx, true);
@@ -12172,6 +12224,7 @@ impl RootWindow {
             for retiring in retiring_clipboard { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_search { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_regex { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
+            for retiring in retiring_calculation_pad { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             if let Some(retiring) = retiring { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             if let Some(view) = view {
                 loop {
@@ -12203,7 +12256,11 @@ impl RootWindow {
         if self.note_editors.blocks_close(cx) { return Some(RootCloseBlocker::NoteEditor); }
         if !self.note_retiring_windows.is_empty() { return Some(RootCloseBlocker::NoteEditorRetiring); }
         if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
-        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::CalculationPad); }
+        if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+            || !self.calculation_pad_retiring_windows.is_empty()
+        {
+            return Some(RootCloseBlocker::CalculationPad);
+        }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
@@ -12301,7 +12358,10 @@ impl Render for RootWindow {
         let floating_calculation_pad_view = self
             .calculation_pad_view
             .as_ref()
-            .filter(|view| view.read(cx).open)
+            .filter(|view| {
+                let view = view.read(cx);
+                view.open && view.presentation() == calculation_pad_host::Presentation::Attached
+            })
             .cloned();
         let floating_calculation_pad_mount = floating_calculation_pad_view
             .as_ref()
@@ -14888,6 +14948,7 @@ enum RootVisibilityRequest {
     DockHash(hash_dock::Reveal),
     DockUtility(utility_mount::UtilityKind, hash_dock::UtilityReveal),
     DockNote(note_editor_host::DockReveal),
+    DockCalculationPad(calculation_pad_host::DockReveal),
     FocusNote(note_editor_host::FocusReveal),
     HideAfterExternalLaunch(u64),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
@@ -14923,6 +14984,218 @@ fn utility_dock_ack_allowed(activated: bool, delivered: bool, current: bool) -> 
 }
 
 impl RootWindow {
+    /// Registry-only check. Keep this free of CalculationPadView access so it
+    /// is safe when called while that retained entity is being updated.
+    pub(super) fn calculation_pad_native_host_is_current(
+        &self,
+        receipt: &calculation_pad_host::HostReceipt,
+        window: WindowId,
+        native: NativeWindow,
+    ) -> bool {
+        self.calculation_pad_native_host.current(receipt, window)
+            .is_some_and(|host| host.native == native)
+    }
+
+    fn calculation_pad_native_host_is_exact(
+        &self,
+        receipt: &calculation_pad_host::HostReceipt,
+        window: WindowId,
+        native: NativeWindow,
+    ) -> bool {
+        self.calculation_pad_native_host.exact(receipt, window, native)
+    }
+
+    fn calculation_pad_popout_raise_is_current(
+        &self,
+        editor: &Entity<calculation_pad::CalculationPadView>,
+        receipt: &calculation_pad_host::HostReceipt,
+        source_window: WindowId,
+        source_native: NativeWindow,
+        source_visibility_revision: u64,
+        popup_native: NativeWindow,
+        expected_foreground: ForegroundIdentity,
+        cx: &App,
+    ) -> bool {
+        self.root_window.is_some_and(|root| root.window_id() == source_window)
+            && self.native_window == Some(source_native)
+            && self.root_visibility.request_revision.load(Ordering::Acquire)
+                == source_visibility_revision
+            && json_utility::native_host_current(
+                &self.root_visibility,
+                source_visibility_revision,
+                Some(source_native),
+                false,
+            )
+            && current_foreground_identity() == Some(expected_foreground)
+            && !self.restart_admission.is_fenced()
+            && native_window_is_valid(popup_native)
+            && self.calculation_pad_native_host_is_current(
+                receipt,
+                receipt.window,
+                popup_native,
+            )
+            && self.calculation_pad_view.as_ref().is_some_and(|current| {
+                current.entity_id() == editor.entity_id()
+                    && current.read(cx).open
+                    && current.read(cx).presentation()
+                        == calculation_pad_host::Presentation::Popout
+                    && current.read(cx).native_host_receipt().is_some_and(|live| {
+                        calculation_pad_host::host_receipt_matches_exact(receipt, &live)
+                    })
+            })
+    }
+
+    #[cfg(windows)]
+    fn restore_calculation_pad_focus_after_dock(
+        &mut self,
+        editor: &Entity<calculation_pad::CalculationPadView>,
+        receipt: &calculation_pad_host::HostReceipt,
+        target: calculation_pad_host::FocusTarget,
+        accepted_revision: u64,
+        root_native: NativeWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let destination = window.window_handle().window_id();
+        let root_current = || {
+            self.root_window.is_some_and(|root| root.window_id() == destination)
+                && self.native_window == Some(root_native)
+                && self.root_visibility.is_current_visible_revision(accepted_revision, root_native)
+                && !self.root_visibility.has_current_established_request()
+                && current_foreground_identity() == Some(root_native.identity)
+                && !self.restart_admission.is_fenced()
+        };
+        let attached_current = |cx: &App| {
+            self.calculation_pad_view.as_ref().is_some_and(|current| {
+                current.entity_id() == editor.entity_id()
+                    && current.read(cx).attached_host_receipt_is_current(
+                        receipt,
+                        destination,
+                        root_native,
+                    )
+            })
+        };
+        if !root_current()
+            || !attached_current(cx)
+            || !self.query.focus_handle(cx).is_focused(window)
+        {
+            return false;
+        }
+        if !editor.update(cx, |view, cx| {
+            view.focus_transition_target_exact(target, window, cx)
+        }) {
+            return false;
+        }
+        root_current()
+            && attached_current(cx)
+            && editor.read(cx).transition_target_is_focused(target, window, cx)
+    }
+
+    /// Verifies the retained source after the checked destination has taken
+    /// foreground. The source must remain the same live presentation, but it
+    /// cannot still be foreground once a native candidate has been activated.
+    fn calculation_pad_transition_owner_current(
+        &self,
+        editor: &Entity<calculation_pad::CalculationPadView>,
+        receipt: &calculation_pad_host::TransitionReceipt,
+        cx: &App,
+    ) -> bool {
+        let Some(current) = self.calculation_pad_view.as_ref().filter(|current| {
+            current.entity_id() == editor.entity_id()
+                && current.read(cx).transition_matches(receipt)
+        }) else {
+            return false;
+        };
+        match receipt.source_mode {
+            calculation_pad_host::Presentation::Attached => {
+                self.root_window.is_some_and(|root| root.window_id() == receipt.source_window)
+                    && self.native_window == Some(receipt.source_native)
+                    && receipt.source_visibility_revision
+                        == self.root_visibility.request_revision.load(Ordering::Acquire)
+                    && native_window_is_valid(receipt.source_native)
+                    && current.read(cx).native_host_receipt().is_none()
+            }
+            calculation_pad_host::Presentation::Popout => {
+                let Some(host) = current.read(cx).native_host_receipt() else { return false; };
+                current.read(cx).host_window().window_id() == receipt.source_window
+                    && current.read(cx).native_window() == Some(receipt.source_native)
+                    && host.window == receipt.source_window
+                    && self.calculation_pad_native_host_is_current(
+                        &host,
+                        receipt.source_window,
+                        receipt.source_native,
+                    )
+            }
+        }
+    }
+
+    fn calculation_pad_dock_candidate_current(
+        &self,
+        reveal: &calculation_pad_host::DockReveal,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let root_window = window.window_handle().window_id();
+        let Some(native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
+            return false;
+        };
+        self.root_window.is_some_and(|handle| handle.window_id() == root_window)
+            && self.calculation_pad_view.as_ref().is_some_and(|editor| {
+                editor.read(cx).native_host_receipt().is_some_and(|host| {
+                    host.mount.matches(&reveal.receipt.mount)
+                        && host.window == reveal.receipt.source_window
+                        && self.calculation_pad_native_host_is_current(
+                            &host,
+                            reveal.receipt.source_window,
+                            reveal.gesture.source,
+                        )
+                })
+            })
+            && reveal.gesture.source == reveal.receipt.source_native
+            && reveal.receipt.destination_window == root_window
+            && self.calculation_pad_view.as_ref().is_some_and(|editor| {
+                let view = editor.read(cx);
+                view.open
+                    && view.presentation() == calculation_pad_host::Presentation::Popout
+                    && view.host_window().window_id() == reveal.receipt.source_window
+                    && view.native_window() == Some(reveal.receipt.source_native)
+                    && view.transition_destination_prepared(&reveal.receipt, root_window)
+                    && view.native_host_receipt().is_some_and(|host| {
+                        self.calculation_pad_native_host_is_current(
+                            &host,
+                            reveal.receipt.source_window,
+                            reveal.receipt.source_native,
+                        )
+                    })
+            })
+            && self.utility_dock_focus_available(window, cx)
+            && self.native_window == Some(native)
+            && !self.restart_admission.is_fenced()
+    }
+
+    fn focus_calculation_pad_dock_candidate(
+        &mut self,
+        reveal: &calculation_pad_host::DockReveal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.calculation_pad_dock_candidate_current(reveal, window, cx) {
+            return false;
+        }
+        self.query.focus_handle(cx).focus(window, cx);
+        self.query.focus_handle(cx).is_focused(window)
+    }
+
+    fn calculation_pad_dock_focus_is_current(
+        &self,
+        reveal: &calculation_pad_host::DockReveal,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.calculation_pad_dock_candidate_current(reveal, window, cx)
+            && self.query.focus_handle(cx).is_focused(window)
+    }
+
     fn note_dock_candidate_current(
         &self,
         reveal: &note_editor_host::DockTarget,
@@ -15113,6 +15386,7 @@ impl RootVisibilityRequest {
             Self::DockHash(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::DockUtility(_, reveal) => reveal.gesture.visibility_revision == revision && reveal.mount.is_current() && !newer_pending,
             Self::DockNote(reveal) => reveal.target.gesture.visibility_revision == revision && !newer_pending,
+            Self::DockCalculationPad(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::FocusNote(reveal) => note_editor_host::focus_visibility_revision_current(
                 reveal.visibility_revision,
                 revision,
@@ -15259,12 +15533,12 @@ impl RootVisibility {
             let Ok(mut pending) = self.requested_visible.lock() else {
                 return false;
             };
-            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_)))
+            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_)))
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _)))
-                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_));
+                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
                 matches!(pending.as_ref(), Some(RootVisibilityRequest::GestureQuery(_))),
                 matches!(&request, RootVisibilityRequest::GestureQuery(_)),
@@ -15320,6 +15594,23 @@ impl RootVisibility {
         let request = RootVisibilityRequest::DockNote(note_editor_host::DockReveal {
             target: note_editor_host::DockTarget { gesture, receipt, focus },
             acknowledgement: note_editor_host::DockAcknowledgement {
+                signal: signal.clone(),
+                accepted_revision: accepted_revision.clone(),
+            },
+        });
+        self.queue_visible(request).then_some((signal, accepted_revision))
+    }
+    fn request_calculation_pad_visible(
+        &self,
+        gesture: hash_dock::Gesture,
+        receipt: calculation_pad_host::TransitionReceipt,
+    ) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
+        let signal = Arc::new(HashWakeSignal::default());
+        let accepted_revision = Arc::new(AtomicU64::new(0));
+        let request = RootVisibilityRequest::DockCalculationPad(calculation_pad_host::DockReveal {
+            gesture,
+            receipt,
+            acknowledgement: calculation_pad_host::DockAcknowledgement {
                 signal: signal.clone(),
                 accepted_revision: accepted_revision.clone(),
             },
@@ -15383,6 +15674,7 @@ impl RootVisibility {
             RootVisibilityRequest::DockHash(_) => true,
             RootVisibilityRequest::DockUtility(_, _) => true,
             RootVisibilityRequest::DockNote(_) => true,
+            RootVisibilityRequest::DockCalculationPad(_) => true,
             RootVisibilityRequest::FocusNote(_) => true,
             RootVisibilityRequest::HideAfterExternalLaunch(_) => false,
             RootVisibilityRequest::HideAfterWindowClose(_, _, _, _) => false,
@@ -15649,6 +15941,8 @@ pub(crate) fn run_foundation_window(
         Rc::new(RefCell::new(None::<JumpGeometryFrame>));
     let hash_tool_key = UtilityToolKey::parse("hash-generator")
         .map_err(|error| format!("Hash Generator has no stable presentation key: {error}"))?;
+    let calculation_pad_tool_key = UtilityToolKey::parse("calculation-pad")
+        .map_err(|error| format!("Calculation Pad has no stable presentation key: {error}"))?;
     let utility_presentations = UtilityPresentationStore::new(
         settings_path.clone(),
         settings_save_workers.clone(),
@@ -15663,6 +15957,7 @@ pub(crate) fn run_foundation_window(
         saved_utility_sizes,
     );
     utility_sizes.track_key(hash_tool_key);
+    utility_sizes.track_key(calculation_pad_tool_key);
     let hash_docked_preferred_size = match utility_sizes.preference(hash_tool_key) {
         multi_launcher::settings::UtilitySizePreference::Preferred(size) => size,
         _ => HASH_DOCK_FACTORY_SIZE,
@@ -16072,6 +16367,7 @@ pub(crate) fn run_foundation_window(
                 hash_docked_resize: Arc::new(Mutex::new(None)),
                 hash_geometry_sequence: Arc::clone(&hash_geometry_sequence_for_root),
                 hash_tool_key,
+                calculation_pad_tool_key,
                 hash_session: session_for_root,
                 activity_center,
                 activity_view: None,
@@ -16122,6 +16418,8 @@ pub(crate) fn run_foundation_window(
                 multi_manager_paths: None,
                 multi_manager_paths_uncertain: false,
                 calculation_pad_view: None,
+                calculation_pad_native_host: calculation_pad_host::HostOwner::default(),
+                calculation_pad_retiring_windows: Vec::new(),
                 timer_view: None,
                 todo_view: None,
                 todo_owner: todo_slot_for_root.clone(),
@@ -17016,7 +17314,7 @@ pub(crate) fn run_foundation_window(
                         );
                     }
 
-                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_))) {
+                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_))) {
                         visibility.current_visible_revision(native_window).is_some()
                     } else { visibility.visible.load(Ordering::Acquire) };
                     let hotkey_for_conditional = requested_visible.as_ref()
@@ -17074,6 +17372,10 @@ pub(crate) fn run_foundation_window(
                         RootVisibilityRequest::DockNote(reveal) => Some(reveal.target),
                         _ => None,
                     });
+                    let mut dock_calculation_pad_reveal = requested_visible.as_ref().and_then(|request| match request {
+                        RootVisibilityRequest::DockCalculationPad(reveal) => Some(reveal),
+                        _ => None,
+                    });
                     let mut focus_note_reveal = requested_visible.as_ref().and_then(|request| match request {
                         RootVisibilityRequest::FocusNote(reveal) => Some(reveal.target),
                         _ => None,
@@ -17101,6 +17403,14 @@ pub(crate) fn run_foundation_window(
                                 root.note_dock_candidate_current(reveal, window, app)
                             }).unwrap_or(false)
                     });
+                    let calculation_pad_dock_current = dock_calculation_pad_reveal.as_ref().is_none_or(|reveal| {
+                        reveal.gesture.foreground_authorized
+                            && current_foreground_identity() == Some(reveal.gesture.source.identity)
+                            && native_window_is_valid(reveal.gesture.source)
+                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                                root.calculation_pad_dock_candidate_current(reveal, window, app)
+                            }).unwrap_or(false)
+                    });
                     let note_focus_current = focus_note_reveal.as_ref().is_none_or(|reveal| {
                         update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
                             root.note_focus_source_current(*reveal, app)
@@ -17108,13 +17418,14 @@ pub(crate) fn run_foundation_window(
                                 && root.utility_dock_focus_available(window, app)
                         }).unwrap_or(false)
                     });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !note_focus_current || !utility_destination_current {
+                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current {
                         None
                     } else {
                         requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
                     };
                     let dock_reveal = accepted_visible.is_some().then_some(dock_reveal).flatten();
                     dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
+                    dock_calculation_pad_reveal = accepted_visible.is_some().then_some(dock_calculation_pad_reveal).flatten();
                     focus_note_reveal = accepted_visible.is_some().then_some(focus_note_reveal).flatten();
                     let gesture_request = accepted_visible.is_some().then_some(gesture_request).flatten();
                     let switch_hide = accepted_visible.is_some().then_some(switch_hide).flatten();
@@ -17143,6 +17454,8 @@ pub(crate) fn run_foundation_window(
                     let (foreground, snippet_origin) = if let Some(request) = &gesture_request {
                         (Some(request.source()), None)
                     } else if let Some(reveal) = &dock_note_reveal {
+                        (reveal.gesture.foreground_authorized.then_some(reveal.gesture.source.identity), None)
+                    } else if let Some(reveal) = &dock_calculation_pad_reveal {
                         (reveal.gesture.foreground_authorized.then_some(reveal.gesture.source.identity), None)
                     } else if let Some(reveal) = &focus_note_reveal {
                         (match reveal.source {
@@ -17290,7 +17603,7 @@ pub(crate) fn run_foundation_window(
                                 }
                             }
                             let utility_requested = dock_reveal.as_ref().is_some_and(|(_, _, utility)| utility.is_some());
-                            let note_requested = dock_note_reveal.is_some() || focus_note_reveal.is_some();
+                            let note_requested = dock_note_reveal.is_some() || dock_calculation_pad_reveal.is_some() || focus_note_reveal.is_some();
                             let utility_focus_available = !utility_requested || root.utility_dock_focus_available(window, cx);
                             if desired_visible && gesture_request.is_none() && root.action_sheet.is_none() && utility_focus_available
                                 && visibility.is_current(revision, true)
@@ -17371,6 +17684,8 @@ pub(crate) fn run_foundation_window(
                                     });
                                 } else if let Some(reveal) = dock_note_reveal.as_ref() {
                                     utility_focus_delivered = root.focus_note_dock_candidate(reveal, window, cx);
+                                } else if let Some(reveal) = dock_calculation_pad_reveal.as_ref() {
+                                    utility_focus_delivered = root.focus_calculation_pad_dock_candidate(reveal, window, cx);
                                 } else if let Some(reveal) = focus_note_reveal {
                                     utility_focus_delivered = root.focus_note_target(reveal, window, cx);
                                 } else {
@@ -17675,6 +17990,55 @@ pub(crate) fn run_foundation_window(
                                 drop(request.acknowledgement);
                             }
                             _ => {}
+                        }
+                    } else if let Some(reveal) = dock_calculation_pad_reveal {
+                        let gesture = reveal.gesture;
+                        let current = visibility.is_current(revision, true)
+                            && utility_focus_delivered
+                            && !turn.pending()
+                            && !visibility.has_current_established_request()
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && native_window_is_valid(native_window)
+                            && native_window_is_valid(gesture.source)
+                            && current_foreground_identity() == Some(gesture.source.identity);
+                        let activated = if hash_dock::may_activate(
+                            gesture.foreground_authorized,
+                            gesture.source.identity,
+                            current_foreground_identity(),
+                            current,
+                        ) {
+                            activate_native_window(native_window).is_ok()
+                        } else {
+                            false
+                        };
+                        root_activation_accepted = activated
+                            && current_foreground_identity() == Some(native_window.identity);
+                        let destination_current = update_kit_window_content(
+                            root_window,
+                            &root_view,
+                            &mut *cx,
+                            |root, window, app| {
+                                root.native_window == Some(native_window)
+                                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                    && root.calculation_pad_dock_focus_is_current(&reveal, window, app)
+                            },
+                        ).unwrap_or(false);
+                        if let Some(RootVisibilityRequest::DockCalculationPad(request)) = requested_visible.take() {
+                            if calculation_pad_host::positive_dock_ack_current(
+                                revision,
+                                visibility.request_revision.load(Ordering::Acquire),
+                                turn.pending() || visibility.has_current_established_request(),
+                                visibility.is_current_visible_revision(revision, native_window),
+                                root_activation_accepted
+                                    && current_foreground_identity() == Some(native_window.identity),
+                                native_window_is_valid(request.gesture.source),
+                                utility_focus_delivered && destination_current,
+                                !restart_admission_for_hotkey.is_fenced(),
+                            ) && request.gesture.foreground_authorized
+                                && request.receipt.mount.is_current()
+                            {
+                                request.acknowledgement.accept(revision);
+                            }
                         }
                     } else if let Some(reveal) = focus_note_reveal {
                         let expected_foreground = match reveal.source {

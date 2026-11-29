@@ -69,6 +69,7 @@ impl CalculationPadView {
             || self.format.dirty()
             || self.format.uncertain
             || self.pending_copy
+            || self.transition_pending
             || !self.open
             || self
                 .session
@@ -149,6 +150,7 @@ impl CalculationPadView {
             || self.format.uncertain
             || self.format.conflicted
             || self.pending_copy
+            || self.transition_pending
             || self
                 .session
                 .as_ref()
@@ -163,7 +165,9 @@ impl CalculationPadView {
         let Some(draft) = self.format.draft else {
             return;
         };
-        let Some(native) = self.native else {
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.format.status = Some("Calculation Pad's native window could not be verified for Format Save.".into());
+            cx.notify();
             return;
         };
         let Some(root) = self.root.upgrade() else {
@@ -197,7 +201,7 @@ impl CalculationPadView {
         let mount = self.mount.clone();
         let revision = self.format.revision;
         let visibility = self.visibility.clone();
-        let visible = visibility.request_revision.load(Ordering::Acquire);
+        let worker_host_authority = host_authority.clone();
         let admission = self.admission.clone();
         let focus = self.focus.clone();
         let weak = cx.entity().downgrade();
@@ -213,7 +217,8 @@ impl CalculationPadView {
                     || !lease.load(Ordering::Acquire)
                     || !focus.is_focused(window)
                     || !view.current(window, cx)
-                    || view.visibility.request_revision.load(Ordering::Acquire) != visible
+                    || !host_authority.matches_view(view)
+                    || !view.host_authority_is_current(&host_authority, window, cx)
                 {
                     view.format.settle();
                     view.format.status = Some("Format save was superseded; try again.".into());
@@ -224,17 +229,12 @@ impl CalculationPadView {
                 let worker_mount = mount.clone();
                 let worker_lease = lease.clone();
                 let worker_visibility = visibility.clone();
+                let worker_host_authority = worker_host_authority.clone();
                 let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
                     worker_mount.is_current()
                         && worker_lease.load(Ordering::Acquire)
                         && !admission.is_fenced()
-                        && current_foreground_identity() == Some(native.identity)
-                        && json_utility::native_host_current(
-                            &worker_visibility,
-                            visible,
-                            Some(native),
-                            false,
-                        )
+                        && worker_host_authority.worker_current(&worker_visibility, &admission)
                 });
                 let (receiver, token) = match workers.begin_calculation_pad_format_save(
                     path,

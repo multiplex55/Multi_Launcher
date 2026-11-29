@@ -56,19 +56,33 @@ fn replacement_for(
 
 pub(super) struct FindOwner {
     model: calculation_pad::FindReplace,
-    query: Entity<InputState>,
-    replacement: Entity<InputState>,
-    goto_input: Entity<InputState>,
+    pub(super) query: Entity<InputState>,
+    pub(super) replacement: Entity<InputState>,
+    pub(super) goto_input: Entity<InputState>,
     _goto_subscription: Subscription,
-    goto: bool,
+    pub(super) goto: bool,
     goto_painted: Option<GotoReceipt>,
     goto_error: Option<String>,
     _query_subscription: Subscription,
     _replacement_subscription: Subscription,
     basis: Option<EvaluationBasis>,
-    open: bool,
-    replace: bool,
+    pub(super) open: bool,
+    pub(super) replace: bool,
     epoch: u64,
+}
+
+pub(super) struct PreparedInputs {
+    pub query: Entity<InputState>,
+    pub replacement: Entity<InputState>,
+    pub goto_input: Entity<InputState>,
+    pub transfer_receipts: Option<(
+        InputTransferReceipt,
+        InputTransferReceipt,
+        InputTransferReceipt,
+    )>,
+    pub query_subscription: Subscription,
+    pub replacement_subscription: Subscription,
+    pub goto_subscription: Subscription,
 }
 
 impl FindOwner {
@@ -117,6 +131,104 @@ impl FindOwner {
             replace: false,
             epoch: 0,
         }
+    }
+
+    pub(super) fn prepare_inputs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<CalculationPadView>,
+        transfer_state: bool,
+    ) -> Result<PreparedInputs, String> {
+        let query = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.query.read(cx).value().to_string())
+                .placeholder("Find")
+        });
+        let replacement = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.replacement.read(cx).value().to_string())
+                .placeholder("Replace")
+        });
+        let goto_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.goto_input.read(cx).value().to_string())
+                .placeholder("Line number")
+        });
+        let transfer_receipts = if transfer_state {
+            Some((
+                self.query
+                    .read(cx)
+                    .preflight_transfer_to(&query.read(cx))
+                    .map_err(super::transfer_error_feedback)?,
+                self.replacement
+                    .read(cx)
+                    .preflight_transfer_to(&replacement.read(cx))
+                    .map_err(super::transfer_error_feedback)?,
+                self.goto_input
+                    .read(cx)
+                    .preflight_transfer_to(&goto_input.read(cx))
+                    .map_err(super::transfer_error_feedback)?,
+            ))
+        } else {
+            None
+        };
+        let query_subscription = cx.subscribe_in(
+            &query,
+            window,
+            |_: &mut CalculationPadView, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let replacement_subscription = cx.subscribe_in(
+            &replacement,
+            window,
+            |_: &mut CalculationPadView, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let goto_subscription = cx.subscribe_in(
+            &goto_input,
+            window,
+            |view: &mut CalculationPadView, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        view.find.goto_error = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    } => {
+                        if let Some(receipt) = view.find.goto_painted.clone() {
+                            view.submit_goto(&receipt, true, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
+        Ok(PreparedInputs {
+            query,
+            replacement,
+            goto_input,
+            transfer_receipts,
+            query_subscription,
+            replacement_subscription,
+            goto_subscription,
+        })
+    }
+
+    pub(super) fn install_inputs(&mut self, inputs: PreparedInputs) {
+        self.query = inputs.query;
+        self.replacement = inputs.replacement;
+        self.goto_input = inputs.goto_input;
+        self._query_subscription = inputs.query_subscription;
+        self._replacement_subscription = inputs.replacement_subscription;
+        self._goto_subscription = inputs.goto_subscription;
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -390,7 +502,7 @@ impl CalculationPadView {
         }
         let session = self.session.as_ref()?;
         let basis = session.evaluation_basis()?;
-        let pending = session.pending_transition().is_some();
+        let pending = session.pending_transition().is_some() || self.transition_pending;
         if self.find.goto {
             if self.find.basis.is_some_and(|old| old.document != basis.document || old.incarnation != basis.incarnation) {
                 self.find.open = false;

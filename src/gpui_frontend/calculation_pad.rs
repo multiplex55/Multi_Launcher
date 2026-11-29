@@ -10,6 +10,103 @@ use multi_launcher::calculation_pad::{
 };
 use multi_launcher::plugin::Plugin;
 
+fn transfer_error_feedback(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => {
+            "Finish text composition before changing the Calculation Pad window.".into()
+        }
+        TextareaTransferError::NonPlainTextContent => {
+            "The Calculation Pad contains protected text that cannot move between windows.".into()
+        }
+        TextareaTransferError::TextMismatch => {
+            "Calculation Pad text changed while preparing its new window. Try again.".into()
+        }
+        TextareaTransferError::StaleReceipt => {
+            "Calculation Pad editing state changed while preparing its new window. Try again.".into()
+        }
+    }
+}
+
+struct PreparedPresentation {
+    receipt: calculation_pad_host::TransitionReceipt,
+    target_window: AnyWindowHandle,
+    editor: Entity<TextareaState>,
+    editor_receipt: Option<TextareaTransferReceipt>,
+    editor_subscription: Subscription,
+    find: find::PreparedInputs,
+    save_name: Entity<InputState>,
+    save_name_receipt: Option<InputTransferReceipt>,
+    transfer_state: bool,
+    focus: FocusHandle,
+    resize_focus: FocusHandle,
+    result_context_focus: FocusHandle,
+    result_focus: HashMap<LineId, FocusHandle>,
+    format_focus: [FocusHandle; 10],
+}
+
+#[derive(Clone)]
+struct HostAuthorityReceipt {
+    presentation: calculation_pad_host::Presentation,
+    host: WindowId,
+    native: NativeWindow,
+    mount: utility_mount::MountReceipt,
+    visibility_revision: u64,
+    host_receipt: Option<calculation_pad_host::HostReceipt>,
+    liveness: Option<Arc<AtomicBool>>,
+    host_epoch: u64,
+    host_epoch_guard: Arc<AtomicU64>,
+}
+
+impl HostAuthorityReceipt {
+    fn worker_current(&self, visibility: &RootVisibility, admission: &RestartAdmission) -> bool {
+        if !self.mount.is_current()
+            || admission.is_fenced()
+            || self.host_epoch_guard.load(Ordering::Acquire) != self.host_epoch
+            || !native_window_is_valid(self.native)
+            || current_foreground_identity() != Some(self.native.identity)
+        {
+            return false;
+        }
+        match self.presentation {
+            calculation_pad_host::Presentation::Attached => {
+                json_utility::native_host_current(
+                    visibility,
+                    self.visibility_revision,
+                    Some(self.native),
+                    false,
+                )
+            }
+            calculation_pad_host::Presentation::Popout => {
+                self.host_receipt.is_some()
+                    && self.liveness.as_ref().is_some_and(|live| live.load(Ordering::Acquire))
+                    && native_window_is_visible(self.native).unwrap_or(false)
+            }
+        }
+    }
+
+    fn matches_view(&self, view: &CalculationPadView) -> bool {
+        self.mount.matches(&view.mount)
+            && self.mount.is_current()
+            && self.presentation == view.presentation
+            && self.host == view.host.window_id()
+            && view.native == Some(self.native)
+            && view.host_epoch_guard.load(Ordering::Acquire) == self.host_epoch
+            && match (&self.host_receipt, &view.native_host_receipt) {
+                (None, None) => self.presentation == calculation_pad_host::Presentation::Attached,
+                (Some(issued), Some(current)) => {
+                    calculation_pad_host::host_receipt_current(issued, current, self.host)
+                        && self.liveness.as_ref().is_some_and(|live| {
+                            view.native_host_liveness.as_ref().is_some_and(|(receipt, current_live)| {
+                                calculation_pad_host::host_receipt_current(issued, receipt, self.host)
+                                    && Arc::ptr_eq(live, current_live)
+                            })
+                        })
+                }
+                _ => false,
+            }
+    }
+}
+
 pub(super) const WAIT: &str = "Finish the Calculation Pad operation, or save or discard its changes before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 900.0,
@@ -85,6 +182,98 @@ enum DocumentCommand {
 }
 
 #[derive(Clone)]
+struct DocumentLoanReceipt {
+    mount: utility_mount::MountReceipt,
+    attempt: u64,
+    host: HostAuthorityReceipt,
+}
+
+impl DocumentLoanReceipt {
+    fn accepts_returned_session(
+        &self,
+        current_mount: &utility_mount::MountReceipt,
+        current_attempt: u64,
+        session_is_loaned: bool,
+    ) -> bool {
+        self.mount.is_current()
+            && self.mount.matches(current_mount)
+            && self.host.mount.matches(current_mount)
+            && self.attempt == current_attempt
+            && session_is_loaned
+    }
+
+    fn matches_settled_view(
+        &self,
+        current_mount: &utility_mount::MountReceipt,
+        current_attempt: u64,
+        session_is_present: bool,
+        expected_open: bool,
+    ) -> bool {
+        self.mount.matches(current_mount)
+            && self.mount.is_current() == expected_open
+            && self.attempt == current_attempt
+            && session_is_present
+    }
+}
+
+struct DocumentLoanResult {
+    receipt: DocumentLoanReceipt,
+    session: CalculationPadSession,
+    documents: Option<Vec<calculation_pad::PadDocumentSummary>>,
+    result: Result<(), calculation_pad::SessionError>,
+    lease: Arc<AtomicBool>,
+    was_dirty: bool,
+    save_transition: bool,
+    close_command: bool,
+}
+
+struct DocumentPresentationReceipt {
+    receipt: DocumentLoanReceipt,
+    host: AnyWindowHandle,
+    lease: Arc<AtomicBool>,
+    needs_name: bool,
+    close_settled: bool,
+    host_authority: HostAuthorityReceipt,
+}
+
+fn document_root_focus_is_current(
+    root: &RootWindow,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    visibility_revision: u64,
+) -> bool {
+    root.root_window
+        .is_some_and(|root_window| root_window.window_id() == host.window_id())
+        && root.native_window == Some(native)
+        && root.root_visibility.request_revision.load(Ordering::Acquire) == visibility_revision
+        && current_foreground_identity() == Some(native.identity)
+        && json_utility::native_host_current(
+            &root.root_visibility,
+            visibility_revision,
+            Some(native),
+            false,
+        )
+}
+
+fn restore_document_loan(
+    receipt: &DocumentLoanReceipt,
+    current_mount: &utility_mount::MountReceipt,
+    current_attempt: u64,
+    session_slot: &mut Option<CalculationPadSession>,
+    returned_session: CalculationPadSession,
+) -> Result<(), CalculationPadSession> {
+    if !receipt.accepts_returned_session(
+        current_mount,
+        current_attempt,
+        session_slot.is_none(),
+    ) {
+        return Err(returned_session);
+    }
+    *session_slot = Some(returned_session);
+    Ok(())
+}
+
+#[derive(Clone)]
 enum SourceRevealReceipt {
     GoTo {
         basis: EvaluationBasis,
@@ -120,6 +309,48 @@ fn close_command_may_retire(command: &DocumentCommand) -> bool {
         command,
         DocumentCommand::Close | DocumentCommand::Resolve(_) | DocumentCommand::SaveAs(_)
     )
+}
+
+fn transition_work_is_clear(
+    transition_pending: bool,
+    pending_copy: bool,
+    copy_lease: bool,
+    document_lease: bool,
+    session_present: bool,
+    format_busy: bool,
+    format_uncertain: bool,
+) -> bool {
+    !transition_pending
+        && !pending_copy
+        && !copy_lease
+        && !document_lease
+        && session_present
+        && !format_busy
+        && !format_uncertain
+}
+
+fn host_work_pending(
+    open: bool,
+    pending_copy: bool,
+    copy_lease: bool,
+    document_lease: bool,
+    session_present: bool,
+    format_busy: bool,
+) -> bool {
+    open
+        && (pending_copy
+            || copy_lease
+            || document_lease
+            || !session_present
+            || format_busy)
+}
+
+fn transition_format_allowed(
+    format_busy: bool,
+    format_uncertain: bool,
+    transfers_editors: bool,
+) -> bool {
+    !format_busy && (!format_uncertain || !transfers_editors)
 }
 
 fn attached_pad_reveal_receipt_current(
@@ -188,12 +419,22 @@ pub(super) struct CalculationPadView {
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     native: Option<NativeWindow>,
+    presentation: calculation_pad_host::Presentation,
+    presentation_epoch: u64,
+    transition: u64,
+    transition_pending: bool,
+    transition_guard: Arc<AtomicU64>,
+    pending_presentation: Option<PreparedPresentation>,
+    native_host_receipt: Option<calculation_pad_host::HostReceipt>,
+    native_host_liveness: Option<(calculation_pad_host::HostReceipt, Arc<AtomicBool>)>,
+    host_epoch_guard: Arc<AtomicU64>,
     visibility: RootVisibility,
     admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     editor: Entity<TextareaState>,
     floating_body_scroll: ScrollHandle,
+    results_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
     _editor_subscription: Subscription,
@@ -220,24 +461,16 @@ pub(super) struct CalculationPadView {
 }
 
 impl CalculationPadView {
-    fn new(
+    fn subscribe_editor_changes(
+        editor: &Entity<TextareaState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        root: WeakEntity<RootWindow>,
-        native: Option<NativeWindow>,
-        visibility: RootVisibility,
-        admission: Arc<RestartAdmission>,
-        data: multi_launcher::platform::app_data::AppDataRoot,
-    ) -> Self {
-        let owner = utility_mount::MountOwner::default();
-        let mount = owner.attach();
-        let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(8, 20));
-        let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
-        let subscription = cx.subscribe_in(
-            &editor,
+    ) -> Subscription {
+        cx.subscribe_in(
+            editor,
             window,
             |view: &mut Self, editor, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || view.updating {
+                if !matches!(event, InputEvent::Change) || view.updating || view.transition_pending {
                     return;
                 }
                 view.revoke_copy();
@@ -258,7 +491,23 @@ impl CalculationPadView {
                 }
                 cx.notify();
             },
-        );
+        )
+    }
+
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        root: WeakEntity<RootWindow>,
+        native: Option<NativeWindow>,
+        visibility: RootVisibility,
+        admission: Arc<RestartAdmission>,
+        data: multi_launcher::platform::app_data::AppDataRoot,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let editor = cx.new(|cx| TextareaState::new(window, cx).auto_grow(8, 20));
+        let save_name = cx.new(|cx| InputState::new(window, cx).placeholder("Saved Pad name"));
+        let subscription = Self::subscribe_editor_changes(&editor, window, cx);
         let find = find::FindOwner::new(window, cx);
         let wake = Arc::new(HashWakeSignal::default());
         let notify = wake.clone();
@@ -285,12 +534,22 @@ impl CalculationPadView {
             root,
             host: window.window_handle(),
             native,
+            presentation: calculation_pad_host::Presentation::Attached,
+            presentation_epoch: 0,
+            transition: 0,
+            transition_pending: false,
+            transition_guard: Arc::new(AtomicU64::new(0)),
+            pending_presentation: None,
+            native_host_receipt: None,
+            native_host_liveness: None,
+            host_epoch_guard: Arc::new(AtomicU64::new(0)),
             visibility,
             admission,
             owner,
             mount,
             editor,
             floating_body_scroll: ScrollHandle::new(),
+            results_scroll: ScrollHandle::new(),
             find,
             format: format::FormatOwner::new(cx),
             _editor_subscription: subscription,
@@ -317,9 +576,172 @@ impl CalculationPadView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open && (self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || (self.format.dirty() && !self.format.uncertain))
+        self.open && (self.transition_pending || self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
+
+    pub(super) fn presentation(&self) -> calculation_pad_host::Presentation {
+        self.presentation
+    }
+
+    pub(super) fn transition_pending(&self) -> bool {
+        self.transition_pending
+    }
+
+    pub(super) fn host_window(&self) -> AnyWindowHandle {
+        self.host
+    }
+
+    pub(super) fn native_window(&self) -> Option<NativeWindow> {
+        self.native
+    }
+
+    pub(super) fn native_host_receipt(&self) -> Option<calculation_pad_host::HostReceipt> {
+        self.native_host_receipt.clone()
+    }
+
+    pub(super) fn attached_host_receipt_is_current(
+        &self,
+        receipt: &calculation_pad_host::HostReceipt,
+        window: WindowId,
+        native: NativeWindow,
+    ) -> bool {
+        self.open
+            && !self.transition_pending
+            && self.presentation == calculation_pad_host::Presentation::Attached
+            && self.transition == receipt.transition
+            && self.presentation_epoch == receipt.presentation
+            && receipt.window == window
+            && receipt.mount.matches(&self.mount)
+            && receipt.mount.is_current()
+            && self.host.window_id() == window
+            && self.native == Some(native)
+            && self.native_host_receipt.is_none()
+            && self.native_host_liveness.is_none()
+    }
+
+    pub(super) fn report_host_message(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    pub(super) fn report_unexpected_host_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.message.as_deref().is_none_or(|message| {
+            !message.starts_with("Some Calculation Pad editor history")
+        }) {
+            self.message = Some("Calculation Pad's native window closed unexpectedly. Its retained document was recovered in the launcher.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn load_format_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.format.baseline.is_none() {
+            self.load_format(cx);
+        }
+    }
+
+    pub(super) fn format_retry_after_cancel_is_current(
+        &self,
+        receipt: &calculation_pad_host::TransitionReceipt,
+    ) -> bool {
+        self.open
+            && !self.transition_pending
+            && self.transition == receipt.transition
+            && self.presentation == receipt.source_mode
+            && receipt.mount.matches(&self.mount)
+            && receipt.mount.is_current()
+    }
+
+    pub(super) fn load_format_after_cancelled_transition(
+        &mut self,
+        receipt: &calculation_pad_host::TransitionReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        if self.format_retry_after_cancel_is_current(receipt) {
+            self.load_format_if_missing(cx);
+        }
+    }
+
+    pub(super) fn finish_popout_mount(
+        &mut self,
+        receipt: &calculation_pad_host::HostReceipt,
+        focus: calculation_pad_host::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_host_receipt.as_ref().is_some_and(|current| {
+            calculation_pad_host::host_receipt_current(
+                receipt,
+                current,
+                window.window_handle().window_id(),
+            )
+        }) {
+            self.focus_transition_target(focus, window, cx);
+            if self.format.baseline.is_none() {
+                self.load_format(cx);
+            }
+        }
+    }
+
+    pub(super) fn transition_guard(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.transition_guard)
+    }
+
+    fn host_authority_receipt(&self) -> Option<HostAuthorityReceipt> {
+        let native = self.native?;
+        let (host_receipt, liveness) = match (&self.native_host_receipt, &self.native_host_liveness) {
+            (None, None) if self.presentation == calculation_pad_host::Presentation::Attached => (None, None),
+            (Some(receipt), Some((live_receipt, live)))
+                if calculation_pad_host::host_receipt_current(receipt, live_receipt, self.host.window_id()) =>
+            {
+                (Some(receipt.clone()), Some(Arc::clone(live)))
+            }
+            _ => return None,
+        };
+        Some(HostAuthorityReceipt {
+            presentation: self.presentation,
+            host: self.host.window_id(),
+            native,
+            mount: self.mount.clone(),
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            host_receipt,
+            liveness,
+            host_epoch: self.host_epoch_guard.load(Ordering::Acquire),
+            host_epoch_guard: Arc::clone(&self.host_epoch_guard),
+        })
+    }
+
+    fn host_authority_is_current(
+        &self,
+        authority: &HostAuthorityReceipt,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if !authority.matches_view(self) {
+            return false;
+        }
+        let Some(root) = self.root.upgrade() else { return false; };
+        match authority.presentation {
+            calculation_pad_host::Presentation::Attached => {
+                authority.worker_current(&self.visibility, &self.admission)
+                    && root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            }
+            calculation_pad_host::Presentation::Popout => {
+                authority.worker_current(&self.visibility, &self.admission)
+                    && authority.host_receipt.as_ref().is_some_and(|receipt| {
+                        root.read(cx).calculation_pad_native_host_is_current(
+                            receipt,
+                            authority.host,
+                            authority.native,
+                        )
+                    })
+            }
+        }
+    }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity {
@@ -333,6 +755,41 @@ impl CalculationPadView {
         mount: floating_workspace::MountIdentity,
     ) -> bool {
         self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+
+    pub(super) fn reopen_attached(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open {
+            return;
+        }
+        self.reset_find(window, cx);
+        self.mount = self.owner.attach();
+        self.open = true;
+        self.host = host;
+        self.native = native;
+        self.presentation = calculation_pad_host::Presentation::Attached;
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.transition_pending = false;
+        self.pending_presentation = None;
+        self.native_host_receipt = None;
+        self.native_host_liveness = None;
+        self.host_epoch_guard.fetch_add(1, Ordering::AcqRel);
+        self.result_context = None;
+        self.result_focus.clear();
+        if self.session.as_ref().is_some_and(|session| session.source().is_none()) {
+            if let Some(session) = self.session.as_mut() {
+                let _ = session.request_new();
+            }
+            self.set_editor_from_session(window, cx);
+        }
+        self.editor.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn preferred_size(&self) -> PreferredWindowSize {
@@ -371,6 +828,545 @@ impl CalculationPadView {
         if !self.owns_floating_focus(window, cx) {
             self.focus_content(window, cx);
         }
+    }
+
+    fn capture_transition_focus(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> calculation_pad_host::FocusTarget {
+        if self.editor.focus_handle(cx).is_focused(window) {
+            calculation_pad_host::FocusTarget::Source
+        } else if self.find.query.focus_handle(cx).is_focused(window) {
+            calculation_pad_host::FocusTarget::FindQuery
+        } else if self.find.replacement.focus_handle(cx).is_focused(window) {
+            calculation_pad_host::FocusTarget::FindReplacement
+        } else if self.find.goto_input.focus_handle(cx).is_focused(window) {
+            calculation_pad_host::FocusTarget::GoTo
+        } else if self.save_name.focus_handle(cx).is_focused(window) {
+            calculation_pad_host::FocusTarget::SaveAs
+        } else if let Some(index) = self.format.focus.iter().position(|focus| focus.is_focused(window)) {
+            calculation_pad_host::FocusTarget::Format(index)
+        } else if self.resize_focus.is_focused(window) {
+            calculation_pad_host::FocusTarget::Resize
+        } else if self.result_context_focus.is_focused(window) {
+            calculation_pad_host::FocusTarget::ResultContext
+        } else if let Some((line, _)) = self.result_focus.iter().find(|(_, focus)| focus.is_focused(window)) {
+            calculation_pad_host::FocusTarget::Result(*line)
+        } else {
+            calculation_pad_host::FocusTarget::Pad
+        }
+    }
+
+    pub(super) fn focus_transition_target(
+        &self,
+        target: calculation_pad_host::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.transition_focus_handle(target, cx) {
+            handle.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn focus_transition_target_exact(
+        &self,
+        target: calculation_pad_host::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(handle) = self.transition_focus_handle(target, cx) else {
+            return false;
+        };
+        handle.focus(window, cx);
+        handle.is_focused(window)
+    }
+
+    pub(super) fn transition_target_is_focused(
+        &self,
+        target: calculation_pad_host::FocusTarget,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.transition_focus_handle(target, cx)
+            .is_some_and(|handle| handle.is_focused(window))
+    }
+
+    fn transition_focus_handle(
+        &self,
+        target: calculation_pad_host::FocusTarget,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        match target {
+            calculation_pad_host::FocusTarget::Source => Some(self.editor.focus_handle(cx)),
+            calculation_pad_host::FocusTarget::FindQuery if self.find.open && !self.find.goto => {
+                Some(self.find.query.focus_handle(cx))
+            }
+            calculation_pad_host::FocusTarget::FindReplacement
+                if self.find.open && self.find.replace =>
+            {
+                Some(self.find.replacement.focus_handle(cx))
+            }
+            calculation_pad_host::FocusTarget::GoTo if self.find.open && self.find.goto => {
+                Some(self.find.goto_input.focus_handle(cx))
+            }
+            calculation_pad_host::FocusTarget::SaveAs => Some(self.save_name.focus_handle(cx)),
+            calculation_pad_host::FocusTarget::Format(index) => {
+                self.format.focus.get(index).cloned()
+            }
+            calculation_pad_host::FocusTarget::Result(line) => {
+                self.result_focus.get(&line).cloned()
+            }
+            calculation_pad_host::FocusTarget::ResultContext => {
+                Some(self.result_context_focus.clone())
+            }
+            calculation_pad_host::FocusTarget::Resize => Some(self.resize_focus.clone()),
+            calculation_pad_host::FocusTarget::Pad => Some(self.focus.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn transition_destination_prepared(
+        &self,
+        receipt: &calculation_pad_host::TransitionReceipt,
+        destination: WindowId,
+    ) -> bool {
+        self.transition_pending
+            && self.transition == receipt.transition
+            && receipt.mount.matches(&self.mount)
+            && receipt.mount.is_current()
+            && self.pending_presentation.as_ref().is_some_and(|prepared| {
+                prepared.receipt.transition == receipt.transition
+                    && prepared.target_window.window_id() == destination
+            })
+    }
+
+    pub(super) fn transition_matches(&self, receipt: &calculation_pad_host::TransitionReceipt) -> bool {
+        self.open
+            && self.transition_pending
+            && self.transition == receipt.transition
+            && self.presentation == receipt.source_mode
+            && self.presentation_epoch == receipt.source_presentation
+            && self.mount.matches(&receipt.mount)
+            && self.mount.is_current()
+            && self.host.window_id() == receipt.source_window
+            && self.native == Some(receipt.source_native)
+    }
+
+    fn text_composition_active(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.editor.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some())
+            || self.find.query.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+            || self.find.replacement.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+            || self.find.goto_input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+            || self.save_name.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+    }
+
+    fn begin_transition(
+        &mut self,
+        target: calculation_pad_host::Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(calculation_pad_host::TransitionReceipt, calculation_pad_host::FocusTarget), String> {
+        if self.presentation == target {
+            return Err("Calculation Pad already uses that presentation.".into());
+        }
+        if !transition_work_is_clear(
+            self.transition_pending,
+            self.pending_copy,
+            self.copy_lease.is_some(),
+            self.document_lease.is_some(),
+            self.session.is_some(),
+            self.format.busy,
+            self.format.uncertain,
+        ) {
+            self.message = Some("Finish the active Calculation Pad operation before changing windows.".into());
+            cx.notify();
+            return Err("Calculation Pad still owns an active document, copy, or format operation.".into());
+        }
+        if !self.current(window, cx) {
+            return Err("Calculation Pad's current native host could not be verified.".into());
+        }
+        if self.text_composition_active(window, cx) {
+            self.message = Some("Finish text composition before changing the Calculation Pad window.".into());
+            cx.notify();
+            return Err("Calculation Pad has active text composition.".into());
+        }
+        let focus = self.capture_transition_focus(window, cx);
+        let native = self.native.ok_or_else(|| "Calculation Pad has no checked native source window.".to_owned())?;
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.transition_guard.store(self.transition, Ordering::Release);
+        self.transition_pending = true;
+        self.pending_presentation = None;
+        self.message = Some(match target {
+            calculation_pad_host::Presentation::Attached => "Preparing to dock Calculation Pad…".into(),
+            calculation_pad_host::Presentation::Popout => "Preparing a separate Calculation Pad window…".into(),
+        });
+        let receipt = calculation_pad_host::TransitionReceipt {
+            mount: self.mount.clone(),
+            transition: self.transition,
+            source_mode: self.presentation,
+            source_presentation: self.presentation_epoch,
+            source_window: self.host.window_id(),
+            source_native: native,
+            source_visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            destination_window: WindowId::from(0),
+        };
+        cx.notify();
+        Ok((receipt, focus))
+    }
+
+    pub(super) fn request_transition(
+        &mut self,
+        target: calculation_pad_host::Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (receipt, focus) = match self.begin_transition(target, window, cx) {
+            Ok(transition) => transition,
+            Err(error) => {
+                if self.message.is_none() {
+                    self.message = Some(error);
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        let Some(root) = self.root.upgrade() else {
+            self.cancel_transition(receipt.transition, "Calculation Pad's launcher is unavailable.", cx);
+            return;
+        };
+        let editor = cx.entity().clone();
+        window.defer(cx, move |window, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_calculation_pad_rehost(editor, receipt, target, focus, window, cx);
+            });
+        });
+    }
+
+    pub(super) fn prepare_transition_destination(
+        &mut self,
+        receipt: calculation_pad_host::TransitionReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.prepare_destination(receipt, target_window, cx, true)
+    }
+
+    pub(super) fn prepare_recovery_destination(
+        &mut self,
+        receipt: calculation_pad_host::TransitionReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.prepare_destination(receipt, target_window, cx, false)
+    }
+
+    fn prepare_destination(
+        &mut self,
+        receipt: calculation_pad_host::TransitionReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+        transfer_state: bool,
+    ) -> Result<(), String> {
+        let destination = target_window.window_handle().window_id();
+        if !calculation_pad_host::transition_receipt_current(
+            &receipt,
+            self.transition,
+            self.presentation,
+            self.presentation_epoch,
+            &self.mount,
+            self.host.window_id(),
+            destination,
+        ) || !self.transition_pending
+            || self.pending_copy
+            || self.document_lease.is_some()
+            || !transition_format_allowed(
+                self.format.busy,
+                self.format.uncertain,
+                transfer_state,
+            )
+            || self.session.is_none()
+        {
+            return Err("Calculation Pad changed before the destination could be prepared.".into());
+        }
+        if self.pending_presentation.is_some() {
+            return Err("Calculation Pad already has a prepared destination.".into());
+        }
+        let source_text = self
+            .session
+            .as_ref()
+            .and_then(|session| session.source())
+            .ok_or_else(|| "Calculation Pad has no retained source for its destination.".to_owned())?
+            .to_owned();
+        if transfer_state && self.editor.read(cx).value().as_str() != source_text {
+            return Err("Calculation Pad source changed before its destination was prepared.".into());
+        }
+        let editor = cx.new(|cx| {
+            TextareaState::new(target_window, cx)
+                .default_value(source_text)
+                .auto_grow(8, 20)
+        });
+        let editor_receipt = if transfer_state {
+            Some(self.editor.read(cx)
+                .preflight_transfer_to(&editor.read(cx))
+                .map_err(transfer_error_feedback)?)
+        } else { None };
+        let find = self.find.prepare_inputs(target_window, cx, transfer_state)?;
+        let save_name = cx.new(|cx| {
+            InputState::new(target_window, cx)
+                .default_value(self.save_name.read(cx).value().to_string())
+                .placeholder("Saved Pad name")
+        });
+        let save_name_receipt = if transfer_state {
+            Some(self.save_name.read(cx)
+                .preflight_transfer_to(&save_name.read(cx))
+                .map_err(transfer_error_feedback)?)
+        } else { None };
+        let editor_subscription = Self::subscribe_editor_changes(&editor, target_window, cx);
+        self.pending_presentation = Some(PreparedPresentation {
+            receipt,
+            target_window: target_window.window_handle(),
+            editor,
+            editor_receipt,
+            editor_subscription,
+            find,
+            save_name,
+            save_name_receipt,
+            transfer_state,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            result_context_focus: cx.focus_handle(),
+            result_focus: self.session.as_ref()
+                .and_then(|session| session.displayed_evaluation())
+                .map(|evaluation| evaluation.lines.iter().map(|row| (row.id, cx.focus_handle())).collect())
+                .unwrap_or_default(),
+            format_focus: std::array::from_fn(|_| cx.focus_handle()),
+        });
+        Ok(())
+    }
+
+    pub(super) fn cancel_transition(
+        &mut self,
+        transition: u64,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.transition_pending || self.transition != transition {
+            return;
+        }
+        self.transition_pending = false;
+        self.pending_presentation = None;
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.message = Some(message.into());
+        cx.notify();
+    }
+
+    pub(super) fn has_issued_host_work(&self) -> bool {
+        host_work_pending(
+            self.open,
+            self.pending_copy,
+            self.copy_lease.is_some(),
+            self.document_lease.is_some(),
+            self.session.is_some(),
+            self.format.busy,
+        )
+    }
+
+    pub(super) fn begin_lost_host_recovery(
+        &mut self,
+        lost: &calculation_pad_host::HostReceipt,
+        destination: WindowId,
+        cx: &mut Context<Self>,
+    ) -> Result<calculation_pad_host::TransitionReceipt, String> {
+        let exact_lost_host = self.native_host_receipt.as_ref().is_some_and(|current| {
+            calculation_pad_host::host_receipt_current(lost, current, lost.window)
+        }) && self.native_host_liveness.as_ref().is_some_and(|(current, live)| {
+            calculation_pad_host::host_receipt_current(lost, current, lost.window)
+                && !live.load(Ordering::Acquire)
+        });
+        if !self.open
+            || self.presentation != calculation_pad_host::Presentation::Popout
+            || self.transition_pending
+            || self.has_issued_host_work()
+            || !exact_lost_host
+        {
+            return Err("Calculation Pad's lost native host was superseded or still owns work.".into());
+        }
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.transition_guard.store(self.transition, Ordering::Release);
+        self.transition_pending = true;
+        self.pending_presentation = None;
+        self.message = Some("Recovering Calculation Pad in the launcher window…".into());
+        cx.notify();
+        Ok(calculation_pad_host::TransitionReceipt {
+            mount: self.mount.clone(),
+            transition: self.transition,
+            source_mode: self.presentation,
+            source_presentation: self.presentation_epoch,
+            source_window: self.host.window_id(),
+            source_native: self.native.ok_or_else(|| "Calculation Pad's lost host receipt has no HWND.".to_owned())?,
+            source_visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            destination_window: destination,
+        })
+    }
+
+    pub(super) fn request_native_close(
+        &mut self,
+        receipt: &calculation_pad_host::HostReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.open
+            || self.transition_pending
+            || !self.native_host_receipt.as_ref().is_some_and(|current| {
+                calculation_pad_host::host_receipt_current(receipt, current, window.window_handle().window_id())
+            })
+            || self.host.window_id() != window.window_handle().window_id()
+            || !self.current(window, cx)
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else { return; };
+        self.document_command(
+            DocumentCommand::Close,
+            session.evaluation_basis(),
+            session.pending_transition(),
+            self.document_revision,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn commit_transition(
+        &mut self,
+        receipt: &calculation_pad_host::TransitionReceipt,
+        target: calculation_pad_host::Presentation,
+        host: AnyWindowHandle,
+        native: NativeWindow,
+        host_liveness: Option<Arc<AtomicBool>>,
+        source_host_current: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<calculation_pad_host::HostReceipt, String> {
+        if !self.transition_pending || !source_host_current || self.pending_copy
+            || self.document_lease.is_some() || self.format.busy
+            || self.session.is_none()
+            || !native_window_is_valid(native)
+        {
+            return Err("Calculation Pad is no longer ready to switch hosts.".into());
+        }
+        let Some(mut prepared) = self.pending_presentation.take() else {
+            return Err("Calculation Pad destination was not prepared.".into());
+        };
+        if !transition_format_allowed(self.format.busy, self.format.uncertain, prepared.transfer_state) {
+            return Err("Calculation Pad format state cannot be transferred while its save is uncertain.".into());
+        }
+        if !calculation_pad_host::transition_receipt_current(
+            receipt,
+            self.transition,
+            self.presentation,
+            self.presentation_epoch,
+            &self.mount,
+            self.host.window_id(),
+            host.window_id(),
+        ) || !receipt.mount.matches(&prepared.receipt.mount)
+            || receipt.transition != prepared.receipt.transition
+            || prepared.target_window.window_id() != host.window_id()
+            || !receipt.mount.is_current()
+        {
+            return Err("Calculation Pad transition was superseded before its checked host switch.".into());
+        }
+        if prepared.transfer_state {
+            let Some((query_receipt, replacement_receipt, goto_receipt)) = prepared.find.transfer_receipts.take() else {
+                return Err("Calculation Pad destination contains incomplete Find editor receipts.".into());
+            };
+            // Validate all five pairs before moving any native history.
+            let Some(editor_receipt) = prepared.editor_receipt.take() else {
+                return Err("Calculation Pad destination contains an incomplete source editor receipt.".into());
+            };
+            let Some(save_name_receipt) = prepared.save_name_receipt.take() else {
+                return Err("Calculation Pad destination contains an incomplete Save As editor receipt.".into());
+            };
+            let editor_transfer = self.editor.read(cx)
+                .validate_transfer_to(&prepared.editor.read(cx), editor_receipt)
+                .map_err(transfer_error_feedback)?;
+            let query_transfer = self.find.query.read(cx)
+                .validate_transfer_to(&prepared.find.query.read(cx), query_receipt)
+                .map_err(transfer_error_feedback)?;
+            let replacement_transfer = self.find.replacement.read(cx)
+                .validate_transfer_to(&prepared.find.replacement.read(cx), replacement_receipt)
+                .map_err(transfer_error_feedback)?;
+            let goto_transfer = self.find.goto_input.read(cx)
+                .validate_transfer_to(&prepared.find.goto_input.read(cx), goto_receipt)
+                .map_err(transfer_error_feedback)?;
+            let save_name_transfer = self.save_name.read(cx)
+                .validate_transfer_to(&prepared.save_name.read(cx), save_name_receipt)
+                .map_err(transfer_error_feedback)?;
+
+            let source = self.editor.clone();
+            let destination = prepared.editor.clone();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, editor_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+            let source = self.find.query.clone();
+            let destination = prepared.find.query.clone();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, query_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+            let source = self.find.replacement.clone();
+            let destination = prepared.find.replacement.clone();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, replacement_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+            let source = self.find.goto_input.clone();
+            let destination = prepared.find.goto_input.clone();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, goto_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+            let source = self.save_name.clone();
+            let destination = prepared.save_name.clone();
+            source.update(cx, |source, cx| destination.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, save_name_transfer, cx)
+            })).map_err(transfer_error_feedback)?;
+        } else if prepared.editor_receipt.is_some()
+            || prepared.find.transfer_receipts.is_some()
+            || prepared.save_name_receipt.is_some()
+        {
+            return Err("Calculation Pad recovery contains mismatched editor transfer receipts.".into());
+        }
+
+        self.editor = prepared.editor;
+        self._editor_subscription = prepared.editor_subscription;
+        self.find.install_inputs(prepared.find);
+        self.save_name = prepared.save_name;
+        self.focus = prepared.focus;
+        self.resize_focus = prepared.resize_focus;
+        self.result_context_focus = prepared.result_context_focus;
+        self.result_focus = prepared.result_focus;
+        self.format.focus = prepared.format_focus;
+        self.result_context = None;
+        self.host = host;
+        self.native = Some(native);
+        self.presentation = target;
+        self.transition_pending = false;
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        let host_receipt = calculation_pad_host::HostReceipt {
+            mount: self.mount.clone(),
+            transition: receipt.transition,
+            presentation: self.presentation_epoch,
+            window: host.window_id(),
+        };
+        self.native_host_receipt = (target == calculation_pad_host::Presentation::Popout)
+            .then_some(host_receipt.clone());
+        self.native_host_liveness = host_liveness.map(|live| (host_receipt.clone(), live));
+        self.host_epoch_guard.fetch_add(1, Ordering::AcqRel);
+        self.message = (!prepared.transfer_state).then(|| {
+            "Calculation Pad recovered its document, but transient text history, selection, or input scroll could not be transferred.".to_owned()
+        });
+        cx.notify();
+        Ok(host_receipt)
     }
 
     pub(super) fn close_button_disabled(&self) -> bool {
@@ -432,10 +1428,122 @@ impl CalculationPadView {
         self.revoke_copy();
         self.format.revoke();
     }
+
+    fn restore_document_loan(
+        &mut self,
+        loan: DocumentLoanResult,
+    ) -> Option<DocumentPresentationReceipt> {
+        let DocumentLoanResult {
+            receipt,
+            session,
+            documents,
+            result,
+            lease,
+            was_dirty,
+            save_transition,
+            close_command,
+        } = loan;
+        let needs_name = matches!(&result, Err(calculation_pad::SessionError::SaveAsRequired));
+        let partial_save = save_transition
+            && was_dirty
+            && result.is_err()
+            && !session.is_dirty()
+            && session.pending_transition().is_some();
+        let close_settled = close_settlement_is_terminal(
+            close_command,
+            result.is_ok(),
+            Some(&session),
+        );
+        let message = match result {
+            Err(error) if partial_save => Some(format!(
+                "Saved the current Pad, but could not complete the requested action: {error}"
+            )),
+            Err(_) if needs_name => Some(
+                "Enter a name in Save As, then choose Save As to continue.".into(),
+            ),
+            Err(error) => Some(error.to_string()),
+            Ok(()) => None,
+        };
+        if restore_document_loan(
+            &receipt,
+            &self.mount,
+            self.document_revision,
+            &mut self.session,
+            session,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.advance_automatic();
+        }
+        self.document_lease = None;
+        self.document_focus_guard = None;
+        self.document_active_guard = None;
+        if let Some(documents) = documents {
+            self.documents = documents;
+        }
+        self.message = message;
+        if close_settled {
+            self.open = false;
+            self.result_context = None;
+            self.result_focus.clear();
+            self.owner.retire();
+        }
+        let host_authority = receipt.host.clone();
+        Some(DocumentPresentationReceipt {
+            receipt,
+            host: self.host,
+            lease,
+            needs_name,
+            close_settled,
+            host_authority,
+        })
+    }
+
+    fn document_focus_effect_is_current(
+        &self,
+        presentation: &DocumentPresentationReceipt,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        if self.host.window_id() != presentation.host.window_id()
+            || window.window_handle().window_id() != presentation.host.window_id()
+            || !window.is_window_active()
+        {
+            return false;
+        }
+        let authority = &presentation.host_authority;
+        if !authority.matches_view(self)
+            || !authority.worker_current(&self.visibility, &self.admission)
+        {
+            return false;
+        }
+        self.root.upgrade().is_some_and(|root| match (
+            authority.presentation,
+            authority.host_receipt.as_ref(),
+        ) {
+            (calculation_pad_host::Presentation::Attached, None) => {
+                document_root_focus_is_current(
+                    &root.read(cx),
+                    presentation.host,
+                    authority.native,
+                    authority.visibility_revision,
+                )
+            }
+            (calculation_pad_host::Presentation::Popout, Some(receipt)) => root
+                .read(cx)
+                .calculation_pad_native_host_is_current(receipt, authority.host, authority.native),
+            _ => false,
+        })
+    }
+
     fn document_command(&mut self, command: DocumentCommand, expected: Option<EvaluationBasis>, expected_pending: Option<calculation_pad::PendingTransition>, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_copy || self.format.busy || (matches!(command, DocumentCommand::Close) && self.format.dirty() && !self.format.uncertain) || !self.current(window, cx)
             || !document_receipt_current(self.session.as_ref(), expected, expected_pending, self.document_revision, revision) { return; }
         let Some(permit) = self.admission.admit() else { return; };
+        let Some(host_authority) = self.host_authority_receipt() else { return; };
         if matches!(command, DocumentCommand::New | DocumentCommand::Open(_) | DocumentCommand::Close | DocumentCommand::Resolve(_)) {
             self.reset_find(window, cx);
             self.result_context = None;
@@ -459,16 +1567,19 @@ impl CalculationPadView {
         let close_command = close_command_may_retire(&command);
         let save_transition = expected_pending.is_some() && matches!(command, DocumentCommand::SaveAs(_) | DocumentCommand::Resolve(calculation_pad::TransitionDecision::Save));
         let mount = self.mount.clone();
+        let receipt = DocumentLoanReceipt {
+            mount: mount.clone(),
+            attempt,
+            host: host_authority.clone(),
+        };
         let worker_mount = mount.clone();
         let admission = self.admission.clone();
         let visibility = self.visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
-        let native = self.native;
+        let worker_host_authority = host_authority.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || worker_mount.is_current() && !admission.is_fenced()
                 && worker_lease.load(Ordering::Acquire)
-                && json_utility::native_host_current(&visibility, revision, native, false)
-                && native.is_some_and(|native| current_foreground_identity() == Some(native.identity));
+                && worker_host_authority.worker_current(&visibility, &admission);
             let mut documents = None;
             let result = if !current() {
                 Err(calculation_pad::SessionError::Store(calculation_pad::PadStoreError::Revoked))
@@ -492,94 +1603,155 @@ impl CalculationPadView {
             };
             (session, documents, result, permit)
         });
-        let host = self.host;
+        let root = self.root.clone();
+        let entity_id = cx.entity_id();
         cx.spawn(async move |weak, cx| {
             let (session, documents, result, _permit) = task.await;
             let Some(view) = weak.upgrade() else { return; };
-            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                if !mount.is_current() || !mount.matches(&view.mount) || view.document_revision != attempt || view.session.is_some() { return; }
-                view.session = Some(session);
-                view.document_lease = None;
-                view.document_focus_guard = None;
-                view.document_active_guard = None;
-                if lease.load(Ordering::Acquire) && window.is_window_active() {
-                    if let Some(documents) = documents { view.documents = documents; }
-                }
-                let needs_name = matches!(&result, Err(calculation_pad::SessionError::SaveAsRequired));
-                let partial_save = save_transition && was_dirty && result.is_err() && view.session.as_ref().is_some_and(|session| !session.is_dirty() && session.pending_transition().is_some());
-                let close_settled = close_settlement_is_terminal(
-                    close_command,
-                    result.is_ok(),
-                    view.session.as_ref(),
-                );
-                view.message = result.err().map(|error| if partial_save { format!("Saved the current Pad, but could not complete the requested action: {error}") } else { error.to_string() });
-                if needs_name && lease.load(Ordering::Acquire) && window.is_window_active() && view.focus.contains_focused(window, cx) {
-                    view.message = Some("Enter a name in Save As, then choose Save As to continue.".into());
-                    view.save_name.focus_handle(cx).focus(window, cx);
-                }
-                if close_settled {
-                    view.reset_find(window, cx);
-                    let floating_mount = view.floating_mount_identity();
-                    let restore_focus = lease.load(Ordering::Acquire)
-                        && view.owns_floating_focus(window, cx)
-                        && window.is_window_active();
-                    view.open = false;
-                    view.result_context = None;
-                    view.result_focus.clear();
-                    view.owner.retire();
-                    if let Some(root) = view.root.upgrade() {
-                        root.update(cx, |root, cx| {
-                            let pad_owned_stack = root.floating_workspace.focused_window()
-                                == Some(floating_workspace::CALCULATION_PAD_WINDOW);
-                            if root.floating_workspace.is_mounted(
-                                floating_workspace::CALCULATION_PAD_WINDOW,
-                                floating_mount,
-                            ) {
-                                root.floating_workspace.retire(
-                                    floating_workspace::CALCULATION_PAD_WINDOW,
-                                );
-                            }
-                            if restore_focus && pad_owned_stack {
-                                root.focus_focused_floating_window(window, cx);
-                            }
-                            cx.notify();
-                        });
-                    }
-                } else {
-                    view.set_editor_from_session(window, cx);
-                }
-                if !view.blocks_close() {
-                    let _ = view.root.update(cx, |root, cx| {
-                        if root.restart_status.as_deref() == Some(WAIT) {
-                            root.restart_status = None;
-                            cx.notify();
+            let loan = DocumentLoanResult {
+                receipt: receipt.clone(),
+                session,
+                documents,
+                result,
+                lease: lease.clone(),
+                was_dirty,
+                save_transition,
+                close_command,
+            };
+            let Some(presentation) = view.update(cx, |view, _| view.restore_document_loan(loan)) else {
+                return;
+            };
+            let pad_was_focused = root
+                .update(cx, |root, cx| {
+                    let exact_pad = root.calculation_pad_view.as_ref().is_some_and(|current| {
+                        current.entity_id() == entity_id && {
+                            let current = current.read(cx);
+                            presentation.receipt.matches_settled_view(
+                                &current.mount,
+                                current.document_revision,
+                                current.session.is_some(),
+                                !presentation.close_settled,
+                            ) && current.open == !presentation.close_settled
                         }
                     });
-                }
-                cx.notify();
-            });
+                    if !exact_pad {
+                        return false;
+                    }
+                    let pad_was_focused = root.floating_workspace.focused_window()
+                        == Some(floating_workspace::CALCULATION_PAD_WINDOW);
+                    if presentation.close_settled {
+                        root.floating_workspace.retire(
+                            floating_workspace::CALCULATION_PAD_WINDOW,
+                        );
+                    }
+                    let blocks_close = root.calculation_pad_view.as_ref()
+                        .is_some_and(|view| view.read(cx).blocks_close());
+                    if !blocks_close && root.restart_status.as_deref() == Some(WAIT) {
+                        root.restart_status = None;
+                    }
+                    cx.notify();
+                    pad_was_focused
+                })
+                .unwrap_or(false);
+            let _ = update_kit_window_content(
+                presentation.host,
+                &view,
+                cx,
+                |view, window, cx| {
+                    let expected_open = !presentation.close_settled;
+                    if !presentation
+                        .receipt
+                        .matches_settled_view(
+                            &view.mount,
+                            view.document_revision,
+                            view.session.is_some(),
+                            expected_open,
+                        )
+                        || view.open != expected_open
+                        || view.host.window_id() != presentation.host.window_id()
+                        || window.window_handle().window_id() != presentation.host.window_id()
+                    {
+                        return;
+                    }
+                    if presentation.close_settled {
+                        view.reset_find(window, cx);
+                        if presentation.host_authority.presentation
+                            == calculation_pad_host::Presentation::Popout
+                            && let Some(host_receipt) = presentation.host_authority.host_receipt.clone()
+                        {
+                            let root = view.root.clone();
+                            let editor_id = cx.entity_id();
+                            let native = presentation.host_authority.native;
+                            window.defer(cx, move |window, app| {
+                                let exact = root
+                                    .update(app, |root, cx| {
+                                        root.calculation_pad_native_host_is_exact(
+                                            &host_receipt,
+                                            window.window_handle().window_id(),
+                                            native,
+                                        ) && root.calculation_pad_view.as_ref().is_some_and(|current| {
+                                            current.entity_id() == editor_id
+                                                && !current.read(cx).open
+                                                && current.read(cx).native_host_receipt().as_ref().is_some_and(|receipt| {
+                                                    calculation_pad_host::host_receipt_matches_exact(
+                                                        &host_receipt,
+                                                        receipt,
+                                                    )
+                                                })
+                                        })
+                                    })
+                                    .unwrap_or(false);
+                                if exact {
+                                    window.remove_window();
+                                }
+                            });
+                        }
+                        let restore_focus = presentation.lease.load(Ordering::Acquire)
+                            && view.owns_floating_focus(window, cx)
+                            && view.document_focus_effect_is_current(&presentation, window, cx);
+                        if restore_focus && pad_was_focused {
+                            if let Some(root) = view.root.upgrade() {
+                                let _ = root.update(cx, |root, cx| {
+                                    if presentation.host_authority.presentation
+                                        == calculation_pad_host::Presentation::Attached
+                                        && document_root_focus_is_current(
+                                            root,
+                                            presentation.host,
+                                            presentation.host_authority.native,
+                                            presentation.host_authority.visibility_revision,
+                                        )
+                                    {
+                                        root.focus_focused_floating_window(window, cx);
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        view.set_editor_from_session(window, cx);
+                        if presentation.needs_name
+                            && presentation.lease.load(Ordering::Acquire)
+                            && view.document_focus_effect_is_current(&presentation, window, cx)
+                            && view.focus.contains_focused(window, cx)
+                        {
+                            view.save_name.focus_handle(cx).focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                },
+            );
         }).detach();
         cx.notify();
     }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open
             && self.mount.is_current()
+            && !self.transition_pending
             && !self.admission.is_fenced()
             && self.host.window_id() == window.window_handle().window_id()
             && window.is_window_active()
             && !window.has_active_dialog(cx)
-            && self.native.is_some_and(|native| {
-                current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(
-                        &self.visibility,
-                        self.visibility.request_revision.load(Ordering::Acquire),
-                        Some(native),
-                        false,
-                    )
-            })
-            && self.root.upgrade().is_some_and(|root| {
-                root.read(cx)
-                    .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && self.host_authority_receipt().is_some_and(|authority| {
+                self.host_authority_is_current(&authority, window, cx)
             })
     }
     fn navigation_current(&self, basis: EvaluationBasis, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -790,6 +1962,11 @@ impl CalculationPadView {
         {
             return;
         }
+        let Some(host_authority) = self.host_authority_receipt() else {
+            self.message = Some("Calculation Pad's native window could not be verified for Copy.".into());
+            cx.notify();
+            return;
+        };
         let Some(evaluation) = self
             .session
             .as_mut()
@@ -807,9 +1984,6 @@ impl CalculationPadView {
         let Some(text) = text else {
             return;
         };
-        let Some(native) = self.native else {
-            return;
-        };
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -820,7 +1994,22 @@ impl CalculationPadView {
         focus.focus(window, cx);
         let lease = Arc::new(AtomicBool::new(true));
         let allowed = root.update(cx, |root, cx| {
-            if !root.external_owner_is_current(Some(&focus), window, cx)
+            let host_is_current = match host_authority.presentation {
+                calculation_pad_host::Presentation::Attached => {
+                    root.external_owner_is_current(Some(&focus), window, cx)
+                }
+                calculation_pad_host::Presentation::Popout => host_authority
+                    .host_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| {
+                        root.calculation_pad_native_host_is_current(
+                            receipt,
+                            host_authority.host,
+                            host_authority.native,
+                        )
+                    }),
+            };
+            if !host_is_current
                 || window.has_active_dialog(cx)
                 || root.clipboard_modify_startup.pending
                 || root
@@ -864,8 +2053,8 @@ impl CalculationPadView {
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let visibility = self.visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = self.admission.clone();
+        let worker_host_authority = host_authority.clone();
         let worker_lease = lease.clone();
         let weak_root = self.root.clone();
         let weak = cx.entity().downgrade();
@@ -874,7 +2063,8 @@ impl CalculationPadView {
           let launched = weak.update(app, |view, cx| {
             if !mount.is_current() || !mount.matches(&view.mount) || !view.pending_copy
                 || !lease.load(Ordering::Acquire) || !focus.is_focused(window) || !view.current(window, cx)
-                || view.visibility.request_revision.load(Ordering::Acquire) != revision
+                || !host_authority.matches_view(view)
+                || !view.host_authority_is_current(&host_authority, window, cx)
                 || !copy_basis_is_current(view.session.as_ref(), basis)
                 || matches!(target, CopyTarget::FormattedLine { revision, .. } if view.format.uncertain || view.format.busy || revision != view.format.revision) {
                 view.pending_copy = false; view.copy_lease = None; view.focus_guard = None; view.active_guard = None;
@@ -886,8 +2076,7 @@ impl CalculationPadView {
                 worker_mount.is_current()
                     && !admission.is_fenced()
                     && worker_lease.load(Ordering::Acquire)
-                    && json_utility::native_host_current(&visibility, revision, Some(native), false)
-                    && current_foreground_identity() == Some(native.identity)
+                    && worker_host_authority.worker_current(&visibility, &admission)
             };
             super::external_launch::copy_if_current(
                 &multi_launcher::clipboard_modify::ArboardClipboardBackend,
@@ -985,6 +2174,8 @@ impl Render for CalculationPadView {
         };
         let policy = session.document_options().map(|options| options.calculation);
         let pending = session.pending_transition();
+        let host_transition_pending = self.transition_pending;
+        let controls_pending = pending.is_some() || host_transition_pending;
         let document_revision = self.document_revision;
         let name = session.current_name().unwrap_or("Untitled").to_owned();
         let dirty = session.is_dirty();
@@ -1045,10 +2236,26 @@ impl Render for CalculationPadView {
             .child(Label::new("Calculation Pad"))
             .child(Label::new(format!("{name}{}", if dirty { " · Unsaved" } else { "" })))
             ;
+        let target_presentation = match self.presentation {
+            calculation_pad_host::Presentation::Attached => calculation_pad_host::Presentation::Popout,
+            calculation_pad_host::Presentation::Popout => calculation_pad_host::Presentation::Attached,
+        };
+        let target_label = match target_presentation {
+            calculation_pad_host::Presentation::Attached => "Dock",
+            calculation_pad_host::Presentation::Popout => "Pop Out",
+        };
+        panel = panel.child(
+            Button::new("calculation-pad-change-window")
+                .label(target_label)
+                .disabled(host_transition_pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.request_transition(target_presentation, window, cx);
+                })),
+        );
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
-        panel = panel.child(Textarea::new(&self.editor).readonly(pending.is_some()).aria_label("Calculation Pad source"))
+        panel = panel.child(Textarea::new(&self.editor).readonly(controls_pending).aria_label("Calculation Pad source"))
             .child(Label::new(format!("Calculation: {status}")));
-        panel = panel.child(self.format_panel(basis, has_precision, has_percent, pending.is_some(), cx));
+        panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
         let mut controls = div().flex().gap_2();
         for (name, kind) in [
             ("Calculate", 0),
@@ -1062,7 +2269,7 @@ impl Render for CalculationPadView {
             controls = controls.child(
                 Button::new(SharedString::from(if kind == 5 { format!("calculation-pad-{kind}-{:?}", basis) } else { format!("calculation-pad-{kind}") }))
                     .label(name)
-                    .disabled(pending.is_some() || (kind == 5 && (!current_evaluation || self.pending_copy)) || (kind == 6 && (self.format.busy || (self.format.dirty() && !self.format.uncertain))))
+                    .disabled(controls_pending || (kind == 5 && (!current_evaluation || self.pending_copy)) || (kind == 6 && (self.format.busy || (self.format.dirty() && !self.format.uncertain))))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if !view.current(window, cx) || view.session.as_ref().is_none_or(|session| session.pending_transition().is_some()) {
                             return;
@@ -1122,14 +2329,14 @@ impl Render for CalculationPadView {
         for (label, command) in [("Refresh", DocumentCommand::List), ("New", DocumentCommand::New), ("Save", DocumentCommand::Save)] {
             let receipt = self.mount.clone();
             document_controls = document_controls.child(Button::new(SharedString::from(format!("pad-doc-{label}")))
-                .label(label).disabled(pending.is_some() || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
+                .label(label).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
                     if receipt.is_current() { view.document_command(command.clone(), basis, pending, document_revision, window, cx); }
                 })));
         }
         let save_receipt = self.mount.clone();
         documents = documents.child(document_controls)
-            .child(Input::new(&self.save_name).aria_label("Saved Pad name").readonly(self.format.busy))
-            .child(Button::new("pad-save-as").label("Save As").disabled(self.format.busy || pending.is_some()).on_click(cx.listener(move |view, _, window, cx| {
+            .child(Input::new(&self.save_name).aria_label("Saved Pad name").readonly(self.format.busy || host_transition_pending))
+            .child(Button::new("pad-save-as").label("Save As").disabled(self.format.busy || controls_pending).on_click(cx.listener(move |view, _, window, cx| {
                 if save_receipt.is_current() {
                     let name = view.save_name.read(cx).value().to_string();
                     view.document_command(DocumentCommand::SaveAs(name), basis, pending, document_revision, window, cx);
@@ -1139,7 +2346,7 @@ impl Render for CalculationPadView {
             let id = document.id;
             let receipt = self.mount.clone();
             documents = documents.child(Button::new(SharedString::from(format!("pad-open-{id}")))
-                .label(format!("Open {}", document.name)).disabled(pending.is_some() || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
+                .label(format!("Open {}", document.name)).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
                     if receipt.is_current() { view.document_command(DocumentCommand::Open(id), basis, pending, document_revision, window, cx); }
                 })));
         }
@@ -1173,7 +2380,8 @@ impl Render for CalculationPadView {
                 .flex()
                 .flex_col()
                 .max_h(px(360.))
-                .overflow_y_scroll();
+                .overflow_y_scroll()
+                .track_scroll(&self.results_scroll);
             for row in &evaluation.lines {
                 let value = match &row.outcome {
                     LineOutcome::Value(value) => {
@@ -1300,6 +2508,7 @@ impl Render for CalculationPadView {
 
 impl RootWindow {
     pub(super) fn open_calculation_pad(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let created = self.calculation_pad_view.is_none();
         let view = if let Some(view) = &self.calculation_pad_view {
             view.clone()
         } else {
@@ -1314,31 +2523,151 @@ impl RootWindow {
             self.calculation_pad_view = Some(view.clone());
             view
         };
-        view.update(cx, |view, cx| {
-            if !view.open {
-                view.reset_find(window, cx);
-                view.mount = view.owner.attach();
-                view.open = true;
-                if let Some(session) = view.session.as_mut() && session.source().is_none() {
-                    let _ = session.request_new();
-                    view.set_editor_from_session(window, cx);
-                }
+        if view.read(cx).open
+            && view.read(cx).presentation() == calculation_pad_host::Presentation::Popout
+        {
+            let receipt = view.read(cx).native_host_receipt();
+            if let Some(receipt) = receipt.filter(|receipt| {
+                self.calculation_pad_native_host
+                    .current(receipt, receipt.window)
+                    .is_some()
+            }) {
+                let (Some(source_root), Some(source_native)) =
+                    (self.root_window.map(|root| root.window_id()), self.native_window)
+                else {
+                    return;
+                };
+                let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+                let editor = view.clone();
+                let root = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let activation = root.update(cx, |root, cx| {
+                        let native = root.calculation_pad_native_host
+                            .current(&receipt, receipt.window)?.native;
+                        if !root.calculation_pad_popout_raise_is_current(
+                            &editor,
+                            &receipt,
+                            source_root,
+                            source_native,
+                            source_visibility_revision,
+                            native,
+                            source_native.identity,
+                            cx,
+                        ) {
+                            return None;
+                        }
+                        root.restart_admission.admit().map(|permit| (native, permit))
+                    }).ok().flatten();
+                    let Some((native, _permit)) = activation else {
+                        return;
+                    };
+                    let shown = current_foreground_identity() == Some(source_native.identity)
+                        && native_window_is_valid(native)
+                        && set_native_window_visible(native, true).is_ok();
+                    let activation_current = shown
+                        && current_foreground_identity() == Some(source_native.identity)
+                        && root.update(cx, |root, cx| {
+                            root.calculation_pad_popout_raise_is_current(
+                                &editor,
+                                &receipt,
+                                source_root,
+                                source_native,
+                                source_visibility_revision,
+                                native,
+                                source_native.identity,
+                                cx,
+                            )
+                        }).unwrap_or(false);
+                    let activated = activation_current
+                        && activate_native_window(native).is_ok()
+                        && current_foreground_identity() == Some(native.identity)
+                        && root.update(cx, |root, cx| {
+                            root.calculation_pad_popout_raise_is_current(
+                                &editor,
+                                &receipt,
+                                source_root,
+                                source_native,
+                                source_visibility_revision,
+                                native,
+                                native.identity,
+                                cx,
+                            )
+                        }).unwrap_or(false);
+                    if !activated {
+                        let _ = root.update(cx, |root, cx| {
+                            if root.calculation_pad_native_host_is_exact(
+                                &receipt, receipt.window, native,
+                            ) && let Some(current) = &root.calculation_pad_view
+                                && current.entity_id() == editor.entity_id()
+                            {
+                                current.update(cx, |view, cx| {
+                                    view.report_host_message(
+                                        "The Calculation Pad window could not be raised.",
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                }).detach();
             }
-            view.editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let was_closed = !view.read(cx).open;
+        if was_closed
+            && (self.calculation_pad_native_host.get().is_some()
+                || !self.calculation_pad_retiring_windows.is_empty())
+        {
+            view.update(cx, |view, cx| {
+                view.report_host_message(
+                    "Calculation Pad's previous native window is still closing. Try again after it retires.",
+                    cx,
+                );
+            });
+            return;
+        }
+        let Some(root_window) = self.root_window else { return; };
+        let root_native = self.native_window;
+        view.update(cx, |view, cx| {
+            if was_closed {
+                view.reopen_attached(root_window, root_native, window, cx);
+            } else {
+                view.editor.focus_handle(cx).focus(window, cx);
+            }
             cx.notify();
         });
         let mount = view.read(cx).floating_mount_identity();
         self.floating_workspace
             .mount(floating_workspace::CALCULATION_PAD_WINDOW, mount);
         let format_view = view.clone();
-        window.defer(cx, move |_, cx| {
-            format_view.update(cx, |view, cx| {
-                if view.open && view.format.baseline.is_none() {
-                    view.load_format(cx);
-                }
+        let restore_popout = (created || was_closed)
+            && self.utility_presentations.preference(self.calculation_pad_tool_key)
+                == Some(multi_launcher::settings::RememberedPresentation::Popout);
+        if restore_popout {
+            window.defer(cx, move |window, app| {
+                let _ = format_view.update(app, |view, cx| {
+                    if view.open
+                        && view.presentation() == calculation_pad_host::Presentation::Attached
+                        && !view.transition_pending()
+                    {
+                        view.request_transition(
+                            calculation_pad_host::Presentation::Popout,
+                            window,
+                            cx,
+                        );
+                    }
+                });
             });
-        });
-        self.raise_calculation_pad_window(window.window_handle().window_id(), mount, window, cx);
+        } else {
+            window.defer(cx, move |_, cx| {
+                format_view.update(cx, |view, cx| {
+                    if view.open && view.format.baseline.is_none() {
+                        view.load_format(cx);
+                    }
+                });
+            });
+            self.raise_calculation_pad_window(window.window_handle().window_id(), mount, window, cx);
+        }
     }
 
     fn raise_calculation_pad_window(
@@ -1379,8 +2708,10 @@ impl RootWindow {
 mod tests {
     use super::{
         CopyTarget, attached_pad_reveal_receipt_current, close_command_may_retire,
-        close_settlement_is_terminal, source_reveal_receipt_current,
+        close_settlement_is_terminal, restore_document_loan, source_reveal_receipt_current,
+        DocumentLoanReceipt, HostAuthorityReceipt, host_work_pending,
         copy_basis_is_current, copy_payload, current_provider, document_receipt_current,
+        transition_format_allowed, transition_work_is_clear,
     };
 
     #[test]
@@ -1432,6 +2763,23 @@ mod tests {
     use multi_launcher::calculation_pad::{self, CalculationPadSession};
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    fn attached_host_authority(mount: &super::utility_mount::MountReceipt) -> HostAuthorityReceipt {
+        HostAuthorityReceipt {
+            presentation: super::calculation_pad_host::Presentation::Attached,
+            host: gpui_kit::WindowId::from(1),
+            native: super::NativeWindow {
+                identity: super::ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 },
+            },
+            mount: mount.clone(),
+            visibility_revision: 0,
+            host_receipt: None,
+            liveness: None,
+            host_epoch: 0,
+            host_epoch_guard: Arc::new(AtomicU64::new(0)),
+        }
+    }
     #[test]
     fn stock_pad_opener_obeys_query_capability_and_exact_action() {
         let action = multi_launcher::plugins_builtin::CalculatorPlugin::default()
@@ -1467,6 +2815,170 @@ mod tests {
     }
 
     #[test]
+    fn document_loan_restores_failed_transition_without_window_delivery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        )
+        .unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("unsaved = 4").unwrap();
+        let evaluation_before_close = session.evaluation_basis();
+        assert!(matches!(
+            session.request_close().unwrap(),
+            calculation_pad::TransitionOutcome::DecisionRequired
+        ));
+        let failed_save = session.resolve_pending_if(
+            calculation_pad::TransitionDecision::Save,
+            || false,
+        );
+        assert!(matches!(
+            failed_save,
+            Err(calculation_pad::SessionError::Store(
+                calculation_pad::PadStoreError::Revoked
+            ))
+        ));
+
+        // The owner receipt deliberately has no WindowHandle. The session and its
+        // dirty resolution baseline must settle even when presentation delivery
+        // cannot reach the issuing window.
+        let owner = super::utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let receipt = DocumentLoanReceipt {
+            mount: mount.clone(),
+            attempt: 12,
+            host: attached_host_authority(&mount),
+        };
+        let mut retained_session = None;
+        assert!(restore_document_loan(
+            &receipt,
+            &mount,
+            12,
+            &mut retained_session,
+            session,
+        )
+        .is_ok());
+        let restored = retained_session.unwrap();
+        assert_eq!(restored.source(), Some("unsaved = 4"));
+        assert_eq!(restored.evaluation_basis(), evaluation_before_close);
+        assert!(restored.is_dirty());
+        assert_eq!(
+            restored.pending_transition(),
+            Some(calculation_pad::PendingTransition::Close)
+        );
+        assert!(!close_settlement_is_terminal(true, false, Some(&restored)));
+    }
+
+    #[test]
+    fn document_loan_receipt_rejects_stale_duplicate_and_retired_returns() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        )
+        .unwrap();
+        let mut first = CalculationPadSession::new(&root);
+        first.replace_source("first = 1").unwrap();
+        let mut duplicate = CalculationPadSession::new(&root);
+        duplicate.replace_source("duplicate = 2").unwrap();
+
+        let owner = super::utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let receipt = DocumentLoanReceipt {
+            mount: mount.clone(),
+            attempt: 7,
+            host: attached_host_authority(&mount),
+        };
+        let mut retained_session = None;
+        assert!(restore_document_loan(
+            &receipt,
+            &mount,
+            6,
+            &mut retained_session,
+            first,
+        )
+        .is_err());
+        assert!(retained_session.is_none());
+        assert!(restore_document_loan(
+            &receipt,
+            &mount,
+            7,
+            &mut retained_session,
+            duplicate,
+        )
+        .is_ok());
+        assert_eq!(retained_session.as_ref().and_then(|session| session.source()), Some("duplicate = 2"));
+
+        let mut double_delivery = CalculationPadSession::new(&root);
+        double_delivery.replace_source("stale = 3").unwrap();
+        assert!(restore_document_loan(
+            &receipt,
+            &mount,
+            7,
+            &mut retained_session,
+            double_delivery,
+        )
+        .is_err());
+        assert_eq!(retained_session.as_ref().and_then(|session| session.source()), Some("duplicate = 2"));
+
+        let remounted = owner.attach();
+        let mut remount_session = CalculationPadSession::new(&root);
+        remount_session.replace_source("remount = 5").unwrap();
+        let mut remount_slot = None;
+        assert!(restore_document_loan(
+            &receipt,
+            &remounted,
+            7,
+            &mut remount_slot,
+            remount_session,
+        )
+        .is_err());
+        assert!(remount_slot.is_none());
+
+        owner.retire();
+        let mut retired_return = CalculationPadSession::new(&root);
+        retired_return.replace_source("retired = 4").unwrap();
+        let mut empty_slot = None;
+        assert!(restore_document_loan(
+            &receipt,
+            &mount,
+            7,
+            &mut empty_slot,
+            retired_return,
+        )
+        .is_err());
+        assert!(empty_slot.is_none());
+    }
+
+    #[test]
+    fn presentation_transition_waits_for_issued_work_and_format_writes() {
+        assert!(transition_work_is_clear(false, false, false, false, true, false, false));
+        assert!(!transition_work_is_clear(true, false, false, false, true, false, false));
+        assert!(!transition_work_is_clear(false, true, true, false, true, false, false));
+        assert!(!transition_work_is_clear(false, false, true, false, true, false, false));
+        assert!(!transition_work_is_clear(false, false, false, true, true, false, false));
+        assert!(!transition_work_is_clear(false, false, false, false, false, false, false));
+        assert!(!transition_work_is_clear(false, false, false, false, true, true, false));
+        assert!(!transition_work_is_clear(false, false, false, false, true, false, true));
+    }
+
+    #[test]
+    fn closed_native_pad_does_not_wait_for_a_settled_session_loan() {
+        assert!(!host_work_pending(false, false, false, false, false, false));
+        assert!(host_work_pending(true, false, false, false, false, false));
+        assert!(host_work_pending(true, false, false, true, true, false));
+        assert!(host_work_pending(true, true, true, false, true, false));
+        assert!(host_work_pending(true, false, false, false, true, true));
+    }
+
+    #[test]
+    fn uncertain_format_only_defers_transitions_that_move_editor_state() {
+        assert!(transition_format_allowed(false, false, true));
+        assert!(!transition_format_allowed(true, false, false));
+        assert!(!transition_format_allowed(false, true, true));
+        assert!(transition_format_allowed(false, true, false));
+    }
+
+    #[test]
     fn attached_pad_reveal_requires_exact_open_workspace_mount() {
         let owner = super::utility_mount::MountOwner::default();
         let first_receipt = owner.attach();
@@ -1497,6 +3009,7 @@ mod tests {
         .unwrap();
         let mut session = CalculationPadSession::new(&root);
         session.replace_source("unsaved = 4").unwrap();
+        let evaluation_before_close = session.evaluation_basis();
         assert!(close_command_may_retire(&super::DocumentCommand::Close));
         assert!(close_command_may_retire(&super::DocumentCommand::Resolve(
             calculation_pad::TransitionDecision::Save,
@@ -1519,6 +3032,7 @@ mod tests {
             calculation_pad::TransitionOutcome::Cancelled
         ));
         assert_eq!(session.source(), Some("unsaved = 4"));
+        assert_eq!(session.evaluation_basis(), evaluation_before_close);
         assert!(!close_settlement_is_terminal(true, true, Some(&session)));
         assert!(!close_settlement_is_terminal(true, false, Some(&session)));
 
