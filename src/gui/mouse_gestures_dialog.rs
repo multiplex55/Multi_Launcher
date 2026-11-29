@@ -13,102 +13,13 @@ use crate::mouse_gestures::db::{
     BindingEntry, BindingKind, GESTURES_FILE, GestureDb, GestureEntry, format_gesture_label,
     load_gestures,
 };
-use crate::mouse_gestures::engine::{DirMode, GestureTracker};
-use crate::mouse_gestures::service::MouseGestureConfig;
+use crate::mouse_gestures::engine::DirMode;
+pub use crate::mouse_gestures::recorder::RecorderConfig;
+use crate::mouse_gestures::recorder::{STROKE_I16_SCALE, apply_recording, default_recorder_config};
 use crate::plugin::Plugin;
 use eframe::egui;
 
-#[derive(Debug, Clone, Copy)]
-pub struct RecorderConfig {
-    threshold_px: f32,
-    long_threshold_x: f32,
-    long_threshold_y: f32,
-    max_tokens: usize,
-}
-
-impl RecorderConfig {
-    pub fn new(
-        threshold_px: f32,
-        long_threshold_x: f32,
-        long_threshold_y: f32,
-        max_tokens: usize,
-    ) -> Self {
-        Self {
-            threshold_px,
-            long_threshold_x,
-            long_threshold_y,
-            max_tokens,
-        }
-    }
-
-    pub fn from_gesture_config(config: &MouseGestureConfig) -> Self {
-        Self {
-            threshold_px: config.threshold_px,
-            long_threshold_x: config.long_threshold_x,
-            long_threshold_y: config.long_threshold_y,
-            max_tokens: config.max_tokens,
-        }
-    }
-
-    pub fn tracker(&self, dir_mode: DirMode) -> GestureTracker {
-        GestureTracker::new(
-            dir_mode,
-            self.threshold_px,
-            self.long_threshold_x,
-            self.long_threshold_y,
-            self.max_tokens,
-        )
-    }
-}
-
-pub fn default_recorder_config() -> RecorderConfig {
-    RecorderConfig::from_gesture_config(&MouseGestureConfig::default())
-}
-
-const STROKE_MAX_POINTS: usize = 256;
-const STROKE_I16_SCALE: f32 = 32767.0;
-
-fn normalize_stroke_points(points: &[egui::Pos2], max_points: usize) -> Vec<[i16; 2]> {
-    if points.len() < 2 {
-        return Vec::new();
-    }
-
-    // Downsample (cheap) so we don't bloat the JSON file when drawing long gestures.
-    let step = (points.len() / max_points).max(1);
-    let mut sampled: Vec<egui::Pos2> = points.iter().copied().step_by(step).collect();
-    if sampled.last().copied() != points.last().copied()
-        && let Some(last) = points.last().copied()
-    {
-        sampled.push(last);
-    }
-
-    let mut min = sampled[0];
-    let mut max = sampled[0];
-    for p in &sampled[1..] {
-        min.x = min.x.min(p.x);
-        min.y = min.y.min(p.y);
-        max.x = max.x.max(p.x);
-        max.y = max.y.max(p.y);
-    }
-    let center = egui::pos2((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
-    let half_span = ((max.x - min.x).max(max.y - min.y)) * 0.5;
-    if half_span <= f32::EPSILON {
-        return Vec::new();
-    }
-
-    let mut out: Vec<[i16; 2]> = Vec::with_capacity(sampled.len());
-    for p in sampled {
-        let nx = ((p.x - center.x) / half_span).clamp(-1.0, 1.0);
-        let ny = ((p.y - center.y) / half_span).clamp(-1.0, 1.0);
-        let ix = (nx * STROKE_I16_SCALE).round() as i16;
-        let iy = (ny * STROKE_I16_SCALE).round() as i16;
-        if out.last().copied() != Some([ix, iy]) {
-            out.push([ix, iy]);
-        }
-    }
-
-    out
-}
+pub type GestureRecorder = crate::mouse_gestures::recorder::GestureRecorder<egui::Pos2>;
 
 fn stroke_points_in_rect(stroke: &[[i16; 2]], rect: egui::Rect) -> Vec<egui::Pos2> {
     if stroke.len() < 2 {
@@ -132,9 +43,6 @@ fn stroke_points_in_rect(stroke: &[[i16; 2]], rect: egui::Rect) -> Vec<egui::Pos
         .collect()
 }
 
-const AUTO_LABEL_PREFIX: &str = "Gesture";
-const AUTO_LABEL_TOKEN_MAX: usize = 24;
-
 fn register_mouse_gesture_target(
     scope: Option<&JumpModeScope>,
     ui: &egui::Ui,
@@ -154,41 +62,6 @@ fn register_mouse_gesture_target(
         let _ = scope.record_select_focus_owner(&target_id, response.id);
     }
     directive
-}
-
-fn normalize_recorded_tokens_for_label(tokens: &str) -> String {
-    tokens
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .take(AUTO_LABEL_TOKEN_MAX)
-        .collect()
-}
-
-fn label_from_recorded_tokens(tokens: &str) -> Option<String> {
-    let normalized = normalize_recorded_tokens_for_label(tokens);
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(format!("{AUTO_LABEL_PREFIX} {normalized}"))
-    }
-}
-
-fn is_default_generated_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-
-    let Some(rest) = trimmed.strip_prefix(AUTO_LABEL_PREFIX) else {
-        return false;
-    };
-    let rest = rest.trim();
-    if rest.is_empty() {
-        return true;
-    }
-
-    rest.chars().all(|c| c.is_ascii_digit()) || rest == normalize_recorded_tokens_for_label(rest)
 }
 
 fn list_query_prefix_for_plugin(plugin_name: &str) -> Option<(&'static str, Option<&'static str>)> {
@@ -254,15 +127,8 @@ fn apply_recording_to_entry(
     recorded_tokens: &str,
     normalized_stroke: Vec<[i16; 2]>,
 ) {
-    entry.tokens = recorded_tokens.to_string();
+    apply_recording(entry, recorded_tokens, normalized_stroke);
     *token_buffer = entry.tokens.clone();
-    entry.stroke = normalized_stroke;
-
-    if is_default_generated_label(&entry.label)
-        && let Some(auto_label) = label_from_recorded_tokens(recorded_tokens)
-    {
-        entry.label = auto_label;
-    }
 }
 
 fn apply_action_pick(editor: &mut BindingEditor, act: &crate::actions::Action, add_args: &str) {
@@ -311,86 +177,6 @@ fn action_choice_identity(action: &crate::actions::Action, occurrence: usize) ->
 
 fn activation_key_is_held(ctx: &egui::Context) -> bool {
     ctx.input(|input| input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space))
-}
-
-#[derive(Clone)]
-pub struct GestureRecorder {
-    config: RecorderConfig,
-    tracker: GestureTracker,
-    points: Vec<egui::Pos2>,
-    draw_points: Vec<egui::Pos2>,
-    next_time_ms: u64,
-}
-
-impl GestureRecorder {
-    pub fn new(dir_mode: DirMode, config: RecorderConfig) -> Self {
-        let tracker = config.tracker(dir_mode);
-        Self {
-            config,
-            tracker,
-            points: Vec::new(),
-            draw_points: Vec::new(),
-            next_time_ms: 0,
-        }
-    }
-
-    pub fn with_tracker(tracker: GestureTracker, config: RecorderConfig) -> Self {
-        Self {
-            config,
-            tracker,
-            points: Vec::new(),
-            draw_points: Vec::new(),
-            next_time_ms: 0,
-        }
-    }
-
-    pub fn tokens_string(&self) -> String {
-        self.tracker.tokens_string()
-    }
-
-    pub fn points(&self) -> &[egui::Pos2] {
-        &self.draw_points
-    }
-
-    pub fn normalized_stroke(&self) -> Vec<[i16; 2]> {
-        normalize_stroke_points(&self.draw_points, STROKE_MAX_POINTS)
-    }
-
-    pub fn reset(&mut self) {
-        self.tracker.reset();
-        self.points.clear();
-        self.draw_points.clear();
-        self.next_time_ms = 0;
-    }
-
-    pub fn set_dir_mode(&mut self, dir_mode: DirMode) {
-        self.tracker = self.config.tracker(dir_mode);
-        self.reset();
-    }
-
-    pub fn push_point(&mut self, pos: egui::Pos2) -> Option<char> {
-        self.points.push(pos);
-        self.extend_draw_points(pos);
-        let time = self.next_time_ms;
-        self.next_time_ms = self.next_time_ms.saturating_add(16);
-        self.tracker.feed_point((pos.x, pos.y), time)
-    }
-
-    fn extend_draw_points(&mut self, pos: egui::Pos2) {
-        let step = 4.0;
-        if let Some(last) = self.draw_points.last().copied() {
-            let delta = pos - last;
-            let distance = delta.length();
-            if distance > step {
-                let steps = (distance / step).ceil() as usize;
-                for i in 1..steps {
-                    let t = i as f32 / steps as f32;
-                    self.draw_points.push(last + delta * t);
-                }
-            }
-        }
-        self.draw_points.push(pos);
-    }
 }
 
 #[derive(Clone, Default)]
