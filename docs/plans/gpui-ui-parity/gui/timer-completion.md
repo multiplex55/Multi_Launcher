@@ -10,4 +10,4 @@ Select `notification_inbox_timer_completion_claims_only_current_occurrence_once`
 
 ## GPUI completion
 
-The shared scheduler publishes the latest successful completion to the selected GPUI session. The launcher presents it beneath Search with an exact OK action and retains it while hidden. Paired Windows replay and separate dialog parity remain open. [Timer and Alarm checkpoint](../CHECKPOINTS.md#p017-retained-timers-and-checked-alarms)
+The shared scheduler publishes the latest successful completion to the selected GPUI session. The launcher presents it independently in an attached Timer Finished frame with revision-checked OK, Close and owned Escape. A completion retains its state while the launcher is hidden. Paired Windows replay remains open. [Timer Finished checkpoint](../CHECKPOINTS.md#p017-attached-timer-finished-alert) [Timer and Alarm checkpoint](../CHECKPOINTS.md#p017-retained-timers-and-checked-alarms)

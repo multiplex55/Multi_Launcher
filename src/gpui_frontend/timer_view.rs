@@ -1519,10 +1519,6 @@ fn default_sound() -> usize {
         .unwrap_or(0)
 }
 
-fn latest_completion(messages: Vec<String>) -> Option<String> {
-    messages.into_iter().last()
-}
-
 fn displayed_rows(busy: bool, pause_pending: bool, painted: &mut Vec<TimerRow>, live: impl FnOnce() -> Option<Vec<TimerRow>>) -> Vec<TimerRow> {
     if busy && !pause_pending {
         return Vec::new();
@@ -1816,11 +1812,12 @@ impl RootWindow {
                         {
                             root.restart_status = None;
                         }
-                        if let Some(message) = latest_completion(messages) {
-                            root.timer_completion_revision =
-                                root.timer_completion_revision.wrapping_add(1).max(1);
-                            root.timer_completion = Some((root.timer_completion_revision, message));
-                        }
+                        let completion_enabled = multi_launcher::settings::provider_capability_enabled(
+                            root.enabled_capabilities.as_ref(),
+                            "timer",
+                            "completion_dialog",
+                        );
+                        root.timer_finished.receive_batch(messages, completion_enabled);
                         if let Some(view) = &root.timer_view {
                             view.update(cx, |_, cx| cx.notify());
                         }
@@ -1991,7 +1988,7 @@ pub(super) fn render_current_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{current_provider, default_sound, displayed_rows, latest_completion, pause_button_id, TypedTimerLane};
+    use super::{current_provider, default_sound, displayed_rows, pause_button_id, TypedTimerLane};
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::timer::TimerPlugin;
     use multi_launcher::plugins::timer_session::{TimerKind, TimerRow};
@@ -2088,10 +2085,5 @@ mod tests {
             Some(&enabled),
             None
         ));
-        assert_eq!(
-            latest_completion(vec!["first".into(), "latest".into()]).as_deref(),
-            Some("latest")
-        );
-        assert_eq!(latest_completion(Vec::new()), None);
     }
 }

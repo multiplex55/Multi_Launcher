@@ -31,6 +31,7 @@ pub(super) enum FloatingWindowKey {
     TempfileCreate,
     TempfileAlias,
     Timer,
+    TimerFinished,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -126,6 +127,18 @@ pub(super) struct FloatingWorkspace {
 }
 
 impl FloatingWorkspace {
+    fn is_passive_window(key: FloatingWindowKey) -> bool {
+        matches!(key, FloatingWindowKey::TimerFinished)
+    }
+
+    fn top_interactive_mounted(&self) -> Option<FloatingWindowKey> {
+        self.windows
+            .iter()
+            .filter(|window| window.mount.is_some() && !Self::is_passive_window(window.key))
+            .max_by_key(|window| window.stack_order)
+            .map(|window| window.key)
+    }
+
     /// Mounting a new native/GPUI view keeps its internal position while
     /// invalidating input issued by the replaced view.
     pub fn mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
@@ -200,12 +213,7 @@ impl FloatingWorkspace {
             self.windows[index].mount = None;
             self.clear_capture_for(key);
             if self.focused == Some(key) {
-                self.focused = self
-                    .windows
-                    .iter()
-                    .filter(|window| window.mount.is_some())
-                    .max_by_key(|window| window.stack_order)
-                    .map(|window| window.key);
+                self.focused = self.top_interactive_mounted();
             }
         }
     }
@@ -217,21 +225,22 @@ impl FloatingWorkspace {
             self.windows.remove(index);
         }
         if self.focused == Some(key) {
-            self.focused = self
-                .windows
-                .iter()
-                .filter(|window| window.mount.is_some())
-                .max_by_key(|window| window.stack_order)
-                .map(|window| window.key);
+            self.focused = self.top_interactive_mounted();
         }
     }
 
     pub fn is_mounted(&self, key: FloatingWindowKey, mount: MountIdentity) -> bool {
-        self.window_index(key)
-            .is_some_and(|index| self.windows[index].mount == Some(mount))
+        self.mounted_identity(key) == Some(mount)
+    }
+
+    pub fn mounted_identity(&self, key: FloatingWindowKey) -> Option<MountIdentity> {
+        self.window_index(key).and_then(|index| self.windows[index].mount)
     }
 
     pub fn raise(&mut self, key: FloatingWindowKey) -> bool {
+        if Self::is_passive_window(key) {
+            return self.raise_preserving_focus(key);
+        }
         let Some(index) = self.window_index(key) else {
             return false;
         };
@@ -241,6 +250,21 @@ impl FloatingWorkspace {
         self.next_stack_order = self.next_stack_order.wrapping_add(1).max(1);
         self.windows[index].stack_order = self.next_stack_order;
         self.focused = Some(key);
+        true
+    }
+
+    /// Promote a mounted frame visually without changing which window owns
+    /// keyboard navigation. Passive alerts use this when they appear above
+    /// Search or an actively edited tool.
+    pub fn raise_preserving_focus(&mut self, key: FloatingWindowKey) -> bool {
+        let Some(index) = self.window_index(key) else {
+            return false;
+        };
+        if self.windows[index].mount.is_none() {
+            return false;
+        }
+        self.next_stack_order = self.next_stack_order.wrapping_add(1).max(1);
+        self.windows[index].stack_order = self.next_stack_order;
         true
     }
 
@@ -263,8 +287,10 @@ impl FloatingWorkspace {
 
     pub fn focused_window(&self) -> Option<FloatingWindowKey> {
         self.focused.filter(|key| {
-            self.window_index(*key)
-                .is_some_and(|index| self.windows[index].mount.is_some())
+            !Self::is_passive_window(*key)
+                && self
+                    .window_index(*key)
+                    .is_some_and(|index| self.windows[index].mount.is_some())
         })
     }
 
@@ -356,6 +382,32 @@ impl FloatingWorkspace {
         pointer_y: f32,
         geometry: FittedFloatingRect,
     ) -> bool {
+        if !self.begin_capture_inner(payload, pointer_x, pointer_y, geometry) {
+            return false;
+        }
+        self.raise(payload.window)
+    }
+
+    pub fn begin_capture_preserving_focus(
+        &mut self,
+        payload: PointerCapturePayload,
+        pointer_x: f32,
+        pointer_y: f32,
+        geometry: FittedFloatingRect,
+    ) -> bool {
+        if !self.begin_capture_inner(payload, pointer_x, pointer_y, geometry) {
+            return false;
+        }
+        self.raise_preserving_focus(payload.window)
+    }
+
+    fn begin_capture_inner(
+        &mut self,
+        payload: PointerCapturePayload,
+        pointer_x: f32,
+        pointer_y: f32,
+        geometry: FittedFloatingRect,
+    ) -> bool {
         if !self.is_mounted(payload.window, payload.mount)
             || !self.reserved_captures.contains(&payload)
         {
@@ -371,7 +423,7 @@ impl FloatingWorkspace {
             height: geometry.requested.height,
             moved: false,
         });
-        self.raise(payload.window)
+        true
     }
 
     pub fn capture_is_current(&self, payload: PointerCapturePayload) -> bool {
@@ -652,6 +704,62 @@ mod tests {
         assert!(workspace.is_mounted(recovered, mount(2)));
         assert_eq!(workspace.focused_window(), Some(current));
         assert_eq!(workspace.mounted_order(), vec![recovered, current]);
+    }
+
+    #[test]
+    fn alert_promotion_and_drag_preserve_the_existing_focus_owner() {
+        let mut workspace = FloatingWorkspace::default();
+        let tool = FloatingWindowKey::CalculationPad;
+        let alert = FloatingWindowKey::TimerFinished;
+        workspace.mount(tool, mount(1));
+        workspace.mount_preserving_focus(alert, mount(2));
+        assert!(workspace.raise_preserving_focus(alert));
+        assert_eq!(workspace.focused_window(), Some(tool));
+        assert_eq!(workspace.mounted_order(), vec![tool, alert]);
+
+        let payload = workspace
+            .reserve_capture(alert, mount(2), PointerKind::Move)
+            .unwrap();
+        let geometry = workspace
+            .fitted_rect(
+                alert,
+                PreferredWindowSize {
+                    width: 420.0,
+                    height: 156.0,
+                },
+                AppliedWindowSize {
+                    width: 900.0,
+                    height: 700.0,
+                },
+            )
+            .unwrap();
+        assert!(workspace.begin_capture_preserving_focus(payload, 10.0, 10.0, geometry));
+        assert_eq!(workspace.focused_window(), Some(tool));
+        assert!(workspace.capture_is_current(payload));
+    }
+
+    #[test]
+    fn passive_alert_never_becomes_the_focus_fallback_when_an_owner_closes() {
+        let mut workspace = FloatingWorkspace::default();
+        let first = FloatingWindowKey::CalculationPad;
+        let second = FloatingWindowKey::NoteEditor(NoteEditorWindowId(82));
+        let alert = FloatingWindowKey::TimerFinished;
+        workspace.mount(first, mount(1));
+        workspace.mount(second, mount(2));
+        workspace.mount_preserving_focus(alert, mount(3));
+        workspace.raise_preserving_focus(alert);
+        assert_eq!(workspace.focused_window(), Some(second));
+
+        workspace.retire(second);
+        assert_eq!(workspace.focused_window(), Some(first));
+        workspace.retire(first);
+        assert_eq!(workspace.focused_window(), None);
+
+        // The alert stays visually mounted and can still be explicitly raised,
+        // but it never becomes the keyboard fallback owner.
+        assert_eq!(workspace.mounted_order(), vec![alert]);
+        assert!(workspace.raise(alert));
+        assert_eq!(workspace.focused_window(), None);
     }
 
     #[test]

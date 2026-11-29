@@ -72,6 +72,7 @@ mod tempfile_alias;
 mod tempfile_floating;
 mod timer_view;
 mod timer_host;
+mod timer_finished;
 mod todo_view;
 mod calendar_view;
 mod calendar_results;
@@ -2639,8 +2640,7 @@ struct RootWindow {
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
     gesture_wake: Arc<HashWakeSignal>,
     gesture_status: Option<String>,
-    timer_completion: Option<(u64, String)>,
-    timer_completion_revision: u64,
+    timer_finished: timer_finished::State,
     note_open_epoch: Arc<AtomicU64>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
     file_lock_retiring: Vec<RetiringHashWindow>,
@@ -3717,6 +3717,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
         && !context_stack_has_primary(context_stack, "QuickNotesWindow")
+        && !context_stack_has_primary(context_stack, "TimerFinishedWindow")
         && !context_stack_has_primary(context_stack, "NoteEditorPane")
         && !context_stack_has_primary(context_stack, "CalculationPad")
         && !context_stack_has_primary(context_stack, "MultiManagerPane")
@@ -5645,6 +5646,9 @@ impl RootWindow {
                     .timer_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::TimerFinished => self
+                    .timer_finished
+                    .is_current_mount(mount),
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5935,6 +5939,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::TimerFinished => {}
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -6046,6 +6051,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
+            floating_workspace::FloatingWindowKey::TimerFinished => {}
             _ => return,
         }
         cx.notify();
@@ -6061,15 +6067,25 @@ impl RootWindow {
         let key = payload.capture.window;
         if !self.floating_workspace_mount_is_current(key, payload.capture.mount, cx)
             || !self.floating_workspace_host_is_current()
-            || !self.floating_workspace.begin_capture(
+        {
+            return;
+        }
+        let began = if key == floating_workspace::FloatingWindowKey::TimerFinished {
+            self.floating_workspace.begin_capture_preserving_focus(
                 payload.capture,
                 position.x.as_f32(),
                 position.y.as_f32(),
                 payload.geometry,
             )
-        {
-            return;
-        }
+        } else {
+            self.floating_workspace.begin_capture(
+                payload.capture,
+                position.x.as_f32(),
+                position.y.as_f32(),
+                payload.geometry,
+            )
+        };
+        if !began { return; }
         match key {
             floating_workspace::FloatingWindowKey::QuickNotes(_) => {
                 if let Some(view) = &self.quick_notes_view {
@@ -6235,6 +6251,7 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6385,6 +6402,7 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, timer_view::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6456,6 +6474,7 @@ impl RootWindow {
                 .timer_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus_is_focused(window)),
+            floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -6572,7 +6591,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
             | floating_workspace::FloatingWindowKey::TempfileCreate
             | floating_workspace::FloatingWindowKey::TempfileAlias
-            | floating_workspace::FloatingWindowKey::Timer => {
+            | floating_workspace::FloatingWindowKey::Timer
+            | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6657,6 +6677,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
+            Some(floating_workspace::FloatingWindowKey::TimerFinished) => {}
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
                 self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
@@ -14850,6 +14871,8 @@ impl Render for RootWindow {
             tempfile_alias::render_current_floating_frame(self, window, cx, metrics, palette);
         let floating_timer_frame =
             timer_view::render_current_frame(self, window, cx, metrics, palette);
+        let floating_timer_finished_frame =
+            timer_finished::render_current_frame(self, window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -14907,11 +14930,6 @@ impl Render for RootWindow {
                 .child(div().flex().items_center().gap_2().w_full()
                     .child(gpui_kit::component::Icon::new(gpui_kit::component::IconName::Search))
                     .child(div().flex_1().min_w(px(0.0)).child(search_field)))
-                .children(self.timer_completion.clone().filter(|_| multi_launcher::settings::provider_capability_enabled(self.enabled_capabilities.as_ref(), "timer", "completion_dialog")).map(|(revision, message)| {
-                    div().id("timer-completion").flex().gap_2().child(Label::new(message)).child(Button::new("timer-completion-ok").label("OK").on_click(cx.listener(move |root, _, _, cx| {
-                        if root.timer_completion.as_ref().is_some_and(|(current, _)| *current == revision) { root.timer_completion = None; cx.notify(); }
-                    })))
-                }))
                 .children(self.structured_pins.error.clone().map(|status| Label::new(status)))
                 .children(self.gesture_status.clone().map(|status| Label::new(status).id("mouse-gesture-status")))
                 .children((if self.hash_pin.pending.is_some() { Some("Unpinning Hash Generator…".to_owned()) } else { self.hash_pin.error.clone() }).map(|status| {
@@ -15418,6 +15436,7 @@ impl Render for RootWindow {
         let mut floating_tempfile_frame = floating_tempfile_frame;
         let mut floating_tempfile_alias_frame = floating_tempfile_alias_frame;
         let mut floating_timer_frame = floating_timer_frame;
+        let mut floating_timer_finished_frame = floating_timer_finished_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15473,6 +15492,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == timer_view::FLOATING_KEY
                 && let Some(frame) = floating_timer_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == timer_finished::KEY
+                && let Some(frame) = floating_timer_finished_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -18140,8 +18163,7 @@ pub(crate) fn run_foundation_window(
                 timer_session: timer_session_for_run.clone(),
                 timer_wake: timer_wake_for_run.clone(),
                 timer_busy: timer_busy_for_run.clone(),
-                timer_completion: None,
-                timer_completion_revision: 0,
+                timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
                 file_lock_popup: None,
                 file_lock_retiring: Vec::new(),
