@@ -3,7 +3,18 @@ use super::*;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::timer_session::{TimerKind, TimerRow, TimerSession};
 mod picker;
+mod floating;
 pub(super) const WAIT: &str = "Wait for the Timer or Alarm operation to finish.";
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::Timer;
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 480.0,
+    height: 320.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 300.0,
+    height: 220.0,
+};
 
 pub(super) struct TypedTimerLane {
     busy: Arc<AtomicBool>,
@@ -70,6 +81,11 @@ pub(super) struct TimerView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
+    frame_focus: FocusHandle,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    body_scroll: ScrollHandle,
+    collapsed: bool,
     duration: Entity<InputState>,
     _duration_sub: Subscription,
     picker_hours: Entity<InputState>,
@@ -126,6 +142,11 @@ impl TimerView {
             owner,
             mount,
             focus: cx.focus_handle(),
+            frame_focus: cx.focus_handle(),
+            title_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::default(),
+            collapsed: false,
             duration,
             _duration_sub: duration_sub,
             picker_hours,
@@ -190,7 +211,9 @@ impl TimerView {
             && self.host.window_id() == window.window_handle().window_id()
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                !root.restart_admission.is_fenced()
+                root.floating_workspace
+                    .is_mounted(FLOATING_KEY, self.floating_mount_identity())
+                    && !root.restart_admission.is_fenced()
                     && root.action_sheet.is_none()
                     && root.root_visibility.active.load(Ordering::Acquire)
                     && root.root_visibility.visible.load(Ordering::Acquire)
@@ -207,13 +230,21 @@ impl TimerView {
     }
 
     fn retire_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.focus.is_focused(window) || self.focus.contains_focused(window, cx);
+        let mount = self.floating_mount_identity();
+        let focused = self.owns_floating_focus(window, cx);
         self.open = false;
         self.owner.retire();
+        self.revoke_pause();
         let _ = self.root.update(cx, |root, cx| {
-            if focused
+            let current_frame = root.floating_workspace.is_mounted(FLOATING_KEY, mount);
+            if current_frame {
+                root.floating_workspace.unmount(FLOATING_KEY);
+            }
+            if current_frame
+                && focused
                 && window.is_window_active()
                 && !window.has_active_dialog(cx)
+                && root.action_sheet.is_none()
                 && root
                     .native_window
                     .is_some_and(|native| current_foreground_identity() == Some(native.identity))
@@ -223,6 +254,85 @@ impl TimerView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open
+            && self.mount.is_current()
+            && self.mount.generation() == mount.generation
+            && self.mount.owner_identity() == mount.session_epoch
+    }
+
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.focus.contains_focused(window, cx)
+            || self.frame_focus.is_focused(window)
+            || self.frame_focus.contains_focused(window, cx)
+            || self.title_focus.is_focused(window)
+            || self.title_focus.contains_focused(window, cx)
+            || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.owns_floating_focus(window, cx) {
+            return;
+        }
+        if self.collapsed {
+            self.title_focus.focus(window, cx);
+        } else {
+            self.duration.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn resize_focus_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn focus_resize(&self, window: &mut Window, cx: &mut App) {
+        self.resize_focus.focus(window, cx);
+    }
+
+    pub(super) fn body_scroll_handle(&self) -> ScrollHandle {
+        self.body_scroll.clone()
+    }
+
+    pub(super) fn collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    pub(super) fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
+        if self.floating_mount_is_current(mount) {
+            self.collapsed = !self.collapsed;
+        }
+    }
+
+    pub(super) fn close_for_workspace(
+        &mut self,
+        mount: floating_workspace::MountIdentity,
+        window: &Window,
+        cx: &App,
+    ) -> Option<bool> {
+        if self.busy.load(Ordering::Acquire)
+            || !self.floating_mount_is_current(mount)
+            || self.host.window_id() != window.window_handle().window_id()
+        {
+            return None;
+        }
+        let owns_focus = self.owns_floating_focus(window, cx);
+        self.open = false;
+        self.owner.retire();
+        self.revoke_pause();
+        Some(owns_focus)
     }
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx) || !window.is_window_active() || window.has_active_dialog(cx) {
@@ -718,11 +828,13 @@ impl RootWindow {
         {
             return;
         }
+        let mut initial_size = None;
         if let Some(view) = &self.timer_view {
             view.update(cx, |view, cx| {
                 view.mount = view.owner.attach();
                 view.open = true;
                 view.alarm = alarm;
+                view.collapsed = false;
                 view.picker_parts = picker::Parts::default();
                 view.observed_duration = None;
                 view.duration
@@ -731,6 +843,7 @@ impl RootWindow {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 view.sound = default_sound();
                 view.feedback = None;
+                view.body_scroll.scroll_to_top_of_item(0);
                 view.duration.focus_handle(cx).focus(window, cx);
                 cx.notify();
             });
@@ -740,11 +853,26 @@ impl RootWindow {
                 cx.notify();
                 return;
             };
+            let preferred_size = UtilityToolKey::parse("timer")
+                .ok()
+                .map(|key| {
+                    let mut store = self
+                        .utility_size_store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    store.track_key(key);
+                    match store.preference(key) {
+                        multi_launcher::settings::UtilitySizePreference::Preferred(size) => size,
+                        _ => FLOATING_DEFAULT_SIZE,
+                    }
+                })
+                .unwrap_or(FLOATING_DEFAULT_SIZE);
             let root = cx.entity().downgrade();
             let busy = self.timer_busy.clone();
             let view = cx.new(|cx| TimerView::new(root, session, busy, alarm, window, cx));
             view.read(cx).duration.focus_handle(cx).focus(window, cx);
             self.timer_view = Some(view);
+            initial_size = Some(preferred_size);
         }
         if let Some(view) = &self.timer_view {
             let receipt = view.read(cx).mount.clone();
@@ -777,9 +905,26 @@ impl RootWindow {
             })
             .detach();
         }
-        self.root_scroll.scroll_to_bottom();
+        if let Some(view) = &self.timer_view {
+            let mount = view.read(cx).floating_mount_identity();
+            self.floating_workspace.mount(FLOATING_KEY, mount);
+            if let Some(size) = initial_size {
+                self.floating_workspace.set_preferred_size(FLOATING_KEY, size);
+            }
+            self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        }
         cx.notify();
     }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    floating::render_current_frame(root, window, cx, metrics, palette)
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ pub(super) enum FloatingWindowKey {
     FolderBookmarkForm(FolderBookmarkFormKind),
     TempfileCreate,
     TempfileAlias,
+    Timer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -850,6 +851,31 @@ mod tests {
         assert!(!workspace.begin_capture(stale, 20.0, 22.0, geometry));
         assert!(workspace.is_mounted(alias, mount(1)));
         assert_eq!(workspace.mounted_order(), [alias, create]);
+    }
+
+    #[test]
+    fn timer_mount_coexists_and_rejects_capture_after_reopen() {
+        let mut workspace = FloatingWorkspace::default();
+        let timer = FloatingWindowKey::Timer;
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(84));
+        let viewport = AppliedWindowSize { width: 1100.0, height: 800.0 };
+        let size = PreferredWindowSize { width: 480.0, height: 320.0 };
+        workspace.mount(timer, mount(1));
+        workspace.mount(note, mount(2));
+        assert_eq!(workspace.mounted_order(), [timer, note]);
+
+        let old = workspace.reserve_capture(timer, mount(1), PointerKind::Move).unwrap();
+        let geometry = workspace.fitted_rect(timer, size, viewport).unwrap();
+        assert!(workspace.begin_capture(old, geometry.fitted.x, geometry.fitted.y, geometry));
+        assert!(workspace.update_move(old, geometry.fitted.x + 40.0, geometry.fitted.y + 30.0, viewport));
+        workspace.unmount(timer);
+        workspace.mount(timer, mount(3));
+
+        assert!(!workspace.capture_is_current(old));
+        assert!(!workspace.finish_capture(old));
+        assert!(workspace.is_mounted(timer, mount(3)));
+        assert_eq!(workspace.mounted_order(), [note, timer]);
+        assert_eq!(workspace.focused_window(), Some(timer));
     }
 
     #[test]
