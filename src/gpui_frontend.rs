@@ -69,6 +69,7 @@ mod snippet_fill;
 mod clipboard_modify_view;
 mod tempfile_view;
 mod tempfile_alias;
+mod tempfile_floating;
 mod timer_view;
 mod todo_view;
 mod calendar_view;
@@ -5628,6 +5629,14 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
                     self.folder_bookmark_forms.is_current(key, mount)
                 }
+                floating_workspace::FloatingWindowKey::TempfileCreate => self
+                    .tempfile_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::TempfileAlias => self
+                    .tempfile_alias
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5903,6 +5912,16 @@ impl RootWindow {
                         }
                     }
                 }
+                floating_workspace::FloatingWindowKey::TempfileCreate => {
+                    if let Some(view) = &self.tempfile_view {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
+                floating_workspace::FloatingWindowKey::TempfileAlias => {
+                    if let Some(view) = &self.tempfile_alias {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5927,6 +5946,8 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::AppEditor
                 | floating_workspace::FloatingWindowKey::AppEditorForm(_)
                 | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
+                | floating_workspace::FloatingWindowKey::TempfileCreate
+                | floating_workspace::FloatingWindowKey::TempfileAlias
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5994,6 +6015,16 @@ impl RootWindow {
                     if !self.folder_bookmark_forms.owns_focus(ticket, window, cx) {
                         self.folder_bookmark_forms.focus_default(ticket, window, cx);
                     }
+                }
+            }
+            floating_workspace::FloatingWindowKey::TempfileCreate => {
+                if let Some(view) = &self.tempfile_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::TempfileAlias => {
+                if let Some(view) = &self.tempfile_alias {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
             _ => return,
@@ -6161,6 +6192,22 @@ impl RootWindow {
                     }
                 }
             }
+            floating_workspace::FloatingWindowKey::TempfileCreate => {
+                if let Some(view) = &self.tempfile_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.ensure_floating_focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.focus_resize(window, cx),
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::TempfileAlias => {
+                if let Some(view) = &self.tempfile_alias {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.ensure_floating_focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.focus_resize(window, cx),
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6292,6 +6339,19 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, folder_bookmark_forms::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::TempfileCreate => Some((
+                tempfile_floating::CREATE_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(
+                    key,
+                    self.tempfile_view.as_ref().map(|view| view.read(cx).preferred_size())?,
+                ),
+            )),
+            floating_workspace::FloatingWindowKey::TempfileAlias => Some((
+                tempfile_floating::ALIAS_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, tempfile_floating::ALIAS_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6351,6 +6411,14 @@ impl RootWindow {
                 .folder_bookmark_forms
                 .ticket_for(key, mount)
                 .is_some_and(|ticket| self.folder_bookmark_forms.resize_focus_is_focused(ticket, window)),
+            floating_workspace::FloatingWindowKey::TempfileCreate => self
+                .tempfile_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus_is_focused(window)),
+            floating_workspace::FloatingWindowKey::TempfileAlias => self
+                .tempfile_alias
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_focus_is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -6464,7 +6532,9 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Settings
             | floating_workspace::FloatingWindowKey::AppEditor
             | floating_workspace::FloatingWindowKey::AppEditorForm(_)
-            | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
+            | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
+            | floating_workspace::FloatingWindowKey::TempfileCreate
+            | floating_workspace::FloatingWindowKey::TempfileAlias => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6532,6 +6602,16 @@ impl RootWindow {
             Some(key @ floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)) => {
                 if let Some(ticket) = self.folder_bookmark_forms.current_ticket().filter(|ticket| ticket.key == key) {
                     self.folder_bookmark_forms.focus_default(ticket, window, cx);
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::TempfileCreate) => {
+                if let Some(view) = &self.tempfile_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::TempfileAlias) => {
+                if let Some(view) = &self.tempfile_alias {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
             None => {
@@ -14679,6 +14759,10 @@ impl Render for RootWindow {
             self.render_app_editor_form_frame(window, cx, metrics, palette);
         let floating_folder_bookmark_form_frame =
             self.render_current_folder_bookmark_frame(window, cx, metrics, palette);
+        let floating_tempfile_frame =
+            tempfile_view::render_current_floating_frame(self, window, cx, metrics, palette);
+        let floating_tempfile_alias_frame =
+            tempfile_alias::render_current_floating_frame(self, window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -15127,9 +15211,6 @@ impl Render for RootWindow {
         if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.tempfile_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.folder_size_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15151,9 +15232,6 @@ impl Render for RootWindow {
         if let Some(view) = self.gesture_editor.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.tempfile_alias.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.dashboard_editor.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15170,6 +15248,8 @@ impl Render for RootWindow {
             || floating_snippets.is_some()
             || floating_settings_mount.is_some()
             || self.folder_bookmark_forms.current_ticket().is_some()
+            || self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).open)
+            || self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).open)
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15250,6 +15330,8 @@ impl Render for RootWindow {
         let mut floating_app_editor_frame = floating_app_editor_frame;
         let mut floating_app_editor_form_frame = floating_app_editor_form_frame;
         let mut floating_folder_bookmark_form_frame = floating_folder_bookmark_form_frame;
+        let mut floating_tempfile_frame = floating_tempfile_frame;
+        let mut floating_tempfile_alias_frame = floating_tempfile_alias_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15293,6 +15375,14 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if matches!(key, floating_workspace::FloatingWindowKey::FolderBookmarkForm(_))
                 && let Some(frame) = floating_folder_bookmark_form_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::FloatingWindowKey::TempfileCreate
+                && let Some(frame) = floating_tempfile_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::FloatingWindowKey::TempfileAlias
+                && let Some(frame) = floating_tempfile_alias_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {

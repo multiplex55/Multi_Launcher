@@ -340,12 +340,11 @@ impl RootWindow {
         let id = window.window_handle().window_id();
         let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
         let fill = self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open);
-        let tempfile = self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).open);
         let folder = self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
         let lock = self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
         self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(id, cx)
             + usize::from(history) + usize::from(fill)
-            + usize::from(tempfile) + usize::from(folder) + usize::from(lock));
+            + usize::from(folder) + usize::from(lock));
     }
 }
 

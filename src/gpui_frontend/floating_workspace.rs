@@ -28,6 +28,8 @@ pub(super) enum FloatingWindowKey {
     AppEditor,
     AppEditorForm(AppEditorFormWindowId),
     FolderBookmarkForm(FolderBookmarkFormKind),
+    TempfileCreate,
+    TempfileAlias,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -827,6 +829,27 @@ mod tests {
         assert_eq!(workspace.focused_window(), Some(paths));
         assert_eq!(workspace.mounted_order(), [note, paths]);
         assert!(!workspace.begin_capture(stale, 70.0, 82.0, reopened));
+    }
+
+    #[test]
+    fn tempfile_forms_have_independent_mounts_and_reject_stale_capture() {
+        let mut workspace = FloatingWorkspace::default();
+        let create = FloatingWindowKey::TempfileCreate;
+        let alias = FloatingWindowKey::TempfileAlias;
+        let viewport = AppliedWindowSize { width: 1000.0, height: 800.0 };
+        workspace.mount(create, mount(1));
+        workspace.mount(alias, mount(1));
+        assert_eq!(workspace.mounted_order(), [create, alias]);
+
+        let stale = workspace.reserve_capture(create, mount(1), PointerKind::Move).unwrap();
+        let geometry = workspace.fitted_rect(create, PreferredWindowSize { width: 360.0, height: 240.0 }, viewport).unwrap();
+        assert!(workspace.begin_capture(stale, 10.0, 12.0, geometry));
+        workspace.mount(create, mount(2));
+
+        assert!(!workspace.capture_is_current(stale));
+        assert!(!workspace.begin_capture(stale, 20.0, 22.0, geometry));
+        assert!(workspace.is_mounted(alias, mount(1)));
+        assert_eq!(workspace.mounted_order(), [alias, create]);
     }
 
     #[test]

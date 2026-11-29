@@ -35,11 +35,17 @@ pub(super) struct TempfileView {
     mount: utility_mount::MountReceipt,
     host: AnyWindowHandle,
     focus: FocusHandle,
+    frame_focus: FocusHandle,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
     alias: Entity<InputState>,
     text: Entity<TextareaState>,
+    body_scroll: ScrollHandle,
     feedback: Option<String>,
     focus_guard: Option<Subscription>,
     size: multi_launcher::settings::PreferredWindowSize,
+    body_viewport_height: f32,
+    collapsed: bool,
 }
 
 impl TempfileView {
@@ -47,8 +53,53 @@ impl TempfileView {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         Self { open: true, pending: false, root, owner, mount, host: window.window_handle(), focus: cx.focus_handle(),
+            frame_focus: cx.focus_handle(), title_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             alias: cx.new(|cx| InputState::new(window, cx).placeholder("Alias")),
-            text: cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 12).placeholder("Text")), feedback: None, focus_guard: None, size }
+            text: cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 12).placeholder("Text")),
+            body_scroll: ScrollHandle::default(), feedback: None, focus_guard: None, size,
+            body_viewport_height: (size.height - 90.0).max(40.0), collapsed: false }
+    }
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity { generation: self.mount.generation(), session_epoch: self.mount.owner_identity() }
+    }
+    pub(super) fn floating_mount_is_current(&self, mount: floating_workspace::MountIdentity) -> bool {
+        self.open && self.mount.is_current() && self.mount.generation() == mount.generation && self.mount.owner_identity() == mount.session_epoch
+    }
+    pub(super) fn floating_focus_handle(&self) -> FocusHandle { self.frame_focus.clone() }
+    pub(super) fn title_focus_handle(&self) -> FocusHandle { self.title_focus.clone() }
+    pub(super) fn resize_focus_handle(&self) -> FocusHandle { self.resize_focus.clone() }
+    pub(super) fn body_scroll_handle(&self) -> ScrollHandle { self.body_scroll.clone() }
+    pub(super) fn preferred_size(&self) -> multi_launcher::settings::PreferredWindowSize { self.size }
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
+            || self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
+            || self.title_focus.is_focused(window) || self.title_focus.contains_focused(window, cx)
+            || self.resize_focus.is_focused(window)
+    }
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.owns_floating_focus(window, cx) { return; }
+        if self.collapsed { self.title_focus.focus(window, cx); }
+        else { self.alias.focus_handle(cx).focus(window, cx); }
+    }
+    pub(super) fn resize_focus_is_focused(&self, window: &Window) -> bool { self.resize_focus.is_focused(window) }
+    pub(super) fn focus_resize(&self, window: &mut Window, cx: &mut App) { self.resize_focus.focus(window, cx); }
+    pub(super) fn collapsed(&self) -> bool { self.collapsed }
+    pub(super) fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
+        if self.floating_mount_is_current(mount) { self.collapsed = !self.collapsed; }
+    }
+    pub(super) fn set_body_viewport_height(&mut self, height: f32, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) {
+        let height = height.max(40.0);
+        if self.floating_mount_is_current(mount) && self.body_viewport_height != height {
+            self.body_viewport_height = height;
+            cx.notify();
+        }
+    }
+    pub(super) fn close_for_workspace(&mut self, mount: floating_workspace::MountIdentity, window: &Window, cx: &App) -> Option<bool> {
+        if !self.open || self.pending || !self.floating_mount_is_current(mount) || self.host.window_id() != window.window_handle().window_id() { return None; }
+        let owns_focus = self.owns_floating_focus(window, cx);
+        self.open = false;
+        self.owner.retire();
+        Some(owns_focus)
     }
     pub(super) fn restart_draft(&self, cx: &App) -> Option<(String, String)> {
         if !self.open { return None; }
@@ -57,12 +108,13 @@ impl TempfileView {
         (!alias.is_empty() || !text.is_empty()).then_some((alias, text))
     }
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open || self.pending || self.host.window_id() != window.window_handle().window_id() { return; }
-        let owns_focus = self.focus.is_focused(window) || self.focus.contains_focused(window, cx);
-        self.open = false;
-        self.owner.retire();
+        let mount = self.floating_mount_identity();
+        let Some(owns_focus) = self.close_for_workspace(mount, window, cx) else { return; };
         let _ = self.root.update(cx, |root, cx| {
-            if owns_focus && window.is_window_active() && !window.has_active_dialog(cx)
+            let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+            let current_frame = root.floating_workspace.is_mounted(key, mount);
+            if current_frame { root.floating_workspace.unmount(key); }
+            if current_frame && owns_focus && window.is_window_active() && !window.has_active_dialog(cx)
                 && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) {
                 root.query.focus_handle(cx).focus(window, cx);
             }
@@ -129,9 +181,13 @@ impl TempfileView {
                     view.text.update(cx, |input, cx| input.set_readonly(false, cx));
                     match outcome {
                         Ok(CreateAndOpenOutcome::Opened(path)) => {
-                            let owns_focus = view.focus.is_focused(window) || view.focus.contains_focused(window, cx);
+                            let owns_focus = view.owns_floating_focus(window, cx);
+                            let workspace_mount = view.floating_mount_identity();
                             view.open = false; view.owner.retire();
                             let _ = view.root.update(cx, |root, cx| {
+                                let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+                                let current_frame = root.floating_workspace.is_mounted(key, workspace_mount);
+                                if current_frame { root.floating_workspace.unmount(key); }
                                 let query = root.query.read(cx).value().to_string();
                                 let host_current = root.root_window.is_some_and(|current| current.window_id() == host.window_id())
                                     && root.native_window == Some(native)
@@ -148,7 +204,7 @@ impl TempfileView {
                                     }
                                     root.refresh_launcher_results_with_viewport(query, false, cx);
                                 }
-                                if host_current && owns_focus && !window.has_active_dialog(cx) {
+                                if current_frame && host_current && owns_focus && !window.has_active_dialog(cx) {
                                     root.query.focus_handle(cx).focus(window, cx);
                                 }
                             });
@@ -202,21 +258,12 @@ impl Render for TempfileView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let save = self.mount.clone();
         let cancel = self.mount.clone();
-        let keys = self.mount.clone();
-        let mut panel = div().id("tempfile-form").track_focus(&self.focus).w(px(self.size.width.max(200.0))).max_w_full().flex().flex_col().gap_2().p_3()
-            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if !keys.is_current() || !keys.matches(&view.mount) || !view.open || view.pending
-                    || !(view.focus.is_focused(window) || view.focus.contains_focused(window, cx)) { return; }
-                if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default() {
-                    window.prevent_default(); cx.stop_propagation();
-                    if !event.is_held { let _ = view.root.update(cx, |root, _| root.pane_escape_latched = true); view.cancel(window, cx); }
-                }
-            }))
+        let mut panel = div().id("tempfile-form").track_focus(&self.focus).w_full().max_w_full().flex().flex_col().gap_2().p_3()
             .child(Label::new("Create Temp File"))
             .child(Label::new("Alias"))
             .child(Input::new(&self.alias).readonly(self.pending).aria_label("Alias"))
             .child(Label::new("Text"))
-            .child(div().id("tempfile-text-scroll").max_h(px((self.size.height.max(150.0) - 150.0).max(40.0))).overflow_y_scroll().child(Textarea::new(&self.text).readonly(self.pending).aria_label("Text")));
+            .child(div().id("tempfile-text-scroll").max_h(px(self.body_viewport_height)).overflow_y_scroll().child(Textarea::new(&self.text).readonly(self.pending).aria_label("Text")));
         if let Some(message) = &self.feedback { panel = panel.child(Label::new(message.clone())); }
         panel.child(div().flex().gap_2()
             .child(Button::new("tempfile-save").label("Save").disabled(self.pending).on_click(cx.listener(move |view, _, window, cx| {
@@ -232,8 +279,10 @@ impl RootWindow {
     pub(super) fn open_tempfile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active() { return; }
         if let Some(view) = self.tempfile_view.as_ref().filter(|view| view.read(cx).open) {
-            if !view.read(cx).pending { view.read(cx).alias.focus_handle(cx).focus(window, cx); }
-            self.reveal_tempfile(window, cx);
+            let mount = view.read(cx).floating_mount_identity();
+            let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+            self.floating_workspace.mount(key, mount);
+            self.raise_floating_workspace_window(key, mount, window, cx);
             cx.notify();
             return;
         }
@@ -250,17 +299,44 @@ impl RootWindow {
         let view = cx.new(|cx| TempfileView::new(root, size, window, cx));
         view.read(cx).alias.focus_handle(cx).focus(window, cx);
         self.tempfile_view = Some(view);
-        self.reveal_tempfile(window, cx);
+        let Some(view) = self.tempfile_view.as_ref() else { return; };
+        let mount = view.read(cx).floating_mount_identity();
+        let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+        self.floating_workspace.mount(key, mount);
+        self.raise_floating_workspace_window(key, mount, window, cx);
         cx.notify();
     }
+}
 
-    fn reveal_tempfile(&self, window: &Window, cx: &App) {
-        let id = window.window_handle().window_id();
-        let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open);
-        self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(id, cx)
-            + usize::from(history) + usize::from(fill));
-    }
+pub(super) fn render_current_floating_frame(
+    root: &mut RootWindow,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.tempfile_view.as_ref()?.clone();
+    if !view.read(cx).open { return None; }
+    let key = floating_workspace::FloatingWindowKey::TempfileCreate;
+    let mount = view.read(cx).floating_mount_identity();
+    if !root.floating_workspace_mount_is_current(key, mount, cx) { return None; }
+    let available = root.root_body_viewport.unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let preferred = root.floating_workspace.preferred_size(key, view.read(cx).preferred_size());
+    let fitted = root.floating_workspace.fitted_rect(key, preferred, available)?;
+    let collapsed = view.read(cx).collapsed();
+    let fitted = tempfile_floating::fit_collapsed_rect(fitted, available, collapsed);
+    let title_capture = root.floating_workspace.reserve_capture(key, mount, floating_workspace::PointerKind::Move)?;
+    let resize_capture = root.floating_workspace.reserve_capture(key, mount, floating_workspace::PointerKind::Resize)?;
+    let body_height = (fitted.fitted.height - 92.0).max(40.0);
+    let focused = view.read(cx).owns_floating_focus(window, cx);
+    let pane_focus = view.read(cx).floating_focus_handle();
+    let title_focus = view.read(cx).title_focus_handle();
+    let resize_focus = view.read(cx).resize_focus_handle();
+    let body_scroll = view.read(cx).body_scroll_handle();
+    let pending = view.read(cx).pending;
+    view.update(cx, |view, cx| view.set_body_viewport_height(body_height, mount, cx));
+    Some(tempfile_floating::frame(key, mount, fitted, title_capture, resize_capture, "Create Temp File", pane_focus,
+        title_focus, resize_focus, body_scroll, collapsed, pending, focused, view.clone(), palette, metrics, cx))
 }
 
 #[cfg(test)]
