@@ -744,13 +744,14 @@ impl RootWindow {
         self.app_editor.sheet_lease = Some(lease.clone());
         let serial = self.action_sheet_serial;
         let missing_target = matches!(&sheet.result.origin, LauncherResultOrigin::Missing { .. }).then(|| action.action.clone());
-        let actions_path = self.app_data_root.path().join(add_action::ACTIONS_FILE);
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let task = cx.background_executor().spawn(async move {
             if let Some(target) = &missing_target {
                 anyhow::ensure!(matches!(multi_launcher::target_repair::inspect_target(target), multi_launcher::target_repair::TargetInspection::Missing), "Missing target changed; check again");
             }
-            let rows = multi_launcher::actions::load_actions(actions_path.to_string_lossy().as_ref())?;
-            Ok::<_, anyhow::Error>(add_action::CatalogSnapshot::from_rows(rows))
+            add_action::load_canonical_app_catalog(&app_data_root)
+                .map(|(_, snapshot)| snapshot)
+                .map_err(anyhow::Error::msg)
         });
         let root = cx.entity().downgrade();
         let host = window.window_handle();

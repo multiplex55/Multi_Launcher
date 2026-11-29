@@ -746,6 +746,8 @@ pub(super) struct ExternalLaunch {
     notes_wake_deferred: bool,
     preview_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
     auxiliary_effect: Option<(Arc<std::sync::atomic::AtomicBool>, bool)>,
+    usage_repair_gate: Option<u64>,
+    usage_repair_serial: u64,
 }
 
 impl ExternalLaunch {
@@ -762,6 +764,31 @@ impl ExternalLaunch {
 
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Reserve `usage.json` for a whole-file repair transaction.
+    ///
+    /// Every admitted external command eventually records Usage, including
+    /// typed folder/bookmark actions. Wait until its receipt has been consumed,
+    /// then prevent all new commands from entering until the repair settles.
+    pub(super) fn begin_usage_repair(&mut self) -> Option<u64> {
+        if self.usage_repair_gate.is_some() || self.pending.is_some() {
+            return None;
+        }
+        self.usage_repair_serial = self.usage_repair_serial.wrapping_add(1).max(1);
+        let serial = self.usage_repair_serial;
+        self.usage_repair_gate = Some(serial);
+        Some(serial)
+    }
+
+    pub(super) fn usage_repair_pending(&self) -> bool {
+        self.usage_repair_gate.is_some()
+    }
+
+    pub(super) fn finish_usage_repair(&mut self, serial: u64) {
+        if self.usage_repair_gate == Some(serial) {
+            self.usage_repair_gate = None;
+        }
     }
 
     pub fn window_catalog_pending(&self) -> bool {
@@ -863,7 +890,11 @@ impl ExternalLaunch {
         request: &Request,
     ) -> Option<u64> {
         let clipboard = matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. });
-        if self.pending.is_some() || request.query != stamp.query || (clipboard && self.clipboard_effect_pending()) {
+        if self.pending.is_some()
+            || request.query != stamp.query
+            || (clipboard && self.clipboard_effect_pending())
+            || self.usage_repair_gate.is_some()
+        {
             return None;
         }
         let permit = admission.admit()?;
@@ -3131,6 +3162,75 @@ mod tests {
         assert!(owner.clipboard_effect_pending());
         owner.finish_auxiliary_effect(&first);
         assert!(!owner.clipboard_effect_pending());
+    }
+
+    #[test]
+    fn usage_repair_gate_serializes_all_usage_writers_until_matching_receipt() {
+        let action = |key: &str| multi_launcher::actions::Action {
+            label: key.to_owned(),
+            desc: String::new(),
+            action: key.to_owned(),
+            args: None,
+        };
+        let request = |key: &str| Request {
+            action: action(key),
+            history_label: None,
+            command: RunCommand::Copy("value".into()),
+            query: "q".into(),
+            source: ActivationSource::Click,
+            settings: Settings {
+                preserve_command: false,
+                clear_query_after_run: false,
+                hide_after_run: false,
+                history_limit: 10,
+                enable_toasts: true,
+                show_error_toasts: true,
+                show_inline_errors: true,
+                toast_duration: 1.0,
+                clipboard_modify_hide_after_apply: false,
+            },
+        };
+        let stamp = |_key: &str| Stamp {
+            root: WindowId::from(1),
+            generation: 1,
+            visibility_revision: 1,
+            query: "q".into(),
+            focus: None,
+        };
+        let admission = Arc::new(RestartAdmission::default());
+        let mut owner = ExternalLaunch::default();
+
+        let pending = owner.begin(&admission, stamp("old"), &request("old")).unwrap();
+        assert!(owner.begin_usage_repair().is_none());
+        let _ = owner.finish(
+            pending,
+            request("old"),
+            WorkerResult {
+                outcome: Ok(CommandOutcome::default()),
+                history_error: None,
+                usage_result: None,
+            },
+        );
+
+        let repair = owner.begin_usage_repair().unwrap();
+        assert!(owner.usage_repair_pending());
+        for key in [
+            "C:/repaired.exe",
+            "folder:add:docs",
+            "bookmark:remove:https://example.test",
+        ] {
+            let request = request(key);
+            assert!(owner.begin(&admission, stamp(key), &request).is_none());
+        }
+
+        owner.finish_usage_repair(repair + 1);
+        assert!(owner.usage_repair_pending());
+        let blocked = request("folder:add:docs");
+        assert!(owner.begin(&admission, stamp("folder:add:docs"), &blocked).is_none());
+        owner.finish_usage_repair(repair);
+        assert!(!owner.usage_repair_pending());
+        let allowed = request("bookmark:add:https://example.test");
+        assert!(owner.begin(&admission, stamp("bookmark:add:https://example.test"), &allowed).is_some());
     }
 
     #[test]

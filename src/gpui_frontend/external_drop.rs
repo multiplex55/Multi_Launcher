@@ -155,6 +155,7 @@ impl RootWindow {
     }
 
     pub(super) fn deliver_queued_drop_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_launch.usage_repair_pending() { return; }
         let Some(queued) = self.external_drop.alias.as_ref() else { return; };
         if !can_deliver(self.external_drop.pointer_down, native_pointer_pressed()) { return; }
         if !window.is_window_active() || current_foreground_identity() != Some(queued.native.identity) { return; }

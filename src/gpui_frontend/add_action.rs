@@ -30,6 +30,8 @@ pub(super) const FORM_FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSi
     height: 8192.0,
 };
 pub(super) const FLOATING_TITLE_HEIGHT: f32 = 36.0;
+static NEXT_REPAIR_PRESENTATION_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 fn floating_mount_identity(receipt: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
     floating_workspace::MountIdentity {
@@ -68,15 +70,25 @@ fn app_editor_frame_rect(
     rect
 }
 
+#[derive(Clone)]
 pub(super) struct CatalogSnapshot {
     pub(super) rows: Vec<CatalogAction>,
     verified_folders: Vec<CatalogAction>,
+    pub(super) actions_version: u64,
 }
 
 impl CatalogSnapshot {
     pub(super) fn from_rows(rows: Vec<CatalogAction>) -> Self {
+        Self::at_version(rows, multi_launcher::actions::actions_version())
+    }
+
+    fn at_version(rows: Vec<CatalogAction>, actions_version: u64) -> Self {
         let verified_folders = super::saved_folder::verified_actions(&rows);
-        Self { rows, verified_folders }
+        Self {
+            rows,
+            verified_folders,
+            actions_version,
+        }
     }
 }
 
@@ -174,6 +186,7 @@ pub(super) struct AppEditorState {
     filter_subscription: Option<Subscription>,
     catalog: Arc<[CatalogAction]>,
     catalog_revision: u64,
+    catalog_actions_version: u64,
     catalog_stale: bool,
     catalog_error: Option<String>,
     reads: CatalogReads,
@@ -235,6 +248,7 @@ fn picker_may_apply(open: bool, current_draft: bool, current_host: bool, selecte
 #[derive(Clone)]
 struct CatalogSelection {
     revision: u64,
+    actions_version: u64,
     index: usize,
     original: CatalogAction,
 }
@@ -244,9 +258,14 @@ impl CatalogSelection {
         &self,
         catalog: &[CatalogAction],
         revision: u64,
+        actions_version: u64,
         stale: bool,
     ) -> Option<multi_launcher::actions::CustomActionRowTarget> {
-        if stale || revision != self.revision || catalog.get(self.index) != Some(&self.original) {
+        if stale
+            || revision != self.revision
+            || actions_version != self.actions_version
+            || catalog.get(self.index) != Some(&self.original)
+        {
             return None;
         }
         multi_launcher::actions::custom_action_row_target(catalog, self.index)
@@ -257,6 +276,138 @@ impl CatalogSelection {
 enum DraftMode {
     Add,
     Edit(multi_launcher::actions::CustomActionRowTarget),
+    Repair {
+        selected: multi_launcher::target_repair::SelectedTarget,
+        replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+        token: u64,
+    },
+}
+
+fn repair_draft_matches(
+    mode: &DraftMode,
+    selected: &multi_launcher::target_repair::SelectedTarget,
+    replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+    token: u64,
+) -> bool {
+    matches!(
+        mode,
+        DraftMode::Repair {
+            selected: current,
+            replacement_kind: current_kind,
+            token: current_token,
+        } if current.same_capture(selected)
+            && *current_kind == replacement_kind
+            && *current_token == token
+    )
+}
+
+#[derive(Clone)]
+struct UsageRepairKeys {
+    old_key: String,
+    old_count: Option<u32>,
+    new_key: String,
+    new_count: Option<u32>,
+}
+
+fn apply_usage_repair_keys(
+    usage: &mut std::collections::HashMap<String, u32>,
+    keys: UsageRepairKeys,
+) {
+    for (key, count) in [(keys.old_key, keys.old_count), (keys.new_key, keys.new_count)] {
+        if let Some(count) = count {
+            usage.insert(key, count);
+        } else {
+            usage.remove(&key);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppRepairSuccess {
+    catalog: Result<Option<(u64, CatalogSnapshot)>, String>,
+    usage_keys: Result<Option<UsageRepairKeys>, String>,
+}
+
+#[derive(Clone)]
+struct AppRepairReceipt {
+    write: u64,
+    form_key: floating_workspace::FloatingWindowKey,
+    form_mount: floating_workspace::MountIdentity,
+    draft_id: EntityId,
+    selected: multi_launcher::target_repair::SelectedTarget,
+    replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+    token: u64,
+    root_window_id: WindowId,
+    native: NativeWindow,
+    visibility: RootVisibility,
+    visibility_revision: u64,
+    usage_gate: u64,
+}
+
+fn repair_catalog_snapshot(
+    root: &std::path::Path,
+    commit: &multi_launcher::target_repair::RepairCommit,
+) -> Result<Option<(u64, CatalogSnapshot)>, String> {
+    if let (Some(rows), Some(version)) = (&commit.custom_actions, commit.actions_version)
+        && multi_launcher::actions::actions_version() == version
+    {
+        return Ok(Some((
+            version,
+            CatalogSnapshot::at_version(rows.clone(), version),
+        )));
+    }
+    load_canonical_app_catalog(root).map(Some)
+}
+
+pub(super) fn load_canonical_app_catalog(
+    root: &std::path::Path,
+) -> Result<(u64, CatalogSnapshot), String> {
+    let path = root.join(ACTIONS_FILE);
+    for _ in 0..3 {
+        let before = multi_launcher::actions::actions_version();
+        let loaded = multi_launcher::actions::load_actions_typed(&path)
+            .map_err(|error| format!("Could not refresh repaired app catalog: {error}"))?;
+        let rows = match loaded {
+            multi_launcher::common::persistence::LoadState::Missing
+            | multi_launcher::common::persistence::LoadState::Empty => Vec::new(),
+            multi_launcher::common::persistence::LoadState::Loaded(rows) => rows,
+        };
+        let after = multi_launcher::actions::actions_version();
+        if before == after {
+            return Ok((after, CatalogSnapshot::at_version(rows, after)));
+        }
+    }
+    Err("Actions changed while the repaired catalog was being read; refresh before continuing.".into())
+}
+
+fn repair_usage_keys(
+    root: &std::path::Path,
+    rekey: Option<&(String, String)>,
+) -> Result<Option<UsageRepairKeys>, String> {
+    let Some((old_key, new_key)) = rekey else {
+        return Ok(None);
+    };
+    let path = root.join(multi_launcher::usage::USAGE_FILE);
+    let entries = match multi_launcher::usage::load_usage_typed(&path)
+        .map_err(|error| format!("Could not refresh target usage ranking: {error}"))?
+    {
+        multi_launcher::common::persistence::LoadState::Missing
+        | multi_launcher::common::persistence::LoadState::Empty => Vec::new(),
+        multi_launcher::common::persistence::LoadState::Loaded(entries) => entries,
+    };
+    let count_for = |key: &str| {
+        entries
+            .iter()
+            .rev()
+            .find(|entry| entry.action == key)
+            .map(|entry| entry.count)
+    };
+    Ok(Some(UsageRepairKeys {
+        old_key: old_key.clone(),
+        old_count: count_for(old_key),
+        new_key: new_key.clone(),
+        new_count: count_for(new_key),
+    }))
 }
 
 #[derive(Clone)]
@@ -328,6 +479,13 @@ struct AddAppDraft {
     _focus_subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone)]
+struct RepairPickerReceipt {
+    selected: multi_launcher::target_repair::SelectedTarget,
+    replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+    token: u64,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AddAppSnapshot {
     pub(super) label: String,
@@ -355,6 +513,7 @@ impl AppEditorState {
             filter_subscription: None,
             catalog: Arc::from([]),
             catalog_revision: 0,
+            catalog_actions_version: 0,
             catalog_stale: false,
             catalog_error: None,
             reads: CatalogReads::default(),
@@ -431,6 +590,27 @@ impl AppEditorState {
         self.current_form_mount() == Some((key, expected))
     }
 
+    fn is_current_repair_form(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        draft_id: EntityId,
+        selected: &multi_launcher::target_repair::SelectedTarget,
+        replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+        token: u64,
+    ) -> bool {
+        self.is_current_form_mount(key, mount)
+            && self.draft.as_ref().is_some_and(|draft| {
+                draft.label.entity_id() == draft_id
+                    && repair_draft_matches(
+                        &draft.mode,
+                        selected,
+                        replacement_kind,
+                        token,
+                    )
+            })
+    }
+
     fn retire_form_mount(&mut self) -> Option<floating_workspace::FloatingWindowKey> {
         let key = self.form_mount.as_ref().map(form_window_key);
         self.form_mount_owner.retire();
@@ -469,7 +649,10 @@ impl AppEditorState {
         if self.draft.as_ref().is_some_and(|draft| draft.collapsed) {
             self.form_focus.focus(window, cx);
         } else if let Some(draft) = &self.draft {
-            draft.label.focus_handle(cx).focus(window, cx);
+            match &draft.mode {
+                DraftMode::Repair { .. } => draft.path.focus_handle(cx).focus(window, cx),
+                _ => draft.label.focus_handle(cx).focus(window, cx),
+            }
         }
     }
 
@@ -567,11 +750,12 @@ impl AppEditorState {
         self.reset_catalog_list();
     }
 
-    fn publish_catalog(&mut self, rows: Vec<CatalogAction>) {
+    fn publish_catalog_at_version(&mut self, rows: Vec<CatalogAction>, actions_version: u64) {
         if self.catalog_stale {
             self.status = None;
         }
         self.catalog_revision = self.catalog_revision.wrapping_add(1).max(1);
+        self.catalog_actions_version = actions_version;
         self.catalog = rows.into();
         self.catalog_list.remeasure_items(0..1);
         self.catalog_stale = false;
@@ -582,7 +766,12 @@ impl AppEditorState {
         &self,
         selection: &CatalogSelection,
     ) -> Option<multi_launcher::actions::CustomActionRowTarget> {
-        selection.target(&self.catalog, self.catalog_revision, self.catalog_stale)
+        selection.target(
+            &self.catalog,
+            self.catalog_revision,
+            self.catalog_actions_version,
+            self.catalog_stale,
+        )
     }
 
     fn is_current_draft(&self, id: EntityId) -> bool {
@@ -625,10 +814,22 @@ impl AppEditorState {
     }
 
     fn begin_write(&mut self) -> Option<u64> {
+        self.begin_operation("Saving app changes...")
+    }
+
+    fn begin_repair(&mut self) -> Option<u64> {
+        self.begin_operation("Repairing saved target...")
+    }
+
+    fn begin_operation(&mut self, status: &'static str) -> Option<u64> {
         let receipt = self.writes.begin()?;
         self.reads.invalidate();
-        self.status = Some("Saving app changes...".to_owned());
+        self.status = Some(status.to_owned());
         Some(receipt)
+    }
+
+    fn finish_repair_operation(&mut self, receipt: u64) -> bool {
+        self.writes.finish(receipt)
     }
 
     fn finish_write(
@@ -642,7 +843,7 @@ impl AppEditorState {
         match result {
             Ok(snapshot) => {
                 self.reads.invalidate();
-                self.publish_catalog(snapshot.rows);
+                self.publish_catalog_at_version(snapshot.rows, snapshot.actions_version);
                 self.draft = None;
                 self.status = None;
             }
@@ -688,9 +889,11 @@ impl RootWindow {
         }
         self.open_app_editor_with_focus(Some(focus), false, false, window, cx);
         self.app_editor.reads.invalidate();
-        self.app_editor.publish_catalog(snapshot.rows);
+        self.app_editor
+            .publish_catalog_at_version(snapshot.rows, snapshot.actions_version);
         let selection = CatalogSelection {
             revision: self.app_editor.catalog_revision,
+            actions_version: self.app_editor.catalog_actions_version,
             index,
             original: action,
         };
@@ -768,10 +971,9 @@ impl RootWindow {
             return;
         }
         let receipt = self.app_editor.reads.begin();
+        let app_data_root = self.app_data_root.path().to_path_buf();
         let task = cx.background_executor().spawn(async move {
-            multi_launcher::actions::load_actions(ACTIONS_FILE)
-                .map(CatalogSnapshot::from_rows)
-                .map_err(|error| format!("Could not load app catalog: {error:#}"))
+            load_canonical_app_catalog(&app_data_root)
         });
         let root = cx.entity().downgrade();
         let window_handle = window.window_handle();
@@ -781,15 +983,65 @@ impl RootWindow {
                 let _ = root.update(app, |root, cx| {
                     if root.app_editor.open && root.app_editor.reads.finish(receipt) {
                         match result {
-                            Ok(snapshot) => {
-                                root.app_editor.publish_catalog(snapshot.rows);
+                            Ok((version, snapshot))
+                                if multi_launcher::actions::actions_version() == version =>
+                            {
+                                root.app_editor.publish_catalog_at_version(snapshot.rows.clone(), version);
                                 root.publish_app_editor_search_actions(snapshot.verified_folders, window, cx);
+                            }
+                            Ok(_) => {
+                                root.app_editor.catalog_stale = true;
+                                root.app_editor.status = Some("Actions changed while refreshing. Refresh the saved catalog again.".into());
+                                root.refresh_app_catalog(window, cx);
                             }
                             Err(error) => root.app_editor.catalog_error = Some(error),
                         }
                         cx.notify();
                     }
                 });
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_app_catalog_without_window(&mut self, cx: &mut Context<Self>) {
+        if !self.app_editor.open || self.app_editor.operation_pending() {
+            return;
+        }
+        let receipt = self.app_editor.reads.begin();
+        let root_path = self.app_data_root.path().to_path_buf();
+        let task = cx.background_executor().spawn(async move {
+            load_canonical_app_catalog(&root_path)
+        });
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if !root.app_editor.open || !root.app_editor.reads.finish(receipt) {
+                    return;
+                }
+                match result {
+                    Ok((version, snapshot))
+                        if multi_launcher::actions::actions_version() == version =>
+                    {
+                        root.app_editor
+                            .publish_catalog_at_version(snapshot.rows.clone(), version);
+                        root.publish_saved_search_actions(
+                            snapshot.rows,
+                            snapshot.verified_folders,
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        root.app_editor.catalog_stale = true;
+                        root.app_editor.status = Some(
+                            "Actions changed while refreshing. Refresh the saved catalog again.".into(),
+                        );
+                        root.refresh_app_catalog_without_window(cx);
+                    }
+                    Err(error) => root.app_editor.catalog_error = Some(error),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -825,6 +1077,53 @@ impl RootWindow {
         );
     }
 
+    fn repair_app_target(
+        &mut self,
+        selection: CatalogSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app_editor.open
+            || self.app_editor.operation_pending()
+            || self.app_editor.draft.is_some()
+            || self.app_editor.catalog_stale
+        {
+            return;
+        }
+        if self.app_editor.target(&selection).is_none() {
+            self.app_editor.status =
+                Some("App selection is stale. Refresh and select it again.".into());
+            cx.notify();
+            return;
+        }
+        if selection.actions_version != multi_launcher::actions::actions_version() {
+            self.app_editor.catalog_stale = true;
+            self.app_editor.status =
+                Some("Actions changed. Refresh before repairing this target.".into());
+            self.refresh_app_catalog(window, cx);
+            return;
+        }
+        let selected = multi_launcher::target_repair::SelectedTarget::Action {
+            original: selection.original.clone(),
+            index: selection.index,
+            actions_version: selection.actions_version,
+            allowed_kind: multi_launcher::target_repair::ActionTargetKind::FileOrFolder,
+        };
+        let token = NEXT_REPAIR_PRESENTATION_TOKEN
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
+        self.open_app_draft(
+            DraftMode::Repair {
+                selected,
+                replacement_kind: multi_launcher::target_repair::FilesystemTargetKind::File,
+                token,
+            },
+            Some(selection.original),
+            window,
+            cx,
+        );
+    }
+
     fn open_app_draft(
         &mut self,
         mode: DraftMode,
@@ -844,13 +1143,14 @@ impl RootWindow {
         {
             return;
         }
+        let repairing = matches!(&mode, DraftMode::Repair { .. });
         let baseline = original
             .map(|row| AddAppSnapshot {
                 label: row.label,
                 description: row.desc,
-                path: row.action,
-                show_args: row.args.is_some(),
-                args: row.args.unwrap_or_default(),
+                path: if repairing { String::new() } else { row.action },
+                show_args: !repairing && row.args.is_some(),
+                args: if repairing { String::new() } else { row.args.unwrap_or_default() },
             })
             .unwrap_or(AddAppSnapshot {
                 label: String::new(),
@@ -861,7 +1161,7 @@ impl RootWindow {
             });
         let label = AppDraftField::new(&baseline.label, window, cx);
         let description = AppDraftField::new(&baseline.description, window, cx);
-        let path = AppDraftField::new(&baseline.path, window, cx);
+        let path = AppDraftField::new(if repairing { "" } else { &baseline.path }, window, cx);
         let args = AppDraftField::new(&baseline.args, window, cx);
         let scroll = ScrollHandle::new();
         let draft_id = label.entity_id();
@@ -951,9 +1251,70 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.browse_form_path(
+            draft_id,
+            path_id,
+            form_key,
+            form_mount,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn browse_repair_path(
+        &mut self,
+        draft_id: EntityId,
+        path_id: EntityId,
+        form_key: floating_workspace::FloatingWindowKey,
+        form_mount: floating_workspace::MountIdentity,
+        selected: multi_launcher::target_repair::SelectedTarget,
+        replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+        token: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.browse_form_path(
+            draft_id,
+            path_id,
+            form_key,
+            form_mount,
+            Some(RepairPickerReceipt {
+                selected,
+                replacement_kind,
+                token,
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn browse_form_path(
+        &mut self,
+        draft_id: EntityId,
+        path_id: EntityId,
+        form_key: floating_workspace::FloatingWindowKey,
+        form_mount: floating_workspace::MountIdentity,
+        repair: Option<RepairPickerReceipt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft_mode_matches = self.app_editor.draft.as_ref().is_some_and(|draft| {
+            match (&draft.mode, repair.as_ref()) {
+                (DraftMode::Repair { .. }, Some(repair)) => repair_draft_matches(
+                    &draft.mode,
+                    &repair.selected,
+                    repair.replacement_kind,
+                    repair.token,
+                ),
+                (DraftMode::Repair { .. }, None) | (_, Some(_)) => false,
+                (_, None) => true,
+            }
+        });
         if !self.app_editor.is_current_draft(draft_id) || self.restart_admission.is_fenced()
             || !self.app_editor.is_current_form_mount(form_key, form_mount)
             || !self.app_editor.draft.as_ref().is_some_and(|draft| draft.path.entity_id() == path_id)
+            || !draft_mode_matches
             || !window.is_window_active()
             || window.has_active_dialog(cx) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id()) { return; }
@@ -972,13 +1333,21 @@ impl RootWindow {
         }));
         self.app_editor.picker_lease = Some(lease.clone());
         let picker = rfd::FileDialog::new().set_parent(&*window);
+        let picker_kind = repair
+            .as_ref()
+            .map(|repair| repair.replacement_kind)
+            .unwrap_or(multi_launcher::target_repair::FilesystemTargetKind::File);
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let task = cx.background_executor().spawn(async move {
             if !lease.load(Ordering::Acquire) || admission.is_fenced() || current_foreground_identity() != Some(native.identity)
                 || !json_utility::native_host_current(&visibility, revision, Some(native), false) { return None; }
-            picker.pick_file()
+            match picker_kind {
+                multi_launcher::target_repair::FilesystemTargetKind::File => picker.pick_file(),
+                multi_launcher::target_repair::FilesystemTargetKind::Folder => picker.pick_folder(),
+            }
         });
         let root = cx.entity().downgrade(); let host = window.window_handle();
+        let repair_receipt = repair;
         cx.spawn(async move |_, cx| {
             let selected = task.await;
             let mut result = Some(selected);
@@ -987,7 +1356,20 @@ impl RootWindow {
                 root.app_editor.picker_lease = None; root.app_editor.picker_guard = None;
                 #[cfg(windows)]
                 if result.as_ref().is_some_and(Option::is_none) { root.pane_escape_latched = true; }
-                let current_draft = root.app_editor.draft.as_ref().is_some_and(|draft| draft.label.entity_id() == draft_id && draft.path.entity_id() == path_id);
+                let current_draft = root.app_editor.draft.as_ref().is_some_and(|draft| {
+                    draft.label.entity_id() == draft_id
+                        && draft.path.entity_id() == path_id
+                        && match (&draft.mode, repair_receipt.as_ref()) {
+                            (DraftMode::Repair { .. }, Some(repair)) => repair_draft_matches(
+                                &draft.mode,
+                                &repair.selected,
+                                repair.replacement_kind,
+                                repair.token,
+                            ),
+                            (DraftMode::Repair { .. }, None) | (_, Some(_)) => false,
+                            (_, None) => true,
+                        }
+                });
                 let current_host = !root.restart_admission.is_fenced()
                     && root.root_window.is_some_and(|live| live.window_id() == host.window_id())
                     && root.native_window == Some(native) && current_foreground_identity() == Some(native.identity)
@@ -1022,12 +1404,57 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn set_repair_kind(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        draft_id: EntityId,
+        selected: multi_launcher::target_repair::SelectedTarget,
+        replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+        token: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_editor.operation_pending()
+            || self.restart_admission.is_fenced()
+            || !self.app_editor.owns_form_focus(window, cx)
+            || !self.app_editor.is_current_repair_form(
+                key,
+                mount,
+                draft_id,
+                &selected,
+                match self.app_editor.draft.as_ref().map(|draft| &draft.mode) {
+                    Some(DraftMode::Repair {
+                        replacement_kind, ..
+                    }) => *replacement_kind,
+                    _ => return,
+                },
+                token,
+            )
+        {
+            return;
+        }
+        if let Some(draft) = self.app_editor.draft.as_mut()
+            && let DraftMode::Repair {
+                selected: current,
+                replacement_kind: current_kind,
+                token: current_token,
+            } = &mut draft.mode
+            && current.same_capture(&selected)
+            && *current_token == token
+        {
+            *current_kind = replacement_kind;
+            self.app_editor.status = None;
+            cx.notify();
+        }
+    }
+
     fn submit_add_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.app_editor.operation_pending()
             || (self.app_editor.catalog_stale
                 && matches!(
                     self.app_editor.draft.as_ref().map(|draft| &draft.mode),
-                    Some(DraftMode::Edit(_))
+                    Some(DraftMode::Edit(_) | DraftMode::Repair { .. })
                 ))
         {
             return;
@@ -1043,6 +1470,9 @@ impl RootWindow {
         else {
             return;
         };
+        if matches!(&mode, DraftMode::Repair { .. }) {
+            return;
+        }
         let is_add = matches!(&mode, DraftMode::Add);
         self.run_app_write(
             is_add,
@@ -1070,10 +1500,304 @@ impl RootWindow {
                 )
                 .map_err(|error| AppWriteError::Message(error.to_owned()))
                 .and_then(|action| action.commit(ACTIONS_FILE).map_err(checked_action_error)),
+                DraftMode::Repair { .. } => Err(AppWriteError::Message(
+                    "Target repair must use its checked repair transaction.".into(),
+                )),
             },
             window,
             cx,
         );
+    }
+
+    fn submit_repair_target(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        draft_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_editor.operation_pending()
+            || self.app_editor.catalog_stale
+            || self.restart_admission.is_fenced()
+            || !self.app_editor.is_current_form_mount(key, mount)
+            || !self.app_editor.owns_form_focus(window, cx)
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        if self.folder_authoring.busy()
+            || self.bookmark_authoring.busy()
+            || self.external_drop.busy()
+        {
+            self.app_editor.status = Some(
+                "Wait for the current Folder, Bookmark, or Explorer drop operation to finish before repairing a target."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(root_window) = self.root_window else {
+            return;
+        };
+        if root_window.window_id() != window.window_handle().window_id() {
+            return;
+        }
+        let Some(native) = self.native_window else {
+            return;
+        };
+        let visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if current_foreground_identity() != Some(native.identity)
+            || !json_utility::native_host_current(
+                &self.root_visibility,
+                visibility_revision,
+                Some(native),
+                false,
+            )
+        {
+            return;
+        }
+        let Some(draft) = self.app_editor.draft.as_ref() else {
+            return;
+        };
+        if draft.label.entity_id() != draft_id {
+            return;
+        }
+        let DraftMode::Repair {
+            selected,
+            replacement_kind,
+            token,
+        } = &draft.mode
+        else {
+            return;
+        };
+        let selected = selected.clone();
+        let replacement_kind = *replacement_kind;
+        let token = *token;
+        let replacement = std::path::PathBuf::from(draft.path.value(cx));
+        if !self.app_editor.is_current_repair_form(
+            key,
+            mount,
+            draft_id,
+            &selected,
+            replacement_kind,
+            token,
+        ) {
+            return;
+        }
+        let Some(operation) = self.restart_admission.admit() else {
+            return;
+        };
+        let Some(write) = self.app_editor.begin_repair() else {
+            return;
+        };
+        let Some(usage_gate) = self.external_launch.begin_usage_repair() else {
+            self.app_editor.finish_repair_operation(write);
+            self.app_editor.status = Some(
+                "Wait for the current launcher action to finish before repairing this target."
+                    .into(),
+            );
+            cx.notify();
+            drop(operation);
+            return;
+        };
+        let receipt = AppRepairReceipt {
+            write,
+            form_key: key,
+            form_mount: mount,
+            draft_id,
+            selected: selected.clone(),
+            replacement_kind,
+            token,
+            root_window_id: root_window.window_id(),
+            native,
+            visibility: self.root_visibility.clone(),
+            visibility_revision,
+            usage_gate,
+        };
+        let app_data_root = self.app_data_root.clone();
+        let task = cx.background_executor().spawn(async move {
+            let request = multi_launcher::target_repair::RepairRequest::new(
+                selected,
+                replacement,
+            )
+            .with_expected_replacement_kind(replacement_kind)
+            .with_presentation_token(token);
+            let radial = multi_launcher::radial::store::RadialStore::new(&app_data_root)
+                .map_err(|_| multi_launcher::target_repair::RepairFailure {
+                    kind: multi_launcher::target_repair::RepairFailureKind::OwnerUnavailable,
+                    message: "Radial references could not be verified; no repair was written.",
+                })?;
+            // Load the exact rooted snapshot for every attempt. This keeps a
+            // corrected external Radial file visible without making GPUI
+            // startup depend on an optional Repair-only owner.
+            let _ = radial.reload();
+            let coordinator = multi_launcher::target_repair::TargetRepairCoordinator::new(
+                app_data_root.path().to_path_buf(),
+                Arc::new(radial),
+                multi_launcher::hotfolder::HotFolderRulesStore::new(&app_data_root),
+            );
+            let commit = coordinator.repair(request)?;
+            let catalog = repair_catalog_snapshot(app_data_root.path(), &commit);
+            let usage_keys = repair_usage_keys(app_data_root.path(), commit.usage_rekey.as_ref());
+            Ok::<_, multi_launcher::target_repair::RepairFailure>(AppRepairSuccess {
+                catalog,
+                usage_keys,
+            })
+        });
+        let root = cx.entity().downgrade();
+        let window_handle = window.window_handle();
+        cx.notify();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let result_for_fallback = result.clone();
+            let settled = window_handle.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.settle_repair_target(receipt.clone(), result, Some(window), cx);
+                });
+            });
+            if settled.is_err() {
+                let _ = root.update(cx, |root, cx| {
+                    root.settle_repair_target(receipt, result_for_fallback, None, cx);
+                });
+            }
+            drop(operation);
+        })
+        .detach();
+    }
+
+    fn settle_repair_target(
+        &mut self,
+        receipt: AppRepairReceipt,
+        result: Result<AppRepairSuccess, multi_launcher::target_repair::RepairFailure>,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let operation_current = self.app_editor.finish_repair_operation(receipt.write);
+        let form_current = self.app_editor.is_current_repair_form(
+            receipt.form_key,
+            receipt.form_mount,
+            receipt.draft_id,
+            &receipt.selected,
+            receipt.replacement_kind,
+            receipt.token,
+        );
+        let focus_restore = operation_current
+            && form_current
+            && window.as_deref_mut().is_some_and(|window| {
+                window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && self.app_editor.owns_form_focus(window, cx)
+                    && self.root_window.is_some_and(|root| {
+                        root.window_id() == receipt.root_window_id
+                    })
+                    && self.native_window == Some(receipt.native)
+                    && current_foreground_identity() == Some(receipt.native.identity)
+                    && json_utility::native_host_current(
+                        &receipt.visibility,
+                        receipt.visibility_revision,
+                        Some(receipt.native),
+                        false,
+                    )
+            });
+
+        match result {
+            Err(error) => {
+                if operation_current && form_current {
+                    self.app_editor.status = Some(error.message.to_owned());
+                    if self.restart_status.as_deref() == Some(APP_WRITE_RESTART_STATUS) {
+                        self.restart_status = None;
+                    }
+                }
+            }
+            Ok(success) => {
+                let AppRepairSuccess { catalog, usage_keys } = success;
+                let usage_warning = match usage_keys {
+                    Ok(Some(keys)) => {
+                        apply_usage_repair_keys(&mut self.search_catalog.usage, keys);
+                        None
+                    }
+                    Ok(None) => None,
+                    Err(error) => Some(format!(
+                        "Target repaired, but its ranking could not be refreshed: {error}"
+                    )),
+                };
+
+                let mut refresh_catalog = false;
+                let mut publication_warning = usage_warning;
+                match catalog {
+                    Ok(Some((version, snapshot)))
+                        if multi_launcher::actions::actions_version() == version =>
+                    {
+                        self.app_editor.reads.invalidate();
+                        self.app_editor
+                            .publish_catalog_at_version(snapshot.rows.clone(), version);
+                        self.publish_saved_search_actions(
+                            snapshot.rows,
+                            snapshot.verified_folders,
+                            cx,
+                        );
+                    }
+                    Ok(Some(_)) | Ok(None) => {
+                        refresh_catalog = true;
+                        publication_warning.get_or_insert_with(|| {
+                            "Target repaired. Actions changed during refresh; reloading the saved catalog.".to_owned()
+                        });
+                    }
+                    Err(error) => {
+                        refresh_catalog = true;
+                        publication_warning.get_or_insert_with(|| {
+                            format!("Target repaired, but the saved catalog could not be refreshed: {error}")
+                        });
+                    }
+                }
+
+                if operation_current && form_current {
+                    if let Some(key) = self.app_editor.retire_form_mount() {
+                        self.floating_workspace.retire(key);
+                    }
+                    self.app_editor.draft = None;
+                    self.app_editor.status = publication_warning;
+                    if self.restart_status.as_deref() == Some(APP_WRITE_RESTART_STATUS) {
+                        self.restart_status = None;
+                    }
+                    if focus_restore
+                        && let Some(window) = window.as_deref_mut()
+                    {
+                        if self
+                            .app_editor
+                            .floating_mount_identity()
+                            .is_some_and(|mount| self.app_editor.is_current_mount(mount))
+                        {
+                            self.floating_workspace.raise(FLOATING_KEY);
+                        }
+                        self.app_editor.focus_after_draft(false, window, cx);
+                    }
+                }
+
+                if refresh_catalog && self.app_editor.open {
+                    self.app_editor.catalog_stale = true;
+                    if let Some(window) = window.as_deref_mut() {
+                        self.refresh_app_catalog(window, cx);
+                    } else {
+                        self.refresh_app_catalog_without_window(cx);
+                    }
+                }
+
+                // Keep an exact owner-version check at publication even when
+                // the worker had a valid commit snapshot.
+                if !operation_current && self.app_editor.open {
+                    self.app_editor.status.get_or_insert_with(|| {
+                        "Target repair completed; refresh the saved catalog.".to_owned()
+                    });
+                }
+            }
+        }
+        self.external_launch
+            .finish_usage_repair(receipt.usage_gate);
+        cx.notify();
     }
 
     fn remove_app(
@@ -1407,15 +2131,10 @@ impl RootWindow {
             .draft
             .as_ref()
             .is_some_and(|draft| draft.collapsed);
-        let title = if self
-            .app_editor
-            .draft
-            .as_ref()
-            .is_some_and(|draft| matches!(&draft.mode, DraftMode::Edit(_)))
-        {
-            "Edit App"
-        } else {
-            "Add App"
+        let title = match self.app_editor.draft.as_ref().map(|draft| &draft.mode) {
+            Some(DraftMode::Edit(_)) => "Edit App",
+            Some(DraftMode::Repair { .. }) => "Repair Target",
+            _ => "Add App",
         };
         Some(floating_frame(
             panel.into_any_element(),
@@ -1483,6 +2202,7 @@ pub(super) struct AppEditorPanel {
     filter: Option<Entity<InputState>>,
     catalog: Arc<[CatalogAction]>,
     catalog_revision: u64,
+    catalog_actions_version: u64,
     catalog_error: Option<String>,
     catalog_loading: bool,
     catalog_stale: bool,
@@ -1519,7 +2239,15 @@ struct AddAppPanelDraft {
     args: AppDraftField,
     show_args: bool,
     editing: bool,
+    repair: Option<RepairPanelDraft>,
     scroll: ScrollHandle,
+}
+
+#[derive(Clone)]
+struct RepairPanelDraft {
+    selected: multi_launcher::target_repair::SelectedTarget,
+    replacement_kind: multi_launcher::target_repair::FilesystemTargetKind,
+    token: u64,
 }
 
 impl AppEditorPanel {
@@ -1545,6 +2273,7 @@ impl AppEditorPanel {
             filter: state.filter.clone(),
             catalog: state.catalog.clone(),
             catalog_revision: state.catalog_revision,
+            catalog_actions_version: state.catalog_actions_version,
             catalog_error: state.catalog_error.clone(),
             catalog_loading: state.reads.pending.is_some(),
             catalog_stale: state.catalog_stale,
@@ -1587,6 +2316,18 @@ impl AddAppFormPanel {
                 args: draft.args.clone(),
                 show_args: draft.show_args,
                 editing: matches!(&draft.mode, DraftMode::Edit(_)),
+                repair: match &draft.mode {
+                    DraftMode::Repair {
+                        selected,
+                        replacement_kind,
+                        token,
+                    } => Some(RepairPanelDraft {
+                        selected: selected.clone(),
+                        replacement_kind: *replacement_kind,
+                        token: *token,
+                    }),
+                    _ => None,
+                },
                 scroll: draft.scroll.clone(),
             },
             status: state.status.clone(),
@@ -1596,10 +2337,220 @@ impl AddAppFormPanel {
     }
 }
 
+fn render_repair_form(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
+    let metrics = panel.metrics;
+    let root = panel.root.clone();
+    let key = panel.key;
+    let mount = panel.mount;
+    let draft_id = panel.draft.label.entity_id();
+    let selected = repair.selected.clone();
+    let selected_for_folder = selected.clone();
+    let selected_for_file = selected.clone();
+    let selected_for_browse = selected.clone();
+    let selected_for_submit = selected.clone();
+    let token = repair.token;
+    let current_kind = repair.replacement_kind;
+    let replacement_id = panel.draft.path.entity_id();
+
+    let (label, description, metadata) = match &repair.selected {
+        multi_launcher::target_repair::SelectedTarget::Action { original, .. } => (
+            original.label.clone(),
+            (!original.desc.is_empty()).then(|| original.desc.clone()),
+            original
+                .args
+                .as_ref()
+                .map(|args| ("Arguments".to_owned(), args.clone())),
+        ),
+        multi_launcher::target_repair::SelectedTarget::Folder { original, .. } => (
+            original.label.clone(),
+            None,
+            original
+                .alias
+                .as_ref()
+                .map(|alias| ("Alias".to_owned(), alias.clone())),
+        ),
+    };
+    let old_path = repair.selected.original_path().to_owned();
+
+    let file_root = root.clone();
+    let folder_root = root.clone();
+    let browse_root = root.clone();
+    let submit_root = root.clone();
+    let cancel_root = root.clone();
+    let mut body = div()
+        .id("app-repair-body")
+        .flex()
+        .flex_col()
+        .gap_y(px(metrics.item_spacing_y))
+        .max_h(px((panel.viewport_height - 104.0).max(40.0)))
+        .flex_shrink_0()
+        .overflow_y_scroll()
+        .track_scroll(&panel.draft.scroll)
+        .child(Label::new("Saved target").text_size(px(metrics.heading_text_size)))
+        .child(Label::new(label).w_full().min_w(px(0.0)).whitespace_normal());
+    if let Some(description) = description {
+        body = body.child(Label::new(description).w_full().min_w(px(0.0)).whitespace_normal());
+    }
+    if let Some((name, value)) = metadata {
+        body = body
+            .child(Label::new(name))
+            .child(Label::new(value).w_full().min_w(px(0.0)).whitespace_normal());
+    }
+    body = body
+        .child(Label::new(old_path).w_full().min_w(px(0.0)).whitespace_normal())
+        .child(Label::new(
+            "Choose an existing replacement. Repair updates the saved target and its supported references; it never launches it.",
+        ).w_full().min_w(px(0.0)).whitespace_normal());
+
+    if !repair.selected.is_folder_entry() {
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_x(px(metrics.item_spacing_x))
+                .items_center()
+                .child(Label::new("Replacement type"))
+                .child(
+                    Button::new("app-repair-kind-file")
+                        .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::File {
+                            "✓ File or application"
+                        } else {
+                            "File or application"
+                        })
+                        .disabled(panel.pending)
+                        .on_click(move |_, window, app| {
+                            let selected = selected_for_file.clone();
+                            let _ = file_root.update(app, |root, cx| {
+                                root.set_repair_kind(
+                                    key,
+                                    mount,
+                                    draft_id,
+                                    selected,
+                                    multi_launcher::target_repair::FilesystemTargetKind::File,
+                                    token,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("app-repair-kind-folder")
+                        .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::Folder {
+                            "✓ Folder"
+                        } else {
+                            "Folder"
+                        })
+                        .disabled(panel.pending)
+                        .on_click(move |_, window, app| {
+                            let selected = selected_for_folder.clone();
+                            let _ = folder_root.update(app, |root, cx| {
+                                root.set_repair_kind(
+                                    key,
+                                    mount,
+                                    draft_id,
+                                    selected,
+                                    multi_launcher::target_repair::FilesystemTargetKind::Folder,
+                                    token,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                ),
+        );
+    }
+
+    let chooser = match current_kind {
+        multi_launcher::target_repair::FilesystemTargetKind::File => "Choose file…",
+        multi_launcher::target_repair::FilesystemTargetKind::Folder => "Choose folder…",
+    };
+    body = body
+        .child(Label::new("Replacement path"))
+        .child(panel.draft.path.render("Replacement path", panel.pending))
+        .child(
+            Button::new("app-repair-browse")
+                .label(chooser)
+                .track_focus(&panel.browse_focus)
+                .disabled(panel.pending)
+                .on_click(move |_, window, app| {
+                    let selected = selected_for_browse.clone();
+                    let _ = browse_root.update(app, |root, cx| {
+                        root.browse_repair_path(
+                            draft_id,
+                            replacement_id,
+                            key,
+                            mount,
+                            selected,
+                            current_kind,
+                            token,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .children(panel.status.clone().map(Label::new));
+
+    let mut frame = div()
+        .id("app-editor-repair-form")
+        .key_context("AppEditorForm")
+        .flex()
+        .flex_col()
+        .gap_y(px(metrics.item_spacing_y))
+        .w(px(panel.width))
+        .max_w_full()
+        .text_color(appearance::to_hsla(panel.palette.primary_text))
+        .text_size(px(metrics.body_text_size))
+        .line_height(px(metrics.line_height))
+        .child(body);
+    if panel.pending {
+        frame = frame.child(Label::new("Repair in progress"));
+    }
+    frame = frame.child(
+        div()
+            .flex()
+            .flex_row()
+            .gap_x(px(metrics.item_spacing_x))
+            .child(
+                Button::new("app-repair-confirm")
+                    .label("Confirm repair")
+                    .disabled(panel.pending)
+                    .on_click(move |_, window, app| {
+                        let selected = selected_for_submit.clone();
+                        let _ = submit_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_repair_form(
+                                key,
+                                mount,
+                                draft_id,
+                                &selected,
+                                current_kind,
+                                token,
+                            ) {
+                                root.submit_repair_target(key, mount, draft_id, window, cx);
+                            }
+                        });
+                    }),
+            )
+            .child(
+                Button::new("app-repair-cancel")
+                    .label("Cancel")
+                    .disabled(panel.pending)
+                    .on_click(move |_, window, app| {
+                        let _ = cancel_root.update(app, |root, cx| {
+                            root.cancel_app_editor_form(key, mount, window, cx);
+                        });
+                    }),
+            ),
+    );
+    frame.into_any_element()
+}
+
 fn render_saved_catalog_group(
     catalog: &[CatalogAction],
     filter: &str,
     revision: u64,
+    actions_version: u64,
     mount: floating_workspace::MountIdentity,
     root: &WeakEntity<RootWindow>,
     focus: &FocusHandle,
@@ -1615,11 +2566,19 @@ fn render_saved_catalog_group(
     if loading { group = group.child(Label::new("Loading apps…")); }
     if let Some(error) = error { group = group.child(Label::new(error.to_owned())); }
     for (index, row) in catalog.iter().enumerate().filter(|(_, row)| catalog_matches(row, filter)) {
-        let selection = CatalogSelection { revision, index, original: row.clone() };
+        let selection = CatalogSelection {
+            revision,
+            actions_version,
+            index,
+            original: row.clone(),
+        };
         let edit_selection = selection.clone();
+        let repair_selection = selection.clone();
         let edit_root = root.clone();
+        let repair_root = root.clone();
         let remove_root = root.clone();
         let edit_mount = mount;
+        let repair_mount = mount;
         let remove_mount = mount;
         let mut item = div().id(("app-catalog-row", index)).flex().flex_col().w_full().min_w(px(0.0))
             .child(Label::new(row.label.clone()))
@@ -1637,6 +2596,16 @@ fn render_saved_catalog_group(
                         let _ = edit_root.update(app, |root, cx| {
                             if root.app_editor.is_current_mount(edit_mount) {
                                 root.edit_app(selection, window, cx);
+                            }
+                        });
+                    }))
+                .child(Button::new(("app-catalog-repair", index)).label("Repair target…")
+                    .disabled(pending || stale)
+                    .on_click(move |_, window, app| {
+                        let selection = repair_selection.clone();
+                        let _ = repair_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_mount(repair_mount) {
+                                root.repair_app_target(selection, window, cx);
                             }
                         });
                     }))
@@ -1701,6 +2670,7 @@ impl RenderOnce for AppEditorPanel {
         let indexed_matches = self.indexed_matches.clone();
         let indexed_generation = self.indexed_generation;
         let revision = self.catalog_revision;
+        let actions_version = self.catalog_actions_version;
         let row_root = self.root.clone();
         let saved_group_focus = self.saved_group_focus.clone();
         let pending = self.pending;
@@ -1714,6 +2684,7 @@ impl RenderOnce for AppEditorPanel {
                     &catalog,
                     &filter_text,
                     revision,
+                    actions_version,
                     mount,
                     &row_root,
                     &saved_group_focus,
@@ -1806,6 +2777,9 @@ impl RenderOnce for AppEditorPanel {
 
 impl RenderOnce for AddAppFormPanel {
     fn render(self, _window: &mut Window, _app: &mut App) -> impl IntoElement {
+        if let Some(repair) = self.draft.repair.as_ref() {
+            return render_repair_form(&self, repair);
+        }
         let metrics = self.metrics;
         let mount = self.mount;
         let key = self.key;
@@ -1992,7 +2966,7 @@ impl RenderOnce for AddAppFormPanel {
                             }),
                     ),
             );
-        panel
+        panel.into_any_element()
     }
 }
 
@@ -2230,9 +3204,9 @@ fn floating_frame(
 #[cfg(test)]
 mod tests {
     use super::{
-        AddAppWrites, CatalogAction, CatalogReads, CatalogSelection, catalog_filter,
-        catalog_matches, app_editor_frame_rect, app_editor_mount_matches,
-        floating_mount_identity,
+        AddAppWrites, CatalogAction, CatalogReads, CatalogSelection, DraftMode, UsageRepairKeys,
+        app_editor_frame_rect, app_editor_mount_matches, apply_usage_repair_keys, catalog_filter,
+        catalog_matches, floating_mount_identity, repair_draft_matches,
     };
 
     #[test]
@@ -2328,14 +3302,21 @@ mod tests {
             args: Some(" exact ".into()),
         };
         let rows = vec![row.clone(), row.clone()];
+        let actions_version = multi_launcher::actions::actions_version();
         let selection = CatalogSelection {
             revision: 7,
+            actions_version,
             index: 1,
             original: row,
         };
-        assert!(selection.target(&rows, 8, false).is_none());
-        assert!(selection.target(&rows, 7, true).is_none());
-        let target = selection.target(&rows, 7, false).unwrap();
+        assert!(selection.target(&rows, 8, actions_version, false).is_none());
+        assert!(selection.target(&rows, 7, actions_version, true).is_none());
+        assert!(selection
+            .target(&rows, 7, actions_version.wrapping_add(1), false)
+            .is_none());
+        let target = selection
+            .target(&rows, 7, actions_version, false)
+            .unwrap();
         let mut changed = rows.clone();
         changed.remove(0);
         assert!(
@@ -2348,6 +3329,80 @@ mod tests {
             .apply_to(&mut unchanged)
             .unwrap();
         assert_eq!(unchanged.len(), 1);
+    }
+
+    #[test]
+    fn repair_form_matches_exact_saved_row_kind_and_presentation() {
+        let action = CatalogAction {
+            label: "Missing app".into(),
+            desc: "saved".into(),
+            action: "C:/missing/app.exe".into(),
+            args: Some("--open".into()),
+        };
+        let selected = multi_launcher::target_repair::SelectedTarget::Action {
+            original: action.clone(),
+            index: 3,
+            actions_version: 41,
+            allowed_kind: multi_launcher::target_repair::ActionTargetKind::FileOrFolder,
+        };
+        let mode = DraftMode::Repair {
+            selected: selected.clone(),
+            replacement_kind: multi_launcher::target_repair::FilesystemTargetKind::File,
+            token: 9,
+        };
+        assert!(repair_draft_matches(
+            &mode,
+            &selected,
+            multi_launcher::target_repair::FilesystemTargetKind::File,
+            9,
+        ));
+        assert!(!repair_draft_matches(
+            &mode,
+            &selected,
+            multi_launcher::target_repair::FilesystemTargetKind::Folder,
+            9,
+        ));
+        assert!(!repair_draft_matches(
+            &mode,
+            &selected,
+            multi_launcher::target_repair::FilesystemTargetKind::File,
+            10,
+        ));
+        let stale = multi_launcher::target_repair::SelectedTarget::Action {
+            original: action,
+            index: 3,
+            actions_version: 42,
+            allowed_kind: multi_launcher::target_repair::ActionTargetKind::FileOrFolder,
+        };
+        assert!(!repair_draft_matches(
+            &mode,
+            &stale,
+            multi_launcher::target_repair::FilesystemTargetKind::File,
+            9,
+        ));
+    }
+
+    #[test]
+    fn repaired_usage_readback_changes_only_the_two_path_keys() {
+        let mut usage = std::collections::HashMap::from([
+            ("C:/missing/app.exe".to_owned(), 4),
+            ("folder:add:docs".to_owned(), 2),
+            ("bookmark:remove:https://example.com".to_owned(), 7),
+            ("C:/replacement/app.exe".to_owned(), 1),
+        ]);
+        apply_usage_repair_keys(
+            &mut usage,
+            UsageRepairKeys {
+                old_key: "C:/missing/app.exe".into(),
+                old_count: None,
+                new_key: "C:/replacement/app.exe".into(),
+                new_count: Some(5),
+            },
+        );
+        assert!(!usage.contains_key("C:/missing/app.exe"));
+        assert_eq!(usage.get("C:/replacement/app.exe"), Some(&5));
+        assert_eq!(usage.get("folder:add:docs"), Some(&2));
+        assert_eq!(usage.get("bookmark:remove:https://example.com"), Some(&7));
     }
 
     #[test]

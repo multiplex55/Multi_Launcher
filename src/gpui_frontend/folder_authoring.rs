@@ -101,7 +101,7 @@ impl RootWindow {
     }
     fn begin_folder_operation(&mut self, generation: u64, row: usize, query: &str, action: Action,
         add: Option<String>, review: Option<Review>, source: ActivationSource, secondary: bool, omni: Option<Arc<omni_search::Projection>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folder_authoring.busy() || self.bookmark_authoring.busy() || self.external_drop.busy() || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
+        if self.folder_authoring.busy() || self.bookmark_authoring.busy() || self.external_drop.busy() || self.external_launch.usage_repair_pending() || self.restart_admission.is_fenced() || window.has_active_dialog(cx)
             || !window.is_window_active() || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
         let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
         self.external_drop.revoke();
@@ -182,7 +182,7 @@ impl RootWindow {
     }
 
     pub(super) fn show_dropped_folder_alias(&mut self, entry: FolderEntry, native: NativeWindow, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folder_authoring.busy() || self.bookmark_authoring.busy() || self.restart_admission.is_fenced()
+        if self.folder_authoring.busy() || self.bookmark_authoring.busy() || self.external_launch.usage_repair_pending() || self.restart_admission.is_fenced()
             || window.has_active_dialog(cx) || !window.is_window_active()
             || current_foreground_identity() != Some(native.identity) { return; }
         let Some(serial) = self.folder_authoring.begin() else { return; };
