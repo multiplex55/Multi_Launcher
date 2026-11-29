@@ -48,8 +48,13 @@ pub struct SnippetSearchOwner {
 
 struct SnippetSearchCore {
     path: PathBuf,
-    snapshot: Mutex<SnippetSearchSnapshot>,
+    snapshot: Mutex<SnippetSearchState>,
     wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+struct SnippetSearchState {
+    published: SnippetSearchSnapshot,
+    initial_absence: bool,
 }
 
 impl SnippetSearchOwner {
@@ -60,7 +65,10 @@ impl SnippetSearchOwner {
         if let Some(owner) = owners.get(&path).and_then(Weak::upgrade) { return owner; }
         let core = Arc::new(SnippetSearchCore {
             path: path.clone(),
-            snapshot: Mutex::new(SnippetSearchSnapshot { entries: Arc::new(Vec::new()), healthy: false, generation: 0 }),
+            snapshot: Mutex::new(SnippetSearchState {
+                published: SnippetSearchSnapshot { entries: Arc::new(Vec::new()), healthy: false, generation: 0 },
+                initial_absence: false,
+            }),
             wake,
         });
         let weak = Arc::downgrade(&core);
@@ -77,30 +85,55 @@ impl SnippetSearchOwner {
     pub fn snapshot(&self) -> SnippetSearchSnapshot {
         self.core.snapshot()
     }
+
+    /// True only while the exact published snapshot still represents a
+    /// provably absent store at its first observation.
+    pub fn allows_initial_create(&self, expected: &SnippetSearchSnapshot) -> bool {
+        let state = self.core.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.initial_absence
+            && !state.published.healthy
+            && state.published.generation == expected.generation
+            && Arc::ptr_eq(&state.published.entries, &expected.entries)
+    }
+
+    pub fn snapshot_is_current(&self, expected: &SnippetSearchSnapshot) -> bool {
+        let state = self.core.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.published.generation == expected.generation
+            && Arc::ptr_eq(&state.published.entries, &expected.entries)
+            && (state.published.healthy || state.initial_absence)
+    }
 }
 
 impl SnippetSearchCore {
     fn snapshot(&self) -> SnippetSearchSnapshot {
-        self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).published.clone()
     }
-    fn update(&self, rows: Option<Vec<SnippetEntry>>) -> bool {
+    fn update(&self, rows: Option<Vec<SnippetEntry>>, missing: bool) -> bool {
         let mut state = self.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let healthy = rows.is_some();
-        let changed = state.healthy != healthy || rows.as_ref().is_some_and(|rows| rows != state.entries.as_ref());
+        let first_observation = state.published.generation == 0;
+        let previously_proven_absence = state.initial_absence;
+        let initial_absence = missing && (previously_proven_absence || first_observation);
+        let changed = first_observation
+            || state.published.healthy != healthy
+            || previously_proven_absence != initial_absence
+            || rows.as_ref().is_some_and(|rows| rows != state.published.entries.as_ref());
         if changed {
-            if let Some(rows) = rows { state.entries = Arc::new(rows); }
-            state.healthy = healthy;
-            state.generation = state.generation.wrapping_add(1).max(1);
+            if let Some(rows) = rows { state.published.entries = Arc::new(rows); }
+            state.published.healthy = healthy;
+            state.published.generation = state.published.generation.wrapping_add(1).max(1);
+            state.initial_absence = initial_absence;
         }
         changed
     }
 
     fn refresh(&self) {
         let transaction = snippets_transaction_guard();
-        let rows = match load_snippets_typed(&self.path) {
-            Ok(LoadState::Empty) => Some(Vec::new()),
-            Ok(LoadState::Loaded(rows)) => Some(rows),
-            Ok(LoadState::Missing) | Err(_) => None,
+        let (rows, missing) = match load_snippets_typed(&self.path) {
+            Ok(LoadState::Empty) => (Some(Vec::new()), false),
+            Ok(LoadState::Loaded(rows)) => (Some(rows), false),
+            Ok(LoadState::Missing) => (None, true),
+            Err(_) => (None, false),
         };
         if let Some(rows) = &rows {
             let previous = self.snapshot();
@@ -109,7 +142,7 @@ impl SnippetSearchCore {
                 bump_for_external_snippets(&self.path, rows);
             }
         }
-        let changed = self.update(rows);
+        let changed = self.update(rows, missing);
         drop(transaction);
         if changed { (self.wake)(); }
     }
@@ -119,7 +152,7 @@ fn update_search_owner(path: &Path, rows: &[SnippetEntry]) -> Option<(Arc<Snippe
     let key = super::live_snapshot::normalized_path(path);
     let owner = SEARCH_OWNERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key).and_then(Weak::upgrade)?;
-    let changed = owner.watcher.is_some() && owner.core.update(Some(rows.to_vec()));
+    let changed = owner.watcher.is_some() && owner.core.update(Some(rows.to_vec()), false);
     Some((owner, changed))
 }
 
@@ -131,6 +164,17 @@ pub fn bare_dialog_opener(query: &str) -> Option<Action> {
         action: "snippet:dialog".into(),
         args: None,
     })
+}
+
+/// Stock launcher query entries used by Snippets search.
+pub fn stock_search_commands() -> Vec<Action> {
+    vec![
+        Action { label: "cs".into(), desc: "Snippet".into(), action: "query:cs".into(), args: None },
+        Action { label: "cs add".into(), desc: "Snippet".into(), action: "query:cs add ".into(), args: None },
+        Action { label: "cs rm".into(), desc: "Snippet".into(), action: "query:cs rm ".into(), args: None },
+        Action { label: "cs list".into(), desc: "Snippet".into(), action: "query:cs list".into(), args: None },
+        Action { label: "cs edit".into(), desc: "Snippet".into(), action: "query:cs edit".into(), args: None },
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +785,65 @@ pub enum CheckedSnapshotUpdate {
     DiskChanged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckedWriteOutcome { Written, Superseded, DiskChanged }
+
+fn write_checked_snapshot(
+    path: &Path,
+    observed: &Option<Vec<u8>>,
+    bytes: &[u8],
+    create_absent_noclobber: bool,
+    current: impl Fn() -> bool,
+) -> Result<CheckedWriteOutcome, PersistenceError> {
+    use std::cell::Cell;
+    use std::io::{ErrorKind, Write};
+
+    if create_absent_noclobber {
+        if observed.is_some() { return Ok(CheckedWriteOutcome::DiskChanged); }
+        if !current() { return Ok(CheckedWriteOutcome::Superseded); }
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|source| PersistenceError::AtomicWrite { path: path.to_owned(), source: source.into() })?;
+        staged.write_all(bytes)
+            .and_then(|()| staged.flush())
+            .and_then(|()| staged.as_file().sync_all())
+            .map_err(|source| PersistenceError::AtomicWrite { path: path.to_owned(), source: source.into() })?;
+        if !current() { return Ok(CheckedWriteOutcome::Superseded); }
+        return match staged.persist_noclobber(path) {
+            Ok(_) => Ok(CheckedWriteOutcome::Written),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(CheckedWriteOutcome::DiskChanged),
+            Err(error) => Err(PersistenceError::AtomicWrite { path: path.to_owned(), source: error.error.into() }),
+        };
+    }
+
+    let rejected = Cell::new(None);
+    let write = crate::common::atomic_file::save_atomic_if(path, bytes, || {
+        if !current() { rejected.set(Some(false)); return false; }
+        let latest = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(_) => {
+                rejected.set(Some(true));
+                return false;
+            }
+        };
+        if !current() { rejected.set(Some(false)); return false; }
+        if &latest != observed { rejected.set(Some(true)); return false; }
+        true
+    });
+    if let Some(changed) = rejected.get() {
+        return Ok(if changed { CheckedWriteOutcome::DiskChanged } else { CheckedWriteOutcome::Superseded });
+    }
+    write.map_err(|source| PersistenceError::AtomicWrite { path: path.to_owned(), source })?;
+    Ok(CheckedWriteOutcome::Written)
+}
+
+fn publish_checked_snapshot(path: &Path, candidate: &[SnippetEntry]) -> Option<(Arc<SnippetSearchOwner>, bool)> {
+    LIVE_SNIPPETS.publish(path, candidate);
+    record_versioned_snippets(path, candidate);
+    update_search_owner(path, candidate)
+}
+
 /// Compare and replace one complete snapshot under the canonical transaction.
 /// The final guard checks both native authority and the exact bytes observed
 /// before preparing the durable replacement.
@@ -751,7 +854,6 @@ pub fn update_snapshot_checked(
     alias: Option<(Option<usize>, &str)>,
     current: impl Fn() -> bool,
 ) -> anyhow::Result<CheckedSnapshotUpdate> {
-    use std::cell::Cell;
     use std::io::ErrorKind;
     let path = path.as_ref();
     let transaction = snippets_transaction_guard();
@@ -781,21 +883,96 @@ pub fn update_snapshot_checked(
     let bytes = serde_json::to_vec_pretty(&candidate).map_err(|source| PersistenceError::SerializeJson {
         path: path.to_owned(), source,
     })?;
-    let rejected = Cell::new(None);
-    let write = crate::common::atomic_file::save_atomic_if(path, &bytes, || {
-        if !current() { rejected.set(Some(false)); return false; }
-        let latest = read();
-        if !current() { rejected.set(Some(false)); return false; }
-        if latest.ok().as_ref() != Some(&observed) { rejected.set(Some(true)); return false; }
-        true
-    });
-    if let Some(changed) = rejected.get() {
-        return Ok(if changed { CheckedSnapshotUpdate::DiskChanged } else { CheckedSnapshotUpdate::Superseded });
+    match write_checked_snapshot(path, &observed, &bytes, false, current)? {
+        CheckedWriteOutcome::Written => {}
+        CheckedWriteOutcome::Superseded => return Ok(CheckedSnapshotUpdate::Superseded),
+        CheckedWriteOutcome::DiskChanged => return Ok(CheckedSnapshotUpdate::DiskChanged),
     }
-    write.map_err(|source| PersistenceError::AtomicWrite { path: path.to_owned(), source })?;
-    LIVE_SNIPPETS.publish(path, &candidate);
-    record_versioned_snippets(path, &candidate);
-    let notify = update_search_owner(path, &candidate);
+    let notify = publish_checked_snapshot(path, &candidate);
+    drop(transaction);
+    if let Some((owner, changed)) = notify { if changed { (owner.core.wake)(); } }
+    Ok(CheckedSnapshotUpdate::Saved(candidate))
+}
+
+/// Atomically add or update the exact alias emitted by the stock `cs add` /
+/// `cs edit <alias> <text>` query. A missing store is writable only while this
+/// owner still carries proof that its first observation was missing; that
+/// path uses a no-clobber publish.
+pub fn upsert_snippet_snapshot_checked(
+    owner: &SnippetSearchOwner,
+    expected: &SnippetSearchSnapshot,
+    alias: &str,
+    text: &str,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<CheckedSnapshotUpdate> {
+    use std::io::ErrorKind;
+
+    anyhow::ensure!(!alias.trim().is_empty(), "Snippet alias cannot be empty");
+    anyhow::ensure!(!text.trim().is_empty(), "Snippet text cannot be empty");
+    let path = owner.core.path.as_path();
+    let transaction = snippets_transaction_guard();
+    if !owner.snapshot_is_current(expected) || !current() { return Ok(CheckedSnapshotUpdate::Superseded); }
+    let allow_initial_absence = owner.allows_initial_create(expected);
+    let read = || -> Result<Option<Vec<u8>>, PersistenceError> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(PersistenceError::Read { path: path.to_owned(), source }),
+        }
+    };
+    let observed = read()?;
+    if allow_initial_absence != observed.is_none() {
+        return Ok(CheckedSnapshotUpdate::Rejected(SnapshotRejection::StaleSnapshot));
+    }
+    let existing: Vec<SnippetEntry> = match observed.as_deref() {
+        None => Vec::new(),
+        Some(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Vec::new(),
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|source| PersistenceError::MalformedJson {
+            path: path.to_owned(), source,
+        })?,
+    };
+    if !owner.snapshot_is_current(expected) || !current() { return Ok(CheckedSnapshotUpdate::Superseded); }
+
+    let matching: Vec<usize> = existing.iter().enumerate()
+        .filter_map(|(index, entry)| (entry.alias == alias).then_some(index))
+        .collect();
+    if matching.len() > 1 {
+        return Ok(CheckedSnapshotUpdate::Rejected(SnapshotRejection::DuplicateAlias));
+    }
+    let mut candidate = existing.clone();
+    let edited_index = matching.first().copied();
+    if let Some(index) = edited_index {
+        if candidate[index].text != text {
+            candidate[index] = prepare_snippet_text(&candidate[index], text)?;
+        }
+    } else {
+        candidate.push(SnippetEntry {
+            alias: alias.to_owned(),
+            text: text.to_owned(),
+            hide_contents: false,
+            prompt_for_fields: false,
+            fields: Vec::new(),
+            tags: Vec::new(),
+        });
+    }
+    match snapshot_edit_decision(&existing, expected.entries.as_ref(), &candidate, Some((edited_index, alias))) {
+        Err(reason) => return Ok(CheckedSnapshotUpdate::Rejected(reason)),
+        Ok(false) => return Ok(CheckedSnapshotUpdate::Unchanged(existing)),
+        Ok(true) => {}
+    }
+    normalize_snippet_entries(&mut candidate)?;
+    let bytes = serde_json::to_vec_pretty(&candidate).map_err(|source| PersistenceError::SerializeJson {
+        path: path.to_owned(), source,
+    })?;
+
+    match write_checked_snapshot(path, &observed, &bytes, allow_initial_absence, || {
+        owner.snapshot_is_current(expected) && current()
+    })? {
+        CheckedWriteOutcome::Written => {}
+        CheckedWriteOutcome::Superseded => return Ok(CheckedSnapshotUpdate::Superseded),
+        CheckedWriteOutcome::DiskChanged => return Ok(CheckedSnapshotUpdate::DiskChanged),
+    }
+    let notify = publish_checked_snapshot(path, &candidate);
     drop(transaction);
     if let Some((owner, changed)) = notify { if changed { (owner.core.wake)(); } }
     Ok(CheckedSnapshotUpdate::Saved(candidate))
@@ -1114,38 +1291,7 @@ impl Plugin for SnippetsPlugin {
     }
 
     fn commands(&self) -> Vec<Action> {
-        vec![
-            Action {
-                label: "cs".into(),
-                desc: "Snippet".into(),
-                action: "query:cs".into(),
-                args: None,
-            },
-            Action {
-                label: "cs add".into(),
-                desc: "Snippet".into(),
-                action: "query:cs add ".into(),
-                args: None,
-            },
-            Action {
-                label: "cs rm".into(),
-                desc: "Snippet".into(),
-                action: "query:cs rm ".into(),
-                args: None,
-            },
-            Action {
-                label: "cs list".into(),
-                desc: "Snippet".into(),
-                action: "query:cs list".into(),
-                args: None,
-            },
-            Action {
-                label: "cs edit".into(),
-                desc: "Snippet".into(),
-                action: "query:cs edit".into(),
-                args: None,
-            },
-        ]
+        stock_search_commands()
     }
 }
 
@@ -1165,6 +1311,205 @@ mod persistence_tests {
             fields: Vec::new(),
             tags: Vec::new(),
         }
+    }
+
+    fn search_owner(path: &Path) -> SnippetSearchOwner {
+        SnippetSearchOwner {
+            core: Arc::new(SnippetSearchCore {
+                path: path.to_owned(),
+                snapshot: Mutex::new(SnippetSearchState {
+                    published: SnippetSearchSnapshot {
+                        entries: Arc::new(Vec::new()), healthy: false, generation: 0,
+                    },
+                    initial_absence: false,
+                }),
+                wake: Arc::new(|| {}),
+            }),
+            watcher: None,
+        }
+    }
+
+    #[test]
+    fn first_missing_search_owner_publishes_initial_absence_once() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let owner = search_owner(&path);
+
+        owner.core.refresh();
+        let missing = owner.snapshot();
+        assert_eq!(missing.generation, 1);
+        assert!(!missing.healthy);
+        assert!(owner.allows_initial_create(&missing));
+        assert!(owner.snapshot_is_current(&missing));
+
+        owner.core.refresh();
+        assert_eq!(owner.snapshot().generation, missing.generation);
+        assert!(owner.allows_initial_create(&missing));
+    }
+
+    #[test]
+    fn invalid_then_missing_and_healthy_then_missing_never_prove_initial_absence() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let owner = search_owner(&path);
+
+        std::fs::write(&path, "not json").unwrap();
+        owner.core.refresh();
+        let invalid = owner.snapshot();
+        assert_eq!(invalid.generation, 1);
+        assert!(!owner.allows_initial_create(&invalid));
+        std::fs::remove_file(&path).unwrap();
+        owner.core.refresh();
+        let removed_invalid = owner.snapshot();
+        assert!(!owner.allows_initial_create(&removed_invalid));
+        assert!(!owner.snapshot_is_current(&removed_invalid));
+
+        std::fs::write(&path, serde_json::to_vec(&vec![snippet("good", "body")]).unwrap()).unwrap();
+        owner.core.refresh();
+        let healthy = owner.snapshot();
+        assert!(healthy.healthy);
+        std::fs::remove_file(&path).unwrap();
+        owner.core.refresh();
+        let removed_good = owner.snapshot();
+        assert!(!owner.allows_initial_create(&removed_good));
+        assert!(!owner.snapshot_is_current(&removed_good));
+    }
+
+    #[test]
+    fn checked_typed_snippet_upsert_creates_updates_and_preserves_exact_noop_bytes() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let owner = search_owner(&path);
+        owner.core.refresh();
+        let initial = owner.snapshot();
+        let created = upsert_snippet_snapshot_checked(&owner, &initial, "Ω-alias", "first | body Ω", || true).unwrap();
+        let CheckedSnapshotUpdate::Saved(rows) = created else { panic!("initial absence creates with no-clobber publish") };
+        assert_eq!(rows, vec![snippet("Ω-alias", "first | body Ω")]);
+        owner.core.refresh();
+
+        let mut metadata = rows[0].clone();
+        metadata.hide_contents = true;
+        metadata.tags = vec!["Work".into()];
+        metadata.fields = vec![SnippetFieldDefinition::new("legacy")];
+        metadata.prompt_for_fields = false;
+        save_snippets(path.to_str().unwrap(), &[metadata.clone()]).unwrap();
+        owner.core.refresh();
+        let expected = owner.snapshot();
+        let updated = upsert_snippet_snapshot_checked(&owner, &expected, "Ω-alias", "second | body Ω", || true).unwrap();
+        let CheckedSnapshotUpdate::Saved(updated) = updated else { panic!("changed body is saved") };
+        assert_eq!(updated[0].text, "second | body Ω");
+        assert!(updated[0].hide_contents);
+        assert_eq!(updated[0].tags, vec!["Work".to_owned()]);
+        assert_eq!(updated[0].fields, metadata.fields);
+        owner.core.refresh();
+
+        let mut legacy = updated.clone();
+        legacy[0].prompt_for_fields = true;
+        legacy[0].fields = vec![SnippetFieldDefinition::new("unused")];
+        save_snippets(path.to_str().unwrap(), &legacy).unwrap();
+        owner.core.refresh();
+        let expected = owner.snapshot();
+        let before = std::fs::read(&path).unwrap();
+        let version = snippets_version();
+        let unchanged = upsert_snippet_snapshot_checked(&owner, &expected, "Ω-alias", &legacy[0].text, || true).unwrap();
+        assert!(matches!(unchanged, CheckedSnapshotUpdate::Unchanged(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(snippets_version(), version);
+    }
+
+    #[test]
+    fn checked_typed_snippet_upsert_rejects_duplicate_stale_and_absence_races() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let duplicates = vec![snippet("same", "one"), snippet("same", "two")];
+        save_snippets(path.to_str().unwrap(), &duplicates).unwrap();
+        let owner = search_owner(&path);
+        owner.core.refresh();
+        let expected = owner.snapshot();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            upsert_snippet_snapshot_checked(&owner, &expected, "same", "replace", || true).unwrap(),
+            CheckedSnapshotUpdate::Rejected(SnapshotRejection::DuplicateAlias),
+        ));
+
+        std::fs::write(&path, "malformed external bytes").unwrap();
+        assert!(upsert_snippet_snapshot_checked(&owner, &expected, "same", "replace", || true).is_err());
+
+        let external = serde_json::to_vec(&vec![snippet("other", "external")]).unwrap();
+        std::fs::write(&path, &external).unwrap();
+        assert!(matches!(
+            upsert_snippet_snapshot_checked(&owner, &expected, "new", "value", || true).unwrap(),
+            CheckedSnapshotUpdate::Rejected(SnapshotRejection::StaleSnapshot),
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+
+        let case_path = directory.path().join("case-sensitive.json");
+        let case_rows = vec![snippet("same", "old")];
+        save_snippets(case_path.to_str().unwrap(), &case_rows).unwrap();
+        let case_owner = search_owner(&case_path);
+        case_owner.core.refresh();
+        let case_result = upsert_snippet_snapshot_checked(&case_owner, &case_owner.snapshot(), "Same", "new alias", || true).unwrap();
+        let CheckedSnapshotUpdate::Saved(case_rows) = case_result else { panic!("alias matching remains case-sensitive") };
+        assert_eq!(case_rows.iter().map(|entry| entry.alias.as_str()).collect::<Vec<_>>(), vec!["same", "Same"]);
+
+        std::fs::write(&path, &bytes).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = upsert_snippet_snapshot_checked(&owner, &expected, "new", "value", || {
+            let next = calls.get() + 1;
+            calls.set(next);
+            if next == 3 { std::fs::write(&path, &external).unwrap(); }
+            true
+        }).unwrap();
+        assert!(matches!(result, CheckedSnapshotUpdate::DiskChanged));
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+
+        let missing = directory.path().join("initially-missing.json");
+        let missing_owner = search_owner(&missing);
+        missing_owner.core.refresh();
+        let missing_snapshot = missing_owner.snapshot();
+        let competitor = serde_json::to_vec(&vec![snippet("racer", "external")]).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = upsert_snippet_snapshot_checked(&missing_owner, &missing_snapshot, "new", "value", || {
+            let next = calls.get() + 1;
+            calls.set(next);
+            if next == 4 { std::fs::write(&missing, &competitor).unwrap(); }
+            true
+        }).unwrap();
+        assert!(matches!(result, CheckedSnapshotUpdate::DiskChanged));
+        assert_eq!(std::fs::read(&missing).unwrap(), competitor);
+    }
+
+    #[test]
+    fn checked_typed_snippet_upsert_refuses_malformed_or_removed_after_good_store() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snippets.json");
+        let missing_owner = search_owner(&path);
+        missing_owner.core.refresh();
+        let missing_snapshot = missing_owner.snapshot();
+        assert!(matches!(upsert_snippet_snapshot_checked(&missing_owner, &missing_snapshot, "a", "body", || false).unwrap(), CheckedSnapshotUpdate::Superseded));
+        std::fs::write(&path, "invalid").unwrap();
+        missing_owner.core.refresh();
+        let invalid = missing_owner.snapshot();
+        assert!(matches!(
+            upsert_snippet_snapshot_checked(&missing_owner, &invalid, "a", "body", || true).unwrap(),
+            CheckedSnapshotUpdate::Superseded,
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+
+        let good = vec![snippet("a", "old")];
+        std::fs::write(&path, serde_json::to_vec(&good).unwrap()).unwrap();
+        missing_owner.core.refresh();
+        let healthy = missing_owner.snapshot();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            upsert_snippet_snapshot_checked(&missing_owner, &healthy, "a", "new", || true).unwrap(),
+            CheckedSnapshotUpdate::Rejected(SnapshotRejection::StaleSnapshot),
+        ));
     }
 
     #[test]
@@ -1233,7 +1578,10 @@ mod persistence_tests {
         let notified = wake_count.clone();
         let owner = SnippetSearchCore {
             path: path.clone(), wake: Arc::new(move || { notified.fetch_add(1, Ordering::SeqCst); }),
-            snapshot: Mutex::new(SnippetSearchSnapshot { entries: Arc::new(Vec::new()), healthy: false, generation: 0 }),
+            snapshot: Mutex::new(SnippetSearchState {
+                published: SnippetSearchSnapshot { entries: Arc::new(Vec::new()), healthy: false, generation: 0 },
+                initial_absence: false,
+            }),
         };
         let rows = vec![snippet("custom", "one")];
         std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();

@@ -357,7 +357,7 @@ impl multi_launcher::plugin::Plugin for SnippetsBare {
         if let Some(action) = multi_launcher::plugins::snippets::bare_dialog_opener(query) { return vec![action]; }
         let Some(owner) = self.owner.lock().ok().and_then(|owner| owner.clone()) else { return Vec::new(); };
         let snapshot = owner.snapshot();
-        if !snapshot.healthy { return Vec::new(); }
+        if !snapshot.healthy && !owner.allows_initial_create(&snapshot) { return Vec::new(); }
         let actions = multi_launcher::plugins::snippets::search_with_entries(query, &snapshot.entries);
         let has_run = actions.iter().any(|action| matches!(multi_launcher::commands::parse_action(action), Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(_)))));
         let plain = if !has_run { HashSet::new() } else if let Ok(mut cache) = self.plain_aliases.lock() {
@@ -374,7 +374,9 @@ impl multi_launcher::plugin::Plugin for SnippetsBare {
         rows
     }
     fn commands(&self) -> Vec<Action> {
-        vec![Action { label: "cs".into(), desc: "Snippet".into(), action: "query:cs".into(), args: None }]
+        multi_launcher::plugins::snippets::stock_search_commands().into_iter()
+            .filter(|action| matches!(action.action.as_str(), "query:cs" | "query:cs add " | "query:cs edit"))
+            .collect()
     }
 }
 
@@ -394,6 +396,10 @@ fn filter_projected_snippet_actions(actions: Vec<Action>, entries: &[multi_launc
     for entry in entries { *counts.entry(&entry.alias).or_default() += 1; }
     actions.into_iter()
         .filter(|action| match multi_launcher::commands::parse_action(action) {
+            Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetAdd { alias, text })) => {
+                !alias.is_empty() && !text.is_empty() && action.args.is_none()
+                    && super::snippets::decode_typed_add_action(action).is_some()
+            }
             Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetEdit(alias))) => {
                 counts.get(alias.as_str()) == Some(&1)
             }
@@ -996,6 +1002,7 @@ mod tests {
 
     #[test]
     fn snippets_bare_provider_admits_only_stock_dialog_with_search_capability() {
+        use multi_launcher::plugin::Plugin;
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
         let enabled = HashSet::from(["snippets".to_owned()]);
         for query in ["cs", " CS "] {
@@ -1009,10 +1016,15 @@ mod tests {
         }
         let no_search = HashMap::from([("snippets".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "cs", Some(&enabled), Some(&no_search)).is_empty());
+        let commands = super::SnippetsBare::default().commands();
+        assert!(commands.iter().any(|action| action.action == "query:cs"));
+        assert!(commands.iter().any(|action| action.action == "query:cs add "));
+        assert!(commands.iter().any(|action| action.action == "query:cs edit"));
+        assert!(!commands.iter().any(|action| action.action == "query:cs rm " || action.action == "query:cs list"));
     }
 
     #[test]
-    fn snippets_named_projection_keeps_stock_filters_and_rejects_mutating_overload() {
+    fn snippets_projection_keeps_stock_filters_and_distinguishes_typed_and_named_edits() {
         use multi_launcher::plugins::snippets::SnippetEntry;
         let rows = vec![SnippetEntry { alias: "alpha".into(), text: "text".into(), hide_contents: false,
             prompt_for_fields: false, fields: Vec::new(), tags: vec!["work".into()] }];
@@ -1020,7 +1032,9 @@ mod tests {
         let projected = super::snippets_named_rows("cs edit tag:work !tag:private -id:unrelated", &rows, Some(&enabled), None);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].action, "snippet:edit:alpha");
-        assert!(super::snippets_named_rows("cs edit alpha replacement", &rows, Some(&enabled), None).is_empty());
+        let typed_edit = super::snippets_named_rows("cs edit alpha replacement", &rows, Some(&enabled), None);
+        assert_eq!(typed_edit.len(), 1);
+        assert_eq!(typed_edit[0].action, "snippet:add:alpha|replacement");
         assert!(super::snippets_named_rows("cs edit alpha", &rows, Some(&HashSet::new()), None).is_empty());
     }
 
@@ -1055,7 +1069,9 @@ mod tests {
         assert_eq!(projected.len(), 1);
         assert!(matches!(multi_launcher::commands::parse_action(&projected[0]), Ok(multi_launcher::commands::Command::Storage(multi_launcher::commands::StorageCommand::SnippetRun(_)))));
         assert!(super::projected_snippet_actions("cs list tag:work", &rows, Some(&HashSet::new())).is_empty());
-        assert!(super::projected_snippet_actions("cs edit alpha replacement", &rows, Some(&allowed)).is_empty());
+        let typed_edit = super::projected_snippet_actions("cs edit alpha replacement", &rows, Some(&allowed));
+        assert_eq!(typed_edit.len(), 1);
+        assert_eq!(typed_edit[0].action, "snippet:add:alpha|replacement");
     }
 
     #[test]

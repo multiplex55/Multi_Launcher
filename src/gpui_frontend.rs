@@ -8564,6 +8564,7 @@ impl RootWindow {
     }
 
     fn publish_launcher_provider_results(&mut self, query: String, raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
+        self.snippets_search.request_epoch.fetch_add(1, Ordering::AcqRel);
         self.external_launch.retire_timer_before_effect();
         self.external_launch.retire_history_before_effect();
         self.tempfile_clear.retire();
@@ -9884,6 +9885,20 @@ impl RootWindow {
                 && snippets::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
             {
                 self.open_snippets(window, cx);
+            }
+            return;
+        }
+        if result.action.action.starts_with("snippet:add:") {
+            if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "snippets") {
+                let published = self.snippets_search.published.as_ref().and_then(|(raw, _, generation, snapshot)|
+                    (raw == &query && *generation == self.launcher_results.generation)
+                        .then(|| (*generation, snapshot.clone()))
+                );
+                if let Some((generation, snapshot)) = published {
+                    self.start_checked_snippet_add(
+                        result.action, query, generation, snapshot, source, window, cx,
+                    );
+                }
             }
             return;
         }

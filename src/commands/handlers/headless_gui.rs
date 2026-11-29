@@ -271,6 +271,7 @@ fn checked_authoring_success_outcome(invocation: &CommandInvocation, preserve_co
         Command::Storage(StorageCommand::FolderRemove(_) | StorageCommand::BookmarkRemove(_)) => {
             outcome.search = true; outcome.invalidate_results = true; outcome.focus = true; false
         }
+        Command::Storage(StorageCommand::SnippetAdd { .. }) => false,
         _ => return None,
     };
     Some(finish_success_with_preferences(preferences, invocation, outcome, changed))

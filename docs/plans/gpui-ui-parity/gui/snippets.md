@@ -1,6 +1,6 @@
 # Snippets
 
-G13 owns `snippets`. Bare `cs` emits `snippet:dialog` and opens the saved-list editor. `cs edit <alias>` opens the exact eligible entry. The Snippets plugin owns the canonical `snippets.json`, exact aliases, normalization and snapshot writes. The retained editor owns browse, draft, filter and removal review. The attached editor must float independently and preserve the draft and editing state through the supported native round trip. Existing retained-host evidence covers the earlier attached presentation. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md)
+G13 owns `snippets`. Bare `cs` emits `snippet:dialog` and opens the saved-list editor. `cs edit <alias>` opens the exact eligible entry. The stock typed `cs add <alias> <text>` and `cs edit <alias> <text>` use the checked exact-alias writer and share the canonical snapshot. [Typed Snippet checkpoint](../CHECKPOINTS.md#p008-checked-typed-snippet-add-and-edit) The Snippets plugin owns the canonical `snippets.json`, exact aliases, normalization and snapshot writes. The retained editor owns browse, draft, filter and removal review. The attached editor must float independently and preserve the draft and editing state through the supported native round trip. Existing retained-host evidence covers the earlier attached presentation. [Daily-driver windowing contract](../DAILY_DRIVER_WINDOWING.md)
 
 | Criterion | Source-backed behavior |
 | --- | --- |

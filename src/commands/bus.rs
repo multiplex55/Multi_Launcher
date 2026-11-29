@@ -156,6 +156,19 @@ impl CommandBus {
         super::handlers::checked_storage_authoring_outcome(&invocation, preserve_command, preferences, result)
     }
 
+    /// Complete a checked stock Snippet Add/Edit write without dispatching its
+    /// filesystem effect a second time.
+    pub fn complete_checked_snippet_add(&self, command: super::StorageCommand, action: &Action,
+        source: ActivationSource, preserve_command: bool, preferences: LauncherRunPreferences,
+        result: anyhow::Result<()>) -> Result<CommandOutcome, CommandError> {
+        if !matches!(command, super::StorageCommand::SnippetAdd { .. })
+            || super::parse_action(action).ok() != Some(Command::Storage(command.clone())) {
+            return Err(CommandError::new("launcher", "Invalid checked snippet write"));
+        }
+        let invocation = CommandInvocation { command: Command::Storage(command), original_action: action.clone(), query_override: None, source };
+        super::handlers::checked_storage_authoring_outcome(&invocation, preserve_command, preferences, result)
+    }
+
     /// Apply the normal alias-only launcher policy to a completed checked snippet write.
     pub fn complete_checked_snippet_run(
         &self,
@@ -513,6 +526,29 @@ mod tests {
         assert_eq!(add.visibility, VisibilityPolicy::Keep); assert!(add.search && add.invalidate_results);
         let remove = CommandBus.complete_checked_bookmark(StorageCommand::BookmarkRemove("https://example.com".into()), &action, ActivationSource::Click, false, prefs, Ok(())).unwrap();
         assert_eq!(remove.query, QueryPolicy::Set(String::new())); assert_eq!(remove.visibility, VisibilityPolicy::Keep);
+    }
+
+    #[test]
+    fn checked_snippet_add_completion_uses_stock_history_clear_and_hide_policy() {
+        use super::{CommandBus, LauncherRunPreferences};
+        use crate::commands::{ActivationSource, HistoryPolicy, QueryPolicy, StorageCommand, VisibilityPolicy};
+        let action = crate::actions::Action {
+            label: "Add snippet alpha".into(), desc: "Snippet".into(),
+            action: "snippet:add:alpha|body | with pipes".into(), args: None,
+        };
+        let prefs = LauncherRunPreferences { clear_query_after_run: true, hide_after_run: true, refocus: true };
+        let command = StorageCommand::SnippetAdd { alias: "alpha".into(), text: "body | with pipes".into() };
+        let outcome = CommandBus.complete_checked_snippet_add(
+            command.clone(), &action, ActivationSource::Enter, true, prefs, Ok(()),
+        ).unwrap();
+        assert_eq!(outcome.query, QueryPolicy::Set(String::new()));
+        assert_eq!(outcome.history, HistoryPolicy::Record);
+        assert_eq!(outcome.visibility, VisibilityPolicy::Hide);
+        assert!(outcome.search && outcome.invalidate_results && outcome.focus);
+        assert!(CommandBus.complete_checked_snippet_add(
+            StorageCommand::SnippetAdd { alias: "other".into(), text: "body | with pipes".into() },
+            &action, ActivationSource::Click, true, prefs, Ok(()),
+        ).is_err());
     }
 
     #[test]

@@ -25,18 +25,48 @@ pub(super) struct SearchState {
 }
 
 pub(super) fn search_snapshot_current(owner: &snippets::SnippetSearchOwner, expected: &snippets::SnippetSearchSnapshot) -> bool {
-    let current = owner.snapshot();
-    current.healthy && current.generation == expected.generation && Arc::ptr_eq(&current.entries, &expected.entries)
+    owner.snapshot_is_current(expected)
 }
 pub(super) fn named_row_is_current(
-    _query: &str, action: &Action, snapshot: &snippets::SnippetSearchSnapshot,
+    query: &str, action: &Action, snapshot: &snippets::SnippetSearchSnapshot,
     owner: Option<&snippets::SnippetSearchOwner>, enabled: Option<&HashSet<String>>,
     caps: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
     enabled.is_none_or(|enabled| enabled.contains("snippets"))
         && multi_launcher::settings::provider_search_capability_enabled(caps, "snippets")
         && owner.is_some_and(|owner| search_snapshot_current(owner, snapshot))
-        && matches!(parse_action(action), Ok(Command::Storage(multi_launcher::commands::StorageCommand::SnippetEdit(_) | multi_launcher::commands::StorageCommand::SnippetRun(_))))
+        && search_providers::snippets_named_rows(query, &snapshot.entries, enabled, caps).contains(action)
+}
+
+pub(super) fn decode_typed_add_action(action: &Action) -> Option<(String, String)> {
+    let Ok(Command::Storage(multi_launcher::commands::StorageCommand::SnippetAdd { alias, text })) = parse_action(action) else {
+        return None;
+    };
+    let projected_alias = action.label.strip_prefix("Add snippet ")
+        .or_else(|| action.label.strip_prefix("Edit snippet "))?;
+    (projected_alias == alias && !alias.trim().is_empty() && !alias.contains('|') && !text.trim().is_empty())
+        .then_some((alias, text))
+}
+
+pub(super) fn typed_add_result_is_current(
+    query: &str,
+    published_query: &str,
+    published_effective: &str,
+    published_generation: u64,
+    current_generation: u64,
+    action: &Action,
+    entries: &[SnippetEntry],
+    enabled: Option<&HashSet<String>>,
+    caps: Option<&HashMap<String, Vec<String>>>,
+) -> Option<(String, String)> {
+    if query != published_query
+        || published_generation != current_generation
+        || multi_launcher::common::query::split_action_filters(query).0 != published_effective
+        || enabled.is_some_and(|enabled| !enabled.contains("snippets"))
+        || !multi_launcher::settings::provider_search_capability_enabled(caps, "snippets")
+        || !search_providers::snippets_named_rows(query, entries, enabled, caps).contains(action)
+    { return None; }
+    decode_typed_add_action(action)
 }
 
 fn edit_is_current(edit: &EditDraft, generation: u64, rows: &Arc<Vec<SnippetEntry>>, instance: u64) -> bool {
@@ -2079,6 +2109,41 @@ mod tests {
     fn entry(alias: &str, text: &str) -> SnippetEntry {
         SnippetEntry { alias: alias.into(), text: text.into(), hide_contents: false, prompt_for_fields: false, fields: Vec::new(), tags: Vec::new() }
     }
+    #[test]
+    fn typed_add_projection_preserves_stock_trim_unicode_and_body_pipes() {
+        let query = "  CS ADD Ω-alias first | middle | last Ω  ";
+        let rows = multi_launcher::plugins::snippets::search_with_entries(query, &[]);
+        assert_eq!(rows.len(), 1);
+        let action = &rows[0];
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        assert_eq!(super::typed_add_result_is_current(
+            query, query, &effective, 7, 7, action, &[], None, None,
+        ), Some(("Ω-alias".into(), "first | middle | last Ω".into())));
+
+        let edit = multi_launcher::plugins::snippets::search_with_entries("cS eDiT Alias replacement | remains", &[]);
+        assert_eq!(edit[0].action, "snippet:add:Alias|replacement | remains");
+        assert_eq!(super::decode_typed_add_action(&edit[0]), Some(("Alias".into(), "replacement | remains".into())));
+    }
+
+    #[test]
+    fn typed_add_authority_rejects_stale_query_generation_capability_and_ambiguous_alias_pipe() {
+        let query = "cs add alias text | body";
+        let action = multi_launcher::plugins::snippets::search_with_entries(query, &[]).remove(0);
+        let effective = multi_launcher::common::query::split_action_filters(query).0;
+        let disabled = std::collections::HashSet::new();
+        let no_search = std::collections::HashMap::from([("snippets".to_owned(), vec!["completion_dialog".into()])]);
+        assert!(super::typed_add_result_is_current(query, query, &effective, 5, 5, &action, &[], None, None).is_some());
+        assert!(super::typed_add_result_is_current(query, "cs add other text", &effective, 5, 5, &action, &[], None, None).is_none());
+        assert!(super::typed_add_result_is_current(query, query, &effective, 4, 5, &action, &[], None, None).is_none());
+        assert!(super::typed_add_result_is_current(query, query, &effective, 5, 5, &action, &[], Some(&disabled), None).is_none());
+        assert!(super::typed_add_result_is_current(query, query, &effective, 5, 5, &action, &[], None, Some(&no_search)).is_none());
+
+        let ambiguous_query = "cs add alpha|beta body | pipes stay in body";
+        let ambiguous = multi_launcher::plugins::snippets::search_with_entries(ambiguous_query, &[]).remove(0);
+        assert!(super::decode_typed_add_action(&ambiguous).is_none());
+        assert!(!super::search_providers::snippets_named_rows(ambiguous_query, &[], None, None).contains(&ambiguous));
+    }
+
     #[test]
     fn preview_return_rejects_replaced_parent_and_editor() {
         let owner = super::utility_mount::MountOwner::default();

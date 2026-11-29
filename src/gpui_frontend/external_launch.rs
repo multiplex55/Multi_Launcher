@@ -13,6 +13,7 @@ use super::{RootWindow, ForegroundIdentity, current_foreground_identity, utility
 use crate::gpui_restart::{EffectPermit, RestartAdmission};
 use gpui_kit::component::{
     WindowExt as _,
+    input::InputEvent,
     notification::{Notification, NotificationDelivery},
 };
 
@@ -607,6 +608,17 @@ pub(super) enum RunCommand {
         current: Arc<dyn Fn() -> bool + Send + Sync>,
         lease: Arc<std::sync::atomic::AtomicBool>,
     },
+    SnippetUpsert {
+        alias: String,
+        text: String,
+        owner: Arc<multi_launcher::plugins::snippets::SnippetSearchOwner>,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        epoch: u64,
+        authority_epoch: Arc<AtomicU64>,
+        current: Arc<dyn Fn() -> bool + Send + Sync>,
+        receipt_current: Arc<dyn Fn() -> bool + Send + Sync>,
+        lease: Arc<AtomicBool>,
+    },
     Diagnostic { kind: DiagnosticKind, message: String },
 }
 
@@ -717,6 +729,7 @@ struct Pending {
     clipboard_effect: bool,
     clipboard_lease: Option<Arc<std::sync::atomic::AtomicBool>>,
     focus_guard: Option<gpui_kit::Subscription>,
+    query_guard: Option<gpui_kit::Subscription>,
     snippet_effect: bool,
     omni_lease: Option<Arc<AtomicBool>>,
     omni_gate: Option<Arc<EffectGate>>,
@@ -864,6 +877,7 @@ impl ExternalLaunch {
             clipboard_effect: matches!(&request.command, RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. }),
             clipboard_lease: match &request.command { RunCommand::ClipboardUndo(_, lease) | RunCommand::ClipboardExecute { lease, .. } | RunCommand::SnippetRun { lease, .. } => Some(lease.clone()), _ => None },
             focus_guard: None,
+            query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
             omni_lease: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
@@ -1389,6 +1403,43 @@ fn execute_request(
                 refocus: true,
             })
         }
+        RunCommand::SnippetUpsert { alias, text, owner, snapshot, current, .. } => {
+            let effect = (|| -> anyhow::Result<()> {
+                anyhow::ensure!(current(), "Snippet request is no longer current");
+                match multi_launcher::plugins::snippets::upsert_snippet_snapshot_checked(
+                    owner.as_ref(),
+                    snapshot,
+                    alias,
+                    text,
+                    || current(),
+                )? {
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Saved(_)
+                    | multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Unchanged(_) => Ok(()),
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Rejected(
+                        multi_launcher::plugins::snippets::SnapshotRejection::DuplicateAlias,
+                    ) => anyhow::bail!("A snippet with this exact alias already exists."),
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Rejected(
+                        multi_launcher::plugins::snippets::SnapshotRejection::StaleSnapshot,
+                    ) | multi_launcher::plugins::snippets::CheckedSnapshotUpdate::DiskChanged => {
+                        anyhow::bail!("Snippets changed on disk. Refresh and try again.")
+                    }
+                    multi_launcher::plugins::snippets::CheckedSnapshotUpdate::Superseded => {
+                        anyhow::bail!("Snippet request is no longer current. Refresh and try again.")
+                    }
+                }
+            })();
+            let command = multi_launcher::commands::StorageCommand::SnippetAdd {
+                alias: alias.clone(), text: text.clone(),
+            };
+            CommandBus.complete_checked_snippet_add(
+                command, &request.action, request.source, request.settings.preserve_command,
+                multi_launcher::commands::LauncherRunPreferences {
+                    clear_query_after_run: request.settings.clear_query_after_run,
+                    hide_after_run: request.settings.hide_after_run,
+                    refocus: true,
+                }, effect,
+            )
+        }
     }
 }
 
@@ -1397,7 +1448,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-        RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } => None,
+        RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -1705,6 +1756,75 @@ impl RootWindow {
             self.start_run(action, command, query, source, None, window, cx);
         }
     }
+
+    pub(super) fn start_checked_snippet_add(
+        &mut self,
+        action: Action,
+        query: String,
+        generation: u64,
+        snapshot: multi_launcher::plugins::snippets::SnippetSearchSnapshot,
+        source: ActivationSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_membership_pending.is_some()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        { return; }
+        let Some((published_query, effective, published_generation, published_snapshot)) = &self.snippets_search.published else { return; };
+        if published_query != &query || *published_generation != generation
+            || generation != self.launcher_results.generation
+            || self.launcher_results.query != query
+            || self.query.read(cx).value().as_str() != query
+            || published_snapshot.generation != snapshot.generation
+            || !Arc::ptr_eq(&published_snapshot.entries, &snapshot.entries)
+        { return; }
+        let Some(owner) = self.search_catalog.providers.snippets_owner() else { return; };
+        if !super::snippets::search_snapshot_current(&owner, &snapshot)
+            || !super::snippets::named_row_is_current(
+                &query, &action, &snapshot, Some(&owner),
+                self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            )
+        { return; }
+        let Some((alias, text)) = super::snippets::typed_add_result_is_current(
+            &query, published_query, effective, *published_generation, self.launcher_results.generation,
+            &action, &snapshot.entries, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+        ) else { return; };
+        let Some(native) = self.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+        if self.root_window.is_none_or(|root| root.window_id() != window.window_handle().window_id()) { return; }
+        let allow_initial_absence = owner.allows_initial_create(&snapshot);
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let admission = self.restart_admission.clone();
+        let authority_epoch = self.snippets_search.request_epoch.clone();
+        let epoch = authority_epoch.load(Ordering::Acquire);
+        let lease = Arc::new(AtomicBool::new(true));
+        let receipt_lease = lease.clone();
+        let receipt_visibility = visibility.clone();
+        let receipt_admission = admission.clone();
+        let receipt_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            receipt_lease.load(Ordering::Acquire) && !receipt_admission.is_fenced()
+                && super::json_utility::native_host_current(&receipt_visibility, revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity)
+        });
+        let worker_lease = lease.clone();
+        let worker_owner = owner.clone();
+        let worker_snapshot = snapshot.clone();
+        let worker_epoch = authority_epoch.clone();
+        let worker_receipt = receipt_current.clone();
+        let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            worker_receipt() && worker_epoch.load(Ordering::Acquire) == epoch
+                && worker_owner.snapshot_is_current(&worker_snapshot)
+                && worker_owner.allows_initial_create(&worker_snapshot) == allow_initial_absence
+                && worker_lease.load(Ordering::Acquire)
+        });
+        self.start_run(action, RunCommand::SnippetUpsert {
+            alias, text, owner, snapshot, epoch, authority_epoch,
+            current, receipt_current, lease,
+        }, query, source, None, window, cx);
+    }
+
     pub(super) fn start_clipboard_execute(
         &mut self, action: Action, intent: multi_launcher::clipboard_modify::parser::ClipboardModifyIntent,
         catalog: Arc<multi_launcher::clipboard_modify::model::ClipboardModifierCatalog>, canonical: String,
@@ -1986,7 +2106,7 @@ impl RootWindow {
         else {
             return;
         };
-        if let RunCommand::SnippetRun { lease, .. } = &request.command {
+        if let RunCommand::SnippetRun { lease, .. } | RunCommand::SnippetUpsert { lease, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = lease.clone();
                 let guard = cx.on_blur(&focus, window, move |_, _, _| {
@@ -1997,6 +2117,15 @@ impl RootWindow {
                 }
             } else {
                 lease.store(false, Ordering::Release);
+            }
+        }
+        if let RunCommand::SnippetUpsert { lease, .. } = &request.command {
+            let lease = lease.clone();
+            let guard = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.query_guard = Some(guard);
             }
         }
         if let RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } = &request.command {
@@ -2023,7 +2152,7 @@ impl RootWindow {
         } else {
             self.query_history.reset();
         }
-        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. }) {
+        if matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::SnippetUpsert { .. }) {
             let root = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = root.update(app, |root, cx| {
@@ -2057,6 +2186,28 @@ impl RootWindow {
                                 RunCommand::TimerCreate { guard, .. } => guard.current()
                                     && super::timer_view::current_provider(&request.query, &request.action,
                                         root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                                RunCommand::SnippetUpsert { owner, snapshot, epoch, authority_epoch, current, .. } => {
+                                    let exact_result = root.snippets_search.published.as_ref().is_some_and(|(published_query, effective, generation, published_snapshot)| {
+                                        published_query == &request.query
+                                            && *generation == root.launcher_results.generation
+                                            && published_snapshot.generation == snapshot.generation
+                                            && Arc::ptr_eq(&published_snapshot.entries, &snapshot.entries)
+                                            && super::snippets::typed_add_result_is_current(
+                                                &request.query, published_query, effective, *generation,
+                                                root.launcher_results.generation, &request.action, &snapshot.entries,
+                                                root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref(),
+                                            ).is_some()
+                                    });
+                                    root.plugin_membership_pending.is_none()
+                                        && authority_epoch.load(Ordering::Acquire) == *epoch
+                                        && exact_result
+                                        && super::snippets::search_snapshot_current(owner, snapshot)
+                                        && super::snippets::named_row_is_current(
+                                            &request.query, &request.action, snapshot, Some(owner.as_ref()),
+                                            root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref(),
+                                        )
+                                        && current()
+                                }
                                 _ => false,
                             };
                             guard_current
@@ -2094,7 +2245,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -2231,6 +2382,18 @@ impl RootWindow {
             RunCommand::ClipboardUndo(current, _) => current() && window.is_window_active(),
             RunCommand::ClipboardExecute { current, .. } => current() && window.is_window_active(),
             RunCommand::SnippetRun { current, .. } => current() && window.is_window_active(),
+            RunCommand::SnippetUpsert { owner, receipt_current, .. } => {
+                let snapshot = owner.snapshot();
+                receipt_current()
+                    && self.plugin_membership_pending.is_none()
+                    && self.launcher_results.query == receipt.request.query
+                    && self.query.read(cx).value().as_str() == receipt.request.query
+                    && super::snippets::named_row_is_current(
+                        &receipt.request.query, &receipt.request.action, &snapshot, Some(owner.as_ref()),
+                        self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+                    )
+                    && window.is_window_active()
+            }
             RunCommand::TimerCreate { guard, .. } => guard.current() && window.is_window_active(),
             RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } => {
                 receipt.result.outcome.is_ok()
@@ -2261,13 +2424,19 @@ impl RootWindow {
             _ => true,
         };
         let local_focus_owned = self.external_owner_is_current(receipt.stamp.focus.as_ref(), window, cx);
-        let current = receipt.stamp.presentation_is_current(
-            root.window_id(),
-            self.launcher_results.generation,
-            revision,
-            self.query.read(cx).value().as_str(),
-            visible,
-        ) && window.window_handle().window_id() == root.window_id()
+        let presentation_current = if let RunCommand::SnippetUpsert { .. } = &receipt.request.command {
+            receipt.stamp.root == root.window_id()
+                && receipt.stamp.visibility_revision == revision
+                && receipt.stamp.query == self.query.read(cx).value().as_str()
+                && self.launcher_results.query == receipt.request.query
+                && visible
+        } else {
+            receipt.stamp.presentation_is_current(
+                root.window_id(), self.launcher_results.generation, revision,
+                self.query.read(cx).value().as_str(), visible,
+            )
+        };
+        let current = presentation_current && window.window_handle().window_id() == root.window_id()
             && local_focus_owned && switch_current;
         if let RunCommand::TempfileClear { serial, guard, .. } = &receipt.request.command {
             self.tempfile_clear.cancel(*serial, &guard.lease);
@@ -2301,9 +2470,15 @@ impl RootWindow {
             cx.notify();
             return;
         }
-        let focus_owned = receipt
-            .stamp
-            .may_refocus(root.window_id(), window.is_window_active())
+        let may_refocus = if matches!(&receipt.request.command, RunCommand::SnippetUpsert { .. }) {
+            receipt.stamp.root == root.window_id()
+                && receipt.stamp.visibility_revision == revision
+                && receipt.stamp.query == self.query.read(cx).value().as_str()
+                && window.is_window_active()
+        } else {
+            receipt.stamp.may_refocus(root.window_id(), window.is_window_active())
+        };
+        let focus_owned = may_refocus
             && local_focus_owned
             && (!matches!(&receipt.request.command, RunCommand::HistoryReplay { .. } | RunCommand::TempfileOpen { .. })
                 || self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)));
@@ -2378,6 +2553,53 @@ impl RootWindow {
                                 });
                             } else {
                                 self.root_visibility.request_clipboard_undo_hide(revision, native.identity, receipt.stamp.generation, &receipt.request.query, lease.clone(), receipt.stamp.focus.clone(), catalog_current);
+                            }
+                        }
+                    } else if let RunCommand::SnippetUpsert { owner, lease, .. } = &receipt.request.command {
+                        if let Some(native) = self.native_window {
+                            if outcome.focus && focus_owned && switch_target.is_none() {
+                                self.query.focus_handle(cx).focus(window, cx);
+                            }
+                            let expected_query = self.query.read(cx).value().to_string();
+                            let expected_focus = window.focused(cx);
+                            if let Some(expected_focus) = expected_focus {
+                                let owner = owner.clone();
+                                let lease = lease.clone();
+                                let weak_root = cx.entity().downgrade();
+                                window.defer(cx, move |window, app| {
+                                    let _ = weak_root.update(app, |root, cx| {
+                                        if root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                            && root.native_window == Some(native)
+                                            && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                                            && root.root_visibility.visible.load(Ordering::Acquire)
+                                            && root.root_visibility.active.load(Ordering::Acquire)
+                                            && root.query.read(cx).value().as_str() == expected_query
+                                            && root.launcher_results.query == expected_query
+                                            && window.is_window_active()
+                                            && !window.has_active_dialog(cx)
+                                            && root.external_owner_is_current(Some(&expected_focus), window, cx)
+                                            && !root.restart_admission.is_fenced()
+                                            && current_foreground_identity() == Some(native.identity)
+                                        {
+                                            let snapshot = owner.snapshot();
+                                            if !owner.snapshot_is_current(&snapshot) { return; }
+                                            let current_owner = owner.clone();
+                                            let current_snapshot = snapshot.clone();
+                                            let snapshot_current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                                                current_owner.snapshot_is_current(&current_snapshot)
+                                            });
+                                            root.root_visibility.request_clipboard_undo_hide(
+                                                revision,
+                                                native.identity,
+                                                root.launcher_results.generation,
+                                                &expected_query,
+                                                lease,
+                                                Some(expected_focus),
+                                                Some(snapshot_current),
+                                            );
+                                        }
+                                    });
+                                });
                             }
                         }
                     } else {
@@ -2718,7 +2940,7 @@ mod tests {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "o".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
-            clipboard_lease: None, focus_guard: None, snippet_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(Arc::new(EffectGate::default())), omni_category_effect: true, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
         assert!(owner.defer_notes_wake_for_omni());
@@ -2742,7 +2964,7 @@ mod tests {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "timer add 5m".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
-            clipboard_lease: None, focus_guard: None, snippet_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: true, shell_handoff: false, history_effect: false,
         });
         assert!(!owner.defer_notes_wake_for_omni());
@@ -2771,7 +2993,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp new".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
-            clipboard_lease: None, focus_guard: None, snippet_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false,
             query_retire_lease: true, shell_handoff: true, history_effect: false,
         });
@@ -2803,7 +3025,7 @@ mod tests {
         owner.pending = Some(Pending {
             ticket: 1, stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "hi".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
-            clipboard_lease: None, focus_guard: None, snippet_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: true,
             query_retire_lease: false, shell_handoff: true, history_effect: true,
         });
@@ -2844,7 +3066,7 @@ mod tests {
             ticket: 1,
             stamp: Stamp { root: WindowId::from(1), generation: 1, visibility_revision: 1, query: "tmp list".into(), focus: None },
             permit: admission.admit().unwrap(), window_catalog: false, clipboard_effect: false,
-            clipboard_lease: None, focus_guard: None, snippet_effect: false,
+            clipboard_lease: None, focus_guard: None, query_guard: None, snippet_effect: false,
             omni_lease: Some(lease.clone()), omni_gate: Some(gate.clone()), omni_category_effect: false, query_retire_lease: false, shell_handoff: false, history_effect: false,
         });
         owner.retire_omni_categories_before_effect();

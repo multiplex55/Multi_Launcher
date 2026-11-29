@@ -2576,3 +2576,13 @@ Clipboard Modify carries the source, stage arguments, filters, template and pipe
 The locked `fast-dev` launcher check passed in 13.29 s. One corrected focused Nextest compile and link took 29.70 s. Run `c83a4a1e-9d44-4a14-bc01-29130d4f4fb8` passed all 50 selected cases in 14.981 s, covering editor inventory and control kinds, receipt and focus authority, transition admission, scroll isolation, and shared utility and workspace behavior. The unchanged GPUI Kit transfer primitives retain the prior ten headless case receipt in run `3fde9708-f5d0-465a-995f-992f3d9e6968`.
 
 Live Windows replay and the system clipboard stayed idle. At matched 1516 × 937 and display scaling, replay actual caret and directional selection, inner and outer scroll, Undo and Redo, losing a popup during Dock, ordinary clipboard effects, and Snippets Preview deferral with live variable input. Continue with checked typed Snippet Add and Edit, then floating attachment for the remaining applicable tools.
+
+### P0.08 Checked typed Snippet Add and Edit
+
+GPUI Search admits the stock typed `cs add <alias> <text>` and `cs edit <alias> <text>` rows and their cached query commands. It uses the existing projection and first-pipe parser, retaining Unicode, stock spacing and literal body pipes. A pipe in the alias can make the wire format name a different saved row. GPUI withholds that ambiguous result. Named Edit still opens the exact saved entry.
+
+The canonical Snippets writer checks the watched owner, complete row snapshot, exact case-sensitive alias and raw disk bytes. Only an observed first absence may create a new store, using a no-clobber write. Competing files, stale or malformed stores, removed-after-good state and duplicate exact aliases are refused. Identical text preserves the stored bytes, metadata and version. An accepted update follows stock text preparation, watched publication and one command outcome for History, Usage, clear and hide. Deferred hide is tied to the current query, focus and foreground.
+
+The locked `fast-dev` library and launcher check passed in 12.01 s. The grouped Nextest link took 16m 02s. Run `5df8fd6e-f627-43a3-aa16-6c68b1592ffa` passed all 24 launcher and command cases in 5.529 s. After correcting the fixture reset that attempted to save over deliberately malformed bytes, the library-only relink took 2m 59s. Run `ffed9875-e3c6-4fec-9689-ef80e85d445c` passed all nine persistence and command cases in 1.990 s.
+
+Matched native execution and egui readback remain open for first creation, existing updates, no-op and ordinary launcher clear/hide at 1516 × 937 with equal display scaling. The owned paired Windows profiles are prepared. Continue P0.09 Quick Notes floating attachment and checked native hosting.
