@@ -1,6 +1,7 @@
 //! Retained checked editor for the supported Mouse Gestures subset.
 use super::*;
 pub(super) mod host;
+mod recorder;
 use gpui_kit::base::Selectable;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner};
@@ -130,6 +131,7 @@ enum RowProjection {
     Query,
     Selection,
     Directions,
+    Recording { label_changed: bool },
     Execute,
 }
 
@@ -209,6 +211,8 @@ pub(super) struct GestureEditor {
     enable_lease: Option<Arc<AtomicBool>>,
     enable_blur: Option<Subscription>,
     enable_active: Option<Subscription>,
+    recording: Option<recorder::Recording>,
+    recording_preview: Option<recorder::RecordedStroke>,
 }
 
 impl GestureEditor {
@@ -226,7 +230,7 @@ impl GestureEditor {
             host_popout: false, effect_authority: Arc::new(AtomicBool::new(true)), rehosting: false, transition: None, lost_host: None,
             last_focus: host::ToolFocus::Panel,
             transition_generation: 0, operation_generation: 0, active_operation: None,
-            pending_projection: None, focus: cx.focus_handle(),
+            pending_projection: None, focus: cx.focus_handle(), recording: None, recording_preview: None,
             title_focus: cx.focus_handle(), collapse_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(), collapsed: false, initial_size,
@@ -328,6 +332,9 @@ impl GestureEditor {
         if !self.floating_mount_is_current(mount) || self.busy || self.rehosting {
             return None;
         }
+        if self.cancel_recording(cx) && escape {
+            return Some(CloseAttempt::Refused);
+        }
         if escape && self.renaming {
             self.renaming = false;
             cx.notify();
@@ -346,6 +353,7 @@ impl GestureEditor {
         let owned_focus = self.owns_floating_focus(window, cx);
         let focus_return = self.return_focus.take();
         self.open = false;
+        self.recording_preview = None;
         self.mount_owner.retire();
         self.status = None;
         cx.notify();
@@ -360,9 +368,10 @@ impl GestureEditor {
         self.collapsed
     }
 
-    fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
+    fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) {
         if self.floating_mount_is_current(mount) {
             self.collapsed = !self.collapsed;
+            self.cancel_recording(cx);
         }
     }
 
@@ -413,6 +422,7 @@ impl GestureEditor {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
+        self.recording_preview = None;
         self.selected = Some(index);
         self.selected_query = row.bindings.iter().position(|binding| binding.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
         self.selected_execute = row.bindings.iter().position(editable_executable);
@@ -426,7 +436,7 @@ impl GestureEditor {
     fn project_pending_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(projection) = self.pending_projection.take() else { return; };
         let Some(row) = &self.selected_basis else { return; };
-        if projection == RowProjection::Selection {
+        if matches!(projection, RowProjection::Selection | RowProjection::Recording { label_changed: true }) {
             self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Query) {
@@ -434,7 +444,7 @@ impl GestureEditor {
             self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
             self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
         }
-        if matches!(projection, RowProjection::Selection | RowProjection::Directions) {
+        if matches!(projection, RowProjection::Selection | RowProjection::Directions | RowProjection::Recording { .. }) {
             self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Execute) {
@@ -483,7 +493,7 @@ impl GestureEditor {
             let executable = self.selected_execute.and_then(|index| row.bindings.get(index));
             let projection = self.pending_projection;
             projection != Some(RowProjection::Selection)
-                && ((projection != Some(RowProjection::Directions)
+                && ((!matches!(projection, Some(RowProjection::Directions | RowProjection::Recording { .. }))
                 && self.tokens.read(cx).value().as_str() != row.tokens)
                 || (projection != Some(RowProjection::Query)
                     && (self.binding.read(cx).value().as_str() != binding.map_or("", |item| item.label.as_str())
@@ -682,6 +692,7 @@ impl GestureEditor {
 
     fn run(&mut self, edit: Option<GestureEdit>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        self.cancel_recording(cx);
         let Some(root) = self.root.upgrade() else { return; };
         let root = root.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
@@ -701,6 +712,7 @@ impl GestureEditor {
         };
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
+        let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
         let new_query = matches!(edit, Some(GestureEdit::SetQuery { binding: None, .. }));
@@ -764,7 +776,10 @@ impl GestureEditor {
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
                             view.snapshot = Some(snapshot);
                             if edited && let Some(index) = selection {
-                                view.selected_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned();
+                                let next_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned();
+                                let label_changed = next_basis.as_ref().zip(view.selected_basis.as_ref())
+                                    .is_some_and(|(next, previous)| next.label != previous.label);
+                                view.selected_basis = next_basis;
                                 view.pending_projection = if added {
                                     view.selected = Some(index);
                                     view.selected_query = None;
@@ -776,6 +791,9 @@ impl GestureEditor {
                                     view.adjust_binding_selection_after_removal(removed)
                                 } else if directions {
                                     Some(RowProjection::Directions)
+                                } else if recorded {
+                                    view.recording_preview = None;
+                                    Some(RowProjection::Recording { label_changed })
                                 } else if new_query {
                                     view.selected_query = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
                                     Some(RowProjection::Query)
@@ -805,7 +823,7 @@ impl GestureEditor {
                     Some(add_rename)
                 });
                 let Some(add_rename) = add_rename else { return; };
-                if !added && !directions && !execute && !new_query && removed_binding.is_none() { return; }
+                if !added && !directions && !recorded && !execute && !new_query && removed_binding.is_none() { return; }
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if !view.open || view.operation_generation != receipt.generation
                         || view.host.window_id() != receipt.host.window
@@ -883,6 +901,7 @@ impl Render for GestureEditor {
         // A surviving host can project the retained result when it next renders. The
         // automatic Rename prompt belongs only to the original foreground delivery.
         self.project_pending_row_in_current_host(window, cx);
+        self.check_recording(window, cx);
         let mut panel = div()
             .id("gesture-editor")
             .key_context("MouseGesturesPane")
@@ -897,6 +916,7 @@ impl Render for GestureEditor {
         if self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.host_popout) {
             return panel;
         }
+        panel = panel.child(self.recorder_pointer_capture(cx));
         self.observe_focus(window, cx);
         if self.pending_bind_open && !self.busy && self.snapshot.is_some() {
             let weak = cx.weak_entity();
@@ -958,14 +978,14 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         panel = panel.child(div().flex().items_center().gap_2()
-            .child(Button::new("gesture-dock").label("Dock").disabled(busy)
+            .child(Button::new("gesture-dock").label("Dock").disabled(busy || self.recording.is_some())
                 .on_click(cx.listener(|view, _, window, cx| { view.request_rehost(false, window, cx); })))
             .child(Button::new("gesture-close").label("Close").disabled(busy)
                 .on_click(cx.listener(|view, _, window, cx| view.request_native_close(window, cx)))))
             .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
                 if !window.has_active_dialog(cx)
                     && quick_help_escape_capture_should_close(&window.context_stack(), true) {
-                    view.request_native_close(window, cx);
+                    if !view.cancel_recording(cx) { view.request_native_close(window, cx); }
                     cx.stop_propagation();
                 }
             }))
@@ -976,7 +996,7 @@ impl GestureEditor {
                 {
                     window.prevent_default();
                     cx.stop_propagation();
-                    if !event.is_held { view.request_native_close(window, cx); }
+                    if !event.is_held && !view.cancel_recording(cx) { view.request_native_close(window, cx); }
                 }
             }));
         panel
@@ -1052,6 +1072,7 @@ impl GestureEditor {
             panel = panel.child(div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}"))).child(Label::new(format!("{} (read-only)", binding.label))));
         }
         if four_way {
+            panel = panel.child(self.render_recorder(index, &row, busy, cx));
             panel = self.render_directions_and_query(panel, index, &row, busy, cx);
             panel = self.render_executable(panel, index, row, busy, cx);
         } else {
@@ -1500,7 +1521,7 @@ pub(super) fn render_current_frame(
         resize_focus: editor.resize_focus.clone(),
         body_scroll: editor.body_scroll_handle(),
         collapsed,
-        busy: editor.busy || editor.rehosting,
+        busy: editor.busy || editor.rehosting || editor.recording.is_some(),
         focused: editor.owns_floating_focus(window, cx),
         palette,
         metrics,
@@ -1942,7 +1963,7 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.gesture_editor {
-            view.update(cx, |view, _| view.toggle_collapsed(mount));
+            view.update(cx, |view, cx| view.toggle_collapsed(mount, cx));
         }
         cx.notify();
     }

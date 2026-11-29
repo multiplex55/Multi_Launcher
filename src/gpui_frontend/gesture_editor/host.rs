@@ -319,6 +319,7 @@ impl GestureEditor {
     ) -> bool {
         if (self.busy && !self.initial_snapshot_pending)
             || self.rehosting
+            || self.recording.is_some()
             || self.renaming
             || self.host_popout == target_popout
             || !self.current(window, cx)
@@ -849,6 +850,8 @@ impl GestureEditor {
 
     pub(in crate::gpui_frontend) fn shutdown_host(&mut self) {
         self.open = false;
+        self.recording = None;
+        self.recording_preview = None;
         self.initial_snapshot_pending = false;
         self.busy = false;
         self.mount_owner.retire();
@@ -865,6 +868,7 @@ impl GestureEditor {
         };
         self.effect_authority.store(false, Ordering::Release);
         self.revoke_enabled_operation();
+        self.cancel_recording(cx);
         if self.renaming {
             self.rename_draft = self
                 .selected
