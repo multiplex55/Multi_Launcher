@@ -209,6 +209,16 @@ pub struct NativeGeometryBinding {
 }
 
 impl NativeGeometryBinding {
+    /// Limit interactive native resizing to a client size in logical points.
+    pub fn set_maximum_client_size(&self, width: u32, height: u32) {
+        #[cfg(windows)]
+        if let Some(binding) = &self.inner {
+            native::set_maximum_client_size(binding, width, height);
+        }
+        #[cfg(not(windows))]
+        let _ = (width, height);
+    }
+
     /// Attach to an HWND already identified by its owning frontend. The HWND
     /// must still belong to this process and the current UI thread.
     pub fn attach_checked(
@@ -337,8 +347,8 @@ mod native {
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetClientRect, GetPropW, GetWindowRect,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsZoomed, RemovePropW, SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos,
-        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_SIZING,
+        IsZoomed, MINMAXINFO, RemovePropW, SWP_NOACTIVATE, SWP_NOZORDER, SetPropW, SetWindowPos,
+        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOVING, WM_NCDESTROY, WM_SIZING,
     };
 
     const SUBCLASS_ID: usize = 0x4D4C_5554;
@@ -359,6 +369,7 @@ mod native {
         sequence: Arc<AtomicU64>,
         gesture_start: Mutex<Option<GestureStart>>,
         zoom_factor_bits: AtomicU32,
+        maximum_client_size: Mutex<Option<(u32, u32)>>,
         raw_reference_released: AtomicBool,
         wake: Arc<dyn Fn(usize) + Send + Sync>,
     }
@@ -669,6 +680,31 @@ mod native {
     ) -> LRESULT {
         let data = unsafe { &*(reference_data as *const SubclassData) };
         match message {
+            WM_GETMINMAXINFO => {
+                let maximum = *data.maximum_client_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let zoom_factor = data.zoom_factor();
+                let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                if let Some((width, height)) = maximum
+                    && lparam.0 != 0
+                    && let (Some(outer), Some(scale)) = (rect(hwnd), scale(hwnd, zoom_factor))
+                {
+                    let mut client = RECT::default();
+                    if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+                        if let (Ok(width), Ok(height)) = (
+                            scaled_dimension(width as f32, scale),
+                            scaled_dimension(height as f32, scale),
+                        ) {
+                            // Windows supplies a writable MINMAXINFO for this synchronous message.
+                            let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                            let width = width.saturating_add(outer.width().saturating_sub(client.right).max(0));
+                            let height = height.saturating_add(outer.height().saturating_sub(client.bottom).max(0));
+                            limits.ptMaxTrackSize.x = limits.ptMaxTrackSize.x.min(width).max(limits.ptMinTrackSize.x);
+                            limits.ptMaxTrackSize.y = limits.ptMaxTrackSize.y.min(height).max(limits.ptMinTrackSize.y);
+                        }
+                    }
+                }
+                return result;
+            }
             WM_ENTERSIZEMOVE => {
                 let start = rect(hwnd).and_then(|rect| {
                     scale(hwnd, data.zoom_factor()).map(|scale| GestureStart {
@@ -767,6 +803,7 @@ mod native {
             sequence,
             gesture_start: Mutex::new(None),
             zoom_factor_bits: AtomicU32::new(zoom_factor.to_bits()),
+            maximum_client_size: Mutex::new(None),
             raw_reference_released: AtomicBool::new(false),
             wake,
         });
@@ -806,6 +843,11 @@ mod native {
                 .zoom_factor_bits
                 .store(zoom_factor.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn set_maximum_client_size(binding: &SubclassBinding, width: u32, height: u32) {
+        *binding.data.maximum_client_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((width, height));
     }
 
     pub(super) fn window_handle(binding: &SubclassBinding) -> Option<usize> {

@@ -2758,3 +2758,7 @@ Continue the geometry and keyboard investigation, stock Bind action child, recor
 ### P0.18 fresh native popup sizing
 
 GPUI defers initial placement for hidden Windows windows. The checked utility host shows its HWND directly, bypassing that deferred placement. The Mouse Gestures host now applies the stock 720 × 420 client size through the existing checked geometry restore path when there is no remembered rectangle. The focused Nextest geometry calculation passed at 150% scale with a negative monitor origin. The locked launcher check and build passed. In the owned Windows profile, PID 21912 opened a 722 × 452 visible popup, including chrome. Dock returned the attached frame and the process exited 0. Native maximum size and the post-Dock keyboard check remain open.
+
+### P0.18 native popup resize limit
+
+The checked native utility geometry subclass now applies the stock 980 × 760 logical client limit for interactive Mouse Gestures resizing. The locked fast-dev launcher check and build passed. PID 14540 began at 722 × 452 visible pixels. Windows System Menu Size was driven past both limits and stopped at 982 × 792 visible pixels, including chrome. Dock returned the floating manager to the launcher and the process exited 0. This replay covers interactive sizing on the test display. Post-Dock keyboard delivery and the remaining authoring workflows stay open.

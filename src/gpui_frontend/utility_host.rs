@@ -75,6 +75,10 @@ impl ShellGeometry {
             sequence,
             Arc::new(move |_| wake.notify()),
         )?;
+        if key.as_str() == gesture_editor::host::KEY {
+            let maximum = gesture_editor::FLOATING_MAX_SIZE;
+            binding.set_maximum_client_size(maximum.width as u32, maximum.height as u32);
+        }
         Ok(Self {
             key,
             receipt,
