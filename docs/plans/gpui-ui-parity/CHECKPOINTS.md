@@ -2734,3 +2734,14 @@ The full G00–G26 goal remains open with 219 discovered GUI records and zero fu
 3. In increment B, stage and validate all seven destination Kit controls, retaining their histories, selection, picker state, scroll and exact focus. Use the stock `mouse-gestures` remembered presentation and geometry. Require exact HWND authority and positive Dock acknowledgement. Recover a lost popup to the same attached editor after issued work settles. Keep Bind action, the recorder and Mouse Gesture Settings as separate dependent slices. Use one grouped focused Nextest batch after integration. Retain matched live Windows verification as an open gate.
 
 [Execution tracking](../execution/standalone/gpui-ui-parity/INTEGRATION_STATUS.md)
+
+
+## P0.18 retained Mouse Gestures operation settlement
+
+Resumed `feat/gpui-ui-parity` at clean `47d99dad` with matching upstream. Session metadata reports Codex `0.171.0-alpha.13`, Sol 6.2 Low, workspace-write and on-request approval. Standalone CLI reports `0.151.0`. The project is trusted and the live tool exposes all five matching named roles. User and project config request the default tier and six subagents. The session receipt omits the effective tier and the tool advertises seven slots, so enforce six at dispatch. The balanced policy was committed and pushed as `8ec3a9f52`.
+
+Increment A separates retained database and Settings settlement from exact window delivery. Completion clears busy and row-enable leases, retains committed field updates for a checked window, and acknowledges the Settings writer. Automatic Rename requires the original foreground host. Focused review found a reopen race. The correction projects retained fields before reopening the snapshot. The locked fast-dev launcher check passed in 15.14 s and the corrected check in 5.07 s. The focused operation receipt test awaits grouped Nextest in increment B.
+
+The Windows controller enumerated other windows but could not bind the sandbox-launched GPUI smoke process. That owned process was stopped. A fresh interactive launch of cached `target/fast-dev/multi_launcher.exe --ui=gpui` with a disposable profile and both Paste Sequence shortcuts unset exited in about four seconds with `0xC00000FD` (stack overflow). Candidate SHA-256 `68E3A30236C41ED737BFF4CDB54B8962D2C8D9ADD2C74BF19DCCDF98307D59B0`. Search, floating-frame interaction, capture and ordinary close remain open. Retry with the next coherent candidate.
+
+Continue increment B from the [recorded handoff](#temporary-pause-for-agent-configuration-on-2026-11-29), with settlement before lost-host recovery and grouped focused verification. Readiness remains at 16 Stage 2 and three Stage 3 or higher among 19 P0 families.

@@ -72,6 +72,53 @@ pub(super) enum CloseAttempt {
     },
 }
 
+#[derive(Clone)]
+struct GestureHostReceipt {
+    mount: utility_mount::MountReceipt,
+    window: WindowId,
+    native: NativeWindow,
+    transition: u64,
+    visibility_revision: u64,
+}
+
+impl GestureHostReceipt {
+    fn owns_window(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        window: WindowId,
+        native: Option<NativeWindow>,
+        transition: u64,
+    ) -> bool {
+        self.mount.is_current()
+            && self.mount.matches(mount)
+            && self.window == window
+            && Some(self.native) == native
+            && self.transition == transition
+    }
+}
+
+#[derive(Clone)]
+struct GestureOperationReceipt {
+    host: GestureHostReceipt,
+    generation: u64,
+}
+
+impl GestureOperationReceipt {
+    fn can_settle(&self, mount: &utility_mount::MountReceipt, transition: u64, active: Option<u64>) -> bool {
+        self.host.mount.is_current()
+            && self.host.mount.matches(mount)
+            && self.host.transition == transition
+            && active == Some(self.generation)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowProjection {
+    Selection,
+    Directions,
+    Execute,
+}
+
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
         && !binding.label.contains(['\r', '\n'])
@@ -99,6 +146,11 @@ pub(super) struct GestureEditor {
     mount_owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     host: AnyWindowHandle,
+    host_native: Option<NativeWindow>,
+    transition_generation: u64,
+    operation_generation: u64,
+    active_operation: Option<u64>,
+    pending_projection: Option<RowProjection>,
     focus: FocusHandle,
     title_focus: FocusHandle,
     collapse_focus: FocusHandle,
@@ -145,7 +197,10 @@ impl GestureEditor {
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
-        Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(), focus: cx.focus_handle(),
+        Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(),
+            host_native: checked_native_window(window).ok().flatten(),
+            transition_generation: 0, operation_generation: 0, active_operation: None,
+            pending_projection: None, focus: cx.focus_handle(),
             title_focus: cx.focus_handle(), collapse_focus: cx.focus_handle(),
             close_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(), collapsed: false, initial_size,
@@ -202,6 +257,7 @@ impl GestureEditor {
             cx.notify();
             return;
         }
+        self.project_pending_row_in_current_host(window, cx);
         self.run(None, window, cx);
     }
 
@@ -288,21 +344,72 @@ impl GestureEditor {
                     && root.root_visibility.visible.load(Ordering::Acquire) && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) })
     }
 
+    fn begin_operation(&mut self, native: NativeWindow, visibility_revision: u64) -> GestureOperationReceipt {
+        self.host_native = Some(native);
+        self.operation_generation = self.operation_generation.wrapping_add(1).max(1);
+        self.active_operation = Some(self.operation_generation);
+        self.busy = true;
+        GestureOperationReceipt {
+            host: GestureHostReceipt {
+                mount: self.mount.clone(),
+                window: self.host.window_id(),
+                native,
+                transition: self.transition_generation,
+                visibility_revision,
+            },
+            generation: self.operation_generation,
+        }
+    }
+
+    fn settle_operation(&mut self, receipt: &GestureOperationReceipt) -> bool {
+        if !self.open || !receipt.can_settle(&self.mount, self.transition_generation, self.active_operation) {
+            return false;
+        }
+        self.active_operation = None;
+        self.busy = false;
+        true
+    }
+
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
         self.selected = Some(index);
         self.selected_basis = Some(row.clone());
         self.renaming = false;
-        self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
-        self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
-        let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
-        self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
-        self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
-        let executable = row.bindings.iter().find(|item| editable_executable(item));
-        self.execute_label.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.label.as_str()), window, cx));
-        self.execute_target.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.action.as_str()), window, cx));
-        self.execute_args.update(cx, |input, cx| input.set_value(executable.and_then(|item| item.args.as_deref()).unwrap_or(""), window, cx));
+        self.pending_projection = Some(RowProjection::Selection);
+        self.project_pending_row(window, cx);
         cx.notify();
+    }
+
+    fn project_pending_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(projection) = self.pending_projection.take() else { return; };
+        let Some(row) = &self.selected_basis else { return; };
+        if projection == RowProjection::Selection {
+            self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
+            let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+            self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
+            self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
+        }
+        if matches!(projection, RowProjection::Selection | RowProjection::Directions) {
+            self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
+        }
+        if matches!(projection, RowProjection::Selection | RowProjection::Execute) {
+            let executable = row.bindings.iter().find(|item| editable_executable(item));
+            self.execute_label.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.label.as_str()), window, cx));
+            self.execute_target.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.action.as_str()), window, cx));
+            self.execute_args.update(cx, |input, cx| input.set_value(executable.and_then(|item| item.args.as_deref()).unwrap_or(""), window, cx));
+        }
+    }
+
+    fn project_pending_row_in_current_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_projection.is_some()
+            && self.open
+            && self.mount.is_current()
+            && self.host.window_id() == window.window_handle().window_id()
+            && self.host_native.is_some()
+            && checked_native_window(window).ok().flatten() == self.host_native
+        {
+            self.project_pending_row(window, cx);
+        }
     }
 
     fn dirty(&self, cx: &App) -> bool {
@@ -310,10 +417,16 @@ impl GestureEditor {
         let row = self.selected_basis.as_ref().is_some_and(|row| {
             let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
             let executable = row.bindings.iter().find(|item| editable_executable(item));
-            self.tokens.read(cx).value().to_string() != row.tokens || self.binding.read(cx).value().to_string() != binding.map_or("", |item| item.label.as_str()) || self.query.read(cx).value().to_string() != binding.map_or("", |item| item.action.as_str())
-                || self.execute_label.read(cx).value().as_str() != executable.map_or("", |item| item.label.as_str())
-                || self.execute_target.read(cx).value().as_str() != executable.map_or("", |item| item.action.as_str())
-                || self.execute_args.read(cx).value().as_str() != executable.and_then(|item| item.args.as_deref()).unwrap_or("")
+            let projection = self.pending_projection;
+            projection != Some(RowProjection::Selection)
+                && ((projection != Some(RowProjection::Directions)
+                && self.tokens.read(cx).value().as_str() != row.tokens)
+                || self.binding.read(cx).value().as_str() != binding.map_or("", |item| item.label.as_str())
+                || self.query.read(cx).value().as_str() != binding.map_or("", |item| item.action.as_str())
+                || (projection != Some(RowProjection::Execute)
+                    && (self.execute_label.read(cx).value().as_str() != executable.map_or("", |item| item.label.as_str())
+                        || self.execute_target.read(cx).value().as_str() != executable.map_or("", |item| item.action.as_str())
+                        || self.execute_args.read(cx).value().as_str() != executable.and_then(|item| item.args.as_deref()).unwrap_or(""))))
         });
         preferences || row || self.renaming || self.rename_draft.is_some()
     }
@@ -325,7 +438,7 @@ impl GestureEditor {
     }
 
     fn present_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let Some((index, expected)) = self.selected.zip(self.selected_basis.clone()) else { return; };
         let initial = self.rename_draft.as_ref().filter(|(saved_index, saved_row, _)| *saved_index == index && saved_row == &expected).map(|(_, _, name)| name.clone()).unwrap_or_else(|| expected.label.clone());
         self.name.update(cx, |input, cx| input.set_value(&initial, window, cx));
@@ -371,17 +484,16 @@ impl GestureEditor {
     }
 
     fn run(&mut self, edit: Option<GestureEdit>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
         let root = root.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
         let Some(native) = root.native_window else { return; };
+        if checked_native_window(window).ok().flatten() != Some(native) { return; }
         let visibility = root.root_visibility.clone();
         let admission = root.restart_admission.clone();
         let settings_path = root.settings_path.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        let receipt = self.mount.clone();
-        let effect_receipt = receipt.clone();
         let owner = self.owner.clone();
         let snapshot = self.snapshot.clone();
         let added = matches!(edit, Some(GestureEdit::Add));
@@ -405,12 +517,13 @@ impl GestureEditor {
             self.enable_lease = Some(lease.clone());
             Some(lease)
         } else { None };
-        self.busy = true;
+        let receipt = self.begin_operation(native, revision);
+        let effect_host = receipt.host.clone();
         self.status = None;
         let host = self.host;
         let task = cx.background_executor().spawn(async move {
             let durable_settings = (!row_enabled).then(|| multi_launcher::settings::Settings::read_mouse_gesture_preferences(&settings_path));
-            let current = || effect_receipt.is_current() && native_current(&visibility, revision, native)
+            let current = || effect_host.mount.is_current() && native_current(&visibility, effect_host.visibility_revision, effect_host.native)
                 && enabled_lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire) && !admission.is_fenced());
             let result = match edit {
                 Some(edit) => owner.commit_editor(&snapshot.ok_or_else(|| anyhow::anyhow!("Reload the gesture list first"))?, edit, current),
@@ -422,9 +535,9 @@ impl GestureEditor {
             let _permit = permit;
             let outcome = task.await;
             if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) { return; }
-                    view.busy = false;
+                let add_rename = view.update(cx, |view, cx| {
+                    if !view.settle_operation(&receipt) { return None; }
+                    let mut add_rename = false;
                     if row_enabled { view.enable_lease = None; view.enable_blur = None; view.enable_active = None; }
                     match outcome {
                         Ok((Ok(mut snapshot), durable)) if view.owner.editor_snapshot_is_current(&snapshot) => {
@@ -439,24 +552,47 @@ impl GestureEditor {
                             }
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
                             view.snapshot = Some(snapshot);
-                            if added { if let Some(index) = selection { view.select(index, window, cx); } }
-                            else if edited && let Some(index) = selection { view.selected_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned(); }
-                            if directions && let Some(row) = &view.selected_basis { view.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx)); }
-                            if execute && let Some(row) = &view.selected_basis {
-                                if let Some(binding) = row.bindings.iter().find(|item| editable_executable(item)) {
-                                    view.execute_label.update(cx, |input, cx| input.set_value(&binding.label, window, cx));
-                                    view.execute_target.update(cx, |input, cx| input.set_value(&binding.action, window, cx));
-                                    view.execute_args.update(cx, |input, cx| input.set_value(binding.args.as_deref().unwrap_or(""), window, cx));
-                                }
+                            if edited && let Some(index) = selection {
+                                view.selected_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned();
+                                view.pending_projection = if added {
+                                    view.selected = Some(index);
+                                    view.renaming = false;
+                                    add_rename = true;
+                                    Some(RowProjection::Selection)
+                                } else if directions {
+                                    Some(RowProjection::Directions)
+                                } else if execute && view.selected_basis.as_ref().is_some_and(|row| row.bindings.iter().any(editable_executable)) {
+                                    Some(RowProjection::Execute)
+                                } else {
+                                    None
+                                };
                             }
                             if row_enabled { view.status = Some("Gesture enabled setting saved.".into()); }
-                            if added && view.current(window, cx) { view.present_rename(window, cx); }
-                            else if renamed { view.renaming = false; view.rename_draft = None; }
+                            if renamed { view.renaming = false; view.rename_draft = None; }
                         }
                         Ok((Ok(_), _)) => view.status = Some("Gesture list changed; reload it.".into()),
                         Ok((Err(error), _)) | Err(error) => view.status = Some(error.to_string()),
                     }
                     cx.notify();
+                    Some(add_rename)
+                });
+                let Some(add_rename) = add_rename else { return; };
+                if !added && !directions && !execute { return; }
+                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    if !view.open || view.operation_generation != receipt.generation
+                        || view.host.window_id() != receipt.host.window
+                        || view.host_native != Some(receipt.host.native)
+                        || !receipt.host.owns_window(&view.mount, window.window_handle().window_id(),
+                            checked_native_window(window).ok().flatten(), view.transition_generation)
+                    {
+                        return;
+                    }
+                    view.project_pending_row(window, cx);
+                    if add_rename && view.root.upgrade().is_some_and(|root| {
+                        native_current(&root.read(cx).root_visibility, receipt.host.visibility_revision, receipt.host.native)
+                    }) {
+                        view.present_rename(window, cx);
+                    }
                 });
             }
         }).detach();
@@ -464,7 +600,7 @@ impl GestureEditor {
     }
 
     fn save_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || !self.settings_baseline_valid || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        if self.busy || self.pending_projection.is_some() || !self.settings_baseline_valid || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let Some(snapshot) = self.snapshot.clone() else { return; };
         let changes: Vec<_> = [Change { field: Field::MouseGesturesEnabled, baseline: Value::Bool(snapshot.enabled), desired: Value::Bool(self.enabled) }, Change { field: Field::MouseGesturesPracticeMode, baseline: Value::Bool(snapshot.practice_mode), desired: Value::Bool(self.practice) }].into_iter().filter(|change| change.baseline != change.desired).collect();
         let apply_enabled = if self.enabled != snapshot.enabled { Some(self.enabled) } else { self.pending_apply.and_then(|pair| pair.0) };
@@ -473,21 +609,20 @@ impl GestureEditor {
         let root = root.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
         let Some(native) = root.native_window else { return; };
+        if checked_native_window(window).ok().flatten() != Some(native) { return; }
         let workers = root.settings_save_workers.clone();
         let settings_path = root.settings_path.clone();
         let (receiver, token) = match workers.begin_scoped_preferences_save(settings_path.clone(), changes.clone()) { Ok(result) => result, Err(error) => { self.status = Some(error); cx.notify(); return; } };
         let visibility = root.root_visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        let mount = self.mount.clone();
-        let check = mount.clone();
         let owner = self.owner.clone();
         let enabled = self.enabled; let practice = self.practice;
-        let host = self.host;
-        self.busy = true;
+        let receipt = self.begin_operation(native, revision);
+        let effect_host = receipt.host.clone();
         let task = cx.background_executor().spawn(async move {
             let ack = match receiver.recv() { Ok(Ok(ack)) => ack, Ok(Err(error)) => return (false, Err(error.to_string())), Err(_) => return (false, Err("Settings writer ended without acknowledgement".to_owned())) };
             if !settings_actions::ack_matches(&changes, &ack) { return (false, Err("Settings acknowledgement changed".into())); }
-            let current = || check.is_current() && native_current(&visibility, revision, native);
+            let current = || effect_host.mount.is_current() && native_current(&visibility, effect_host.visibility_revision, effect_host.native);
             let result = multi_launcher::settings::Settings::with_checked_mouse_gesture_preferences(&settings_path, Some(enabled), Some(practice), || owner.apply_saved_preferences(apply_enabled, apply_practice, current)).and_then(|result| match result {
                 multi_launcher::plugins::mouse_gestures::GpuiGestureCapture::Failed(error) => Err(error),
                 other => Ok((format!("Saved. Capture: {other:?}"), owner.editor_snapshot().ok())),
@@ -498,20 +633,17 @@ impl GestureEditor {
             let _permit = permit;
             let (saved, result) = task.await;
             workers.acknowledge_boolean_preference_save(token.id());
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, _window, cx| {
-                    if !mount.is_current() || !mount.matches(&view.mount) { return; }
-                    view.busy = false;
-                    if saved && let Some(snapshot) = view.snapshot.as_mut() { snapshot.enabled = enabled; snapshot.practice_mode = practice; }
-                    if saved { view.pending_apply = Some((apply_enabled, apply_practice)); }
-                    view.status = Some(match result {
-                        Ok((message, snapshot)) => { view.pending_apply = None; if let Some(mut snapshot) = snapshot.filter(|snapshot| view.owner.editor_snapshot_is_current(snapshot)) { snapshot.enabled = enabled; snapshot.practice_mode = practice; view.snapshot = Some(snapshot); } message }
-                        Err(error) if saved => format!("Settings saved; capture could not be applied: {error}. Retry capture."),
-                        Err(error) => format!("Could not save preferences: {error}"),
-                    });
-                    cx.notify();
+            let _ = weak.update(cx, |view, cx| {
+                if !view.settle_operation(&receipt) { return; }
+                if saved && let Some(snapshot) = view.snapshot.as_mut() { snapshot.enabled = enabled; snapshot.practice_mode = practice; }
+                if saved { view.pending_apply = Some((apply_enabled, apply_practice)); }
+                view.status = Some(match result {
+                    Ok((message, snapshot)) => { view.pending_apply = None; if let Some(mut snapshot) = snapshot.filter(|snapshot| view.owner.editor_snapshot_is_current(snapshot)) { snapshot.enabled = enabled; snapshot.practice_mode = practice; view.snapshot = Some(snapshot); } message }
+                    Err(error) if saved => format!("Settings saved; capture could not be applied: {error}. Retry capture."),
+                    Err(error) => format!("Could not save preferences: {error}"),
                 });
-            }
+                cx.notify();
+            });
         }).detach();
         cx.notify();
     }
@@ -519,6 +651,9 @@ impl GestureEditor {
 
 impl Render for GestureEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A surviving host can project the retained result when it next renders. The
+        // automatic Rename prompt belongs only to the original foreground delivery.
+        self.project_pending_row_in_current_host(window, cx);
         let mut panel = div()
             .id("gesture-editor")
             .key_context("MouseGesturesPane")
@@ -527,7 +662,7 @@ impl Render for GestureEditor {
             .gap_2()
             .w_full()
             .p_3();
-        let busy = self.busy;
+        let busy = self.busy || self.pending_projection.is_some();
         let receipt = self.mount.clone();
         panel = panel.child(Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !view.busy && receipt.is_current() && view.current(window, cx) { view.enabled = !view.enabled; cx.notify(); }
@@ -1183,14 +1318,51 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        FLOATING_DEFAULT_SIZE, FLOATING_MAX_SIZE, FLOATING_MIN_SIZE, collapsed_geometry,
-        current_provider, title_drag_geometry,
+        FLOATING_DEFAULT_SIZE, FLOATING_MAX_SIZE, FLOATING_MIN_SIZE, ForegroundIdentity,
+        GestureHostReceipt, GestureOperationReceipt, NativeWindow, WindowId, collapsed_geometry,
+        current_provider, title_drag_geometry, utility_mount::MountOwner,
     };
     use multi_launcher::actions::Action;
     use crate::gpui_frontend::{
         AppliedWindowSize,
         floating_workspace::{FloatingWindowKey, FloatingWorkspace, MountIdentity, PointerKind},
     };
+
+    #[test]
+    fn gesture_operation_settles_after_window_loss_for_exact_retained_owner() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let native = NativeWindow {
+            identity: ForegroundIdentity { hwnd: 0x1234, process_id: 10, thread_id: 11 },
+        };
+        let receipt = GestureOperationReceipt {
+            host: GestureHostReceipt {
+                mount: mount.clone(),
+                window: WindowId::from(23),
+                native,
+                transition: 4,
+                visibility_revision: 2,
+            },
+            generation: 9,
+        };
+
+        assert!(receipt.host.owns_window(&mount, WindowId::from(23), Some(native), 4));
+        assert!(!receipt.host.owns_window(&mount, WindowId::from(23), None, 4));
+        assert!(!receipt.host.owns_window(&mount, WindowId::from(24), Some(native), 4));
+        let recycled = NativeWindow {
+            identity: ForegroundIdentity { process_id: 12, ..native.identity },
+        };
+        assert!(!receipt.host.owns_window(&mount, WindowId::from(23), Some(recycled), 4));
+        assert!(!receipt.host.owns_window(&mount, WindowId::from(23), Some(native), 5));
+
+        assert!(receipt.can_settle(&mount, 4, Some(9)));
+        assert!(!receipt.can_settle(&mount, 4, None));
+        assert!(!receipt.can_settle(&mount, 4, Some(8)));
+        assert!(!receipt.can_settle(&mount, 5, Some(9)));
+        assert!(!receipt.can_settle(&MountOwner::default().attach(), 4, Some(9)));
+        owner.retire();
+        assert!(!receipt.can_settle(&mount, 4, Some(9)));
+    }
 
     #[test]
     fn floating_geometry_uses_stock_mouse_gesture_size_and_limits() {
