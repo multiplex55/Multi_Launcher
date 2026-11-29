@@ -2,6 +2,8 @@
 
 Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) and required [Execution Strategy](EXECUTION_STRATEGY.md). G00–G07 have active or completed checkpoints. G10 has Folder Size, File Lock and Duplicate Finder work. G11 has the checked Downloads Triage Inspect route. G13 includes Clipboard History, Clipboard Modify, Snippets and Create Temp File. G14 covers JSON, XML and Regex workflows. G23 includes Toast Log and Activity Center.
 
+The overall goal is temporarily paused for the user’s agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Current resumption checkpoint](CHECKPOINTS.md#temporary-pause-for-agent-configuration-on-2026-11-29)
+
 The initial program has 27 goals. All remain on **one migration branch**, with one active source writer. The numerical table records ownership and dependencies. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
 
 | Goal | Outcome and packet | Dependencies | Current stage |
