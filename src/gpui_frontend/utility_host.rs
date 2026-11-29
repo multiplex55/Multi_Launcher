@@ -2,7 +2,26 @@
 use super::json_utility::JsonWorkspace;
 use super::utility_mount::UtilityPopup;
 use super::*;
-use multi_launcher::settings::{RememberedPresentation, UtilityToolKey};
+use multi_launcher::settings::{RememberedPresentation, SavedWindowPosition, UtilityToolKey};
+
+fn default_popup_geometry(
+    metrics: NativeWindowMetrics,
+    client_size: (f32, f32),
+) -> Option<NativeWindowGeometry> {
+    let scale = metrics.scale_factor;
+    let width = metrics.outer.width() as f32;
+    let height = metrics.outer.height() as f32;
+    let outer_width = client_size.0 + (width - metrics.client_width as f32).max(0.0) / scale;
+    let outer_height = client_size.1 + (height - metrics.client_height as f32).max(0.0) / scale;
+    NativeWindowGeometry::new(
+        SavedWindowPosition {
+            x: (metrics.outer.left as f32 + width / 2.0) / scale - outer_width / 2.0,
+            y: (metrics.outer.top as f32 + height / 2.0) / scale - outer_height / 2.0,
+        },
+        PreferredWindowSize { width: outer_width, height: outer_height },
+        scale,
+    ).ok()
+}
 
 pub(super) fn shell_geometry_mount_is_current(
     mounted_in_popup: bool,
@@ -2472,10 +2491,19 @@ impl RootWindow {
                 };
                 let mounted_receipt = cx.update(|app| workspace.read(app).receipt());
                 let requires_activation = cx.update(|app| workspace.read(app).transfer_requires_activation());
-                if let (Some(native), Some(geometry)) = (native, geometry) {
+                if let Some(native) = native {
                     if mounted_receipt.is_current() && native_window_is_valid(native) {
                         if let Some(target) = checked_geometry_target(native) {
-                            if let Err(error) = restore_native_window_geometry(
+                            // The native show path bypasses GPUI's deferred hidden-window placement.
+                            let geometry = geometry.or_else(|| {
+                                if T::KIND != utility_mount::UtilityKind::MouseGestures {
+                                    return None;
+                                }
+                                native_window_metrics(target, 1.0).ok().flatten()
+                                    .and_then(|metrics| default_popup_geometry(metrics, T::INITIAL))
+                            });
+                            if let Some(geometry) = geometry
+                                && let Err(error) = restore_native_window_geometry(
                                 target,
                                 Some(geometry),
                                 (T::MINIMUM.0 as i32, T::MINIMUM.1 as i32),
@@ -2961,6 +2989,22 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_popup_keeps_client_size_and_centers_in_logical_coordinates() {
+        use super::{NativeWindowMetrics, NativeWindowRect, default_popup_geometry};
+
+        let metrics = NativeWindowMetrics {
+            outer: NativeWindowRect { left: -1600, top: 0, right: 0, bottom: 1000 },
+            client_width: 1576,
+            client_height: 940,
+            scale_factor: 1.5,
+        };
+        let geometry = default_popup_geometry(metrics, (720.0, 420.0)).unwrap();
+        assert_eq!(geometry.size.width, 736.0);
+        assert_eq!(geometry.size.height, 460.0);
+        assert!((geometry.position.x * 1.5 + 1352.0).abs() < 0.01);
+        assert!((geometry.position.y * 1.5 - 155.0).abs() < 0.01);
+    }
     use super::super::{
         ForegroundIdentity, HashWakeSignal, NativeWindow, RootVisibilityRequest, hash_dock,
         utility_mount,
