@@ -610,13 +610,13 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) auto_scroll: AutoScroll,
 }
 
-/// Failure while preparing a plain Textarea state transfer between hosts.
+/// Failure while preparing an ordinary plain-text input transfer between hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextareaTransferError {
     /// An IME composition is still active in either state.
     CompositionActive,
-    /// The source or destination contains token-backed content that a plain
-    /// Textarea transfer cannot represent.
+    /// The source or destination is masked, uses incompatible single-line
+    /// controls, or contains token-backed content that plain transfer cannot represent.
     NonPlainTextContent,
     /// The destination text does not match the source text.
     TextMismatch,
@@ -624,11 +624,11 @@ pub enum TextareaTransferError {
     StaleReceipt,
 }
 
-/// Opaque proof that a compatible pair of ordinary Textarea states was
-/// inspected together. Receipts are single-use and must be validated again at
-/// the host-switch commit point before any receipt is applied.
-#[must_use = "preflight every editor pair and validate all receipts before applying any transfer"]
-pub struct TextareaTransferReceipt {
+/// Error type returned by single-line [`InputState`](crate::input::InputState)
+/// transfer preflight, validation and apply.
+pub type InputTransferError = TextareaTransferError;
+
+struct PlainTextTransferReceipt<M: InputModeKind> {
     source_identity: usize,
     destination_identity: usize,
     source_document_revision: u64,
@@ -643,12 +643,29 @@ pub struct TextareaTransferReceipt {
     destination_cursor_line_end_affinity: bool,
     source_scroll_offset: Point<Pixels>,
     destination_scroll_offset: Point<Pixels>,
+    _mode: std::marker::PhantomData<fn() -> M>,
 }
+
+/// Opaque proof that a compatible pair of ordinary Textarea states was
+/// inspected together. Receipts are single-use and must be validated again at
+/// the host-switch commit point before any receipt is applied.
+#[must_use = "preflight every editor pair and validate all receipts before applying any transfer"]
+pub struct TextareaTransferReceipt(PlainTextTransferReceipt<crate::input::TextareaMode>);
 
 /// A single-use Textarea transfer receipt validated against its original
 /// source and destination. Applying it cannot reject or partially move state.
 #[must_use = "apply every validated editor transfer before switching hosts"]
-pub struct ValidatedTextareaTransfer(TextareaTransferReceipt);
+pub struct ValidatedTextareaTransfer(PlainTextTransferReceipt<crate::input::TextareaMode>);
+
+/// Opaque proof that a compatible pair of unmasked single-line Input states
+/// was inspected together. Receipts are mode-specific and bind both exact
+/// editor instances.
+#[must_use = "validate this receipt at the host-switch commit point"]
+pub struct InputTransferReceipt(PlainTextTransferReceipt<crate::input::InputMode>);
+
+/// Single-use validated state transfer for ordinary single-line Input states.
+#[must_use = "apply the validated input transfer before switching hosts"]
+pub struct ValidatedInputTransfer(PlainTextTransferReceipt<crate::input::InputMode>);
 
 /// Accessibility presentation for the editor's existing keyboard-focus boundary.
 ///
@@ -6802,7 +6819,9 @@ mod tests {
         cx.update(|app| {
             source.input.update(app, |source, cx| {
                 destination.input.update(cx, |destination, cx| {
-                    destination.apply_prevalidated_transfer_from(source, transfer, cx);
+                    destination
+                        .apply_prevalidated_transfer_from(source, transfer, cx)
+                        .unwrap();
                 })
             });
         });
@@ -6857,22 +6876,32 @@ mod tests {
             });
             window.draw(cx).clear(cx);
         });
-        let source_scroll = source_visual.update(|_, cx| {
-            source.input.read(cx).scroll_offset()
-        });
+        let source_scroll = source_visual.update(|_, cx| source.input.read(cx).scroll_offset());
         assert!(source_scroll.y < px(0.0));
         assert!(source_scroll.y > px(-10_000.0));
 
-        let receipt = source_visual.update(|_, cx| {
-            source.input.read(cx).preflight_transfer_to(&destination.input.read(cx))
-        }).unwrap();
-        let transfer = source_visual.update(|_, cx| {
-            source.input.read(cx).validate_transfer_to(&destination.input.read(cx), receipt)
-        }).unwrap();
+        let receipt = source_visual
+            .update(|_, cx| {
+                source
+                    .input
+                    .read(cx)
+                    .preflight_transfer_to(&destination.input.read(cx))
+            })
+            .unwrap();
+        let transfer = source_visual
+            .update(|_, cx| {
+                source
+                    .input
+                    .read(cx)
+                    .validate_transfer_to(&destination.input.read(cx), receipt)
+            })
+            .unwrap();
         source_visual.update(|_, cx| {
             source.input.update(cx, |source, cx| {
                 destination.input.update(cx, |destination, cx| {
-                    destination.apply_prevalidated_transfer_from(source, transfer, cx);
+                    destination
+                        .apply_prevalidated_transfer_from(source, transfer, cx)
+                        .unwrap();
                     assert_eq!(destination.deferred_scroll_offset, Some(source_scroll));
                 })
             });
@@ -6889,9 +6918,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn textarea_transfer_preflight_rejects_composition_and_text_mismatch(
-        cx: &mut TestAppContext,
-    ) {
+    fn textarea_transfer_preflight_rejects_composition_and_text_mismatch(cx: &mut TestAppContext) {
         let source = InputView::build_textarea(cx, |state| state.default_value("source"));
         let destination = InputView::build_textarea(cx, |state| state.default_value("source"));
         source
@@ -7019,6 +7046,422 @@ mod tests {
                 f(crate::input::InputState::new(window, cx))
             })
         }
+    }
+
+    #[gpui::test]
+    fn input_transfer_preserves_unicode_reversed_selection_and_undo_redo(cx: &mut TestAppContext) {
+        let source = InputView::build(cx, |state| state.default_value("a🙂bc"));
+        let destination = InputView::build(cx, |state| state.default_value("aΩ🙂bc"));
+
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.set_selected_range(1..1, cx);
+                    state.replace_text_in_range(None, "Ω", window, cx);
+                    state.set_selected_range_with_direction(1..2, true, cx);
+                    state.replace_text_in_range(None, "Ж", window, cx);
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aΩ🙂bc");
+                    assert_eq!(state.selected_range(), 1..3);
+                    assert!(state.is_selection_reversed());
+                    assert_eq!(state.cursor(), 1);
+                    state.cursor_line_end_affinity = true;
+                });
+            })
+            .unwrap();
+
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        let transfer = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&destination.input.read(app), receipt)
+                .unwrap()
+        });
+        cx.update(|app| {
+            source.input.update(app, |source, cx| {
+                destination.input.update(cx, |destination, cx| {
+                    destination
+                        .apply_prevalidated_transfer_from(source, transfer, cx)
+                        .unwrap();
+                })
+            });
+        });
+
+        cx.update(|app| {
+            let state = destination.input.read(app);
+            assert_eq!(state.value().as_ref(), "aΩ🙂bc");
+            assert_eq!(state.selected_range(), 1..3);
+            assert!(state.is_selection_reversed());
+            assert_eq!(state.cursor(), 1);
+            assert!(state.cursor_line_end_affinity);
+        });
+
+        destination
+            .window_handle
+            .update(cx, |_, window, cx| {
+                destination.input.update(cx, |state, cx| {
+                    state.redo(&Redo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aЖ🙂bc");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aΩ🙂bc");
+                    assert_eq!(state.selected_range(), 1..3);
+                    assert!(state.is_selection_reversed());
+                    state.redo(&Redo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aЖ🙂bc");
+                    state.set_selected_range(3..3, cx);
+                    state.replace_text_in_range(None, "!", window, cx);
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aЖ🙂bc");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "aΩ🙂bc");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn input_transfer_preflight_rejects_composition_masking_and_special_controls(
+        cx: &mut TestAppContext,
+    ) {
+        let source = InputView::build(cx, |state| state.default_value("source"));
+        let destination = InputView::build(cx, |state| state.default_value("source"));
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.replace_and_mark_text_in_range(None, "preedit", None, window, cx);
+                    assert!(matches!(
+                        state.preflight_transfer_to(&destination.input.read(cx)),
+                        Err(InputTransferError::CompositionActive),
+                    ));
+                });
+            })
+            .unwrap();
+
+        let masked = InputView::build(cx, |state| state.masked(true).default_value("secret"));
+        let plain_secret = InputView::build(cx, |state| state.default_value("secret"));
+        assert!(matches!(
+            cx.update(|app| masked
+                .input
+                .read(app)
+                .preflight_transfer_to(&plain_secret.input.read(app))),
+            Err(InputTransferError::NonPlainTextContent),
+        ));
+
+        let formatted = InputView::build(cx, |state| state.mask_pattern("99").default_value("12"));
+        let plain_number = InputView::build(cx, |state| state.default_value("12"));
+        assert!(matches!(
+            cx.update(|app| formatted
+                .input
+                .read(app)
+                .preflight_transfer_to(&plain_number.input.read(app))),
+            Err(InputTransferError::NonPlainTextContent),
+        ));
+
+        let mismatched = InputView::build(cx, |state| state.default_value("different"));
+        let mismatch = cx.update(|app| {
+            plain_number
+                .input
+                .read(app)
+                .preflight_transfer_to(&mismatched.input.read(app))
+        });
+        assert!(matches!(mismatch, Err(InputTransferError::TextMismatch)));
+    }
+
+    #[gpui::test]
+    fn input_transfer_receipt_rejects_wrong_editor_and_changed_generation(cx: &mut TestAppContext) {
+        let source = InputView::build(cx, |state| state.default_value("same"));
+        let destination = InputView::build(cx, |state| state.default_value("same"));
+        let other_destination = InputView::build(cx, |state| state.default_value("same"));
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        let wrong_editor = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&other_destination.input.read(app), receipt)
+        });
+        assert!(matches!(
+            wrong_editor,
+            Err(InputTransferError::StaleReceipt)
+        ));
+
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.set_selected_range(4..4, cx);
+                    state.replace_text_in_range(None, "!", window, cx);
+                });
+            })
+            .unwrap();
+        let stale = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&destination.input.read(app), receipt)
+        });
+        assert!(matches!(stale, Err(InputTransferError::StaleReceipt)));
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "same");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn input_transfer_apply_rejects_wrong_editor_without_moving_history(cx: &mut TestAppContext) {
+        let source = InputView::build(cx, |state| state.default_value("same!"));
+        let destination = InputView::build(cx, |state| state.default_value("same"));
+        let other_source = InputView::build(cx, |state| state.default_value("same!"));
+        let other_destination = InputView::build(cx, |state| state.default_value("same"));
+
+        for view in [&source, &other_source] {
+            view.window_handle
+                .update(cx, |_, window, cx| {
+                    view.input.update(cx, |state, cx| {
+                        state.set_selected_range(4..5, cx);
+                        state.replace_text_in_range(None, "", window, cx);
+                    });
+                })
+                .unwrap();
+        }
+
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        let transfer = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&destination.input.read(app), receipt)
+                .unwrap()
+        });
+        let refused = cx.update(|app| {
+            other_source.input.update(app, |source, cx| {
+                other_destination.input.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, transfer, cx)
+                })
+            })
+        });
+        assert!(matches!(refused, Err(InputTransferError::StaleReceipt)));
+
+        other_source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                other_source.input.update(cx, |state, cx| {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "same!");
+                });
+            })
+            .unwrap();
+        cx.update(|app| {
+            assert_eq!(destination.input.read(app).value().as_ref(), "same");
+            assert_eq!(other_destination.input.read(app).value().as_ref(), "same");
+        });
+    }
+
+    #[gpui::test]
+    fn input_transfer_apply_rechecks_eligibility_and_source_snapshot(cx: &mut TestAppContext) {
+        let source = InputView::build(cx, |state| state.default_value("same!"));
+        let destination = InputView::build(cx, |state| state.default_value("same"));
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.set_selected_range(4..5, cx);
+                    state.replace_text_in_range(None, "", window, cx);
+                });
+            })
+            .unwrap();
+
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        let transfer = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&destination.input.read(app), receipt)
+                .unwrap()
+        });
+        destination
+            .window_handle
+            .update(cx, |_, window, cx| {
+                destination.input.update(cx, |state, cx| {
+                    state.set_masked(true, window, cx);
+                });
+            })
+            .unwrap();
+        let refused = cx.update(|app| {
+            source.input.update(app, |source, cx| {
+                destination.input.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, transfer, cx)
+                })
+            })
+        });
+        assert!(matches!(
+            refused,
+            Err(InputTransferError::NonPlainTextContent)
+        ));
+
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "same!");
+                });
+            })
+            .unwrap();
+        cx.update(|app| {
+            assert_eq!(destination.input.read(app).value().as_ref(), "same");
+        });
+
+        let source = InputView::build(cx, |state| state.default_value("same!"));
+        let destination = InputView::build(cx, |state| state.default_value("same"));
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.set_selected_range(4..5, cx);
+                    state.replace_text_in_range(None, "", window, cx);
+                });
+            })
+            .unwrap();
+        let receipt = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .preflight_transfer_to(&destination.input.read(app))
+                .unwrap()
+        });
+        let transfer = cx.update(|app| {
+            source
+                .input
+                .read(app)
+                .validate_transfer_to(&destination.input.read(app), receipt)
+                .unwrap()
+        });
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.undo_manager.break_transaction_coalescing();
+                    state.set_selected_range(4..4, cx);
+                    state.replace_text_in_range(None, "?", window, cx);
+                });
+            })
+            .unwrap();
+        let refused = cx.update(|app| {
+            source.input.update(app, |source, cx| {
+                destination.input.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, transfer, cx)
+                })
+            })
+        });
+        assert!(matches!(refused, Err(InputTransferError::StaleReceipt)));
+
+        source
+            .window_handle
+            .update(cx, |_, window, cx| {
+                source.input.update(cx, |state, cx| {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "same");
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value().as_ref(), "same!");
+                });
+            })
+            .unwrap();
+        cx.update(|app| {
+            assert_eq!(destination.input.read(app).value().as_ref(), "same");
+        });
+    }
+
+    #[gpui::test]
+    fn input_transfer_restores_deferred_horizontal_scroll_after_layout(cx: &mut TestAppContext) {
+        let text = "x".repeat(500);
+        let source_text = text.clone();
+        let source = InputView::build(cx, move |state| state.default_value(source_text));
+        let destination = InputView::build(cx, move |state| state.default_value(text));
+        let mut source_visual = VisualTestContext::from_window(source.window_handle.into(), cx);
+        source_visual.update(|window, cx| window.draw(cx).clear(cx));
+        source_visual.update(|_, cx| {
+            source.input.update(cx, |state, cx| {
+                state.set_selected_range(450..450, cx);
+            });
+        });
+        source_visual.update(|window, cx| window.draw(cx).clear(cx));
+        let source_scroll = source_visual.update(|_, cx| source.input.read(cx).scroll_offset());
+        assert!(source_scroll.x < px(0.0));
+
+        let receipt = source_visual
+            .update(|_, cx| {
+                source
+                    .input
+                    .read(cx)
+                    .preflight_transfer_to(&destination.input.read(cx))
+            })
+            .unwrap();
+        let transfer = source_visual
+            .update(|_, cx| {
+                source
+                    .input
+                    .read(cx)
+                    .validate_transfer_to(&destination.input.read(cx), receipt)
+            })
+            .unwrap();
+        source_visual.update(|_, cx| {
+            source.input.update(cx, |source, cx| {
+                destination.input.update(cx, |destination, cx| {
+                    destination
+                        .apply_prevalidated_transfer_from(source, transfer, cx)
+                        .unwrap();
+                    assert_eq!(destination.deferred_scroll_offset, Some(source_scroll));
+                })
+            });
+        });
+
+        let mut destination_visual =
+            VisualTestContext::from_window(destination.window_handle.into(), &source_visual.cx);
+        destination_visual.update(|window, cx| window.draw(cx).clear(cx));
+        destination_visual.update(|_, cx| {
+            let state = destination.input.read(cx);
+            assert_eq!(state.scroll_offset(), source_scroll);
+            assert!(state.deferred_scroll_offset.is_none());
+        });
     }
 
     /// Sends one trackpad packet straight to the input.
@@ -13660,37 +14103,51 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
     }
 }
 
-/// Methods that only ordinary multi-line text offers.
-impl InputBaseState<crate::input::TextareaMode> {
-    /// Whether an IME composition is active or awaiting its final commit.
-    pub fn has_active_composition(&self) -> bool {
+impl<M: InputModeKind> InputBaseState<M> {
+    fn transfer_has_active_composition(&self) -> bool {
         self.ime_marked_range.is_some() || self.ime_original_text.is_some()
     }
 
-    /// Check whether this ordinary Textarea can transfer its native editing
-    /// history and selection to `destination`.
-    ///
-    /// This check does not modify either state. The destination must already
-    /// have been created for its own Window and initialized with the same text.
-    pub fn preflight_transfer_to(
+    fn check_plain_transfer_eligibility(
         &self,
-        destination: &Self,
-    ) -> Result<TextareaTransferReceipt, TextareaTransferError> {
-        if self.has_active_composition() || destination.has_active_composition() {
+        single_line: bool,
+    ) -> Result<(), TextareaTransferError> {
+        if self.transfer_has_active_composition() {
             return Err(TextareaTransferError::CompositionActive);
         }
-        if self.inline_tokens.is_some()
-            || self.pending_token.is_some()
-            || destination.inline_tokens.is_some()
-            || destination.pending_token.is_some()
+        if M::CODE_EDITOR || self.inline_tokens.is_some() || self.pending_token.is_some() {
+            return Err(TextareaTransferError::NonPlainTextContent);
+        }
+        if single_line
+            && (M::MULTI_LINE
+                || self.masked
+                || !self.mask_pattern.is_none()
+                || self.pattern.is_some()
+                || self.validate.is_some()
+                || self.number_min.is_some()
+                || self.number_max.is_some()
+                || self.number_step.as_ref().is_some_and(|step| match step {
+                    NumberStep::Fixed(value) => *value != 1.0,
+                    NumberStep::ByValue(_) => true,
+                }))
         {
             return Err(TextareaTransferError::NonPlainTextContent);
         }
+        Ok(())
+    }
+
+    fn preflight_plain_transfer_to(
+        &self,
+        destination: &Self,
+        single_line: bool,
+    ) -> Result<PlainTextTransferReceipt<M>, TextareaTransferError> {
+        self.check_plain_transfer_eligibility(single_line)?;
+        destination.check_plain_transfer_eligibility(single_line)?;
         if self.text != destination.text {
             return Err(TextareaTransferError::TextMismatch);
         }
 
-        Ok(TextareaTransferReceipt {
+        Ok(PlainTextTransferReceipt {
             source_identity: std::ptr::from_ref(self) as usize,
             destination_identity: std::ptr::from_ref(destination) as usize,
             source_document_revision: self.document_revision,
@@ -13709,21 +14166,28 @@ impl InputBaseState<crate::input::TextareaMode> {
             destination_scroll_offset: destination
                 .deferred_scroll_offset
                 .unwrap_or_else(|| destination.scroll_handle.offset()),
+            _mode: std::marker::PhantomData,
         })
     }
 
-    /// Recheck a preflight receipt at the final host-switch boundary.
-    ///
-    /// The returned capability is tied to these exact editor states and can
-    /// only be consumed once by [`Self::apply_prevalidated_transfer_from`].
-    pub fn validate_transfer_to(
+    fn validate_plain_transfer_to(
         &self,
         destination: &Self,
-        receipt: TextareaTransferReceipt,
-    ) -> Result<ValidatedTextareaTransfer, TextareaTransferError> {
-        if self.has_active_composition() || destination.has_active_composition() {
-            return Err(TextareaTransferError::CompositionActive);
-        }
+        receipt: PlainTextTransferReceipt<M>,
+        single_line: bool,
+    ) -> Result<PlainTextTransferReceipt<M>, TextareaTransferError> {
+        self.validate_plain_transfer_snapshot(destination, &receipt, single_line)?;
+        Ok(receipt)
+    }
+
+    fn validate_plain_transfer_snapshot(
+        &self,
+        destination: &Self,
+        receipt: &PlainTextTransferReceipt<M>,
+        single_line: bool,
+    ) -> Result<(), TextareaTransferError> {
+        self.check_plain_transfer_eligibility(single_line)?;
+        destination.check_plain_transfer_eligibility(single_line)?;
         let source_scroll_offset = self
             .deferred_scroll_offset
             .unwrap_or_else(|| self.scroll_handle.offset());
@@ -13748,31 +14212,47 @@ impl InputBaseState<crate::input::TextareaMode> {
         {
             return Err(TextareaTransferError::StaleReceipt);
         }
-        Ok(ValidatedTextareaTransfer(receipt))
+        Ok(())
     }
 
-    /// Move the native editing history and current editing position from a
-    /// prevalidated source into this destination. Call only after every editor
-    /// pair in the host transition has been preflighted and validated.
-    pub fn apply_prevalidated_transfer_from(
+    fn apply_prevalidated_plain_transfer_from(
         &mut self,
         source: &mut Self,
-        transfer: ValidatedTextareaTransfer,
+        receipt: PlainTextTransferReceipt<M>,
+        single_line: bool,
         cx: &mut Context<Self>,
-    ) {
-        let receipt = transfer.0;
+    ) -> Result<(), TextareaTransferError> {
+        source.validate_plain_transfer_snapshot(self, &receipt, single_line)?;
         debug_assert_eq!(receipt.source_identity, std::ptr::from_ref(source) as usize);
-        debug_assert_eq!(receipt.destination_identity, std::ptr::from_ref(self) as usize);
+        debug_assert_eq!(
+            receipt.destination_identity,
+            std::ptr::from_ref(self) as usize
+        );
         debug_assert_eq!(receipt.source_document_revision, source.document_revision);
-        debug_assert_eq!(receipt.destination_document_revision, self.document_revision);
+        debug_assert_eq!(
+            receipt.destination_document_revision,
+            self.document_revision
+        );
         debug_assert_eq!(receipt.source_text, source.text);
         debug_assert_eq!(receipt.destination_text, self.text);
         debug_assert_eq!(source.text, self.text);
         debug_assert_eq!(receipt.source_selections, source.selections);
-        debug_assert_eq!(receipt.source_selected_word_range, source.selected_word_range);
+        debug_assert_eq!(receipt.destination_selections, self.selections);
+        debug_assert_eq!(
+            receipt.source_selected_word_range,
+            source.selected_word_range
+        );
+        debug_assert_eq!(
+            receipt.destination_selected_word_range,
+            self.selected_word_range
+        );
         debug_assert_eq!(
             receipt.source_cursor_line_end_affinity,
             source.cursor_line_end_affinity
+        );
+        debug_assert_eq!(
+            receipt.destination_cursor_line_end_affinity,
+            self.cursor_line_end_affinity
         );
         debug_assert_eq!(
             receipt.source_scroll_offset,
@@ -13780,8 +14260,8 @@ impl InputBaseState<crate::input::TextareaMode> {
                 .deferred_scroll_offset
                 .unwrap_or_else(|| source.scroll_handle.offset())
         );
-        debug_assert!(!source.has_active_composition());
-        debug_assert!(!self.has_active_composition());
+        debug_assert!(!source.transfer_has_active_composition());
+        debug_assert!(!self.transfer_has_active_composition());
 
         source.undo_manager.break_transaction_coalescing();
         self.undo_manager = std::mem::replace(&mut source.undo_manager, UndoManager::new());
@@ -13796,6 +14276,93 @@ impl InputBaseState<crate::input::TextareaMode> {
         self.last_selected_range = None;
         self.ime_anchor = None;
         cx.notify();
+        Ok(())
+    }
+}
+
+/// State transfer for a plain, unmasked, ordinary single-line Input.
+impl InputBaseState<crate::input::InputMode> {
+    /// Check whether this ordinary Input can transfer its native editing
+    /// history and selection to `destination`.
+    ///
+    /// Masked inputs, formatted or validated controls, inline-token content,
+    /// active IME composition and mismatched text are refused. The destination
+    /// must be a fresh Input state created for its own Window with the same text.
+    pub fn preflight_transfer_to(
+        &self,
+        destination: &Self,
+    ) -> Result<InputTransferReceipt, InputTransferError> {
+        self.preflight_plain_transfer_to(destination, true)
+            .map(InputTransferReceipt)
+    }
+
+    /// Recheck a preflight receipt at the final host-switch boundary.
+    pub fn validate_transfer_to(
+        &self,
+        destination: &Self,
+        receipt: InputTransferReceipt,
+    ) -> Result<ValidatedInputTransfer, InputTransferError> {
+        self.validate_plain_transfer_to(destination, receipt.0, true)
+            .map(ValidatedInputTransfer)
+    }
+
+    /// Move the native editing history and position into this fresh Input.
+    /// Apply only after all editor pairs have been preflighted and validated.
+    /// Returns an error if either state changed or became ineligible since validation.
+    pub fn apply_prevalidated_transfer_from(
+        &mut self,
+        source: &mut Self,
+        transfer: ValidatedInputTransfer,
+        cx: &mut Context<Self>,
+    ) -> Result<(), InputTransferError> {
+        self.apply_prevalidated_plain_transfer_from(source, transfer.0, true, cx)
+    }
+}
+
+/// Methods that only ordinary multi-line text offers.
+impl InputBaseState<crate::input::TextareaMode> {
+    /// Whether an IME composition is active or awaiting its final commit.
+    pub fn has_active_composition(&self) -> bool {
+        self.transfer_has_active_composition()
+    }
+
+    /// Check whether this ordinary Textarea can transfer its native editing
+    /// history and selection to `destination`.
+    ///
+    /// This check does not modify either state. The destination must already
+    /// have been created for its own Window and initialized with the same text.
+    pub fn preflight_transfer_to(
+        &self,
+        destination: &Self,
+    ) -> Result<TextareaTransferReceipt, TextareaTransferError> {
+        self.preflight_plain_transfer_to(destination, false)
+            .map(TextareaTransferReceipt)
+    }
+
+    /// Recheck a preflight receipt at the final host-switch boundary.
+    ///
+    /// The returned capability is tied to these exact editor states and can
+    /// only be consumed once by [`Self::apply_prevalidated_transfer_from`].
+    pub fn validate_transfer_to(
+        &self,
+        destination: &Self,
+        receipt: TextareaTransferReceipt,
+    ) -> Result<ValidatedTextareaTransfer, TextareaTransferError> {
+        self.validate_plain_transfer_to(destination, receipt.0, false)
+            .map(ValidatedTextareaTransfer)
+    }
+
+    /// Move the native editing history and current editing position from a
+    /// prevalidated source into this destination. Call only after every editor
+    /// pair in the host transition has been preflighted and validated. Returns
+    /// an error if either state changed or became ineligible since validation.
+    pub fn apply_prevalidated_transfer_from(
+        &mut self,
+        source: &mut Self,
+        transfer: ValidatedTextareaTransfer,
+        cx: &mut Context<Self>,
+    ) -> Result<(), TextareaTransferError> {
+        self.apply_prevalidated_plain_transfer_from(source, transfer.0, false, cx)
     }
 
     /// Create a multi-line text state.

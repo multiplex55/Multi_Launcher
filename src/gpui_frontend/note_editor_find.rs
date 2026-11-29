@@ -21,13 +21,23 @@ fn byte_offset_for_char(text: &str, index: usize) -> usize {
 
 pub(super) struct FindOwner {
     pub(super) model: NoteFindState,
-    query: Entity<InputState>,
-    replacement: Entity<InputState>,
-    _query_sub: Subscription,
-    _replacement_sub: Subscription,
-    controls: [FocusHandle; 5],
-    epoch: u64,
+    pub(super) query: Entity<InputState>,
+    pub(super) replacement: Entity<InputState>,
+    pub(super) _query_sub: Subscription,
+    pub(super) _replacement_sub: Subscription,
+    pub(super) controls: [FocusHandle; 5],
+    pub(super) epoch: u64,
 }
+
+pub(super) struct PreparedInputs {
+    pub query: Entity<InputState>,
+    pub replacement: Entity<InputState>,
+    pub transfer_receipts: Option<(InputTransferReceipt, InputTransferReceipt)>,
+    pub query_sub: Subscription,
+    pub replacement_sub: Subscription,
+    pub controls: [FocusHandle; 5],
+}
+
 impl FindOwner {
     pub(super) fn new(window: &mut Window, cx: &mut Context<NoteEditor>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
@@ -45,10 +55,66 @@ impl FindOwner {
                 cx.notify();
             }
         });
-        let replacement_sub = cx.subscribe(&replacement, |_: &mut NoteEditor, _, event: &InputEvent, cx| {
+        let replacement_sub = cx.subscribe_in(&replacement, window, |_: &mut NoteEditor, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
         Self { model: NoteFindState::default(), query, replacement, _query_sub: query_sub, _replacement_sub: replacement_sub, controls: std::array::from_fn(|_| cx.focus_handle()), epoch: 0 }
+    }
+
+    pub(super) fn prepare_inputs(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<NoteEditor>,
+        transfer_state: bool,
+    ) -> Result<PreparedInputs, String> {
+        let query_value = self.query.read(cx).value().to_string();
+        let replacement_value = self.replacement.read(cx).value().to_string();
+        let query = cx.new(|cx| InputState::new(window, cx).default_value(query_value).placeholder("Find"));
+        let replacement = cx.new(|cx| InputState::new(window, cx).default_value(replacement_value).placeholder("Replace"));
+        let transfer_receipts = if transfer_state {
+            Some((
+                self.query.read(cx)
+                    .preflight_transfer_to(&query.read(cx))
+                    .map_err(super::transfer_error_feedback)?,
+                self.replacement.read(cx)
+                    .preflight_transfer_to(&replacement.read(cx))
+                    .map_err(super::transfer_error_feedback)?,
+            ))
+        } else {
+            None
+        };
+        let query_sub = cx.subscribe_in(&query, window, |view: &mut NoteEditor, input: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<NoteEditor>| {
+            if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value().to_string();
+                let nonempty = !query.is_empty();
+                if view.find.model.set_query(query) && nonempty && view.find.model.is_open()
+                    && input.focus_handle(cx).is_focused(window)
+                    && view.find_available(window, cx) && !view.find_composing(window, cx)
+                {
+                    view.select_current_find(window, cx);
+                }
+                cx.notify();
+            }
+        });
+        let replacement_sub = cx.subscribe_in(&replacement, window, |_: &mut NoteEditor, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) { cx.notify(); }
+        });
+        Ok(PreparedInputs {
+            query,
+            replacement,
+            transfer_receipts,
+            query_sub,
+            replacement_sub,
+            controls: std::array::from_fn(|_| cx.focus_handle()),
+        })
+    }
+
+    pub(super) fn install_inputs(&mut self, inputs: PreparedInputs) {
+        self.query = inputs.query;
+        self.replacement = inputs.replacement;
+        self._query_sub = inputs.query_sub;
+        self._replacement_sub = inputs.replacement_sub;
+        self.controls = inputs.controls;
     }
 }
 impl NoteEditor {
@@ -148,7 +214,7 @@ impl NoteEditor {
         let count = self.find.model.results(source.as_str()).len();
         let current = self.find.model.current_index(source.as_str()).map_or(0, |index| index + 1);
         let receipt = self.find_receipt(cx);
-        let blocked = self.pending || self.decision.is_some();
+        let blocked = self.pending || self.transition_pending || self.decision.is_some();
         let mut first = div().flex().gap_2().items_center().child(Input::new(&self.find.query).readonly(blocked).aria_label("Find note text")).child(Label::new(format!("{current} / {count}")));
         let mut second = div().flex().gap_2().items_center().child(Input::new(&self.find.replacement).readonly(blocked).aria_label("Replace note text"));
         for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find")] {

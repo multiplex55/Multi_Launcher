@@ -22,6 +22,7 @@ mod file_lock;
 mod duplicate_finder;
 mod quick_notes;
 mod note_editor;
+mod note_editor_host;
 mod multi_manager;
 mod multi_manager_paths;
 mod file_search_handoff;
@@ -134,7 +135,7 @@ use std::{
 use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::base::Disableable;
 use gpui_kit::base::{Checkbox, CheckboxIndicator, CheckboxState};
-use gpui_kit::base::input::{TextareaTransferError, TextareaTransferReceipt};
+use gpui_kit::base::input::{InputTransferReceipt, TextareaTransferError, TextareaTransferReceipt};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{
     IndentInline, InputEvent, MoveDown, MoveLeft, MovePageDown, MovePageUp, MoveRight, MoveUp,
@@ -234,6 +235,7 @@ pub(crate) struct LauncherSearchStartup {
     pub calculator_settings: Option<serde_json::Value>,
     pub omni_settings: Option<serde_json::Value>,
     pub note_settings: multi_launcher::settings::NoteSettings,
+    pub note_panel_default_size: (f32, f32),
     pub note_provider_settings: Option<serde_json::Value>,
     pub note_save_on_close: bool,
     pub note_confirm_discard: bool,
@@ -316,6 +318,7 @@ struct LauncherSearchCatalog {
     branding: launcher_header::Branding,
     calculator_settings: Option<serde_json::Value>,
     note_settings: multi_launcher::settings::NoteSettings,
+    note_panel_default_size: (f32, f32),
     note_provider_settings: Option<serde_json::Value>,
     note_save_on_close: bool,
     note_confirm_discard: bool,
@@ -416,6 +419,7 @@ impl LauncherSearchCatalog {
             branding: startup.branding,
             calculator_settings: startup.calculator_settings,
             note_settings: startup.note_settings,
+            note_panel_default_size: startup.note_panel_default_size,
             note_provider_settings: startup.note_provider_settings,
             note_save_on_close: startup.note_save_on_close,
             note_confirm_discard: startup.note_confirm_discard,
@@ -2670,6 +2674,7 @@ struct RootWindow {
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
     quick_notes_view: Option<Entity<quick_notes::QuickNotesView>>,
     note_editors: note_editor::Owner,
+    note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
     multi_manager_paths: Option<Entity<multi_manager_paths::PathsView>>,
@@ -2719,6 +2724,7 @@ struct RootWindow {
     hash_rehost_revision: Arc<AtomicU64>,
     hash_window_close_subscriptions: Vec<(AnyWindowHandle, Subscription)>,
     hash_retiring_windows: Vec<RetiringHashWindow>,
+    note_retiring_windows: Vec<note_editor_host::RetiringWindow>,
     hash_presentation_feedback: Arc<Mutex<Option<String>>>,
     launcher_search_error: Option<String>,
     hash_open_error: Option<String>,
@@ -3647,6 +3653,19 @@ fn intercept_root_pane_escape(
             view.handle_escape(window, cx, receipt.held)
         }));
     }
+    if note_editor
+        && let Some(view) = state.editor_for_native_note_window(
+            window.window_handle().window_id(),
+            receipt.hwnd,
+            cx,
+        )
+    {
+        let handled = view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held));
+        if handled && !receipt.held {
+            root.update(cx, |root, _| root.pane_escape_latched = true);
+        }
+        return handled;
+    }
     if !state.root_visibility.active.load(Ordering::Acquire)
         || !state.root_visibility.visible.load(Ordering::Acquire)
         || !state.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
@@ -3899,6 +3918,7 @@ enum RootCloseBlocker {
     DuplicateFinder,
     QuickNotes,
     NoteEditor,
+    NoteEditorRetiring,
     MultiManager,
     CalculationPad,
     AppWrite,
@@ -5759,9 +5779,10 @@ impl RootWindow {
         {
             return false;
         }
-        let mut preferred = self
-            .floating_workspace
-            .preferred_size(key, note_editor::FLOATING_FACTORY_SIZE);
+        let fallback = self.note_editors.editor_by_window_key(key, cx)
+            .map(|editor| editor.read(cx).preferred_size())
+            .unwrap_or(note_editor::FLOATING_FACTORY_SIZE);
+        let mut preferred = self.floating_workspace.preferred_size(key, fallback);
         let step = match key_name {
             "ArrowLeft" => { preferred.width -= 16.0; true }
             "ArrowRight" => { preferred.width += 16.0; true }
@@ -6510,6 +6531,7 @@ impl RootWindow {
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(quick_notes::WAIT.into()); }
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
+        if !self.note_retiring_windows.is_empty() { return Err("A Note Editor native window has not retired.".into()); }
         if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(multi_manager::WAIT.into()); }
         if self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(multi_manager_paths::WAIT.into()); }
         if self.multi_manager_paths_uncertain { return Err("Cancel MultiManager paths, close and manually relaunch to reconcile.".into()); }
@@ -11900,6 +11922,7 @@ impl RootWindow {
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
             Some(RootCloseBlocker::QuickNotes) => { self.restart_status = Some(quick_notes::WAIT.to_owned()); }
             Some(RootCloseBlocker::NoteEditor) => { self.restart_status = Some(note_editor::WAIT.to_owned()); }
+            Some(RootCloseBlocker::NoteEditorRetiring) => { self.restart_status = Some("Wait for the Note Editor native window to finish closing before quitting Multi Launcher.".to_owned()); }
             Some(RootCloseBlocker::MultiManager) => { self.restart_status = Some(multi_manager::WAIT.to_owned()); }
             Some(RootCloseBlocker::CalculationPad) => { self.restart_status = Some(calculation_pad::WAIT.to_owned()); }
             Some(RootCloseBlocker::TempfileAlias) => { self.restart_status = Some(tempfile_alias::WAIT.to_owned()); }
@@ -12047,6 +12070,7 @@ impl RootWindow {
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::DuplicateFinder); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::QuickNotes); }
         if self.note_editors.blocks_close(cx) { return Some(RootCloseBlocker::NoteEditor); }
+        if !self.note_retiring_windows.is_empty() { return Some(RootCloseBlocker::NoteEditorRetiring); }
         if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) || self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::MultiManager); }
         if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::CalculationPad); }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
@@ -12297,7 +12321,7 @@ impl Render for RootWindow {
             }
             let Some(fitted) = self.floating_workspace.fitted_rect(
                 *key,
-                note_editor::FLOATING_FACTORY_SIZE,
+                self.floating_workspace.preferred_size(*key, editor.preferred_size()),
                 note_available_size,
             ) else {
                 continue;
@@ -13490,14 +13514,16 @@ impl HashGeneratorWindow {
 
         source.text.update(cx, |source, cx| {
             self.text.update(cx, |destination, cx| {
-                destination.apply_prevalidated_transfer_from(source, text_transfer, cx);
+                destination.apply_prevalidated_transfer_from(source, text_transfer, cx)
             })
-        });
+        })
+        .map_err(hash_transfer_error_feedback)?;
         source.expected.update(cx, |source, cx| {
             self.expected.update(cx, |destination, cx| {
-                destination.apply_prevalidated_transfer_from(source, expected_transfer, cx);
+                destination.apply_prevalidated_transfer_from(source, expected_transfer, cx)
             })
-        });
+        })
+        .map_err(hash_transfer_error_feedback)?;
         Ok(())
     }
 
@@ -14463,6 +14489,8 @@ enum RootVisibilityRequest {
     GestureQuery(gesture_query::Request),
     DockHash(hash_dock::Reveal),
     DockUtility(utility_mount::UtilityKind, hash_dock::UtilityReveal),
+    DockNote(note_editor_host::DockReveal),
+    FocusNote(note_editor_host::FocusReveal),
     HideAfterExternalLaunch(u64),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
@@ -14497,6 +14525,133 @@ fn utility_dock_ack_allowed(activated: bool, delivered: bool, current: bool) -> 
 }
 
 impl RootWindow {
+    fn note_dock_candidate_current(
+        &self,
+        reveal: &note_editor_host::DockTarget,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let key = floating_workspace::FloatingWindowKey::NoteEditor(reveal.receipt.key);
+        self.root_window.is_some_and(|root| root.window_id() == window.window_handle().window_id())
+            && self.native_window.is_some_and(|native| native_window_is_valid(native))
+            && self.note_native_hosts.get(reveal.receipt.key).is_some_and(|host| {
+                let inherited = note_editor_host::InheritedSource {
+                    key: reveal.receipt.key,
+                    native: host.native,
+                    host: host.receipt,
+                };
+                host.window.window_id() == reveal.receipt.source_window
+                    && host.native == reveal.gesture.source
+                    && host.receipt.key == reveal.receipt.key
+                    && host.receipt.mount == reveal.receipt.mount
+                    && self.inherited_note_host_current(inherited, cx)
+            })
+            && self.note_editors.editor_by_window_key(key, cx).is_some_and(|editor| {
+                editor.read(cx).pending_transition_current(
+                    reveal.receipt,
+                    window.window_handle().window_id(),
+                )
+            })
+            && !self.restart_admission.is_fenced()
+    }
+
+    fn focus_note_dock_candidate(
+        &mut self,
+        reveal: &note_editor_host::DockTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.note_dock_candidate_current(reveal, window, cx) { return false; }
+        let key = floating_workspace::FloatingWindowKey::NoteEditor(reveal.receipt.key);
+        self.note_editors.editor_by_window_key(key, cx).is_some_and(|editor| {
+            editor.update(cx, |view, cx| {
+                view.focus_pending_destination(reveal.receipt, reveal.focus, window, cx)
+            })
+        })
+    }
+
+    fn note_dock_focus_is_current(
+        &self,
+        reveal: &note_editor_host::DockTarget,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.note_dock_candidate_current(reveal, window, cx)
+            && self.note_editors.editor_by_window_key(
+                floating_workspace::FloatingWindowKey::NoteEditor(reveal.receipt.key),
+                cx,
+            ).is_some_and(|editor| editor.read(cx).pending_focus_is_exact(
+                reveal.receipt,
+                reveal.focus,
+                window,
+                cx,
+            ))
+    }
+
+    fn note_focus_target_current(
+        &self,
+        target: note_editor_host::FocusTarget,
+        window: &Window,
+        cx: &App,
+        require_focus: bool,
+    ) -> bool {
+        let Some(root_window) = self.root_window else { return false; };
+        let Some(native) = self.native_window.filter(|native| native_window_is_valid(*native)) else { return false; };
+        if root_window.window_id() != window.window_handle().window_id()
+            || self.restart_admission.is_fenced()
+        {
+            return false;
+        }
+        self.note_editors.editor_by_window_key(
+            floating_workspace::FloatingWindowKey::NoteEditor(target.key), cx,
+        ).is_some_and(|editor| {
+            editor.read(cx).attached_focus_target_current(
+                target.key,
+                target.mount,
+                target.transition,
+                target.presentation,
+                root_window.window_id(),
+                native,
+            ) && (!require_focus || editor.read(cx).exact_editor_focus_is_current(window, cx))
+        })
+    }
+
+    fn note_focus_source_current(&self, target: note_editor_host::FocusTarget, cx: &App) -> bool {
+        match target.source {
+            note_editor_host::FocusSource::Popup(source) => {
+                self.inherited_note_host_current(source, cx)
+                    && current_foreground_identity() == Some(source.native.identity)
+            }
+            note_editor_host::FocusSource::ClosedHost { receipt, expected_foreground } => {
+                receipt.key == target.key
+                    && expected_foreground.is_none_or(|expected| current_foreground_identity() == Some(expected))
+            }
+        }
+    }
+
+    fn focus_note_target(
+        &mut self,
+        target: note_editor_host::FocusTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.note_focus_target_current(target, window, cx, false)
+            || !self.note_focus_source_current(target, cx)
+            || !self.utility_dock_focus_available(window, cx)
+        {
+            return false;
+        }
+        let key = floating_workspace::FloatingWindowKey::NoteEditor(target.key);
+        let focused = self.note_editors.editor_by_window_key(key, cx).is_some_and(|editor| {
+            editor.update(cx, |view, cx| {
+                view.focus_attached_window(window, cx);
+                view.exact_editor_focus_is_current(window, cx)
+            })
+        });
+        if focused { self.floating_workspace.raise(key); }
+        focused
+    }
+
     fn gesture_query_destination_available(&self, window: &mut Window, cx: &mut App) -> bool {
         let contexts = window.context_stack();
         !self.file_menu_open && !self.settings_menu_open && !self.help_menu_open
@@ -14559,6 +14714,11 @@ impl RootVisibilityRequest {
             Self::GestureQuery(request) => request.revision == revision && request.owner.is_current(&request.release) && !newer_pending,
             Self::DockHash(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::DockUtility(_, reveal) => reveal.gesture.visibility_revision == revision && reveal.mount.is_current() && !newer_pending,
+            Self::DockNote(reveal) => reveal.target.gesture.visibility_revision == revision && !newer_pending,
+            Self::FocusNote(reveal) => note_editor_host::focus_visibility_revision_current(
+                reveal.visibility_revision,
+                revision,
+            ) && !newer_pending,
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
                 | Self::HideAfterClipboardUndo(expected, _, _, _, _, _, _) => {
@@ -14568,7 +14728,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::GestureQuery(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -14701,12 +14861,12 @@ impl RootVisibility {
             let Ok(mut pending) = self.requested_visible.lock() else {
                 return false;
             };
-            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _)))
+            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_)))
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _)))
-                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _));
+                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
                 matches!(pending.as_ref(), Some(RootVisibilityRequest::GestureQuery(_))),
                 matches!(&request, RootVisibilityRequest::GestureQuery(_)),
@@ -14751,6 +14911,40 @@ impl RootVisibility {
             acknowledgement,
         })).then_some((receiver, accepted_revision))
     }
+    fn request_note_visible(
+        &self,
+        gesture: hash_dock::Gesture,
+        receipt: note_editor_host::TransitionReceipt,
+        focus: Option<note_editor::EditorFocus>,
+    ) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
+        let signal = Arc::new(HashWakeSignal::default());
+        let accepted_revision = Arc::new(AtomicU64::new(0));
+        let request = RootVisibilityRequest::DockNote(note_editor_host::DockReveal {
+            target: note_editor_host::DockTarget { gesture, receipt, focus },
+            acknowledgement: note_editor_host::DockAcknowledgement {
+                signal: signal.clone(),
+                accepted_revision: accepted_revision.clone(),
+            },
+        });
+        self.queue_visible(request).then_some((signal, accepted_revision))
+    }
+    fn request_note_focus(
+        &self,
+        target: note_editor_host::FocusTarget,
+    ) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
+        let signal = Arc::new(HashWakeSignal::default());
+        let accepted_revision = Arc::new(AtomicU64::new(0));
+        let visibility_revision = self.request_revision.load(Ordering::Acquire);
+        let request = RootVisibilityRequest::FocusNote(note_editor_host::FocusReveal {
+            target,
+            visibility_revision,
+            acknowledgement: note_editor_host::DockAcknowledgement {
+                signal: signal.clone(),
+                accepted_revision: accepted_revision.clone(),
+            },
+        });
+        self.queue_visible(request).then_some((signal, accepted_revision))
+    }
     fn request_utility_visible(&self, kind: utility_mount::UtilityKind, gesture: hash_dock::Gesture, mount: utility_mount::MountReceipt) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
         let receiver = Arc::new(HashWakeSignal::default());
         let accepted = Arc::new(AtomicU64::new(0));
@@ -14790,6 +14984,8 @@ impl RootVisibility {
             }
             RootVisibilityRequest::DockHash(_) => true,
             RootVisibilityRequest::DockUtility(_, _) => true,
+            RootVisibilityRequest::DockNote(_) => true,
+            RootVisibilityRequest::FocusNote(_) => true,
             RootVisibilityRequest::HideAfterExternalLaunch(_) => false,
             RootVisibilityRequest::HideAfterWindowClose(_, _, _, _) => false,
             RootVisibilityRequest::HideAfterClipboardUndo(_, root, _, _, lease, _, _) => {
@@ -15521,6 +15717,8 @@ pub(crate) fn run_foundation_window(
                 duplicate_finder_view: None,
                 quick_notes_view: None,
                 note_editors: note_editor::Owner::default(),
+                note_native_hosts: note_editor_host::HostOwner::default(),
+                note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
                 multi_manager_auto: multi_manager_auto_for_root.clone(),
                 multi_manager_paths: None,
@@ -16095,6 +16293,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::QuickNotes) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(quick_notes::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::NoteEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(note_editor::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::NoteEditorRetiring) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Note Editor native window to finish closing before closing Multi Launcher.".to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::MultiManager) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(multi_manager::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::CalculationPad) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(calculation_pad::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TempfileAlias) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(tempfile_alias::WAIT.to_owned()); cx.notify(); }); false }
@@ -16419,7 +16618,7 @@ pub(crate) fn run_foundation_window(
                         );
                     }
 
-                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::GestureQuery(_))) {
+                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_))) {
                         visibility.current_visible_revision(native_window).is_some()
                     } else { visibility.visible.load(Ordering::Acquire) };
                     let hotkey_for_conditional = requested_visible.as_ref()
@@ -16473,6 +16672,14 @@ pub(crate) fn run_foundation_window(
                         RootVisibilityRequest::DockUtility(kind, reveal) => Some((reveal.gesture, None, Some((reveal.mount.clone(), *kind)))),
                         _ => None,
                     });
+                    let mut dock_note_reveal = requested_visible.as_ref().and_then(|request| match request {
+                        RootVisibilityRequest::DockNote(reveal) => Some(reveal.target),
+                        _ => None,
+                    });
+                    let mut focus_note_reveal = requested_visible.as_ref().and_then(|request| match request {
+                        RootVisibilityRequest::FocusNote(reveal) => Some(reveal.target),
+                        _ => None,
+                    });
                     let utility_destination_current = dock_reveal.as_ref().and_then(|(_, _, utility)| utility.as_ref()).is_none_or(|(receipt, kind)| {
                         update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
                             root.native_window == Some(native_window)
@@ -16488,12 +16695,29 @@ pub(crate) fn run_foundation_window(
                             && native_window_is_valid(gesture.source)
                             && !restart_admission_for_hotkey.is_fenced()
                     });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !utility_destination_current {
+                    let note_dock_current = dock_note_reveal.as_ref().is_none_or(|reveal| {
+                        reveal.gesture.foreground_authorized
+                            && current_foreground_identity() == Some(reveal.gesture.source.identity)
+                            && native_window_is_valid(reveal.gesture.source)
+                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                                root.note_dock_candidate_current(reveal, window, app)
+                            }).unwrap_or(false)
+                    });
+                    let note_focus_current = focus_note_reveal.as_ref().is_none_or(|reveal| {
+                        update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                            root.note_focus_source_current(*reveal, app)
+                                && root.note_focus_target_current(*reveal, window, app, false)
+                                && root.utility_dock_focus_available(window, app)
+                        }).unwrap_or(false)
+                    });
+                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !note_focus_current || !utility_destination_current {
                         None
                     } else {
                         requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
                     };
                     let dock_reveal = accepted_visible.is_some().then_some(dock_reveal).flatten();
+                    dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
+                    focus_note_reveal = accepted_visible.is_some().then_some(focus_note_reveal).flatten();
                     let gesture_request = accepted_visible.is_some().then_some(gesture_request).flatten();
                     let switch_hide = accepted_visible.is_some().then_some(switch_hide).flatten();
                     let close_hide = if accepted_visible.is_some() {
@@ -16520,6 +16744,13 @@ pub(crate) fn run_foundation_window(
                         };
                     let (foreground, snippet_origin) = if let Some(request) = &gesture_request {
                         (Some(request.source()), None)
+                    } else if let Some(reveal) = &dock_note_reveal {
+                        (reveal.gesture.foreground_authorized.then_some(reveal.gesture.source.identity), None)
+                    } else if let Some(reveal) = &focus_note_reveal {
+                        (match reveal.source {
+                            note_editor_host::FocusSource::Popup(source) => Some(source.native.identity),
+                            note_editor_host::FocusSource::ClosedHost { expected_foreground, .. } => expected_foreground,
+                        }, None)
                     } else if let Some((gesture, _, _)) = &dock_reveal {
                         (gesture.foreground_authorized.then_some(gesture.source.identity), None)
                     } else if desired_visible {
@@ -16661,6 +16892,7 @@ pub(crate) fn run_foundation_window(
                                 }
                             }
                             let utility_requested = dock_reveal.as_ref().is_some_and(|(_, _, utility)| utility.is_some());
+                            let note_requested = dock_note_reveal.is_some() || focus_note_reveal.is_some();
                             let utility_focus_available = !utility_requested || root.utility_dock_focus_available(window, cx);
                             if desired_visible && gesture_request.is_none() && root.action_sheet.is_none() && utility_focus_available
                                 && visibility.is_current(revision, true)
@@ -16692,7 +16924,7 @@ pub(crate) fn run_foundation_window(
                                 let clipboard_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardHistory).and_then(|_| root.clipboard_history.as_ref()).cloned();
                                 let clipboard_modify_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardModify).and_then(|_| root.clipboard_modify_view.as_ref()).cloned();
                                 let snippets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Snippets).and_then(|_| root.snippets_view.as_ref()).cloned();
-                                search_focus_selected = snippets_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none();
+                                search_focus_selected = snippets_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !note_requested;
                                 if let Some(view) = snippets_view {
                                     let host = window.window_handle().window_id();
                                     let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
@@ -16739,6 +16971,10 @@ pub(crate) fn run_foundation_window(
                                             tool.editable_focus_is_exact(window, cx)
                                         }
                                     });
+                                } else if let Some(reveal) = dock_note_reveal.as_ref() {
+                                    utility_focus_delivered = root.focus_note_dock_candidate(reveal, window, cx);
+                                } else if let Some(reveal) = focus_note_reveal {
+                                    utility_focus_delivered = root.focus_note_target(reveal, window, cx);
                                 } else {
                                     root.query.focus_handle(cx).focus(window, cx);
                                 }
@@ -16835,7 +17071,7 @@ pub(crate) fn run_foundation_window(
                         continue;
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
-                    if desired_visible && !checked_gesture_reveal && !(was_visible && dock_reveal.as_ref().is_some_and(|(_, _, mount)| mount.is_some())) {
+                    if desired_visible && !checked_gesture_reveal && !(was_visible && (dock_reveal.as_ref().is_some_and(|(_, _, mount)| mount.is_some()) || dock_note_reveal.is_some())) {
                         return_target = foreground
                             .filter(|captured| Some(*captured) == foreground_before_transition)
                             .filter(|captured| captured.hwnd != native_window.identity.hwnd)
@@ -16992,6 +17228,103 @@ pub(crate) fn run_foundation_window(
                                 drop(reveal.acknowledgement);
                             }
                             _ => {}
+                        }
+                    } else if let Some(reveal) = dock_note_reveal {
+                        let gesture = reveal.gesture;
+                        let current = visibility.is_current(revision, true)
+                            && utility_focus_delivered
+                            && !turn.pending()
+                            && !visibility.has_current_established_request()
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && native_window_is_valid(native_window)
+                            && native_window_is_valid(gesture.source)
+                            && current_foreground_identity() == Some(gesture.source.identity);
+                        let activated = if hash_dock::may_activate(
+                            gesture.foreground_authorized,
+                            gesture.source.identity,
+                            current_foreground_identity(),
+                            current,
+                        ) {
+                            activate_native_window(native_window).is_ok()
+                        } else {
+                            false
+                        };
+                        root_activation_accepted = activated
+                            && current_foreground_identity() == Some(native_window.identity);
+                        let destination_current = update_kit_window_content(
+                            root_window,
+                            &root_view,
+                            &mut *cx,
+                            |root, window, app| {
+                                root.native_window == Some(native_window)
+                                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                    && root.note_dock_focus_is_current(&reveal, window, app)
+                            },
+                        ).unwrap_or(false);
+                        match requested_visible.take() {
+                            Some(RootVisibilityRequest::DockNote(request)) => {
+                                if activated
+                                    && utility_focus_delivered
+                                    && destination_current
+                                    && visibility.is_current_visible_revision(revision, native_window)
+                                    && current_foreground_identity() == Some(native_window.identity)
+                                    && request.target.gesture.foreground_authorized
+                                    && native_window_is_valid(request.target.gesture.source)
+                                    && !restart_admission_for_hotkey.is_fenced()
+                                {
+                                    request.acknowledgement.accept(revision);
+                                }
+                                drop(request.acknowledgement);
+                            }
+                            _ => {}
+                        }
+                    } else if let Some(reveal) = focus_note_reveal {
+                        let expected_foreground = match reveal.source {
+                            note_editor_host::FocusSource::Popup(source) => Some(source.native.identity),
+                            note_editor_host::FocusSource::ClosedHost { expected_foreground, .. } => expected_foreground,
+                        };
+                        let current = visibility.is_current(revision, true)
+                            && utility_focus_delivered
+                            && !turn.pending()
+                            && !visibility.has_current_established_request()
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && native_window_is_valid(native_window)
+                            && expected_foreground.is_none_or(|expected| current_foreground_identity() == Some(expected))
+                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
+                                root.note_focus_source_current(reveal, app)
+                                    && root.note_focus_target_current(reveal, window, app, true)
+                            }).unwrap_or(false);
+                        let activated = if current_foreground_identity() == Some(native_window.identity) {
+                            current
+                        } else if current && expected_foreground.is_some() {
+                            activate_native_window(native_window).is_ok()
+                        } else {
+                            false
+                        };
+                        root_activation_accepted = activated
+                            && current_foreground_identity() == Some(native_window.identity);
+                        let destination_current = update_kit_window_content(
+                            root_window,
+                            &root_view,
+                            &mut *cx,
+                            |root, window, app| {
+                                root.native_window == Some(native_window)
+                                    && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                                    && root.note_focus_target_current(reveal, window, app, true)
+                            },
+                        ).unwrap_or(false);
+                        if let Some(RootVisibilityRequest::FocusNote(request)) = requested_visible.take() {
+                            if root_activation_accepted
+                                && utility_focus_delivered
+                                && destination_current
+                                && visibility.is_current_visible_revision(revision, native_window)
+                                && !visibility.has_current_established_request()
+                                && current_foreground_identity() == Some(native_window.identity)
+                                && !restart_admission_for_hotkey.is_fenced()
+                            {
+                                request.acknowledgement.accept(revision);
+                            }
+                            drop(request.acknowledgement);
                         }
                     } else if let Some(target) = target {
                         let expected_foreground = foreground_after_transition;
@@ -18063,6 +18396,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -19047,6 +19381,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -19096,6 +19431,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -19256,6 +19592,7 @@ mod tests {
             calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -19475,6 +19812,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -19533,6 +19871,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -20268,6 +20607,7 @@ mod tests {
                 calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,
@@ -20348,6 +20688,7 @@ mod tests {
             calculator_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
+                note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
                 note_provider_settings: None,
                 note_save_on_close: true,
                 note_confirm_discard: true,

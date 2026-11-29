@@ -4810,6 +4810,7 @@ fn main() -> anyhow::Result<()> {
             calculator_settings: settings.plugin_settings.get("calculator").cloned(),
             omni_settings: settings.plugin_settings.get("omni_search").cloned(),
             note_settings: settings.note.clone(),
+            note_panel_default_size: settings.note_panel_default_size,
             note_provider_settings: settings.plugin_settings.get("notes").cloned(),
             note_save_on_close: settings.note_save_on_close,
             note_confirm_discard: settings.note_confirm_discard_unsaved_changes,

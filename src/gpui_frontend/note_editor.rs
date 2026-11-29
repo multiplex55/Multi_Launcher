@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 pub(super) const WAIT: &str = "Save or discard the Note Editor draft before closing.";
 pub(super) const FLOATING_FACTORY_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 760.0,
-    height: 620.0,
+    width: 420.0,
+    height: 320.0,
 };
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 460.0,
@@ -22,6 +22,15 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 8192.0,
     height: 8192.0,
 };
+
+pub(super) fn transfer_error_feedback(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => "Finish the active text composition before changing Note Editor windows.".to_owned(),
+        TextareaTransferError::NonPlainTextContent => "The Note Editor contains a protected input that cannot move between windows.".to_owned(),
+        TextareaTransferError::TextMismatch => "Note Editor text changed while preparing the new window. Try again.".to_owned(),
+        TextareaTransferError::StaleReceipt => "The Note Editor changed while preparing the new window. Try again.".to_owned(),
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum OpenOrigin {
@@ -76,6 +85,13 @@ enum Decision { Close }
 enum AfterSave {
     Stay,
     Close,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveCommitAck {
+    Rejected,
+    Settled,
+    Promoted,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +206,87 @@ pub(super) struct SaveReservation {
     pub attempt: u64,
     pub slug: String,
     pub path: std::path::PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SaveHostReceipt {
+    key: floating_workspace::NoteEditorWindowId,
+    mount: floating_workspace::MountIdentity,
+    presentation: note_editor_host::Presentation,
+    window: WindowId,
+    native: NativeWindow,
+    native_host: Option<note_editor_host::HostReceipt>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveHostLiveness {
+    Live,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SaveHostOwner {
+    Attached {
+        window: WindowId,
+        native: NativeWindow,
+    },
+    Popout {
+        receipt: note_editor_host::HostReceipt,
+        window: WindowId,
+        native: NativeWindow,
+        liveness: SaveHostLiveness,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SaveAttemptReceipt {
+    editor: gpui::EntityId,
+    identity: Identity,
+    host: SaveHostReceipt,
+    attempt: u64,
+}
+
+fn save_host_owner_matches(issued: SaveHostReceipt, owner: SaveHostOwner) -> bool {
+    match (issued.presentation, issued.native_host, owner) {
+        (
+            note_editor_host::Presentation::Docked,
+            None,
+            SaveHostOwner::Attached { window, native },
+        ) => issued.window == window && issued.native == native,
+        (
+            note_editor_host::Presentation::Popout,
+            Some(receipt),
+            SaveHostOwner::Popout {
+                receipt: owner_receipt,
+                window,
+                native,
+                liveness: SaveHostLiveness::Live | SaveHostLiveness::Lost,
+            },
+        ) => {
+            receipt == owner_receipt
+                && receipt.key == issued.key
+                && receipt.mount == issued.mount
+                && receipt.window == issued.window
+                && window == issued.window
+                && native == issued.native
+        }
+        _ => false,
+    }
+}
+
+fn save_attempt_receipt_current(
+    issued: &SaveAttemptReceipt,
+    current: Option<&SaveAttemptReceipt>,
+    mount_current: bool,
+    pending: bool,
+    owner_current: bool,
+    host_owner: Option<SaveHostOwner>,
+) -> bool {
+    mount_current
+        && pending
+        && owner_current
+        && current == Some(issued)
+        && host_owner.is_some_and(|owner| save_host_owner_matches(issued.host, owner))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -339,6 +436,29 @@ fn inline_selection_edit(source: &str, selection: std::ops::Range<usize>, format
     Ok(Some((edit, inner)))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EditorFocus {
+    Body,
+    FindQuery,
+    FindReplacement,
+    FindControl(usize),
+    Preview,
+    Resize,
+    Pane,
+}
+
+struct PreparedPresentation {
+    target_window: WindowId,
+    target_host: AnyWindowHandle,
+    body: Entity<TextareaState>,
+    body_receipt: Option<TextareaTransferReceipt>,
+    body_subscription: Subscription,
+    find: find::PreparedInputs,
+    focus: FocusHandle,
+    resize_focus: FocusHandle,
+    recovery_warning: Option<String>,
+}
+
 pub(super) struct NoteEditor {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -348,6 +468,14 @@ pub(super) struct NoteEditor {
     admission: Arc<RestartAdmission>,
     floating_key: floating_workspace::FloatingWindowKey,
     floating_mount: floating_workspace::MountIdentity,
+    presentation: note_editor_host::Presentation,
+    transition: u64,
+    transition_guard: Arc<AtomicU64>,
+    transition_pending: bool,
+    native_host_transition: u64,
+    native_host_presentation: u64,
+    native_host_liveness: Option<(note_editor_host::HostReceipt, Arc<AtomicBool>)>,
+    pending_presentation: Option<PreparedPresentation>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
@@ -357,6 +485,7 @@ pub(super) struct NoteEditor {
     body: Entity<TextareaState>,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
+    preview_scroll: ScrollHandle,
     preview_projection: Arc<str>,
     preview_ready: bool,
     _preview_observer: Subscription,
@@ -369,6 +498,7 @@ pub(super) struct NoteEditor {
     mode: NoteViewMode,
     presentation_epoch: u64,
     settings: NoteSettings,
+    native_initial_size: (f32, f32),
     save_on_close: bool,
     confirm_discard: bool,
     pending: bool,
@@ -439,6 +569,26 @@ impl Owner {
             .cloned()
     }
 
+    fn save_attempt_owner_current(&self, receipt: &SaveAttemptReceipt) -> bool {
+        let key = receipt.host.key;
+        self.editors
+            .get(&receipt.identity)
+            .is_some_and(|editor| editor.entity_id() == receipt.editor)
+            && self.window_keys.get(&receipt.identity) == Some(&key)
+            && self
+                .save_reservations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|entry| {
+                    entry.identity == receipt.identity
+                        && entry
+                            .save
+                            .as_ref()
+                            .is_none_or(|reservation| reservation.attempt == receipt.attempt)
+                })
+    }
+
     pub(super) fn floating_views(
         &self,
         cx: &App,
@@ -447,7 +597,7 @@ impl Owner {
             .values()
             .filter_map(|editor| {
                 let view = editor.read(cx);
-                view.open
+                (view.open && view.presentation == note_editor_host::Presentation::Docked)
                     .then_some((view.floating_key, editor.clone()))
             })
             .collect()
@@ -644,6 +794,523 @@ impl NoteEditor {
         self.floating_mount
     }
 
+    pub(super) fn presentation(&self) -> note_editor_host::Presentation {
+        self.presentation
+    }
+
+    pub(super) fn preferred_size(&self) -> PreferredWindowSize {
+        let (width, height) = self.native_initial_size;
+        PreferredWindowSize { width, height }
+    }
+
+    pub(super) fn host_window(&self) -> AnyWindowHandle { self.host }
+
+    pub(super) fn native_window(&self) -> Option<NativeWindow> { self.native }
+
+    pub(super) fn attached_focus_target_current(
+        &self,
+        key: floating_workspace::NoteEditorWindowId,
+        mount: floating_workspace::MountIdentity,
+        transition: u64,
+        presentation_epoch: u64,
+        host: WindowId,
+        native: NativeWindow,
+    ) -> bool {
+        self.open
+            && self.floating_key == floating_workspace::FloatingWindowKey::NoteEditor(key)
+            && self.floating_mount == mount
+            && self.transition == transition
+            && self.presentation_epoch == presentation_epoch
+            && self.presentation == note_editor_host::Presentation::Docked
+            && !self.transition_pending
+            && !self.pending
+            && self.host.window_id() == host
+            && self.native == Some(native)
+    }
+
+    pub(super) fn exact_editor_focus_is_current(&self, window: &Window, cx: &App) -> bool {
+        self.capture_focus(window, cx).is_some()
+    }
+
+    fn native_host_presentation(&self) -> u64 { self.native_host_presentation }
+
+    fn native_host_transition(&self) -> u64 { self.native_host_transition }
+
+    fn host_receipt(&self) -> Option<note_editor_host::HostReceipt> {
+        if self.presentation != note_editor_host::Presentation::Popout { return None; }
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else { return None; };
+        Some(note_editor_host::HostReceipt {
+            key,
+            mount: self.floating_mount,
+            transition: self.native_host_transition,
+            presentation: self.native_host_presentation,
+            window: self.host.window_id(),
+        })
+    }
+
+    fn save_attempt_receipt(&self, editor: gpui::EntityId) -> Option<SaveAttemptReceipt> {
+        if !self.open {
+            return None;
+        }
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else {
+            return None;
+        };
+        let native = self.native?;
+        let native_host = self.host_receipt();
+        match (self.presentation, native_host) {
+            (note_editor_host::Presentation::Docked, None) => {}
+            (note_editor_host::Presentation::Popout, Some(receipt))
+                if receipt.key == key
+                    && receipt.mount == self.floating_mount
+                    && receipt.window == self.host.window_id() => {}
+            _ => return None,
+        }
+        Some(SaveAttemptReceipt {
+            editor,
+            identity: self.identity.clone(),
+            host: SaveHostReceipt {
+                key,
+                mount: self.floating_mount,
+                presentation: self.presentation,
+                window: self.host.window_id(),
+                native,
+                native_host,
+            },
+            attempt: self.save_attempt,
+        })
+    }
+
+    pub(super) fn presentation_epoch(&self) -> u64 { self.presentation_epoch }
+
+    pub(super) fn transition_id(&self) -> u64 { self.transition }
+
+    pub(super) fn transition_guard(&self) -> Arc<AtomicU64> { Arc::clone(&self.transition_guard) }
+
+    fn capture_focus(&self, window: &Window, cx: &App) -> Option<EditorFocus> {
+        if self.body.focus_handle(cx).is_focused(window) { Some(EditorFocus::Body) }
+        else if self.find.query.focus_handle(cx).is_focused(window) { Some(EditorFocus::FindQuery) }
+        else if self.find.replacement.focus_handle(cx).is_focused(window) { Some(EditorFocus::FindReplacement) }
+        else if let Some(index) = self.find.controls.iter().position(|focus| focus.is_focused(window)) { Some(EditorFocus::FindControl(index)) }
+        else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
+        else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
+        else if self.focus.is_focused(window) { Some(EditorFocus::Pane) }
+        else { None }
+    }
+
+    fn focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
+        match focus {
+            EditorFocus::Body => Some(self.body.focus_handle(cx)),
+            EditorFocus::FindQuery => Some(self.find.query.focus_handle(cx)),
+            EditorFocus::FindReplacement => Some(self.find.replacement.focus_handle(cx)),
+            EditorFocus::FindControl(index) => self.find.controls.get(index).cloned(),
+            EditorFocus::Preview if self.settings.rich_preview_enabled() => Some(self.preview.read(cx).focus_handle().clone()),
+            EditorFocus::Resize => Some(self.resize_focus.clone()),
+            EditorFocus::Pane | EditorFocus::Preview => Some(self.focus.clone()),
+        }
+    }
+
+    pub(super) fn focus_existing(
+        &self,
+        focus: Option<EditorFocus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = focus.and_then(|focus| self.focus_handle_for(focus, cx)) {
+            handle.focus(window, cx);
+        } else {
+            self.focus_content(window, cx);
+        }
+    }
+
+    fn pending_focus_handle(&self, focus: Option<EditorFocus>, cx: &App) -> Option<FocusHandle> {
+        let prepared = self.pending_presentation.as_ref()?;
+        Some(match focus.unwrap_or_else(|| match self.mode {
+            NoteViewMode::Edit | NoteViewMode::Split => EditorFocus::Body,
+            NoteViewMode::Preview => EditorFocus::Preview,
+        }) {
+            EditorFocus::Body => prepared.body.focus_handle(cx),
+            EditorFocus::FindQuery => prepared.find.query.focus_handle(cx),
+            EditorFocus::FindReplacement => prepared.find.replacement.focus_handle(cx),
+            EditorFocus::FindControl(index) => prepared.find.controls.get(index)?.clone(),
+            EditorFocus::Preview if self.settings.rich_preview_enabled() => self.preview.read(cx).focus_handle().clone(),
+            EditorFocus::Resize => prepared.resize_focus.clone(),
+            EditorFocus::Pane | EditorFocus::Preview => prepared.focus.clone(),
+        })
+    }
+
+    pub(super) fn pending_transition_current(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+        window: WindowId,
+    ) -> bool {
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else { return false; };
+        self.open && self.transition_pending && self.transition == receipt.transition
+            && self.presentation_epoch == receipt.source_presentation
+            && self.floating_mount == receipt.mount
+            && self.host.window_id() == receipt.source_window
+            && self.pending_presentation.as_ref().is_some_and(|prepared| {
+                prepared.target_window == window && prepared.target_host.window_id() == window
+                    && receipt.destination_window == window && receipt.key == key
+            })
+    }
+
+    pub(super) fn transition_source_current(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+    ) -> bool {
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else { return false; };
+        self.open && self.transition_pending && self.transition == receipt.transition
+            && self.presentation_epoch == receipt.source_presentation
+            && self.floating_mount == receipt.mount
+            && self.host.window_id() == receipt.source_window
+            && receipt.key == key
+    }
+
+    pub(super) fn focus_pending_destination(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+        focus: Option<EditorFocus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.pending_transition_current(receipt, window.window_handle().window_id()) { return false; }
+        let Some(handle) = self.pending_focus_handle(focus, cx) else { return false; };
+        handle.focus(window, cx);
+        self.pending_focus_is_exact(receipt, focus, window, cx)
+    }
+
+    pub(super) fn pending_focus_is_exact(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+        focus: Option<EditorFocus>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.pending_transition_current(receipt, window.window_handle().window_id())
+            && self.pending_focus_handle(focus, cx).is_some_and(|handle| handle.is_focused(window))
+    }
+
+    fn begin_transition(
+        &mut self,
+        target: note_editor_host::Presentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<note_editor_host::TransitionReceipt, String> {
+        if self.transition_pending || self.pending || self.decision.is_some() || !self.current(window, cx) {
+            return Err("This Note Editor cannot change hosts while it is busy.".to_owned());
+        }
+        if self.presentation == target { return Err("This Note Editor already uses that presentation.".to_owned()); }
+        if self.find_composing(window, cx) {
+            return Err("Finish the active text composition before changing the Note Editor window.".to_owned());
+        }
+        let receipt = self.issue_transition(target, window)?;
+        cx.notify();
+        Ok(receipt)
+    }
+
+    fn begin_inherited_popout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<note_editor_host::TransitionReceipt, String> {
+        if self.transition_pending || self.pending || self.decision.is_some()
+            || self.presentation != note_editor_host::Presentation::Docked
+        {
+            return Err("The linked Note Editor is not ready for a separate native window.".to_owned());
+        }
+        if self.host.window_id() != window.window_handle().window_id() || self.find_composing(window, cx) {
+            return Err("Finish the active text composition before opening this linked note.".to_owned());
+        }
+        let receipt = self.issue_transition(note_editor_host::Presentation::Popout, window)?;
+        cx.notify();
+        Ok(receipt)
+    }
+
+    fn issue_transition(
+        &mut self,
+        target: note_editor_host::Presentation,
+        window: &Window,
+    ) -> Result<note_editor_host::TransitionReceipt, String> {
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else {
+            return Err("The Note Editor has no retained workspace identity.".to_owned());
+        };
+        let source_window = window.window_handle().window_id();
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.transition_guard.store(self.transition, Ordering::Release);
+        self.transition_pending = true;
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.message = Some(if target == note_editor_host::Presentation::Popout {
+            "Preparing a separate Note Editor window…".into()
+        } else {
+            "Preparing to dock the Note Editor…".into()
+        });
+        Ok(note_editor_host::TransitionReceipt {
+            key,
+            mount: self.floating_mount,
+            transition: self.transition,
+            source_presentation: self.presentation_epoch,
+            source_window,
+            destination_window: WindowId::from(0),
+        })
+    }
+
+    fn begin_closed_host_recovery(
+        &mut self,
+        host: note_editor_host::HostReceipt,
+        destination_window: WindowId,
+    ) -> Result<note_editor_host::TransitionReceipt, String> {
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else {
+            return Err("The closed Note Editor host no longer owns its retained workspace identity.".to_owned());
+        };
+        let lost_host_current = self.native_host_liveness.as_ref().is_some_and(|(issued, lease)| {
+            note_editor_host::closed_host_recovery_current(
+                *issued,
+                host,
+                self.host.window_id(),
+                self.floating_mount,
+                self.presentation,
+                self.transition_pending,
+                lease.load(Ordering::Acquire),
+            )
+        });
+        if key != host.key
+            || !self.open
+            || self.pending
+            || !lost_host_current
+        {
+            return Err("The closed Note Editor host was superseded before draft recovery.".to_owned());
+        }
+        self.transition = self.transition.wrapping_add(1).max(1);
+        self.transition_guard.store(self.transition, Ordering::Release);
+        self.transition_pending = true;
+        self.pending_presentation = None;
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.message = Some("Recovering the retained Note Editor draft into the launcher window…".into());
+        Ok(note_editor_host::TransitionReceipt {
+            key,
+            mount: self.floating_mount,
+            transition: self.transition,
+            source_presentation: self.presentation_epoch,
+            source_window: host.window,
+            destination_window,
+        })
+    }
+
+    fn closed_host_recovery_source_current(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+        host: note_editor_host::HostReceipt,
+    ) -> bool {
+        self.open
+            && self.transition_pending
+            && self.transition == receipt.transition
+            && self.presentation_epoch == receipt.source_presentation
+            && self.floating_mount == receipt.mount
+            && self.host.window_id() == host.window
+            && self.host_receipt() == Some(host)
+            && receipt.key == host.key
+            && receipt.destination_window != receipt.source_window
+    }
+
+    fn prepare_transition_destination(
+        &mut self,
+        receipt: note_editor_host::TransitionReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.prepare_destination(receipt, target_window, cx, false, true, None)
+    }
+
+    fn prepare_closed_host_recovery_destination(
+        &mut self,
+        receipt: note_editor_host::TransitionReceipt,
+        host: note_editor_host::HostReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        match self.prepare_destination(receipt, target_window, cx, true, true, None) {
+            Ok(()) => Ok(()),
+            Err(transfer_error) => {
+                if !self.closed_host_recovery_source_current(receipt, host) || self.pending {
+                    return Err(transfer_error);
+                }
+                self.prepare_destination(
+                    receipt,
+                    target_window,
+                    cx,
+                    true,
+                    false,
+                    Some(format!(
+                        "The Note Editor draft was recovered, but native text history, selection, caret, or scroll could not transfer: {transfer_error}"
+                    )),
+                )
+            }
+        }
+    }
+
+    fn prepare_destination(
+        &mut self,
+        receipt: note_editor_host::TransitionReceipt,
+        target_window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_decision: bool,
+        transfer_state: bool,
+        recovery_warning: Option<String>,
+    ) -> Result<(), String> {
+        let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else {
+            return Err("The Note Editor no longer owns its workspace identity.".to_owned());
+        };
+        if !self.transition_pending || self.transition != receipt.transition
+            || self.presentation_epoch != receipt.source_presentation
+            || key != receipt.key
+            || self.floating_mount != receipt.mount
+            || self.host.window_id() != receipt.source_window
+            || target_window.window_handle().window_id() != receipt.destination_window
+        {
+            return Err("The Note Editor changed while its destination was being prepared.".to_owned());
+        }
+        if self.pending || (self.decision.is_some() && !allow_decision) {
+            return Err("Finish the active Note Editor operation before changing windows.".to_owned());
+        }
+        let content = self.body.read(cx).value().to_string();
+        let body = cx.new(|cx| TextareaState::new(target_window, cx).default_value(content).auto_grow(8, 24));
+        let body_receipt = if transfer_state {
+            Some(self.body.read(cx).preflight_transfer_to(&body.read(cx)).map_err(transfer_error_feedback)?)
+        } else {
+            None
+        };
+        let body_subscription = Self::subscribe_body_changes(&body, target_window, cx);
+        let find = self.find.prepare_inputs(target_window, cx, transfer_state)?;
+        self.pending_presentation = Some(PreparedPresentation {
+            target_window: receipt.destination_window,
+            target_host: target_window.window_handle(),
+            body,
+            body_receipt,
+            body_subscription,
+            find,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            recovery_warning,
+        });
+        Ok(())
+    }
+
+    pub(super) fn cancel_transition(&mut self, transition: u64, message: Option<String>, cx: &mut Context<Self>) {
+        if !self.transition_pending || self.transition != transition { return; }
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.transition_pending = false;
+        self.pending_presentation = None;
+        self.message = message;
+        cx.notify();
+    }
+
+    fn abandon_uncommitted_inherited(&mut self) {
+        self.open = false;
+        self.transition_pending = false;
+        self.pending_presentation = None;
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.owner.retire();
+    }
+
+    pub(super) fn commit_transition(
+        &mut self,
+        receipt: note_editor_host::TransitionReceipt,
+        target: note_editor_host::Presentation,
+        host: AnyWindowHandle,
+        native: NativeWindow,
+        host_liveness: Option<(note_editor_host::HostReceipt, Arc<AtomicBool>)>,
+        floating_mount: Option<floating_workspace::MountIdentity>,
+        source_host_current: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let floating_workspace::FloatingWindowKey::NoteEditor(current_key) = self.floating_key else {
+            return Err("The Note Editor no longer owns its workspace identity.".to_owned());
+        };
+        let Some(prepared) = self.pending_presentation.take() else {
+            return Err("The Note Editor destination was not prepared.".to_owned());
+        };
+        if !note_editor_host::switch_commit_current(
+            receipt,
+            current_key,
+            self.transition,
+            self.presentation_epoch,
+            self.host.window_id(),
+            host.window_id(),
+            Some(prepared.target_window),
+            self.floating_mount,
+            source_host_current,
+            prepared.target_host.window_id() == receipt.destination_window,
+        ) {
+            return Err("The Note Editor transition was superseded before its host switch.".to_owned());
+        }
+        let PreparedPresentation {
+            target_window: _,
+            target_host: _,
+            body,
+            body_receipt,
+            body_subscription,
+            mut find,
+            focus,
+            resize_focus,
+            recovery_warning,
+        } = prepared;
+        match (body_receipt, find.transfer_receipts.take()) {
+            (Some(body_receipt), Some((query_receipt, replacement_receipt))) => {
+                let body_transfer = self.body.read(cx).validate_transfer_to(&body.read(cx), body_receipt).map_err(transfer_error_feedback)?;
+                let query_transfer = self.find.query.read(cx).validate_transfer_to(&find.query.read(cx), query_receipt).map_err(transfer_error_feedback)?;
+                let replacement_transfer = self.find.replacement.read(cx).validate_transfer_to(&find.replacement.read(cx), replacement_receipt).map_err(transfer_error_feedback)?;
+
+                let source_body = self.body.clone();
+                let destination_body = body.clone();
+                source_body.update(cx, |source, cx| destination_body.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, body_transfer, cx)
+                })).map_err(transfer_error_feedback)?;
+                let source_query = self.find.query.clone();
+                let destination_query = find.query.clone();
+                source_query.update(cx, |source, cx| destination_query.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, query_transfer, cx)
+                })).map_err(transfer_error_feedback)?;
+                let source_replacement = self.find.replacement.clone();
+                let destination_replacement = find.replacement.clone();
+                source_replacement.update(cx, |source, cx| destination_replacement.update(cx, |destination, cx| {
+                    destination.apply_prevalidated_transfer_from(source, replacement_transfer, cx)
+                })).map_err(transfer_error_feedback)?;
+            }
+            (None, None) => {}
+            _ => return Err("The prepared Note Editor contains incomplete native editor transfer receipts.".to_owned()),
+        }
+
+        self.body = body;
+        self._subscription = body_subscription;
+        self.find.install_inputs(find);
+        self.focus = focus;
+        self.resize_focus = resize_focus;
+        self.host = host;
+        self.native = Some(native);
+        self.native_host_liveness = host_liveness;
+        self.presentation = target;
+        if let Some(mount) = floating_mount { self.floating_mount = mount; }
+        self.transition_pending = false;
+        self.transition_guard.fetch_add(1, Ordering::AcqRel);
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+        self.native_host_transition = if target == note_editor_host::Presentation::Popout {
+            receipt.transition
+        } else {
+            0
+        };
+        self.native_host_presentation = if target == note_editor_host::Presentation::Popout {
+            self.presentation_epoch
+        } else {
+            0
+        };
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.message = recovery_warning;
+        cx.notify();
+        Ok(())
+    }
+
+
     fn save_reservation(&self) -> Option<SaveReservation> {
         let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else {
             return None;
@@ -735,6 +1402,13 @@ impl NoteEditor {
             self.focus.focus(window, cx);
         }
     }
+    pub(super) fn focus_attached_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.decision.is_some() {
+            self.focus.focus(window, cx);
+        } else {
+            self.focus_content(window, cx);
+        }
+    }
     fn new(
         destination: Destination,
         settings: NoteSettings,
@@ -748,6 +1422,7 @@ impl NoteEditor {
         floating_mount: floating_workspace::MountIdentity,
         save_reservations: SaveReservationRegistry,
         notes_wake: Arc<HashWakeSignal>,
+        native_initial_size: (f32, f32),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -767,21 +1442,7 @@ impl NoteEditor {
             if ready != view.preview_ready { view.preview_ready = ready; cx.notify(); }
         });
         let link_revision = Arc::new(AtomicU64::new(0));
-        let subscription = cx.subscribe(&body, |view: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                view.find.model.content_changed();
-                view.link_revision.fetch_add(1, Ordering::AcqRel);
-                let content = view.body.read(cx).value().to_string();
-                let slug = view.note.slug.clone();
-                let projected = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(&content), &slug);
-                view.preview.update(cx, |preview, cx| {
-                    preview.set_text(&projected, cx)
-                });
-                view.preview_projection = projected.into();
-                view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
-                cx.notify();
-            }
-        });
+        let subscription = Self::subscribe_body_changes(&body, window, cx);
         let find = find::FindOwner::new(window, cx);
         let baseline = note.content.clone();
         let mode = settings.effective_default_view_mode();
@@ -794,6 +1455,14 @@ impl NoteEditor {
             admission,
             floating_key,
             floating_mount,
+            presentation: note_editor_host::Presentation::Docked,
+            transition: 0,
+            transition_guard: Arc::new(AtomicU64::new(0)),
+            transition_pending: false,
+            native_host_transition: 0,
+            native_host_presentation: 0,
+            native_host_liveness: None,
+            pending_presentation: None,
             owner,
             mount,
             focus: cx.focus_handle(),
@@ -803,6 +1472,7 @@ impl NoteEditor {
             body,
             find,
             preview,
+            preview_scroll: ScrollHandle::new(),
             preview_projection,
             preview_ready,
             _preview_observer: preview_observer,
@@ -815,6 +1485,7 @@ impl NoteEditor {
             mode,
             presentation_epoch: 1,
             settings,
+            native_initial_size,
             save_on_close,
             confirm_discard,
             pending: false,
@@ -824,6 +1495,26 @@ impl NoteEditor {
             activation_guard: None,
             message: None,
         }
+    }
+
+    fn subscribe_body_changes(
+        body: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(body, window, |view: &mut Self, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.find.model.content_changed();
+                view.link_revision.fetch_add(1, Ordering::AcqRel);
+                let content = view.body.read(cx).value().to_string();
+                let slug = view.note.slug.clone();
+                let projected = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(&content), &slug);
+                view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
+                view.preview_projection = projected.into();
+                view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                cx.notify();
+            }
+        })
     }
     fn dirty(&self, cx: &App) -> bool {
         self.body.read(cx).value().as_str() != self.baseline
@@ -843,6 +1534,7 @@ impl NoteEditor {
             self.save_on_close,
             matches!(&self.identity, Identity::NewDraft(_)),
         )
+            || (self.open && self.transition_pending)
     }
     fn removal_target_slug(&self) -> Option<&str> {
         (self.open && self.mount.is_current()).then(|| match &self.identity {
@@ -875,6 +1567,7 @@ impl NoteEditor {
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open
             && self.mount.is_current()
+            && !self.transition_pending
             && !self.admission.is_fenced()
             && self.host.window_id() == window.window_handle().window_id()
             && window.is_window_active()
@@ -885,8 +1578,13 @@ impl NoteEditor {
                         &self.visibility,
                         self.visibility.request_revision.load(Ordering::Acquire),
                         Some(native),
-                        false,
+                        self.presentation == note_editor_host::Presentation::Popout,
                     )
+                    && self.host_receipt().is_none_or(|receipt| {
+                        self.native_host_liveness.as_ref().is_some_and(|(issued, live)| {
+                            *issued == receipt && live.load(Ordering::Acquire)
+                        })
+                    })
             })
             && self.root.upgrade().is_some_and(|root| {
                 root.read(cx)
@@ -904,6 +1602,24 @@ impl NoteEditor {
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };
         if slug == self.note.slug { return; }
         let Some(native) = self.native else { return; };
+        let source_presentation = self.presentation;
+        let inherited_source = if source_presentation == note_editor_host::Presentation::Popout {
+            let floating_workspace::FloatingWindowKey::NoteEditor(key) = self.floating_key else { return; };
+            let Some(source) = self.root.upgrade().and_then(|root| {
+                root.read(cx).note_native_hosts.get(key).map(|host| note_editor_host::InheritedSource {
+                    key,
+                    native: host.native,
+                    host: host.receipt,
+                })
+            }) else { return; };
+            if source.native != native
+                || source.host.window != window.window_handle().window_id()
+                || current_foreground_identity() != Some(native.identity)
+            { return; }
+            Some(source)
+        } else {
+            None
+        };
         let Some(focus) = window.focused(cx) else { return; };
         let Some(permit) = self.admission.admit() else { return; };
         let lease = Arc::new(AtomicBool::new(true));
@@ -922,13 +1638,19 @@ impl NoteEditor {
             let current = || worker_lease.load(Ordering::Acquire) && worker_epoch.load(Ordering::Acquire) == attempt
                 && worker_receipt.is_current() && !admission.is_fenced()
                 && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&visibility, host_revision, Some(native), false);
+                && json_utility::native_host_current(
+                    &visibility,
+                    host_revision,
+                    Some(native),
+                    source_presentation == note_editor_host::Presentation::Popout,
+                );
             if !current() { return None; }
             let version = note::note_version();
             let loaded = note::read_note_exact_if(&slug, None, || current() && note::note_version() == version).ok()??;
             (current() && note::note_version() == version).then_some((version, loaded))
         });
         let host = self.host;
+        let source_window = host.window_id();
         let root = self.root.clone();
         let source_slug = source_slug.to_owned();
         let source_path = source_path.to_owned();
@@ -941,37 +1663,70 @@ impl NoteEditor {
                     if !lease.load(Ordering::Acquire) || epoch.load(Ordering::Acquire) != attempt
                         || !receipt.is_current() || !receipt.matches(&view.mount)
                         || !preview_receipt_current(attempt, epoch.load(Ordering::Acquire), presentation, view.presentation_epoch, &source_slug, &source_path, &view.note)
+                        || view.presentation != source_presentation
+                        || view.host.window_id() != source_window
                         || !focus.is_focused(window) || !view.current(window, cx)
                         || view.pending || view.decision.is_some()
-                        || view.visibility.request_revision.load(Ordering::Acquire) != host_revision { return false; }
+                        || (source_presentation == note_editor_host::Presentation::Docked
+                            && view.visibility.request_revision.load(Ordering::Acquire) != host_revision) { return false; }
                     preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection)
                         && !view.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
                 }).unwrap_or(false);
                 if !source_is_current { return; }
-                match result {
-                    Some((version, note)) if note::note_version() == version => {
-                        let _ = root.update(cx, |root, cx| {
-                            if root.native_window == Some(native)
-                                && current_foreground_identity() == Some(native.identity)
-                                && json_utility::native_host_current(&root.root_visibility, host_revision, Some(native), false)
-                                && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                            {
-                                root.mount_note_destination(Destination::existing(note), native, window, cx);
-                            }
-                        });
-                    }
-                    _ => {
-                        let _ = weak.update(cx, |view, cx| {
-                            view.message = Some("That note link is missing, ambiguous, or changed. Refresh and try again.".into());
-                            cx.notify();
-                        });
-                    }
+                let Some((version, note)) = result.filter(|(version, _)| note::note_version() == *version) else {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.message = Some("That note link is missing, ambiguous, or changed. Refresh and try again.".into());
+                        cx.notify();
+                    });
+                    return;
+                };
+                let Some(root_entity) = root.upgrade() else { return; };
+                if source_presentation == note_editor_host::Presentation::Docked {
+                    let _ = root_entity.update(cx, |root, cx| {
+                        if note::note_version() == version
+                            && root.native_window == Some(native)
+                            && current_foreground_identity() == Some(native.identity)
+                            && json_utility::native_host_current(&root.root_visibility, host_revision, Some(native), false)
+                            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                        {
+                            root.mount_note_destination(Destination::existing(note), native, window, cx, None);
+                        }
+                    });
+                } else if let Some(inherited_source) = inherited_source {
+                    let source_current = root_entity.update(cx, |root, cx| {
+                        root.inherited_note_host_current(inherited_source, cx)
+                            && root.native_window.is_some_and(native_window_is_valid)
+                            && current_foreground_identity() == Some(native.identity)
+                            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                    });
+                    if !source_current { return; }
+                    let root_window_and_native = root_entity.update(cx, |root, _| {
+                        Some((root.root_window?, root.native_window?))
+                    });
+                    let Some((root_window, root_native)) = root_window_and_native else { return; };
+                    let _ = update_kit_window_content(root_window, &root_entity, cx, |root, root_window, cx| {
+                        if note::note_version() == version
+                            && root.inherited_note_host_current(inherited_source, cx)
+                            && root.native_window == Some(root_native)
+                            && current_foreground_identity() == Some(native.identity)
+                            && native_window_is_valid(native)
+                            && !root.restart_admission.is_fenced()
+                        {
+                            root.mount_note_destination(
+                                Destination::existing(note),
+                                root_native,
+                                root_window,
+                                cx,
+                                Some(inherited_source),
+                            );
+                        }
+                    });
                 }
             });
         }).detach();
         cx.notify();
     }
-    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx) || self.pending {
             return;
         }
@@ -990,6 +1745,7 @@ impl NoteEditor {
         let entity = cx.entity_id();
         let key = self.floating_key;
         let native = self.native;
+        let presentation = self.presentation;
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.open = false;
         self.owner.retire();
@@ -999,9 +1755,22 @@ impl NoteEditor {
         self.body.update(cx, |body, cx| {
             body.set_value(self.baseline.clone(), window, cx)
         });
+        let mut retiring_native = None;
         let _ = root.update(cx, |root, cx| {
             root.note_editors.remove_entity(entity);
             root.floating_workspace.retire(key);
+            if let floating_workspace::FloatingWindowKey::NoteEditor(window_key) = key
+                && let Some(receipt) = root.note_native_hosts.get(window_key).map(|host| host.receipt)
+                && let Some(host) = root.note_native_hosts.remove_current(window_key, receipt)
+            {
+                host.view.update(cx, |host, _| host.set_editor(None));
+                let retiring = note_editor_host::RetiringWindow {
+                    window: host.window,
+                    native: host.native,
+                };
+                retiring_native = Some(retiring);
+                root.note_retiring_windows.push(retiring);
+            }
             if !owns {
                 cx.notify();
                 return;
@@ -1042,6 +1811,23 @@ impl NoteEditor {
             }
             cx.notify();
         });
+        if presentation == note_editor_host::Presentation::Popout {
+            let _ = window.remove_window();
+            if let Some(retiring) = retiring_native {
+                let root = root.clone();
+                cx.spawn(async move |_, cx| {
+                    while native_window_is_valid(retiring.native) {
+                        cx.background_executor().timer(Duration::from_millis(40)).await;
+                    }
+                    if let Some(root) = root.upgrade() {
+                        let _ = root.update(cx, |root, cx| {
+                            root.note_retiring_windows.retain(|window| window.window.window_id() != retiring.window.window_id());
+                            cx.notify();
+                        });
+                    }
+                }).detach();
+            }
+        }
         cx.notify();
     }
     fn save(&mut self, after: AfterSave, window: &mut Window, cx: &mut Context<Self>) {
@@ -1051,6 +1837,33 @@ impl NoteEditor {
         let floating_workspace::FloatingWindowKey::NoteEditor(reservation_key) = self.floating_key else {
             return;
         };
+        let presentation = self.presentation;
+        let host_receipt = self.host_receipt();
+        let source_window = self.host.window_id();
+        let Some(native) = self.native else { return; };
+        let source_host = SaveHostReceipt {
+            key: reservation_key,
+            mount: self.floating_mount,
+            presentation,
+            window: source_window,
+            native,
+            native_host: host_receipt,
+        };
+        if !matches!(
+            (presentation, host_receipt),
+            (note_editor_host::Presentation::Docked, None)
+                | (note_editor_host::Presentation::Popout, Some(_))
+        ) {
+            return;
+        }
+        let host_liveness = host_receipt.and_then(|receipt| {
+            self.native_host_liveness.as_ref()
+                .filter(|(issued, lease)| *issued == receipt && lease.load(Ordering::Acquire))
+                .map(|(_, lease)| Arc::clone(lease))
+        });
+        if host_receipt.is_some() && host_liveness.is_none() {
+            return;
+        }
         let Some(permit) = self.admission.admit() else {
             return;
         };
@@ -1078,8 +1891,16 @@ impl NoteEditor {
         let completion_lease = lease.clone();
         let original = self.note.clone();
         let is_new = matches!(&self.identity, Identity::NewDraft(_));
+        let old_identity = self.identity.clone();
         self.save_attempt = self.save_attempt.wrapping_add(1).max(1);
         let save_attempt = self.save_attempt;
+        let editor_id = cx.entity_id();
+        let issued_receipt = SaveAttemptReceipt {
+            editor: editor_id,
+            identity: old_identity.clone(),
+            host: source_host,
+            attempt: save_attempt,
+        };
         let reservation_registry = self.save_reservations.clone();
         let worker_reservation_registry = reservation_registry.clone();
         let content = self.body.read(cx).value().to_string();
@@ -1089,17 +1910,21 @@ impl NoteEditor {
         let admission = self.admission.clone();
         let visibility = self.visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
-        let native = self.native;
+        let worker_host_liveness = host_liveness.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || {
-                    worker_receipt.is_current()
-                        && !admission.is_fenced()
-                        && lease.load(Ordering::Acquire)
-                        && json_utility::native_host_current(&visibility, revision, native, false)
-                        && native.is_some_and(|native| {
-                            current_foreground_identity() == Some(native.identity)
-                        })
-                };
+                worker_receipt.is_current()
+                    && !admission.is_fenced()
+                    && lease.load(Ordering::Acquire)
+                    && worker_host_liveness.as_ref().is_none_or(|host| host.load(Ordering::Acquire))
+                    && json_utility::native_host_current(
+                        &visibility,
+                        revision,
+                        Some(native),
+                        presentation == note_editor_host::Presentation::Popout,
+                    )
+                    && current_foreground_identity() == Some(native.identity)
+            };
             let result = if is_new {
                 note::write_plain_new_note_if_with_reservation(
                     &original,
@@ -1124,8 +1949,6 @@ impl NoteEditor {
         });
         let host = self.host;
         let root = self.root.clone();
-        let editor_id = cx.entity_id();
-        let old_identity = self.identity.clone();
         cx.spawn(async move |weak, cx| {
             let (permit, result) = task.await;
             let saved = match result {
@@ -1136,132 +1959,149 @@ impl NoteEditor {
                 )),
                 Err(error) => {
                     let _ = root.update(cx, |root, cx| {
-                        if let Some(editor) = root.note_editors.editor_by_entity_id(editor_id) {
-                            editor.update(cx, |view, cx| {
-                                if receipt.is_current() && receipt.matches(&view.mount) {
-                                    view.clear_save_reservation(save_attempt);
-                                    view.pending = false;
-                                    view.focus_guard = None;
-                                    view.activation_guard = None;
-                                    view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                                    view.message = Some(format!("Could not save note: {error:#}"));
-                                    cx.notify();
-                                }
-                            });
+                        let Some(editor) = root.note_editors.editor_by_entity_id(editor_id) else {
+                            return false;
+                        };
+                        let (current_receipt, mount_current, pending) = {
+                            let view = editor.read(cx);
+                            (
+                                view.save_attempt_receipt(editor_id),
+                                receipt.is_current() && receipt.matches(&view.mount),
+                                view.pending,
+                            )
+                        };
+                        if !save_attempt_receipt_current(
+                            &issued_receipt,
+                            current_receipt.as_ref(),
+                            mount_current,
+                            pending,
+                            root.note_editors.save_attempt_owner_current(&issued_receipt),
+                            root.note_save_host_owner(issued_receipt.host),
+                        ) {
+                            return false;
                         }
+                        editor.update(cx, |view, cx| {
+                            view.clear_save_reservation(save_attempt);
+                            view.pending = false;
+                            view.focus_guard = None;
+                            view.activation_guard = None;
+                            view.body.update(cx, |body, cx| body.set_readonly(false, cx));
+                            view.message = Some(format!("Could not save note: {error:#}"));
+                            cx.notify();
+                        });
+                        cx.notify();
+                        true
                     });
+                    clear_save_reservation(&reservation_registry, reservation_key, save_attempt);
                     None
                 }
             };
-            let accepted = if let Some((saved_note, save_message)) = saved {
+            let acknowledgement = if let Some((saved_note, save_message)) = saved {
                 root.update(cx, |root, cx| {
                     let Some(editor) = root.note_editors.editor_by_entity_id(editor_id) else {
-                        return false;
+                        return SaveCommitAck::Rejected;
                     };
-                    if !editor.read(cx).open
-                        || !receipt.is_current()
-                        || !receipt.matches(&editor.read(cx).mount)
-                    {
-                        return false;
+                    let (current_receipt, mount_current, pending) = {
+                        let view = editor.read(cx);
+                        (
+                            view.save_attempt_receipt(editor_id),
+                            receipt.is_current() && receipt.matches(&view.mount),
+                            view.pending,
+                        )
+                    };
+                    if !save_attempt_receipt_current(
+                        &issued_receipt,
+                        current_receipt.as_ref(),
+                        mount_current,
+                        pending,
+                        root.note_editors.save_attempt_owner_current(&issued_receipt),
+                        root.note_save_host_owner(issued_receipt.host),
+                    ) {
+                        return SaveCommitAck::Rejected;
                     }
                     let new_identity = existing_identity(&saved_note);
-                    if matches!(&old_identity, Identity::NewDraft(_))
-                        && !editor
-                            .read(cx)
-                            .save_reservation_matches(save_attempt, &saved_note)
-                    {
-                        editor.update(cx, |view, cx| {
-                            view.clear_save_reservation(save_attempt);
-                            view.pending = false;
-                            view.focus_guard = None;
-                            view.activation_guard = None;
-                            view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                            view.message = Some("The note was saved, but its checked destination reservation no longer matches this editor. The draft was preserved; refresh Notes before reopening.".into());
-                            cx.notify();
-                        });
-                        return false;
-                    }
-                    if !root.note_editors.can_rekey(editor_id, &old_identity, &new_identity) {
-                        editor.update(cx, |view, cx| {
-                            view.clear_save_reservation(save_attempt);
-                            view.pending = false;
-                            view.focus_guard = None;
-                            view.activation_guard = None;
-                            view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                            view.message = Some("The note was saved, but another editor owns this slug from a different file. Its draft was preserved; resolve the source conflict before reopening.".into());
-                            cx.notify();
-                        });
-                        return false;
-                    }
-                    let promotion_receipt = promotion_receipt_for_save(
-                        &old_identity,
-                        &saved_note,
-                        save_attempt,
-                    );
-                    if !root.note_editors.rekey(
-                        editor_id,
-                        &old_identity,
-                        new_identity.clone(),
-                        promotion_receipt,
-                    ) {
-                        editor.update(cx, |view, cx| {
-                            view.clear_save_reservation(save_attempt);
-                            view.pending = false;
-                            view.focus_guard = None;
-                            view.activation_guard = None;
-                            view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                            view.message = Some("The note was saved, but its editor identity could not be promoted. The draft was preserved; refresh Notes before reopening.".into());
-                            cx.notify();
-                        });
-                        return false;
-                    }
-                    let accepted = editor.update(cx, |view, cx| {
-                        if !receipt.is_current() || !receipt.matches(&view.mount) {
-                            return false;
-                        }
+                    let reservation_matches = !matches!(&old_identity, Identity::NewDraft(_))
+                        || editor.read(cx).save_reservation_matches(save_attempt, &saved_note);
+                    let identity_can_rekey =
+                        root.note_editors.can_rekey(editor_id, &old_identity, &new_identity);
+                    let promoted = reservation_matches
+                        && identity_can_rekey
+                        && root.note_editors.rekey(
+                            editor_id,
+                            &old_identity,
+                            new_identity.clone(),
+                            promotion_receipt_for_save(&old_identity, &saved_note, save_attempt),
+                        );
+                    let promotion_error = if promoted {
+                        None
+                    } else if !reservation_matches {
+                        Some("The note was saved, but its destination reservation no longer matches this editor. The saved destination remains reserved while this draft is retained.")
+                    } else if !identity_can_rekey {
+                        Some("The note was saved, but another editor owns this slug from a different file. Its destination remains reserved while this draft is retained.")
+                    } else {
+                        Some("The note was saved, but its editor identity could not be promoted. Its destination remains reserved while this draft is retained.")
+                    };
+                    editor.update(cx, |view, cx| {
                         view.pending = false;
                         view.focus_guard = None;
                         view.activation_guard = None;
                         view.body.update(cx, |body, cx| body.set_readonly(false, cx));
-                        view.message = save_message;
+                        view.message = match promotion_error {
+                            Some(error) => Some(match save_message {
+                                Some(saved_message) => format!("{saved_message}. {error}"),
+                                None => error.to_owned(),
+                            }),
+                            None => save_message,
+                        };
                         view.notes_wake.notify();
-                        if !same_identity(&view.identity, &new_identity) {
+                        if promoted && !same_identity(&view.identity, &new_identity) {
                             view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
                         }
                         view.baseline = saved_input;
                         view.note = saved_note;
-                        view.identity = new_identity.clone();
+                        if promoted {
+                            view.identity = new_identity;
+                        }
                         view.link_revision.fetch_add(1, Ordering::AcqRel);
                         let projected = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(view.body.read(cx).value().as_str()), &view.note.slug);
                         view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
                         view.preview_projection = projected.into();
                         view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
                         cx.notify();
-                        true
                     });
-                    if !accepted {
-                        root.note_editors.rekey(
-                            editor_id,
-                            &new_identity,
-                            old_identity.clone(),
-                            None,
-                        );
+                    if promoted {
+                        SaveCommitAck::Promoted
+                    } else {
+                        SaveCommitAck::Settled
                     }
-                    accepted
-                }).unwrap_or(false)
+                }).unwrap_or(SaveCommitAck::Rejected)
             } else {
-                false
+                SaveCommitAck::Rejected
             };
-            if !accepted {
-                clear_save_reservation(&reservation_registry, reservation_key, save_attempt);
-            }
-            if accepted {
+            if acknowledgement == SaveCommitAck::Promoted {
                 let _ = host.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
+                        let focus_lease_current = if presentation == note_editor_host::Presentation::Docked {
+                            issued_receipt_current(
+                                &completion_lease,
+                                revision,
+                                view.visibility.request_revision.load(Ordering::Acquire),
+                            )
+                        } else {
+                            completion_lease.load(Ordering::Acquire)
+                        };
                         if !receipt.is_current()
                             || !receipt.matches(&view.mount)
-                            || !issued_receipt_current(&completion_lease, revision, view.visibility.request_revision.load(Ordering::Acquire))
-                            || !json_utility::native_host_current(&view.visibility, revision, view.native, false)
+                            || !focus_lease_current
+                            || view.presentation != presentation
+                            || view.host.window_id() != source_window
+                            || view.host_receipt() != host_receipt
+                            || !json_utility::native_host_current(
+                                &view.visibility,
+                                revision,
+                                view.native,
+                                presentation == note_editor_host::Presentation::Popout,
+                            )
                             || !view.current(window, cx)
                             || !issuing_focus.is_focused(window)
                         {
@@ -1283,7 +2123,7 @@ impl NoteEditor {
 }
 
 impl Render for NoteEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator => 0,
@@ -1349,6 +2189,35 @@ impl Render for NoteEditor {
             );
         }
         panel = panel.child(modes);
+        #[cfg(windows)]
+        {
+            let target = match self.presentation {
+                note_editor_host::Presentation::Docked => note_editor_host::Presentation::Popout,
+                note_editor_host::Presentation::Popout => note_editor_host::Presentation::Docked,
+            };
+            let label = if target == note_editor_host::Presentation::Popout { "Pop Out" } else { "Dock" };
+            let captured_focus = self.capture_focus(window, cx);
+            panel = panel.child(
+                Button::new(SharedString::from(format!("note-editor-presentation-{floating_suffix}-{}", self.presentation_epoch)))
+                    .label(label)
+                    .disabled(self.pending || self.transition_pending || self.decision.is_some())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let target = target;
+                        match view.begin_transition(target, window, cx) {
+                            Ok(receipt) => {
+                                let root = view.root.clone();
+                                let editor = cx.entity().clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = root.update(cx, |root, cx| {
+                                        root.start_note_rehost(editor, receipt, target, captured_focus, None, cx)
+                                    });
+                                });
+                            }
+                            Err(error) => { view.message = Some(error); cx.notify(); }
+                        }
+                    })),
+            );
+        }
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             let mut tools = div().flex().gap_2();
             for (label, format) in [("Bold Selection", MarkdownInlineFormat::Strong), ("Italic Selection", MarkdownInlineFormat::Emphasis)] {
@@ -1380,7 +2249,7 @@ impl Render for NoteEditor {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(Textarea::new(&self.body).readonly(self.pending).aria_label("Note Markdown")),
+                    .child(Textarea::new(&self.body).readonly(self.pending || self.transition_pending).aria_label("Note Markdown")),
             );
         }
         if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
@@ -1413,6 +2282,7 @@ impl Render for NoteEditor {
                         .min_w(px(0.0))
                         .h(px(400.0))
                         .overflow_y_scroll()
+                        .track_scroll(&self.preview_scroll)
                         .child(text),
                 );
             } else {
@@ -1423,6 +2293,7 @@ impl Render for NoteEditor {
                         .min_w(px(0.0))
                         .h(px(400.0))
                         .overflow_y_scroll()
+                        .track_scroll(&self.preview_scroll)
                         .child(Label::new(
                             preview_source(self.body.read(cx).value().as_str()).to_owned(),
                         )),
@@ -1518,14 +2389,970 @@ impl Render for NoteEditor {
 }
 
 impl RootWindow {
+    #[cfg(windows)]
+    pub(super) fn editor_for_native_note_window(
+        &self,
+        window: WindowId,
+        hwnd: usize,
+        cx: &App,
+    ) -> Option<Entity<NoteEditor>> {
+        self.note_native_hosts.iter().find_map(|(key, host)| {
+            if host.window.window_id() != window
+                || host.native.identity.hwnd != hwnd
+                || current_foreground_identity() != Some(host.native.identity)
+                || !native_window_is_valid(host.native)
+            {
+                return None;
+            }
+            let source = note_editor_host::InheritedSource {
+                key: *key,
+                native: host.native,
+                host: host.receipt,
+            };
+            self.inherited_note_host_current(source, cx).then(|| {
+                self.note_editors.editor_by_window_key(
+                    floating_workspace::FloatingWindowKey::NoteEditor(*key),
+                    cx,
+                )
+            }).flatten()
+        })
+    }
+
+    #[cfg(windows)]
+    fn cancel_note_rehost(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        receipt: note_editor_host::TransitionReceipt,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        if let Some(source) = inherited_source {
+            self.abandon_inherited_candidate(editor, receipt.key, source, &message, cx);
+        } else {
+            editor.update(cx, |view, cx| {
+                view.cancel_transition(receipt.transition, Some(message), cx);
+            });
+        }
+    }
+
+    pub(super) fn inherited_note_host_current(
+        &self,
+        source: note_editor_host::InheritedSource,
+        cx: &App,
+    ) -> bool {
+        let floating_key = floating_workspace::FloatingWindowKey::NoteEditor(source.key);
+        let Some(host) = self.note_native_hosts.current(
+            source.key,
+            source.host,
+            source.host.window,
+        ) else { return false; };
+        host.native == source.native
+            && native_window_is_valid(source.native)
+            && self.note_editors.editor_by_window_key(floating_key, cx).is_some_and(|editor| {
+                let view = editor.read(cx);
+                view.open
+                    && view.presentation() == note_editor_host::Presentation::Popout
+                    && view.host_window().window_id() == source.host.window
+                    && view.native_window() == Some(source.native)
+                    && view.floating_mount_identity() == source.host.mount
+                    && view.native_host_transition() == source.host.transition
+                    && view.native_host_presentation() == source.host.presentation
+                    && host.view.read(cx).editor.as_ref().is_some_and(|hosted| hosted.entity_id() == editor.entity_id())
+            })
+    }
+
+    #[cfg(windows)]
+    fn observe_note_native_host_close(
+        &mut self,
+        window: AnyWindowHandle,
+        native: NativeWindow,
+        receipt: note_editor_host::HostReceipt,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let owner = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        cx.on_window_closed(move |app, closed| {
+            if closed != window.window_id() { return; }
+            let Some(operation) = admission.admit() else { return; };
+            let expected_foreground = current_foreground_identity();
+            let task_owner = owner.clone();
+            let _ = owner.update(app, move |root, cx| {
+                if !root.note_native_hosts.mark_lost(receipt.key, receipt, closed, native) { return; }
+                if !root.note_retiring_windows.iter().any(|retiring| {
+                    retiring.window.window_id() == closed && retiring.native == native
+                }) {
+                    root.note_retiring_windows.push(note_editor_host::RetiringWindow { window, native });
+                }
+                let task_owner = task_owner.clone();
+                cx.spawn(async move |_, cx| {
+                    let _operation = operation;
+                    loop {
+                        let Some(root_entity) = task_owner.upgrade() else { return; };
+                        let pending = root_entity.update(cx, |root, cx| {
+                            root.note_native_hosts.get(receipt.key).is_some_and(|host| {
+                                host.receipt == receipt
+                                    && host.window.window_id() == closed
+                                    && host.native == native
+                                    && !host.liveness.load(Ordering::Acquire)
+                            }) && root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|editor| {
+                                let view = editor.read(cx);
+                                view.host_receipt() == Some(receipt)
+                                    && (view.pending || view.transition_pending)
+                            })
+                        });
+                        if !native_window_is_valid(native) && !pending {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(40)).await;
+                    }
+                    let Some(root_entity) = task_owner.upgrade() else { return; };
+                    let recovery = root_entity.update(cx, |root, cx| {
+                        let exact_lost_host = root.note_native_hosts.get(receipt.key).is_some_and(|host| {
+                            host.receipt == receipt
+                                && host.window.window_id() == closed
+                                && host.native == native
+                                && !host.liveness.load(Ordering::Acquire)
+                        });
+                        if !exact_lost_host {
+                            root.note_retiring_windows.retain(|retiring| {
+                                retiring.window.window_id() != closed || retiring.native != native
+                            });
+                            cx.notify();
+                            return None;
+                        }
+                        let Some(editor) = root.note_editors.editor_by_window_key(
+                            floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                        ) else {
+                            if let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) {
+                                retired.view.update(cx, |host, _| host.set_editor(None));
+                            }
+                            root.note_retiring_windows.retain(|retiring| {
+                                retiring.window.window_id() != closed || retiring.native != native
+                            });
+                            cx.notify();
+                            return None;
+                        };
+                        if editor.read(cx).pending { return None; }
+                        let source_editor_current = {
+                            let view = editor.read(cx);
+                            view.open
+                                && view.floating_mount_identity() == receipt.mount
+                                && view.host_receipt() == Some(receipt)
+                                && view.presentation() == note_editor_host::Presentation::Popout
+                        };
+                        if !source_editor_current {
+                            if let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) {
+                                retired.view.update(cx, |host, _| host.set_editor(None));
+                            }
+                            root.note_retiring_windows.retain(|retiring| {
+                                retiring.window.window_id() != closed || retiring.native != native
+                            });
+                            cx.notify();
+                            return None;
+                        }
+                        let (Some(root_window), Some(root_native)) = (root.root_window, root.native_window) else {
+                            return None;
+                        };
+                        let transition = editor.update(cx, |view, _| {
+                            view.begin_closed_host_recovery(receipt, root_window.window_id())
+                        });
+                        match transition {
+                            Ok(transition) => {
+                                let Some(retired) = root.note_native_hosts.remove_current(receipt.key, receipt) else {
+                                    return None;
+                                };
+                                retired.view.update(cx, |host, _| host.set_editor(None));
+                                Some(Ok((editor, transition, root_window, root_native)))
+                            }
+                            Err(error) => {
+                                editor.update(cx, |view, cx| {
+                                    view.message = Some(format!("The Note Editor window closed, but its retained draft could not begin recovery: {error}"));
+                                    cx.notify();
+                                });
+                                Some(Err(error))
+                            }
+                        }
+                    });
+                    let Some((editor, transition, root_window, root_native)) = (match recovery {
+                        Some(Ok(recovery)) => Some(recovery),
+                        Some(Err(_)) | None => None,
+                    }) else { return; };
+                    let prepared = cx.update(|app| {
+                        update_kit_window_content(root_window, &editor, app, |view, window, cx| {
+                            if !view.closed_host_recovery_source_current(transition, receipt) {
+                                return Err("The closed Note Editor changed before its retained draft could be prepared.".to_owned());
+                            }
+                            view.prepare_closed_host_recovery_destination(transition, receipt, window, cx)
+                        })
+                    });
+                    let prepare_error = match prepared {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(format!("The Note Editor window closed. Its retained draft is still owned, but the launcher editor could not be prepared: {error}")),
+                        Err(error) => Some(format!("The Note Editor window closed. Its retained draft is still owned, but the launcher editor could not be prepared: {error}")),
+                    };
+                    if let Some(message) = prepare_error {
+                        let _ = root_entity.update(cx, |root, cx| {
+                            if root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|current| current.entity_id() == editor.entity_id()) {
+                                editor.update(cx, |view, cx| {
+                                    view.message = Some(message.clone());
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    let committed = root_entity.update(cx, |root, cx| {
+                        if root.note_native_hosts.get(receipt.key).is_some()
+                            || root.native_window != Some(root_native)
+                            || !native_window_is_valid(root_native)
+                            || root.restart_admission.is_fenced()
+                            || !root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|current| current.entity_id() == editor.entity_id())
+                        {
+                            return None;
+                        }
+                        let mount = root.note_editors.allocate_mount();
+                        let commit = editor.update(cx, |view, cx| {
+                            if !view.closed_host_recovery_source_current(transition, receipt) {
+                                return Err("The Note Editor host was superseded during retained draft recovery.".to_owned());
+                            }
+                            view.commit_transition(
+                                transition,
+                                note_editor_host::Presentation::Docked,
+                                root_window,
+                                root_native,
+                                None,
+                                Some(mount),
+                                true,
+                                cx,
+                            )
+                        });
+                        if let Err(error) = commit {
+                            editor.update(cx, |view, cx| {
+                                view.message = Some(format!("The Note Editor window closed, but its retained draft could not be mounted in the launcher: {error}"));
+                                cx.notify();
+                            });
+                            return None;
+                        }
+                        root.floating_workspace.mount(
+                            floating_workspace::FloatingWindowKey::NoteEditor(receipt.key),
+                            mount,
+                        );
+                        root.note_retiring_windows.retain(|retiring| retiring.window.window_id() != closed);
+                        if let Some(tool_key) = multi_launcher::settings::UtilityToolKey::parse("note-editor").ok() {
+                            let _ = root.utility_presentations.remember(tool_key, multi_launcher::settings::RememberedPresentation::Docked);
+                        }
+                        let target = note_editor_host::FocusTarget {
+                            key: receipt.key,
+                            mount,
+                            transition: transition.transition,
+                            presentation: editor.read(cx).presentation_epoch(),
+                            source: note_editor_host::FocusSource::ClosedHost {
+                                receipt,
+                                expected_foreground,
+                            },
+                        };
+                        let reveal = root.root_visibility.request_note_focus(target);
+                        if reveal.is_none() {
+                            editor.update(cx, |view, cx| {
+                                let warning = view.message.take();
+                                view.message = Some(match warning {
+                                    Some(warning) => format!("{warning}. The checked launcher focus request was superseded; show the launcher to continue editing."),
+                                    None => "The Note Editor draft was recovered into the launcher, but its checked focus request was superseded. Show the launcher to continue editing.".into(),
+                                });
+                                cx.notify();
+                            });
+                        } else {
+                            editor.update(cx, |view, cx| {
+                                if view.message.as_deref().is_none_or(|message| !message.starts_with("The Note Editor draft was recovered, but native text history")) {
+                                    view.message = Some("The Note Editor window closed unexpectedly. Its retained draft was recovered into the launcher.".into());
+                                }
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                        Some((target, reveal))
+                    });
+                    match committed {
+                        Some((target, Some((signal, acknowledged_revision)))) => {
+                            let task_owner = root_entity.downgrade();
+                            cx.spawn(async move |cx| {
+                                let _operation = _operation;
+                                signal.wait().await;
+                                if acknowledged_revision.load(Ordering::Acquire) != 0 { return; }
+                                let Some(root_entity) = task_owner.upgrade() else { return; };
+                                let _ = root_entity.update(cx, |root, cx| {
+                                    if root.note_editors.editor_by_window_key(
+                                        floating_workspace::FloatingWindowKey::NoteEditor(target.key), cx,
+                                    ).is_some_and(|current| current.entity_id() == editor.entity_id())
+                                        && editor.read(cx).transition_id() == target.transition
+                                        && editor.read(cx).floating_mount_identity() == target.mount
+                                        && editor.read(cx).presentation_epoch() == target.presentation
+                                    {
+                                        editor.update(cx, |view, cx| {
+                                            if !view.message.as_deref().is_some_and(|message| message.contains("focus request was superseded")) {
+                                                let warning = view.message.take();
+                                                view.message = Some(match warning {
+                                                    Some(warning) => format!("{warning}. The launcher could not confirm its focus request; show the launcher to continue editing."),
+                                                    None => "The Note Editor draft was recovered into the launcher, but the launcher could not confirm its focus request. Show the launcher to continue editing.".into(),
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }
+                                });
+                            }).detach();
+                        }
+                        Some((_, None)) => {}
+                        None => {
+                            let _ = root_entity.update(cx, |root, cx| {
+                                if root.note_editors.editor_by_window_key(
+                                    floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                                ).is_some_and(|current| current.entity_id() == editor.entity_id()) {
+                                    editor.update(cx, |view, cx| {
+                                        if view.transition_id() == transition.transition {
+                                            view.message = Some("The Note Editor window closed unexpectedly. Its draft remains retained while the launcher recovers it.".into());
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }).detach();
+            });
+        })
+    }
+
+    fn note_save_host_owner(&self, receipt: SaveHostReceipt) -> Option<SaveHostOwner> {
+        match receipt.presentation {
+            note_editor_host::Presentation::Docked => Some(SaveHostOwner::Attached {
+                window: self.root_window?.window_id(),
+                native: self.native_window?,
+            }),
+            note_editor_host::Presentation::Popout => {
+                let host = self.note_native_hosts.get(receipt.key)?;
+                Some(SaveHostOwner::Popout {
+                    receipt: host.receipt,
+                    window: host.window.window_id(),
+                    native: host.native,
+                    liveness: if host.liveness.load(Ordering::Acquire) {
+                        SaveHostLiveness::Live
+                    } else {
+                        SaveHostLiveness::Lost
+                    },
+                })
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn abandon_inherited_candidate(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        key: floating_workspace::NoteEditorWindowId,
+        source: note_editor_host::InheritedSource,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let floating_key = floating_workspace::FloatingWindowKey::NoteEditor(key);
+        if self.note_editors.editor_by_window_key(floating_key, cx)
+            .is_some_and(|registered| registered.entity_id() == editor.entity_id())
+        {
+            editor.update(cx, |view, _| view.abandon_uncommitted_inherited());
+            self.note_editors.remove_entity(editor.entity_id());
+            self.floating_workspace.retire(floating_key);
+        }
+        if let Some(source_editor) = self.note_editors.editor_by_window_key(
+            floating_workspace::FloatingWindowKey::NoteEditor(source.key), cx,
+        ) && self.inherited_note_host_current(source, cx)
+        {
+            source_editor.update(cx, |view, cx| {
+                view.message = Some(message.to_owned());
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn note_transition_source_current(
+        &self,
+        editor: &Entity<NoteEditor>,
+        receipt: note_editor_host::TransitionReceipt,
+        transition_guard: &AtomicU64,
+        source_native: NativeWindow,
+        source_presentation: note_editor_host::Presentation,
+        cx: &App,
+    ) -> bool {
+        transition_guard.load(Ordering::Acquire) == receipt.transition
+            && self.note_editors.editor_by_window_key(
+                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
+            && editor.read(cx).transition_source_current(receipt)
+            && editor.read(cx).presentation() == source_presentation
+            && editor.read(cx).native_window() == Some(source_native)
+            && native_window_is_valid(source_native)
+            && !self.restart_admission.is_fenced()
+    }
+
+    #[cfg(windows)]
+    fn cancel_registered_note_rehost(
+        &mut self,
+        editor: &Entity<NoteEditor>,
+        receipt: note_editor_host::TransitionReceipt,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_editors.editor_by_window_key(
+            floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+        ).is_some_and(|registered| registered.entity_id() == editor.entity_id()) {
+            self.cancel_note_rehost(editor, receipt, inherited_source, message, cx);
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_note_rehost(
+        &mut self,
+        editor: Entity<NoteEditor>,
+        mut receipt: note_editor_host::TransitionReceipt,
+        target: note_editor_host::Presentation,
+        source_focus: Option<EditorFocus>,
+        inherited_source: Option<note_editor_host::InheritedSource>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = receipt.key;
+        let source_presentation = editor.read(cx).presentation();
+        let Some(source_native) = editor.read(cx).native_window() else {
+            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor has no checked native source window.", cx);
+            return;
+        };
+        let source_host = editor.read(cx).host_window();
+        if !editor.read(cx).transition_source_current(receipt) {
+            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor changed before its host transition started.", cx);
+            return;
+        }
+        let Some(root_window) = self.root_window else {
+            self.cancel_note_rehost(&editor, receipt, inherited_source, "The launcher window is unavailable; the Note Editor stayed in its current window.", cx);
+            return;
+        };
+        let Some(root_native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
+            self.cancel_note_rehost(&editor, receipt, inherited_source, "The launcher window has no checked native host.", cx);
+            return;
+        };
+        let Some(operation) = self.restart_admission.admit() else {
+            self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor cannot change windows while the launcher is restarting.", cx);
+            return;
+        };
+        let transition_guard = editor.read(cx).transition_guard();
+        let root = cx.entity().downgrade();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let editor_for_task = editor.clone();
+        let note_tool_key = multi_launcher::settings::UtilityToolKey::parse("note-editor").ok();
+
+        match target {
+            note_editor_host::Presentation::Docked => {
+                if source_presentation != note_editor_host::Presentation::Popout
+                    || source_host.window_id() == root_window.window_id()
+                    || inherited_source.is_some()
+                {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor is not hosted in a separate window.", cx);
+                    return;
+                }
+                let Some(native_host) = self.note_native_hosts.get(key) else {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor's native host changed before it could be docked.", cx);
+                    return;
+                };
+                let host_receipt = native_host.receipt;
+                if native_host.window.window_id() != receipt.source_window
+                    || native_host.native != source_native
+                    || host_receipt.mount != receipt.mount
+                    || !self.inherited_note_host_current(note_editor_host::InheritedSource {
+                        key,
+                        native: source_native,
+                        host: host_receipt,
+                    }, cx)
+                    || current_foreground_identity() != Some(source_native.identity)
+                {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, "Activate this Note Editor before docking it.", cx);
+                    return;
+                }
+                receipt.destination_window = root_window.window_id();
+                let prepared = update_kit_window_content(root_window, &editor, cx, |view, window, cx| {
+                    view.prepare_transition_destination(receipt, window, cx)
+                });
+                let preparation_error = match prepared {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(error) => Some(format!("Could not prepare the docked Note Editor: {error}")),
+                };
+                if let Some(message) = preparation_error {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, message, cx);
+                    return;
+                }
+                let gesture = hash_dock::Gesture {
+                    source: source_native,
+                    foreground_authorized: current_foreground_identity() == Some(source_native.identity),
+                    visibility_revision: visibility.request_revision.load(Ordering::Acquire),
+                };
+                let Some((signal, accepted_revision)) = visibility.request_note_visible(gesture, receipt, source_focus) else {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, "The launcher could not accept the checked Note Editor Dock request.", cx);
+                    return;
+                };
+                let worker_visibility = visibility.clone();
+                let worker_root = root.clone();
+                let worker_admission = admission.clone();
+                let worker_transition_guard = Arc::clone(&transition_guard);
+                cx.spawn(async move |_, cx| {
+                    let _operation = operation;
+                    let notified = signal.wait().await;
+                    let accepted = accepted_revision.load(Ordering::Acquire);
+                    let reveal_accepted = notified && note_editor_host::positive_dock_ack_current(
+                        accepted,
+                        worker_visibility.request_revision.load(Ordering::Acquire),
+                        worker_visibility.has_current_established_request(),
+                        worker_visibility.is_current_visible_revision(accepted, root_native),
+                        current_foreground_identity() == Some(root_native.identity),
+                        native_window_is_valid(source_native),
+                        !worker_admission.is_fenced(),
+                    );
+                    let committed = if reveal_accepted {
+                        worker_root.update(cx, |root, cx| {
+                            let Some(active_host) = root.note_native_hosts.get(key).map(|host| host.receipt) else {
+                                return Err("The Note Editor native host retired before docking completed.".to_owned());
+                            };
+                            if active_host != host_receipt
+                                || worker_transition_guard.load(Ordering::Acquire) != receipt.transition
+                                || !worker_visibility.is_current_visible_revision(accepted, root_native)
+                                || current_foreground_identity() != Some(root_native.identity)
+                                || root.restart_admission.is_fenced()
+                                || !editor_for_task.read(cx).transition_source_current(receipt)
+                                || editor_for_task.read(cx).presentation() != note_editor_host::Presentation::Popout
+                                || editor_for_task.read(cx).pending_presentation.as_ref().is_none_or(|pending| pending.target_window != root_window.window_id())
+                            {
+                                return Err("The Note Editor Dock request was superseded before the host switch.".to_owned());
+                            }
+                            let floating_mount = root.note_editors.allocate_mount();
+                            let committed = editor_for_task.update(cx, |view, cx| {
+                                view.commit_transition(
+                                    receipt,
+                                    note_editor_host::Presentation::Docked,
+                                    root_window,
+                                    root_native,
+                                    None,
+                                    Some(floating_mount),
+                                    true,
+                                    cx,
+                                )
+                            });
+                            if let Err(error) = committed { return Err(error); }
+                            root.floating_workspace.mount(
+                                floating_workspace::FloatingWindowKey::NoteEditor(key),
+                                floating_mount,
+                            );
+                            let Some(old_host) = root.note_native_hosts.remove_current(key, host_receipt) else {
+                                return Err("The Note Editor native host changed during the accepted Dock switch.".to_owned());
+                            };
+                            root.note_retiring_windows.push(note_editor_host::RetiringWindow {
+                                window: old_host.window,
+                                native: old_host.native,
+                            });
+                            old_host.view.update(cx, |host, _| host.set_editor(None));
+                            if let Some(tool_key) = note_tool_key {
+                                let _ = root.utility_presentations.remember(tool_key, multi_launcher::settings::RememberedPresentation::Docked);
+                            }
+                            cx.notify();
+                            Ok(old_host)
+                        }).ok().and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    if let Some(old_host) = committed {
+                        let retiring = RetiringHashWindow { window: old_host.window, native_window: Some(old_host.native) };
+                        let mut retired = remove_and_wait_for_hash_window(cx, retiring).await;
+                        if !retired {
+                            let _ = worker_root.update(cx, |root, cx| {
+                                if let Some(editor) = root.note_editors.editor_by_window_key(
+                                    floating_workspace::FloatingWindowKey::NoteEditor(key), cx,
+                                ) {
+                                    editor.update(cx, |view, cx| {
+                                        view.message = Some("The Note Editor was docked, but its previous native window did not retire.".to_owned());
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                        }
+                        while !retired && native_window_is_valid(old_host.native) {
+                            cx.background_executor().timer(Duration::from_millis(40)).await;
+                        }
+                        retired = !native_window_is_valid(old_host.native);
+                        if retired {
+                            let window_id = old_host.window.window_id();
+                            let _ = worker_root.update(cx, |root, cx| {
+                                root.note_retiring_windows.retain(|retiring| retiring.window.window_id() != window_id);
+                                cx.notify();
+                            });
+                        }
+                    } else {
+                        let message = if !notified || accepted == 0 || !reveal_accepted {
+                            "The launcher could not confirm the Note Editor Dock reveal. The native editor remains open and editable.".to_owned()
+                        } else {
+                            "The Note Editor could not complete the checked Dock switch. Its native editor remains open and editable.".to_owned()
+                        };
+                        let _ = worker_root.update(cx, |root, cx| {
+                            root.cancel_registered_note_rehost(
+                                &editor_for_task,
+                                receipt,
+                                None,
+                                message,
+                                cx,
+                            );
+                            cx.notify();
+                        });
+                    }
+                }).detach();
+            }
+            note_editor_host::Presentation::Popout => {
+                let activation_source = inherited_source.map_or(source_native, |source| source.native);
+                if source_presentation != note_editor_host::Presentation::Docked
+                    || source_host.window_id() != root_window.window_id()
+                    || self.note_native_hosts.get(key).is_some()
+                    || self.native_window != Some(source_native)
+                    || !native_window_is_valid(activation_source)
+                    || current_foreground_identity() != Some(activation_source.identity)
+                    || inherited_source.is_some_and(|source| !self.inherited_note_host_current(source, cx))
+                {
+                    self.cancel_note_rehost(&editor, receipt, inherited_source, "The Note Editor source changed before its popout could be prepared.", cx);
+                    return;
+                }
+                let note_size = self.floating_workspace.preferred_size(
+                    floating_workspace::FloatingWindowKey::NoteEditor(key),
+                    editor.read(cx).preferred_size(),
+                );
+                let title = editor.read(cx).title();
+                cx.notify();
+                cx.spawn(async move |_, cx| {
+                    let _operation = operation;
+                    let root_for_build = root.clone();
+                    let editor_for_build = editor_for_task.clone();
+                    let mut options = cx.update(|app| WindowOptions {
+                        window_bounds: Some(WindowBounds::centered(size(px(note_size.width), px(note_size.height)), app)),
+                        window_min_size: Some(size(px(200.0), px(150.0))),
+                        titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    });
+                    options.show = false;
+                    options.focus = false;
+                    let opened = cx.update(|app| gpui_kit::open_window(options, app, move |window, app| {
+                        let native = checked_native_window(window).ok().flatten();
+                        let mut destination_receipt = receipt;
+                        destination_receipt.destination_window = window.window_handle().window_id();
+                        let setup_error = if native.is_none() {
+                            Some("The Note Editor popout did not provide a checked Windows handle.".to_owned())
+                        } else {
+                            editor_for_build.update(app, |view, cx| view.prepare_transition_destination(destination_receipt, window, cx)).err()
+                        };
+                        let host_receipt = note_editor_host::HostReceipt {
+                            key,
+                            mount: receipt.mount,
+                            transition: receipt.transition,
+                            presentation: receipt.source_presentation.wrapping_add(1).max(1),
+                            window: window.window_handle().window_id(),
+                        };
+                        let close_root = root_for_build.clone();
+                        window.on_window_should_close(app, move |window, app| {
+                            let Some(root) = close_root.upgrade() else { return true; };
+                            let current = root.update(app, |root, cx| {
+                                if root.note_native_hosts.current(key, host_receipt, window.window_handle().window_id()).is_none() {
+                                    return None;
+                                }
+                                root.note_editors.editor_by_window_key(
+                                    floating_workspace::FloatingWindowKey::NoteEditor(key), cx,
+                                )
+                            });
+                            let Some(editor) = current else { return true; };
+                            let close_root = close_root.clone();
+                            window.defer(app, move |window, app| {
+                                let current = close_root.upgrade().is_some_and(|root| root.update(app, |root, _| {
+                                    root.note_native_hosts.current(key, host_receipt, window.window_handle().window_id()).is_some()
+                                }));
+                                if current {
+                                    editor.update(app, |view, cx| view.request_close(window, cx));
+                                }
+                            });
+                            false
+                        });
+                        app.new(|_| note_editor_host::NoteEditorNativeWindow {
+                            key,
+                            transition: receipt.transition,
+                            native,
+                            setup_error,
+                            editor: None,
+                        })
+                    }));
+                    let (candidate_window, candidate_view) = match opened {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            let _ = root.update(cx, |root, cx| {
+                                root.cancel_registered_note_rehost(
+                                    &editor_for_task,
+                                    receipt,
+                                    inherited_source,
+                                    format!("Could not open the Note Editor popout: {error}"),
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    };
+                    let (candidate_native, setup_error) = cx.update(|app| {
+                        let host = candidate_view.read(app);
+                        (host.native, host.setup_error.clone())
+                    });
+                    let Some(candidate_native) = candidate_native.filter(|native| native_window_is_valid(*native)) else {
+                        let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
+                        let message = setup_error.unwrap_or_else(|| "The Note Editor popout has no checked native window.".to_owned());
+                        let _ = root.update(cx, |root, cx| {
+                            root.cancel_registered_note_rehost(&editor_for_task, receipt, inherited_source, message, cx);
+                        });
+                        return;
+                    };
+                    let mut destination_receipt = receipt;
+                    destination_receipt.destination_window = candidate_window.window_id();
+                    let prepared = editor_for_task.update(cx, |view, _| view.transition_source_current(receipt)
+                        && view.pending_presentation.as_ref().is_some_and(|pending| pending.target_window == destination_receipt.destination_window));
+                    if setup_error.is_some() || !prepared {
+                        let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
+                        let message = setup_error.unwrap_or_else(|| "Could not prepare the Note Editor popout state.".to_owned());
+                        let _ = root.update(cx, |root, cx| {
+                            root.cancel_registered_note_rehost(&editor_for_task, receipt, inherited_source, message, cx);
+                        });
+                        return;
+                    }
+                    let source_current = root.update(cx, |root, cx| {
+                        let inherited_current = inherited_source.map_or_else(
+                            || root.root_visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true)
+                                && current_foreground_identity() == Some(source_native.identity),
+                            |source| root.inherited_note_host_current(source, cx)
+                                && current_foreground_identity() == Some(source.native.identity),
+                        );
+                        root.note_transition_source_current(
+                            &editor_for_task,
+                            receipt,
+                            &transition_guard,
+                            source_native,
+                            source_presentation,
+                            cx,
+                        ) && root.native_window == Some(source_native)
+                            && root.root_window.is_some_and(|window| window.window_id() == receipt.source_window)
+                            && inherited_current
+                    }).unwrap_or(false);
+                    let activated = source_current
+                        && set_native_window_visible(candidate_native, true).is_ok()
+                        && current_foreground_identity() == Some(activation_source.identity)
+                        && activate_for_secondary_window_if(
+                            &transition_guard,
+                            receipt.transition,
+                            candidate_native,
+                            Some(activation_source.identity),
+                            &|| {
+                                transition_guard.load(Ordering::Acquire) == receipt.transition
+                                    && (inherited_source.is_some()
+                                        || visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true))
+                                    && current_foreground_identity() == Some(activation_source.identity)
+                                    && native_window_is_valid(activation_source)
+                                    && !admission.is_fenced()
+                            },
+                        )
+                        && current_foreground_identity() == Some(candidate_native.identity)
+                        && native_window_is_valid(candidate_native);
+                    if !activated {
+                        let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
+                        let inherited_source_current = inherited_source.is_none_or(|source| {
+                            root.update(cx, |root, cx| root.inherited_note_host_current(source, cx)).unwrap_or(false)
+                        });
+                        if current_foreground_identity() == Some(candidate_native.identity)
+                            && inherited_source_current
+                            && native_window_is_valid(activation_source)
+                        {
+                            let _ = activate_native_window(activation_source);
+                        }
+                        let _ = root.update(cx, |root, cx| {
+                            root.cancel_registered_note_rehost(
+                                &editor_for_task,
+                                receipt,
+                                inherited_source,
+                                "The Note Editor popout could not activate from its checked source window.",
+                                cx,
+                            );
+                            if inherited_source.is_none()
+                                && let Some(root_window) = root.root_window
+                            {
+                                let _ = update_kit_window_content(root_window, &editor_for_task, cx, |view, window, cx| {
+                                    view.focus_existing(source_focus, window, cx);
+                                });
+                            }
+                        });
+                        return;
+                    }
+                    let host_receipt = note_editor_host::HostReceipt {
+                        key,
+                        mount: receipt.mount,
+                        transition: receipt.transition,
+                        presentation: receipt.source_presentation.wrapping_add(1).max(1),
+                        window: candidate_window.window_id(),
+                    };
+                    let host_liveness = Arc::new(AtomicBool::new(true));
+                    let committed = root.update(cx, |root, cx| {
+                        let inherited_current = inherited_source.map_or_else(
+                            || visibility.is_current(visibility.request_revision.load(Ordering::Acquire), true),
+                            |source| root.inherited_note_host_current(source, cx),
+                        );
+                        let source_current = root.note_transition_source_current(
+                            &editor_for_task,
+                            receipt,
+                            &transition_guard,
+                            source_native,
+                            source_presentation,
+                            cx,
+                        );
+                        let editor = editor_for_task.read(cx);
+                        let floating_workspace::FloatingWindowKey::NoteEditor(editor_key) = editor.floating_key else {
+                            return Err("The Note Editor lost its retained workspace identity.".to_owned());
+                        };
+                        let prepared_window = editor.pending_presentation.as_ref().map(|pending| pending.target_window);
+                        let destination_current = current_foreground_identity() == Some(candidate_native.identity)
+                            && native_window_is_valid(candidate_native)
+                            && root.native_window == Some(source_native)
+                            && root.root_window.is_some_and(|window| window.window_id() == receipt.source_window)
+                            && inherited_current
+                            && root.note_native_hosts.get(key).is_none();
+                        if !note_editor_host::switch_commit_current(
+                            destination_receipt,
+                            editor_key,
+                            transition_guard.load(Ordering::Acquire),
+                            editor.presentation_epoch(),
+                            editor.host_window().window_id(),
+                            candidate_window.window_id(),
+                            prepared_window,
+                            editor.floating_mount_identity(),
+                            source_current,
+                            destination_current,
+                        ) {
+                            return Err("The Note Editor source changed before the popout switch.".to_owned());
+                        }
+                        let committed = editor_for_task.update(cx, |view, cx| view.commit_transition(
+                            destination_receipt,
+                            note_editor_host::Presentation::Popout,
+                            candidate_window,
+                            candidate_native,
+                            Some((host_receipt, Arc::clone(&host_liveness))),
+                            None,
+                            true,
+                            cx,
+                        ));
+                        if let Err(error) = committed { return Err(error); }
+                        let presentation = editor_for_task.read(cx).native_host_presentation();
+                        let host_receipt = note_editor_host::HostReceipt {
+                            key,
+                            mount: editor_for_task.read(cx).floating_mount_identity(),
+                            transition: receipt.transition,
+                            presentation,
+                            window: candidate_window.window_id(),
+                        };
+                        let host = note_editor_host::NativeHost {
+                            window: candidate_window,
+                            native: candidate_native,
+                            view: candidate_view.clone(),
+                            receipt: host_receipt,
+                            liveness: Arc::clone(&host_liveness),
+                            _window_closed_subscription: root.observe_note_native_host_close(
+                                candidate_window,
+                                candidate_native,
+                                host_receipt,
+                                cx,
+                            ),
+                        };
+                        // The exact key was checked vacant above in this
+                        // serialized RootWindow update, so this insert cannot race.
+                        let _replaced = root.note_native_hosts.insert(host);
+                        root.floating_workspace.unmount(floating_workspace::FloatingWindowKey::NoteEditor(key));
+                        candidate_view.update(cx, |host, _| host.set_editor(Some(editor_for_task.clone())));
+                        if let Some(tool_key) = note_tool_key {
+                            let _ = root.utility_presentations.remember(tool_key, multi_launcher::settings::RememberedPresentation::Popout);
+                        }
+                        cx.notify();
+                        Ok(())
+                    }).ok().and_then(Result::ok).is_some();
+                    if committed {
+                        let _ = update_kit_window_content(candidate_window, &editor_for_task, cx, |view, window, cx| {
+                            if view.host_window().window_id() == window.window_handle().window_id() {
+                                view.focus_existing(source_focus, window, cx);
+                            }
+                        });
+                    } else {
+                        let _ = candidate_window.update(cx, |_, window, _| window.remove_window());
+                        let inherited_source_current = inherited_source.is_none_or(|source| {
+                            root.update(cx, |root, cx| root.inherited_note_host_current(source, cx)).unwrap_or(false)
+                        });
+                        if current_foreground_identity() == Some(candidate_native.identity)
+                            && inherited_source_current
+                            && native_window_is_valid(activation_source)
+                        {
+                            let _ = activate_native_window(activation_source);
+                        }
+                        let fallback_root_window = root.update(cx, |root, cx| {
+                            root.cancel_registered_note_rehost(
+                                &editor_for_task,
+                                receipt,
+                                inherited_source,
+                                "The Note Editor popout could not commit. The attached editor remains available.",
+                                cx,
+                            );
+                            inherited_source.is_none().then_some(root.root_window).flatten()
+                        }).ok().flatten();
+                        if let Some(root_window) = fallback_root_window {
+                            let _ = update_kit_window_content(root_window, &editor_for_task, cx, |view, window, cx| {
+                                view.focus_existing(source_focus, window, cx);
+                            });
+                        }
+                    }
+                }).detach();
+            }
+        }
+    }
+
     fn raise_note_destination_in_editor(
         &mut self,
         view: Entity<NoteEditor>,
         destination: &Destination,
+        source_native: NativeWindow,
+        inherited_source: Option<note_editor_host::InheritedSource>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = view.read(cx).floating_key;
+        let mount = view.read(cx).floating_mount_identity();
+        let presentation = view.read(cx).presentation();
+        let native_host = match key {
+            floating_workspace::FloatingWindowKey::NoteEditor(id) => self.note_native_hosts.get(id).map(|host| {
+                (host.window, host.native, host.receipt)
+            }),
+            floating_workspace::FloatingWindowKey::HashGenerator => None,
+        };
         view.update(cx, |view, cx| {
             if canonical_source_conflicts(
                 &view.identity,
@@ -1569,20 +3396,113 @@ impl RootWindow {
                 view.message = None;
             }
             view.open = true;
-            view.focus_content(window, cx);
+            if presentation == note_editor_host::Presentation::Docked {
+                view.focus_content(window, cx);
+            }
             cx.notify();
         });
-        self.floating_workspace.raise(key);
+        if presentation == note_editor_host::Presentation::Docked {
+            if let (floating_workspace::FloatingWindowKey::NoteEditor(id), Some(source)) = (key, inherited_source) {
+                let target = note_editor_host::FocusTarget {
+                    key: id,
+                    mount,
+                    transition: view.read(cx).transition_id(),
+                    presentation: view.read(cx).presentation_epoch(),
+                    source: note_editor_host::FocusSource::Popup(source),
+                };
+                if self.root_visibility.request_note_focus(target).is_none()
+                    && let Some(source_editor) = self.note_editors.editor_by_window_key(
+                        floating_workspace::FloatingWindowKey::NoteEditor(source.key), cx,
+                    )
+                {
+                    source_editor.update(cx, |view, cx| {
+                        view.message = Some("The launcher could not accept the checked focus request for the already-open note. Its draft remains open.".into());
+                        cx.notify();
+                    });
+                }
+            } else {
+                self.floating_workspace.raise(key);
+            }
+        } else {
+            #[cfg(windows)]
+            if let Some((host, native, receipt)) = native_host {
+                let root = cx.entity().downgrade();
+                let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+                let source_window_id = self.root_window.map(|window| window.window_id());
+                let editor = view.clone();
+                cx.spawn(async move |_, cx| {
+                    let authority = root.update(cx, |root, cx| {
+                        let source_current = if let Some(source) = inherited_source {
+                            root.inherited_note_host_current(source, cx)
+                                && current_foreground_identity() == Some(source.native.identity)
+                        } else {
+                            root.root_window.map(|window| window.window_id()) == source_window_id
+                                && root.native_window == Some(source_native)
+                                && root.root_visibility.is_current_visible_revision(source_visibility_revision, source_native)
+                                && current_foreground_identity() == Some(source_native.identity)
+                        };
+                        let target_current = root.note_native_hosts.current(receipt.key, receipt, host.window_id())
+                            .is_some_and(|host| host.native == native)
+                            && root.inherited_note_host_current(
+                                note_editor_host::InheritedSource { key: receipt.key, native, host: receipt },
+                                cx,
+                            )
+                            && root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
+                            && editor.read(cx).floating_mount_identity() == mount;
+                        (source_current && target_current && !root.restart_admission.is_fenced())
+                            .then(|| root.restart_admission.admit())
+                            .flatten()
+                    }).ok().flatten();
+                    let Some(_permit) = authority else { return; };
+                    let source_foreground = inherited_source.map_or(source_native.identity, |source| source.native.identity);
+                    if current_foreground_identity() != Some(source_foreground)
+                        || !native_window_is_valid(native)
+                        || set_native_window_visible(native, true).is_err()
+                        || current_foreground_identity() != Some(source_foreground)
+                        || activate_native_window(native).is_err()
+                        || current_foreground_identity() != Some(native.identity)
+                    {
+                        return;
+                    }
+                    let still_current = root.update(cx, |root, cx| {
+                        root.note_native_hosts.current(receipt.key, receipt, host.window_id())
+                            .is_some_and(|host| host.native == native)
+                            && root.inherited_note_host_current(
+                                note_editor_host::InheritedSource { key: receipt.key, native, host: receipt },
+                                cx,
+                            )
+                            && root.note_editors.editor_by_window_key(
+                                floating_workspace::FloatingWindowKey::NoteEditor(receipt.key), cx,
+                            ).is_some_and(|registered| registered.entity_id() == editor.entity_id())
+                            && editor.read(cx).floating_mount_identity() == mount
+                            && current_foreground_identity() == Some(native.identity)
+                    }).unwrap_or(false);
+                    if !still_current { return; }
+                    let _ = update_kit_window_content(host, &editor, cx, |view, window, cx| {
+                        if view.host_window().window_id() == window.window_handle().window_id()
+                            && view.floating_mount_identity() == mount
+                            && view.native_window() == Some(native)
+                        {
+                            view.focus_content(window, cx);
+                        }
+                    });
+                }).detach();
+            }
+            #[cfg(not(windows))]
+            let _ = native_host;
+        }
         cx.notify();
     }
 
-    fn mount_note_destination(&mut self, destination: Destination, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
+    fn mount_note_destination(&mut self, destination: Destination, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>, inherited_source: Option<note_editor_host::InheritedSource>) {
         let target_slug = match &destination.identity {
             Identity::Existing(slug) | Identity::NewDraft(slug) => slug.as_str(),
         };
         self.note_remove.revoke_if_slug(target_slug);
         if let Some(view) = self.note_editors.editor_for_destination(&destination, cx) {
-            self.raise_note_destination_in_editor(view, &destination, window, cx);
+            self.raise_note_destination_in_editor(view, &destination, native, inherited_source, window, cx);
             return;
         }
 
@@ -1600,12 +3520,25 @@ impl RootWindow {
                 .editor_by_window_key(conflicting_floating_key, cx)
                 .or_else(|| self.note_editors.editor_for_destination(&destination, cx))
             {
-                self.raise_note_destination_in_editor(view, &destination, window, cx);
+                self.raise_note_destination_in_editor(view, &destination, native, inherited_source, window, cx);
             } else {
-                self.launcher_search_error = Some(
-                    "This note slug is already owned by another Note Editor. Its draft was preserved; retry after that editor settles.".into(),
-                );
-                cx.notify();
+                if let Some(source) = inherited_source
+                    && self.inherited_note_host_current(source, cx)
+                    && let Some(source_editor) = self.note_editors.editor_by_window_key(
+                        floating_workspace::FloatingWindowKey::NoteEditor(source.key),
+                        cx,
+                    )
+                {
+                    source_editor.update(cx, |view, cx| {
+                        view.message = Some("That linked note is already owned by another editor. Its draft was preserved; retry after the other editor settles.".into());
+                        cx.notify();
+                    });
+                } else {
+                    self.launcher_search_error = Some(
+                        "This note slug is already owned by another Note Editor. Its draft was preserved; retry after that editor settles.".into(),
+                    );
+                    cx.notify();
+                }
             }
             return;
         }
@@ -1619,6 +3552,7 @@ impl RootWindow {
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
         let notes_wake = self.search_catalog.providers.notes_wake.clone();
+        let native_initial_size = self.search_catalog.note_panel_default_size;
         let view = cx.new(|cx| NoteEditor::new(
             destination,
             settings,
@@ -1632,11 +3566,78 @@ impl RootWindow {
             floating_mount,
             save_reservations,
             notes_wake,
+            native_initial_size,
             window,
             cx,
         ));
-        view.update(cx, |view, cx| view.focus_content(window, cx));
-        self.note_editors.insert(identity, view);
+        if inherited_source.is_none() {
+            view.update(cx, |view, cx| view.focus_content(window, cx));
+        }
+        self.note_editors.insert(identity, view.clone());
+        #[cfg(windows)]
+        {
+            let preference = multi_launcher::settings::UtilityToolKey::parse("note-editor")
+                .ok()
+                .and_then(|key| self.utility_presentations.preference(key));
+            let target = inherited_source.map(|_| note_editor_host::Presentation::Popout).or_else(|| {
+                (preference == Some(multi_launcher::settings::RememberedPresentation::Popout))
+                    .then_some(note_editor_host::Presentation::Popout)
+            });
+            if target == Some(note_editor_host::Presentation::Popout) {
+                let editor = view.clone();
+                let root = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let transition = editor.update(cx, |view, cx| {
+                        let focus = view.capture_focus(window, cx);
+                        let begun = if inherited_source.is_some() {
+                            view.begin_inherited_popout(window, cx)
+                        } else {
+                            view.begin_transition(note_editor_host::Presentation::Popout, window, cx)
+                        };
+                        begun.map(|receipt| (receipt, focus))
+                    });
+                    match transition {
+                        Ok((receipt, focus)) => {
+                            let Some(root_entity) = root.upgrade() else { return; };
+                            let _ = root_entity.update(cx, |root, cx| {
+                                let still_registered = root.note_editors.editor_by_window_key(
+                                    floating_workspace::FloatingWindowKey::NoteEditor(window_key),
+                                    cx,
+                                ).is_some_and(|registered| registered.entity_id() == editor.entity_id());
+                                if !still_registered {
+                                    editor.update(cx, |view, cx| {
+                                        view.cancel_transition(receipt.transition, Some("The Note Editor owner changed before its remembered Pop Out could start.".to_owned()), cx);
+                                    });
+                                    return;
+                                }
+                                root.start_note_rehost(
+                                    editor.clone(),
+                                    receipt,
+                                    note_editor_host::Presentation::Popout,
+                                    focus,
+                                    inherited_source,
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(error) => {
+                            if let Some(source) = inherited_source {
+                                if let Some(root_entity) = root.upgrade() {
+                                    let _ = root_entity.update(cx, |root, cx| {
+                                        root.abandon_inherited_candidate(&editor, window_key, source, &error, cx);
+                                    });
+                                }
+                            } else {
+                                editor.update(cx, |view, cx| {
+                                    view.message = Some(error);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        }
         cx.notify();
     }
     fn note_origin_enabled(&self, origin: &OpenOrigin, expected: &Note, version: u64) -> bool {
@@ -1725,7 +3726,7 @@ impl RootWindow {
                     || root.search_catalog.providers.note_new_source(&effective, &action) != Some(version)
                     || root.launcher_results.resolve_result(generation, index, &query).is_none_or(|row| row.action != action || row.origin != LauncherResultOrigin::NoteNew { version }) { return; }
                 match result {
-                    Ok(resolved) => { root.launcher_search_error = None; root.mount_note_destination(Destination::resolved(&prepared, resolved), native, window, cx); }
+                    Ok(resolved) => { root.launcher_search_error = None; root.mount_note_destination(Destination::resolved(&prepared, resolved), native, window, cx, None); }
                     Err(error) => root.launcher_search_error = Some(format!("Could not open note: {error:#}")),
                 }
                 cx.notify();
@@ -1868,7 +3869,7 @@ impl RootWindow {
                         }
                     };
                     let destination = Destination::existing(note);
-                    root.mount_note_destination(destination, native, window, cx);
+                    root.mount_note_destination(destination, native, window, cx, None);
                     cx.notify();
                 });
             });
@@ -1916,6 +3917,125 @@ mod tests {
             aliases: vec![],
             entity_refs: vec![],
         }
+    }
+
+    #[test]
+    fn committed_save_receipt_accepts_exact_lost_host_and_rejects_stale_attempts() {
+        let key = super::floating_workspace::NoteEditorWindowId(71);
+        let mount = super::floating_workspace::MountIdentity {
+            generation: 12,
+            session_epoch: 3,
+        };
+        let window = super::WindowId::from(81);
+        let native = super::NativeWindow {
+            identity: super::ForegroundIdentity {
+                hwnd: 91,
+                process_id: 101,
+                thread_id: 111,
+            },
+        };
+        let host = super::note_editor_host::HostReceipt {
+            key,
+            mount,
+            transition: 22,
+            presentation: 23,
+            window,
+        };
+        let issued = super::SaveAttemptReceipt {
+            editor: gpui_kit::EntityId::from(44),
+            identity: Identity::Existing("alpha".into()),
+            host: super::SaveHostReceipt {
+                key,
+                mount,
+                presentation: super::note_editor_host::Presentation::Popout,
+                window,
+                native,
+                native_host: Some(host),
+            },
+            attempt: 31,
+        };
+        let exact_lost_host = super::SaveHostOwner::Popout {
+            receipt: host,
+            window,
+            native,
+            liveness: super::SaveHostLiveness::Lost,
+        };
+        let exact_inactive_host = super::SaveHostOwner::Popout {
+            receipt: host,
+            window,
+            native,
+            liveness: super::SaveHostLiveness::Live,
+        };
+
+        assert!(super::save_attempt_receipt_current(
+            &issued,
+            Some(&issued),
+            true,
+            true,
+            true,
+            Some(exact_lost_host),
+        ));
+        assert!(super::save_attempt_receipt_current(
+            &issued,
+            Some(&issued),
+            true,
+            true,
+            true,
+            Some(exact_inactive_host),
+        ));
+
+        let mut newer_attempt = issued.clone();
+        newer_attempt.attempt += 1;
+        assert!(!super::save_attempt_receipt_current(
+            &issued,
+            Some(&newer_attempt),
+            true,
+            true,
+            true,
+            Some(exact_lost_host),
+        ));
+        assert!(!super::save_attempt_receipt_current(
+            &issued,
+            None,
+            true,
+            true,
+            true,
+            Some(exact_lost_host),
+        ));
+        assert!(!super::save_attempt_receipt_current(
+            &issued,
+            Some(&issued),
+            false,
+            true,
+            true,
+            Some(exact_lost_host),
+        ));
+        assert!(!super::save_attempt_receipt_current(
+            &issued,
+            Some(&issued),
+            true,
+            true,
+            false,
+            Some(exact_lost_host),
+        ));
+
+        let replaced_host = super::SaveHostOwner::Popout {
+            receipt: super::note_editor_host::HostReceipt {
+                transition: host.transition + 1,
+                ..host
+            },
+            window,
+            native,
+            liveness: super::SaveHostLiveness::Lost,
+        };
+        assert!(!super::save_attempt_receipt_current(
+            &issued,
+            Some(&issued),
+            true,
+            true,
+            true,
+            Some(replaced_host),
+        ));
     }
 
     #[test]
