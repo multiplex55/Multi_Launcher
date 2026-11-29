@@ -4,6 +4,7 @@ use gpui_kit::base::Selectable;
 use multi_launcher::common::persistence::LoadState;
 use multi_launcher::plugins::snippets::{self, SnippetEntry};
 mod host;
+mod transfer;
 pub(super) const SAVE_WAIT: &str = "Finish or cancel the Snippets review, or wait for its save.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 600.0,
@@ -279,16 +280,24 @@ pub(super) struct SnippetsView {
     preview_child: Option<Entity<super::snippet_fill::SnippetFill>>,
     preview_scroll_offset: Option<Point<Pixels>>,
     pub(super) outer_scroll: ScrollHandle,
+    popout_outer_scroll: ScrollHandle,
     floating_workspace_key: floating_workspace::FloatingWindowKey,
     floating_resize_focus: FocusHandle,
     preview_focus_guard: Option<Subscription>,
     preview_activation_guard: Option<Subscription>,
     preview_lifecycle: u64,
+    pending_editor_transfer: Option<transfer::PendingTransfer>,
+    editor_transfer_serial: u64,
+    transition_focus_hint: Option<transfer::FocusTarget>,
+    post_transition_focus: Option<transfer::FocusTarget>,
+    recovery_focus_target: Option<transfer::FocusTarget>,
+    lost_source_recovery_failed: bool,
 }
 
 impl SnippetsView {
     pub(super) fn has_pending_named(&self) -> bool { self.pending_named.is_some() }
     pub(super) fn has_cold_origin(&self) -> bool { self.cold_origin.is_some() }
+    pub(super) fn has_pending_host_focus(&self) -> bool { self.post_transition_focus.is_some() }
     pub(super) fn revoke_source(&mut self) {
         if let Some(lease) = &self.activation_source_lease { lease.store(false, Ordering::Release); }
         if let Some(named) = &self.pending_named { named.lease.store(false, Ordering::Release); }
@@ -328,6 +337,16 @@ impl SnippetsView {
     }
     pub(super) fn floating_resize_handle_is_focused(&self, window: &Window) -> bool {
         self.floating_resize_focus.is_focused(window)
+    }
+    pub(super) fn popout_outer_scroll_handle(&self) -> ScrollHandle {
+        self.popout_outer_scroll.clone()
+    }
+    fn active_outer_scroll(&self) -> ScrollHandle {
+        if self.popout {
+            self.popout_outer_scroll.clone()
+        } else {
+            self.outer_scroll.clone()
+        }
     }
     pub(super) fn focus_floating_resize_handle(
         &mut self,
@@ -402,12 +421,27 @@ impl SnippetsView {
         self.preview_scroll_offset = None;
         self.pending_named = None;
         self.cold_origin = None;
+        self.pending_editor_transfer = None;
+        self.transition_focus_hint = None;
+        self.post_transition_focus = None;
+        self.recovery_focus_target = None;
+        self.lost_source_recovery_failed = false;
     }
     pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.rehosting { self.focus.focus(window, cx); }
+        else if let Some(target) = self.post_transition_focus.take()
+            && transfer::focus_target(self, &target, window, cx)
+        {
+            return;
+        }
+        else if let Some(target) = self.recovery_focus_target.take()
+            && transfer::focus_target(self, &target, window, cx)
+        {
+            return;
+        }
         else if let Some(child) = &self.preview_child {
             child.update(cx, |child, cx| {
                 if !child.contains_focus(window, cx) { child.focus_initial(window, cx); }
@@ -420,7 +454,7 @@ impl SnippetsView {
         if window.is_window_active() && host::HostAuthority::capture(self, window, cx).is_some() {
             self.cold_origin = None;
             if let Some(named) = self.pending_named.take() { self.install_named(named, window, cx); }
-            else { self.focus_host(window, cx); }
+            else if self.recovery_focus_target.is_none() { self.focus_host(window, cx); }
         }
     }
     pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
@@ -434,6 +468,9 @@ impl SnippetsView {
         }
         if !value && !self.popout && self.pending_named.take().is_some() {
             self.feedback = Some("Could not open the snippet in its window. Try again.".into());
+        }
+        if !value && self.pending_editor_transfer.is_none() {
+            self.transition_focus_hint = None;
         }
         self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
         self.set_editor_readonly(value, cx);
@@ -456,9 +493,29 @@ impl SnippetsView {
     }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         let filter = self.filter.read(cx).value().to_string();
+        let scroll_target = self.pending_editor_transfer.as_ref().and_then(|pending| {
+            if host.window_id() == pending.source_window {
+                Some(pending.source_popout)
+            } else if pending.destination_window.is_none_or(|id| id == host.window_id()) {
+                Some(pending.target_popout)
+            } else {
+                None
+            }
+        });
+        let scroll_offset = self.pending_editor_transfer.as_ref().map(|pending| pending.outer_scroll_offset);
+        let source_field_slots = self.pending_editor_transfer.as_ref().map(|pending| {
+            pending.source.iter().map(|(slot, _)| slot.clone()).collect::<Vec<_>>()
+        });
         self.mount = self.owner.attach();
         self.host = host;
         self.native = native;
+        if let (Some(popout), Some(offset)) = (scroll_target, scroll_offset) {
+            if popout {
+                transfer::stage_outer_scroll(&self.popout_outer_scroll, offset);
+            } else {
+                transfer::stage_outer_scroll(&self.outer_scroll, offset);
+            }
+        }
         self.floating_resize_focus = cx.focus_handle();
         self.focus = cx.focus_handle();
         self.save_focus = cx.focus_handle();
@@ -488,7 +545,21 @@ impl SnippetsView {
             edit.body_sub = edit.body.as_ref().map(|body| cx.subscribe(body, |_: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) { cx.notify(); }
             }));
-            if edit.revealed && edit.prompt_for_fields { for field in &mut edit.fields { field.attach(window, cx); } }
+            for (index, field) in edit.fields.iter_mut().enumerate() {
+                let was_attached = source_field_slots.as_ref().is_some_and(|slots| {
+                    transfer::has_field_editor_pair(
+                        slots,
+                        edit.instance,
+                        index,
+                        &field.definition.name,
+                    )
+                });
+                let should_attach = source_field_slots
+                    .as_ref()
+                    .map(|_| was_attached)
+                    .unwrap_or(edit.revealed && edit.prompt_for_fields);
+                if should_attach { field.attach(window, cx); }
+            }
         }
         cx.notify();
     }
@@ -504,7 +575,8 @@ impl SnippetsView {
             _filter_sub: subscription, selected_tags: Vec::new(), rows: Arc::new(Vec::new()), generation: 0,
             loading: false, diagnostic: None, selected: None, edit: None, removal: None,
             removal_focus: cx.focus_handle(), removal_cancel_focus: cx.focus_handle(), removal_confirm_focus: cx.focus_handle(), instance: 0, pending: false,
-            authority: Arc::new(AtomicU64::new(0)), activation: Arc::new(AtomicU64::new(0)), activation_source_lease: None, feedback: None, preview_pending: false, preview_child: None, preview_scroll_offset: None, outer_scroll: ScrollHandle::new(), floating_workspace_key, floating_resize_focus: cx.focus_handle(), preview_focus_guard: None, preview_activation_guard: None, preview_lifecycle: 0 }
+            authority: Arc::new(AtomicU64::new(0)), activation: Arc::new(AtomicU64::new(0)), activation_source_lease: None, feedback: None, preview_pending: false, preview_child: None, preview_scroll_offset: None, outer_scroll: ScrollHandle::new(), popout_outer_scroll: ScrollHandle::new(), floating_workspace_key, floating_resize_focus: cx.focus_handle(), preview_focus_guard: None, preview_activation_guard: None, preview_lifecycle: 0,
+            pending_editor_transfer: None, editor_transfer_serial: 0, transition_focus_hint: None, post_transition_focus: None, recovery_focus_target: None, lost_source_recovery_failed: false }
     }
     fn open(&mut self, native: Option<NativeWindow>, focus_on_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview_pending || self.preview_child.is_some() { return; }
@@ -585,6 +657,11 @@ impl SnippetsView {
         let workspace_key = self.floating_workspace_key;
         self.open = false;
         self.owner.retire();
+        self.pending_editor_transfer = None;
+        self.transition_focus_hint = None;
+        self.post_transition_focus = None;
+        self.recovery_focus_target = None;
+        self.lost_source_recovery_failed = false;
         self.loading = false;
         self.authority.fetch_add(1, Ordering::AcqRel);
         self.edit = None;
@@ -604,26 +681,337 @@ impl SnippetsView {
     }
     fn request_rehost(&mut self, popout: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !rehost_allowed(self.open, self.rehosting, self.popout == popout, self.busy() || self.preview_child.is_some())
-            || window.has_active_dialog(cx) || !window.is_window_active() { return; }
+            || window.has_active_dialog(cx) || !window.is_window_active() {
+            let message = if self.preview_pending || self.preview_child.is_some() {
+                Some("Close the active Snippet Preview before changing windows.")
+            } else if self.loading {
+                Some("Wait for Snippets to finish loading before changing windows.")
+            } else if self.pending {
+                Some("Wait for the Snippet save to finish before changing windows.")
+            } else if self.removal.is_some() {
+                Some("Finish or cancel the Snippet removal review before changing windows.")
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                self.feedback = Some(message.into());
+                cx.notify();
+            }
+            return;
+        }
         let Some(authority) = host::HostAuthority::capture(self, window, cx) else { return; };
-        if self.filter.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) { return; }
-        if let Some(edit) = &self.edit {
-            if edit.alias.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
-                || edit.tag_input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
-                || edit.body.as_ref().is_some_and(|body| body.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))
-                || edit.fields.iter().any(|field| field.label.as_ref().is_some_and(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))
-                    || field.default_value.as_ref().is_some_and(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
+        if let Err(error) = transfer::source_eligibility(self, cx) {
+            self.feedback = Some(error);
+            cx.notify();
+            return;
         }
         let Some(root) = self.root.upgrade() else { return; };
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let gesture = Some(hash_dock::Gesture { source: authority.native, foreground_authorized: true, visibility_revision: revision });
         let receipt = self.mount.clone();
+        self.transition_focus_hint = if self.pending_named.is_none() && self.cold_origin.is_none() {
+            transfer::capture_focus(self, window, cx).or(Some(transfer::FocusTarget::Workspace))
+        } else {
+            None
+        };
         self.set_rehosting(true, cx);
         if self.pending_named.is_none() && self.cold_origin.is_none() { self.focus.focus(window, cx); }
         let root = self.root.clone();
         cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_snippets_rehost(popout, gesture, receipt, cx)); }).detach();
         cx.notify();
     }
+
+    pub(super) fn begin_editor_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+        target_popout: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<u64>, String> {
+        if self.pending_editor_transfer.is_some()
+            || !self.open
+            || !self.rehosting
+            || !transfer::transition_admitted(
+                source.is_current() && source.matches(&self.mount),
+                self.popout != target_popout,
+                self.loading || self.pending || self.removal.is_some(),
+                self.preview_pending || self.preview_child.is_some(),
+            )
+        {
+            return Err("Snippets is busy or its source host changed before editor transfer began.".into());
+        }
+        transfer::source_eligibility(self, cx)?;
+        let source_controls = transfer::controls(self)?;
+        self.editor_transfer_serial = self.editor_transfer_serial.wrapping_add(1).max(1);
+        let ticket = self.editor_transfer_serial;
+        self.pending_editor_transfer = Some(transfer::PendingTransfer {
+            ticket,
+            source_mount: source.clone(),
+            source_window: self.host.window_id(),
+            source_native: self.native,
+            source_popout: self.popout,
+            target_popout,
+            outer_scroll_offset: self.active_outer_scroll().offset(),
+            source: source_controls,
+            destination_mount: None,
+            destination_window: None,
+            prepared: None,
+            focus: self.transition_focus_hint.take(),
+        });
+        self.lost_source_recovery_failed = false;
+        Ok(Some(ticket))
+    }
+
+    pub(super) fn prepare_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else {
+            return Err("Snippets' retained source editors are unavailable for destination preparation.".into());
+        };
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || pending.source_window == window.window_handle().window_id()
+            || pending.source_popout == target_popout
+            || pending.target_popout != target_popout
+            || !transfer::source_host_current(self, pending, cx)
+            || !destination.is_current()
+            || !destination.matches(&self.mount)
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.popout != target_popout
+            || self.native != native
+            || !self.rehosting
+            || pending.destination_mount.is_some()
+        {
+            return Err("Snippets' exact source, destination, or transition changed during editor preparation.".into());
+        }
+        let source_controls = pending.source.clone();
+        let destination_controls = transfer::controls(self)?;
+        let prepared = transfer::prepare(&source_controls, &destination_controls, cx)?;
+        let Some(pending) = self.pending_editor_transfer.as_mut() else {
+            return Err("Snippets' editor transfer was superseded during destination preparation.".into());
+        };
+        pending.destination_mount = Some(destination.clone());
+        pending.destination_window = Some(window.window_handle().window_id());
+        pending.prepared = Some(prepared);
+        Ok(())
+    }
+
+    pub(super) fn commit_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let destination_controls = transfer::controls(self)?;
+        let Some(pending) = self.pending_editor_transfer.as_ref() else {
+            return Err("Snippets' retained source editors are unavailable at host commit.".into());
+        };
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || pending.source_popout == target_popout
+            || pending.target_popout != target_popout
+            || !transfer::source_host_current(self, pending, cx)
+            || pending.source_window == window.window_handle().window_id()
+            || pending.destination_window != Some(window.window_handle().window_id())
+            || pending.destination_mount.as_ref().is_none_or(|expected| !expected.matches(destination))
+            || !destination.is_current()
+            || !destination.matches(&self.mount)
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.popout != target_popout
+            || self.native != native
+            || !self.rehosting
+            || window.has_active_dialog(cx)
+            || !transfer::destination_host_current(self, window, cx)
+        {
+            return Err("Snippets' destination is not the exact active host for this editor transfer.".into());
+        }
+        let source_controls = pending.source.clone();
+        let prepared = self
+            .pending_editor_transfer
+            .as_mut()
+            .and_then(|pending| pending.prepared.take())
+            .ok_or_else(|| "Snippets' editor pairs were not all prepared before host commit.".to_owned())?;
+        let validated = transfer::validate(prepared, &source_controls, &destination_controls, cx)?;
+        transfer::apply(validated, cx)?;
+        let Some(pending) = self.pending_editor_transfer.take() else {
+            return Err("Snippets' editor transfer was superseded after validation.".into());
+        };
+        self.post_transition_focus = pending.focus;
+        self.recovery_focus_target = None;
+        self.lost_source_recovery_failed = false;
+        Ok(())
+    }
+
+    pub(super) fn restore_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let (source_controls, authorized) = {
+            let Some(pending) = self.pending_editor_transfer.as_ref() else {
+                return Err("Snippets' retained source controls are unavailable for rollback.".into());
+            };
+            let authorized = transfer::rollback_authorized(
+                pending.ticket == ticket,
+                pending.source_mount.matches(source),
+                transfer::source_host_current(self, pending, cx),
+                pending.source_window == window.window_handle().window_id(),
+                restored.is_current() && restored.matches(&self.mount),
+                self.host.window_id() == window.window_handle().window_id(),
+                self.popout == pending.source_popout,
+            );
+            (pending.source.clone(), authorized)
+        };
+        if !authorized {
+            return Err("Snippets could not verify the exact original host for rollback.".into());
+        }
+        transfer::restore_controls(self, &source_controls, cx)?;
+        let Some(pending) = self.pending_editor_transfer.take() else {
+            return Err("Snippets' editor transfer was superseded during rollback.".into());
+        };
+        self.post_transition_focus = pending.focus;
+        self.recovery_focus_target = None;
+        self.lost_source_recovery_failed = false;
+        self.feedback = Some("Snippets kept its original editing state because the new host was not accepted.".into());
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn recover_lost_source_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        source_host_lost: bool,
+        source_native: Option<NativeWindow>,
+        destination_native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let Some(ticket) = ticket else { return Ok(false); };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else { return Ok(false); };
+        let source_is_gone = source_native
+            .map(|native| !native_window_is_valid(native))
+            .unwrap_or(!cfg!(windows));
+        let root_current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.root_window.is_some_and(|root_window| {
+                root_window.window_id() == window.window_handle().window_id()
+            }) && root.native_window == destination_native
+                && root.snippets_popup.is_none()
+                && root.snippets_view.as_ref().is_some_and(|view| {
+                    view.entity_id() == cx.entity().entity_id()
+                })
+                && !root.restart_admission.is_fenced()
+                && destination_native
+                    .map(native_window_is_valid)
+                    .unwrap_or(!cfg!(windows))
+        });
+        let authorized = transfer::lost_source_recovery_authorized(
+            pending.ticket == ticket,
+            pending.source_mount.matches(source),
+            source_host_lost && source_is_gone,
+            pending.source_native == source_native,
+            pending.destination_window.is_none_or(|id| id == window.window_handle().window_id()),
+            destination.is_current()
+                && destination.matches(&self.mount)
+                && !self.popout
+                && self.native == destination_native
+                && self.host.window_id() == window.window_handle().window_id()
+                && root_current,
+            self.rehosting && pending.source_popout && !pending.target_popout,
+        );
+        if !authorized { return Ok(false); }
+        let destination_controls = transfer::controls(self)?;
+        let recovery = transfer::prepare(&pending.source, &destination_controls, cx)
+            .and_then(|prepared| {
+                transfer::validate(prepared, &pending.source, &destination_controls, cx)
+            })
+            .and_then(|validated| transfer::apply(validated, cx));
+        if let Err(error) = recovery {
+            self.lost_source_recovery_failed = true;
+            self.feedback = Some(format!(
+                "Snippets kept its original editor state for retry: {error}"
+            ));
+            cx.notify();
+            return Err(error);
+        }
+        let Some(pending) = self.pending_editor_transfer.take() else { return Ok(false); };
+        self.post_transition_focus = None;
+        self.recovery_focus_target = pending.focus;
+        self.lost_source_recovery_failed = false;
+        self.feedback = Some(
+            "Snippets restored its retained editor state to the launcher after the original window closed.".into(),
+        );
+        cx.notify();
+        Ok(true)
+    }
+
+    fn retry_lost_source_editor_transfer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_editor_transfer.as_ref() else { return; };
+        let ticket = pending.ticket;
+        let source = pending.source_mount.clone();
+        let source_native = pending.source_native;
+        let destination = self.mount.clone();
+        let native = self.native;
+        if matches!(
+            self.recover_lost_source_editor_transfer(
+                Some(ticket),
+                &source,
+                &destination,
+                true,
+                source_native,
+                native,
+                window,
+                cx,
+            ),
+            Ok(true)
+        ) {
+            self.set_rehosting(false, cx);
+            self.after_host(window, cx);
+        }
+    }
+
+    pub(super) fn cancel_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+    ) {
+        let Some(ticket) = ticket else { return; };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else { return; };
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || !source.is_current()
+            || !source.matches(&self.mount)
+        {
+            return;
+        }
+        if let Some(pending) = self.pending_editor_transfer.take() {
+            self.post_transition_focus = pending.focus;
+        }
+        self.lost_source_recovery_failed = false;
+    }
+
     pub(super) fn busy(&self) -> bool { self.rehosting || self.loading || self.pending || self.preview_pending || self.removal.is_some() }
     pub(super) fn preview_values(&self, cx: &App) -> Option<Vec<String>> {
         self.preview_child.as_ref().and_then(|child| child.read(cx).restart_draft(cx))
@@ -828,7 +1216,7 @@ impl SnippetsView {
                             && preview_focus.is_focused(window)
                             && host::HostAuthority::capture(view, window, cx).is_some();
                         if can_restore {
-                            view.outer_scroll.set_offset(offset);
+                            view.active_outer_scroll().set_offset(offset);
                             cx.notify();
                         }
                         view.preview_scroll_offset = None;
@@ -946,13 +1334,13 @@ impl SnippetsView {
                 let parent = cx.entity().downgrade();
                 let root_weak = view.root.clone();
                 if view.preview_scroll_offset.is_none() {
-                    view.preview_scroll_offset = Some(view.outer_scroll.offset());
+                    view.preview_scroll_offset = Some(view.active_outer_scroll().offset());
                 }
                 let child = cx.new(|cx| super::snippet_fill::SnippetFill::preview(session, parent, preview_receipt.clone(),
                     root_weak, focus, window, cx));
                 child.update(cx, |child, cx| child.focus_initial(window, cx));
                 view.preview_child = Some(child);
-                view.outer_scroll.set_offset(point(px(0.0), px(0.0)));
+                view.active_outer_scroll().set_offset(point(px(0.0), px(0.0)));
                 view.clear_wait(cx);
                 cx.notify();
             });
@@ -1102,6 +1490,39 @@ impl SnippetsView {
 
 impl Render for SnippetsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.rehosting
+            && self.pending_named.is_none()
+            && self.cold_origin.is_none()
+            && self.post_transition_focus.is_some()
+            && window.is_window_active()
+            && host::HostAuthority::capture(self, window, cx).is_some()
+        {
+            if let Some(target) = self.post_transition_focus.clone()
+                && transfer::focus_target(self, &target, window, cx)
+            {
+                self.post_transition_focus = None;
+            }
+        }
+        if self.rehosting && self.lost_source_recovery_failed {
+            let receipt = self.mount.clone();
+            return div()
+                .id("snippets-recovery")
+                .track_focus(&self.focus)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(Label::new(self.feedback.clone().unwrap_or_else(|| {
+                    "Snippets kept its editor state while waiting to restore the launcher host.".into()
+                })))
+                .child(Button::new("snippets-retry-editor-transfer")
+                    .label("Retry restoring editor state")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if receipt.is_current() && receipt.matches(&view.mount) {
+                            view.retry_lost_source_editor_transfer(window, cx);
+                        }
+                    })));
+        }
         if self.rehosting { return div().id("snippets-rehosting").track_focus(&self.focus).child(Label::new("Moving Snippets…")); }
         let discovered = self.discover_fields(window, cx);
         let mount = self.mount.clone();
@@ -1146,7 +1567,22 @@ impl Render for SnippetsView {
         if let Some(error) = &self.presentation_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(error) = &self.geometry_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(child) = &self.preview_child {
-            return div().id("snippets-preview-parent").child(child.clone());
+            return div()
+                .id("snippets-preview-parent")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(Label::new("Close Snippet Preview before changing windows."))
+                .child(child.clone());
+        }
+        if self.preview_pending {
+            panel = panel.child(Label::new("Wait for Snippet Preview to finish opening before changing windows."));
+        } else if self.loading {
+            panel = panel.child(Label::new("Wait for Snippets to finish loading before changing windows."));
+        } else if self.pending {
+            panel = panel.child(Label::new("Wait for the Snippet save to finish before changing windows."));
+        } else if self.removal.is_some() {
+            panel = panel.child(Label::new("Finish or cancel the Snippet removal review before changing windows."));
         }
         let mut tag_row = div().flex().flex_wrap().gap_2();
         for (index, tag) in tags.into_iter().enumerate() {

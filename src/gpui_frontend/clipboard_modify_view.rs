@@ -18,6 +18,8 @@ mod host;
 mod pipelines;
 #[path = "clipboard_modify_sections.rs"]
 mod sections;
+#[path = "clipboard_modify_transfer.rs"]
+mod transfer;
 use multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload as Section;
 fn redacted_read_error(
     error: multi_launcher::clipboard_modify::clipboard::ClipboardError,
@@ -122,6 +124,24 @@ fn floating_content_reveal_is_current(
     frame_raised: bool,
 ) -> bool {
     frame_raised && dock_reveal_is_current(expected, mounted, popout)
+}
+
+fn transfer_source_host_current(
+    root: &RootWindow,
+    pending: &transfer::PendingTransfer,
+) -> bool {
+    if pending.source_popout {
+        root.clipboard_modify_popup.as_ref().is_some_and(|popup| {
+            popup.window.window_id() == pending.source_window
+                && popup.native == pending.source_native
+                && pending
+                    .source_native
+                    .is_none_or(native_window_is_valid)
+        })
+    } else {
+        root.root_window.is_some_and(|window| window.window_id() == pending.source_window)
+            && root.native_window == pending.source_native
+    }
 }
 fn review_content_reveal_is_current(
     expected: &utility_mount::MountReceipt,
@@ -318,8 +338,15 @@ pub(super) struct ClipboardModifyView {
     pub(super) admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    pending_editor_transfer: Option<transfer::PendingTransfer>,
+    lost_source_recovery_failed: bool,
+    editor_transfer_serial: u64,
+    transition_focus_hint: Option<transfer::HostFocus>,
+    post_transition_focus: Option<transfer::HostFocus>,
+    recovery_focus_target: Option<transfer::HostFocus>,
     floating_workspace_key: floating_workspace::FloatingWindowKey,
     floating_body_scroll: ScrollHandle,
+    popout_body_scroll: ScrollHandle,
     floating_resize_focus: FocusHandle,
     focus: FocusHandle,
     review_focus: FocusHandle,
@@ -392,6 +419,16 @@ impl ClipboardModifyView {
     pub(super) fn floating_body_scroll_handle(&self) -> ScrollHandle {
         self.floating_body_scroll.clone()
     }
+    pub(super) fn popout_body_scroll_handle(&self) -> ScrollHandle {
+        self.popout_body_scroll.clone()
+    }
+    fn active_body_scroll_handle(&self) -> ScrollHandle {
+        if self.popout {
+            self.popout_body_scroll.clone()
+        } else {
+            self.floating_body_scroll.clone()
+        }
+    }
     pub(super) fn floating_resize_focus_handle(&self) -> FocusHandle {
         self.floating_resize_focus.clone()
     }
@@ -449,14 +486,29 @@ impl ClipboardModifyView {
         self.rehosting = value;
         if !value {
             self.floating_dock_staged = false;
+            if self.pending_editor_transfer.is_none() {
+                self.transition_focus_hint = None;
+            }
         }
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_editor_readonly(cx);
         if self.pipelines.review.is_some() {
+            self.post_transition_focus = None;
+            self.recovery_focus_target = None;
             self.pipelines.focus_review(window, cx);
         } else if self.review.is_some() {
+            self.post_transition_focus = None;
+            self.recovery_focus_target = None;
             self.review_cancel_focus.focus(window, cx);
+        } else if let Some(target) = self.post_transition_focus.take()
+            && transfer::focus_target(self, target, window, cx)
+        {
+            return;
+        } else if let Some(target) = self.recovery_focus_target.take()
+            && transfer::focus_target(self, target, window, cx)
+        {
+            return;
         } else {
             self.focus_section(window, cx);
         }
@@ -484,7 +536,9 @@ impl ClipboardModifyView {
         if !window.is_window_active() || host::HostAuthority::capture(self, window, cx).is_none() {
             return;
         }
-        self.focus_host(window, cx);
+        if self.recovery_focus_target.is_none() {
+            self.focus_host(window, cx);
+        }
         self.wake_pending_read(window, cx);
         if !self.rehosting {
             self.floating_dock_staged = false;
@@ -555,7 +609,7 @@ impl ClipboardModifyView {
                     view.dock_reveal_scheduled = None;
                 }
                 if floating_content_reveal_is_current(&receipt, &view.mount, view.popout, raised) {
-                    view.floating_body_scroll.scroll_to_top_of_item(0);
+                    view.active_body_scroll_handle().scroll_to_top_of_item(0);
                     view.pending_dock_reveal = None;
                     cx.notify();
                 }
@@ -637,7 +691,7 @@ impl ClipboardModifyView {
                         raised,
                     )
                     {
-                        view.floating_body_scroll.scroll_to_top_of_item(0);
+                        view.active_body_scroll_handle().scroll_to_top_of_item(0);
                         cx.notify();
                     }
                 });
@@ -645,13 +699,30 @@ impl ClipboardModifyView {
         });
     }
     fn request_rehost(&mut self, popout: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pumping || self.preview.is_active() {
+            self.feedback = Some("Wait for the current Clipboard Modify preview before changing windows.".into());
+            cx.notify();
+            return false;
+        }
         if !rehost_idle(self.open, self.rehosting, self.reading, self.effect_pending.is_some(), self.management.pending.is_some(), self.popout == popout) || window.has_active_dialog(cx)
-            || !window.is_window_active() || host::HostAuthority::capture(self, window, cx).is_none() { return false; }
+            || !window.is_window_active() || host::HostAuthority::capture(self, window, cx).is_none() {
+            if self.effect_pending.is_some() || self.management.pending.is_some() || self.reading {
+                self.feedback = Some("Wait for the current Clipboard Modify operation to finish before changing windows.".into());
+                cx.notify();
+            }
+            return false;
+        }
+        if let Err(error) = transfer::source_eligibility(self, cx) {
+            self.feedback = Some(error);
+            cx.notify();
+            return false;
+        }
         let Some(native) = self.native else { return false; };
         let Some(root) = self.root.upgrade() else { return false; };
         let visibility_revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let gesture = Some(hash_dock::Gesture { source: native, foreground_authorized: true, visibility_revision });
         let receipt = self.mount.clone();
+        self.transition_focus_hint = transfer::focused_target(self, window, cx);
         self.rehosting = true;
         self.floating_dock_staged = false;
         self.pending_dock_reveal = None;
@@ -667,6 +738,11 @@ impl ClipboardModifyView {
     }
     pub(super) fn shutdown_host(&mut self) {
         self.open = false;
+        self.pending_editor_transfer = None;
+        self.lost_source_recovery_failed = false;
+        self.transition_focus_hint = None;
+        self.post_transition_focus = None;
+        self.recovery_focus_target = None;
         self.pending_dock_reveal = None;
         self.dock_reveal_scheduled = None;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
@@ -696,6 +772,25 @@ impl ClipboardModifyView {
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.read(cx).value().to_string();
         let stages: Vec<_> = self.stages.iter().map(|stage| (stage.id, stage.spec.clone())).collect();
+        if let Some(pending) = self.pending_editor_transfer.as_ref() {
+            let target_popout = if host.window_id() == pending.source_window {
+                Some(pending.source_popout)
+            } else if pending.destination_window.is_none_or(|id| id == host.window_id()) {
+                Some(pending.target_popout)
+            } else {
+                None
+            };
+            if let Some(target_popout) = target_popout {
+                transfer::stage_outer_scroll(
+                    if target_popout {
+                        &self.popout_body_scroll
+                    } else {
+                        &self.floating_body_scroll
+                    },
+                    pending.outer_scroll_offset,
+                );
+            }
+        }
         let was_pumping = self.pumping;
         self.pump_epoch = self.pump_epoch.wrapping_add(1);
         self.pumping = false;
@@ -720,6 +815,351 @@ impl ClipboardModifyView {
         self.sync_editor_readonly(cx);
         self.focus.focus(window, cx);
         if was_pumping { self.pump(cx); }
+        cx.notify();
+    }
+
+    pub(super) fn begin_editor_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+        target_popout: bool,
+    ) -> Result<Option<u64>, String> {
+        if self.pending_editor_transfer.is_some()
+            || !transfer::transition_admitted(
+                source.is_current() && source.matches(&self.mount),
+                self.rehosting && self.popout != target_popout,
+                self.effect_pending.is_some() || self.reading || self.management.pending.is_some(),
+                self.pumping || self.preview.is_active(),
+            )
+        {
+            return Err("Clipboard Modify is busy or its source host changed before the editor transfer began.".into());
+        }
+        self.editor_transfer_serial = self.editor_transfer_serial.wrapping_add(1).max(1);
+        let ticket = self.editor_transfer_serial;
+        self.pending_editor_transfer = Some(transfer::PendingTransfer {
+            ticket,
+            source_mount: source.clone(),
+            source_window: self.host.window_id(),
+            source_native: self.native,
+            source_popout: self.popout,
+            target_popout,
+            outer_scroll_offset: self.active_body_scroll_handle().offset(),
+            source: transfer::controls(self),
+            destination_mount: None,
+            destination_window: None,
+            prepared: None,
+            focus: self.transition_focus_hint.take(),
+        });
+        self.lost_source_recovery_failed = false;
+        Ok(Some(ticket))
+    }
+
+    pub(super) fn prepare_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else {
+            return Err("Clipboard Modify's editor transfer was superseded before destination preparation.".into());
+        };
+        let source_host_current = self.root.upgrade().is_some_and(|root| {
+            transfer_source_host_current(root.read(cx), pending)
+        });
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || pending.source_window == window.window_handle().window_id()
+            || pending.source_popout == target_popout
+            || !source_host_current
+            || pending.target_popout != target_popout
+            || !destination.is_current()
+            || !destination.matches(&self.mount)
+            || window.window_handle().window_id() != self.host.window_id()
+            || self.popout != target_popout
+            || self.native != native
+            || !self.rehosting
+            || pending.destination_mount.is_some()
+        {
+            return Err("Clipboard Modify's source, destination, or transition changed during editor preparation.".into());
+        }
+        let prepared = transfer::prepare(&pending.source, &transfer::controls(self), cx)?;
+        let Some(pending) = self.pending_editor_transfer.as_mut() else {
+            return Err("Clipboard Modify's editor transfer was superseded during preparation.".into());
+        };
+        pending.destination_mount = Some(destination.clone());
+        pending.destination_window = Some(window.window_handle().window_id());
+        pending.prepared = Some(prepared);
+        Ok(())
+    }
+
+    pub(super) fn commit_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        target_popout: bool,
+        native: Option<NativeWindow>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else {
+            return Err("Clipboard Modify's editor transfer no longer has its source controls.".into());
+        };
+        let root = self.root.upgrade().ok_or_else(|| "The launcher window is unavailable.".to_owned())?;
+        let root = root.read(cx);
+        let current_revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+        let source_host_current = transfer_source_host_current(&root, pending);
+        let visible_foreground = native.is_some_and(|native| {
+            let exact_native_foreground = current_foreground_identity() == Some(native.identity);
+            native_window_is_valid(native)
+                && transfer::destination_activation_current(
+                    target_popout,
+                    exact_native_foreground,
+                    window.is_window_active(),
+                )
+                && (if target_popout {
+                    root.clipboard_modify_popup.as_ref().is_some_and(|popup| {
+                        popup.window.window_id() == window.window_handle().window_id()
+                            && popup.native == Some(native)
+                    })
+                } else {
+                    root.root_window.is_some_and(|root_window| {
+                        root_window.window_id() == window.window_handle().window_id()
+                    }) && root.native_window == Some(native)
+                })
+                && json_utility::native_host_current(
+                    &root.root_visibility,
+                    current_revision,
+                    Some(native),
+                    target_popout,
+                )
+        });
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || pending.source_popout == target_popout
+            || !source_host_current
+            || pending.source_window == window.window_handle().window_id()
+            || pending.target_popout != target_popout
+            || pending.destination_window != Some(window.window_handle().window_id())
+            || pending.destination_mount.as_ref().is_none_or(|expected| !expected.matches(destination))
+            || !destination.is_current()
+            || !destination.matches(&self.mount)
+            || self.host.window_id() != window.window_handle().window_id()
+            || self.popout != target_popout
+            || self.native != native
+            || !self.rehosting
+            || !visible_foreground
+        {
+            return Err("Clipboard Modify's destination is not the exact visible, foreground host for this editor transfer.".into());
+        }
+        let prepared = self
+            .pending_editor_transfer
+            .as_mut()
+            .and_then(|pending| pending.prepared.take())
+            .ok_or_else(|| {
+                "Clipboard Modify's native editor transfer was not completely prepared."
+                    .to_owned()
+            })?;
+        let validated = transfer::validate(prepared, cx)?;
+        transfer::apply(validated, cx)?;
+        let Some(pending) = self.pending_editor_transfer.take() else {
+            return Err("Clipboard Modify's editor transfer was superseded after validation.".into());
+        };
+        self.post_transition_focus = pending.focus;
+        self.recovery_focus_target = None;
+        Ok(())
+    }
+
+    pub(super) fn restore_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(ticket) = ticket else { return Ok(()); };
+        let (source_controls, focus) = {
+            let Some(pending) = self.pending_editor_transfer.as_ref() else {
+                return Err("Clipboard Modify's retained source editors are unavailable for rollback.".into());
+            };
+            let source_host_current = self.root.upgrade().is_some_and(|root| {
+                transfer_source_host_current(root.read(cx), pending)
+            });
+            if !transfer::rollback_authorized(
+                pending.ticket == ticket,
+                pending.source_mount.matches(source),
+                source_host_current,
+                pending.source_window == window.window_handle().window_id(),
+                restored.is_current(),
+                restored.matches(&self.mount)
+                    && self.host.window_id() == window.window_handle().window_id(),
+                self.popout == pending.source_popout,
+            ) {
+                return Err("Clipboard Modify's exact original host could not be restored after the transition.".into());
+            }
+            (pending.source.clone(), pending.focus)
+        };
+        transfer::restore_controls(self, &source_controls, cx)?;
+        self.pending_editor_transfer = None;
+        self.lost_source_recovery_failed = false;
+        self.post_transition_focus = focus;
+        self.recovery_focus_target = None;
+        self.sync_editor_readonly(cx);
+        self.feedback = Some("Clipboard Modify kept its original editor state because the new host could not be accepted.".into());
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn recover_lost_source_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        source_host_lost: bool,
+        source_native: Option<NativeWindow>,
+        destination_native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let Some(ticket) = ticket else { return Ok(false); };
+        let source_is_gone = source_native
+            .map(|native| !native_window_is_valid(native))
+            .unwrap_or(!cfg!(windows));
+        let root_current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.root_window.is_some_and(|root_window| {
+                root_window.window_id() == window.window_handle().window_id()
+            }) && root.native_window == destination_native
+                && root.clipboard_modify_popup.is_none()
+                && root.clipboard_modify_view.as_ref().is_some_and(|view| {
+                    view.entity_id() == cx.entity().entity_id()
+                })
+                && !root.restart_admission.is_fenced()
+                && destination_native
+                    .map(native_window_is_valid)
+                    .unwrap_or(!cfg!(windows))
+        });
+        let Some(pending) = self.pending_editor_transfer.take() else {
+            return self.defer_lost_source_recovery(
+                "Clipboard Modify has no retained editor transfer to recover.",
+                cx,
+            );
+        };
+        let authorized = {
+            let authorized = transfer::lost_source_recovery_authorized(
+                pending.ticket == ticket,
+                pending.source_mount.matches(source),
+                source_host_lost && source_is_gone,
+                pending.source_native == source_native,
+                pending.destination_window.is_none_or(|id| {
+                    id == window.window_handle().window_id()
+                }),
+                destination.is_current() && destination.matches(&self.mount),
+                !self.popout
+                    && self.native == destination_native
+                    && self.host.window_id() == window.window_handle().window_id()
+                    && root_current,
+                self.rehosting && pending.source_popout && !pending.target_popout,
+            );
+            authorized
+        };
+        if !authorized {
+            self.pending_editor_transfer = Some(pending);
+            return self.defer_lost_source_recovery(
+                "Clipboard Modify could not verify the exact attached destination for its retained editor state.",
+                cx,
+            );
+        }
+        let source_controls = pending.source.clone();
+        let focus = pending.focus;
+        let prepared = transfer::prepare(&source_controls, &transfer::controls(self), cx)
+            .and_then(|pairs| transfer::validate(pairs, cx))
+            .and_then(|pairs| transfer::apply(pairs, cx));
+        if let Err(error) = prepared {
+            self.pending_editor_transfer = Some(pending);
+            return self.defer_lost_source_recovery(&error, cx);
+        }
+        drop(pending);
+        self.post_transition_focus = None;
+        self.recovery_focus_target = focus;
+        self.pending_editor_transfer = None;
+        self.lost_source_recovery_failed = false;
+        self.rehosting = false;
+        self.floating_dock_staged = false;
+        self.rehost_readonly = false;
+        self.sync_editor_readonly(cx);
+        self.feedback = Some(
+            "Clipboard Modify restored its retained editor state to the launcher after the original window closed.".into(),
+        );
+        cx.notify();
+        Ok(true)
+    }
+
+    fn defer_lost_source_recovery<T>(
+        &mut self,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<T, String> {
+        self.lost_source_recovery_failed = true;
+        self.feedback = Some(format!(
+            "Clipboard Modify kept the original editor state for retry: {error}"
+        ));
+        cx.notify();
+        Err(error.to_owned())
+    }
+
+    fn retry_lost_source_editor_transfer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_editor_transfer.as_ref() else { return; };
+        let ticket = pending.ticket;
+        let source = pending.source_mount.clone();
+        let source_native = pending.source_native;
+        let destination = self.mount.clone();
+        let native = self.native;
+        let _ = self.recover_lost_source_editor_transfer(
+            Some(ticket),
+            &source,
+            &destination,
+            true,
+            source_native,
+            native,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn cancel_editor_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+    ) -> bool {
+        let Some(ticket) = ticket else { return true; };
+        let Some(pending) = self.pending_editor_transfer.as_ref() else { return false; };
+        if pending.ticket != ticket
+            || !pending.source_mount.matches(source)
+            || !source.is_current()
+            || !source.matches(&self.mount)
+        {
+            return false;
+        }
+        let Some(pending) = self.pending_editor_transfer.take() else { return false; };
+        self.lost_source_recovery_failed = false;
+        self.post_transition_focus = pending.focus;
+        self.recovery_focus_target = None;
+        true
+    }
+
+    pub(super) fn set_transfer_feedback(&mut self, message: String, cx: &mut Context<Self>) {
+        self.feedback = Some(message);
         cx.notify();
     }
     fn defer_initial_read(&mut self, cx: &mut Context<Self>) {
@@ -961,8 +1401,15 @@ impl ClipboardModifyView {
             admission,
             owner,
             mount,
+            pending_editor_transfer: None,
+            lost_source_recovery_failed: false,
+            editor_transfer_serial: 0,
+            transition_focus_hint: None,
+            post_transition_focus: None,
+            recovery_focus_target: None,
             floating_workspace_key,
             floating_body_scroll: ScrollHandle::new(),
+            popout_body_scroll: ScrollHandle::new(),
             floating_resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             review_focus: cx.focus_handle(),
@@ -1759,6 +2206,11 @@ impl ClipboardModifyView {
         self.preview.cancel_and_invalidate();
         self.pump_epoch = self.pump_epoch.wrapping_add(1);
         self.pumping = false;
+        self.pending_editor_transfer = None;
+        self.lost_source_recovery_failed = false;
+        self.transition_focus_hint = None;
+        self.post_transition_focus = None;
+        self.recovery_focus_target = None;
         window.defer(cx, move |window, app| {
             let _ = root.update(app, |root, cx| {
                 root.retire_clipboard_modify_workspace_key(workspace_key, cx);
@@ -1844,6 +2296,21 @@ impl ClipboardModifyView {
 }
 impl Render for ClipboardModifyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.rehosting
+            && self.review.is_none()
+            && self.pipelines.review.is_none()
+            && window.is_window_active()
+            && self.host.window_id() == window.window_handle().window_id()
+            && host::HostAuthority::capture(self, window, cx).is_some()
+            && transfer::automatic_focus_allowed(
+                self.post_transition_focus.is_some(),
+                self.recovery_focus_target.is_some(),
+            )
+            && let Some(target) = self.post_transition_focus
+            && transfer::focus_target(self, target, window, cx)
+        {
+            self.post_transition_focus = None;
+        }
         if self.rehost_readonly && !self.rehosting {
             self.rehost_readonly = false;
             self.sync_editor_readonly(cx);
@@ -1990,12 +2457,24 @@ impl Render for ClipboardModifyView {
         let rehost_mount = mount.clone();
         panel = panel.child(Button::new("cm-rehost")
             .label(if self.popout { "Dock" } else { "Pop Out" })
-            .disabled(self.rehosting || self.reading || self.effect_pending.is_some() || self.management.pending.is_some())
+            .disabled(self.rehosting || self.pending_editor_transfer.is_some() || self.reading || self.effect_pending.is_some() || self.management.pending.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if rehost_mount.is_current() && rehost_mount.matches(&view.mount) {
                     let _ = view.request_rehost(!view.popout, window, cx);
                 }
             })));
+        if self.lost_source_recovery_failed && self.pending_editor_transfer.is_some() {
+            let retry_mount = mount.clone();
+            panel = panel.child(
+                Button::new("cm-retry-editor-transfer")
+                    .label("Retry restoring editor state")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if retry_mount.is_current() && retry_mount.matches(&view.mount) {
+                            view.retry_lost_source_editor_transfer(window, cx);
+                        }
+                    })),
+            );
+        }
         if let Some(error) = &self.presentation_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(error) = &self.geometry_error { panel = panel.child(Label::new(error.clone())); }
         if self.blocked() && self.management.pending.is_none() && self.pipelines.review.is_none() {

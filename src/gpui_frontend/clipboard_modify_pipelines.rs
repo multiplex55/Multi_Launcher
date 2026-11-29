@@ -162,6 +162,12 @@ impl PipelineManagement {
         self.cancel_focus.focus(window, cx);
     }
     pub fn review_cancel_is_focused(&self, window: &Window) -> bool { self.cancel_focus.is_focused(window) }
+    pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
+    }
+    pub fn focus_workspace(&self, window: &mut Window, cx: &mut Context<ClipboardModifyView>) {
+        self.focus.focus(window, cx);
+    }
 }
 
 fn unique_id(base: &str, catalog: &ClipboardModifierCatalog, drafts: &[SavedPipeline]) -> String {
@@ -379,6 +385,90 @@ pub(super) fn remount(view: &mut ClipboardModifyView, window: &mut Window, cx: &
         row.subscriptions = row_subscriptions(&row, view.mount.clone(), view.section_revision, cx);
         row
     }).collect();
+}
+
+pub(super) fn editor_controls(
+    view: &ClipboardModifyView,
+) -> Vec<(transfer::EditorSlot, transfer::EditorState)> {
+    let mut editors = Vec::new();
+    for row in &view.pipelines.rows {
+        editors.extend([
+            (transfer::EditorSlot::Pipeline { row: row.token, field: transfer::EditorField::Id }, transfer::EditorState::Input(row.id.clone())),
+            (transfer::EditorSlot::Pipeline { row: row.token, field: transfer::EditorField::Label }, transfer::EditorState::Input(row.label.clone())),
+            (transfer::EditorSlot::Pipeline { row: row.token, field: transfer::EditorField::Aliases }, transfer::EditorState::Input(row.aliases.clone())),
+        ]);
+        for stage in &row.stages {
+            for (field, editor) in [
+                (transfer::EditorField::Prefix, stage.prefix.clone()),
+                (transfer::EditorField::Suffix, stage.suffix.clone()),
+                (transfer::EditorField::Name, stage.name.clone()),
+                (transfer::EditorField::Language, stage.language.clone()),
+                (transfer::EditorField::Separator, stage.separator.clone()),
+            ] {
+                editors.push((
+                    transfer::EditorSlot::PipelineStage { row: row.token, stage: stage.id, field },
+                    transfer::EditorState::Textarea(editor),
+                ));
+            }
+        }
+    }
+    editors
+}
+
+pub(super) fn replace_editor_control(
+    view: &mut ClipboardModifyView,
+    slot: transfer::EditorSlot,
+    editor: transfer::EditorState,
+) -> bool {
+    match slot {
+        transfer::EditorSlot::Pipeline { row: token, field } => {
+            let Some(row) = view.pipelines.rows.iter_mut().find(|row| row.token == token) else {
+                return false;
+            };
+            match (field, editor) {
+                (transfer::EditorField::Id, transfer::EditorState::Input(editor)) => row.id = editor,
+                (transfer::EditorField::Label, transfer::EditorState::Input(editor)) => row.label = editor,
+                (transfer::EditorField::Aliases, transfer::EditorState::Input(editor)) => row.aliases = editor,
+                _ => return false,
+            }
+        }
+        transfer::EditorSlot::PipelineStage { row: token, stage: id, field } => {
+            let Some(stage) = view.pipelines.stage_mut(token, id) else { return false; };
+            let transfer::EditorState::Textarea(editor) = editor else { return false; };
+            match field {
+                transfer::EditorField::Prefix => stage.prefix = editor,
+                transfer::EditorField::Suffix => stage.suffix = editor,
+                transfer::EditorField::Name => stage.name = editor,
+                transfer::EditorField::Language => stage.language = editor,
+                transfer::EditorField::Separator => stage.separator = editor,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn rebind(view: &mut ClipboardModifyView, cx: &mut Context<ClipboardModifyView>) {
+    for row in &mut view.pipelines.rows {
+        row.subscriptions = row_subscriptions(row, view.mount.clone(), view.section_revision, cx);
+        for stage in &mut row.stages {
+            stage._subscriptions = ClipboardModifyView::subscribe_stage(
+                StageOwner::Pipeline(row.token),
+                stage.id,
+                [
+                    &stage.prefix,
+                    &stage.suffix,
+                    &stage.name,
+                    &stage.language,
+                    &stage.separator,
+                ],
+                view.mount.clone(),
+                view.section_revision,
+                cx,
+            );
+        }
+    }
 }
 
 fn submit(

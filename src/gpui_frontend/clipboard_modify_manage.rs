@@ -357,6 +357,54 @@ pub(super) fn remount(view: &mut ClipboardModifyView, window: &mut Window, cx: &
     }).collect();
 }
 
+pub(super) fn editor_controls(
+    view: &ClipboardModifyView,
+) -> Vec<(transfer::EditorSlot, transfer::EditorState)> {
+    view.management
+        .rows
+        .iter()
+        .flat_map(|row| {
+            [
+                (transfer::EditorField::Id, transfer::EditorState::Input(row.id.clone())),
+                (transfer::EditorField::Label, transfer::EditorState::Input(row.label.clone())),
+                (transfer::EditorField::Aliases, transfer::EditorState::Input(row.aliases.clone())),
+                (transfer::EditorField::Body, transfer::EditorState::Textarea(row.body.clone())),
+            ]
+            .into_iter()
+            .map(move |(field, editor)| {
+                (transfer::EditorSlot::Template { row: row.token, field }, editor)
+            })
+        })
+        .collect()
+}
+
+pub(super) fn replace_editor_control(
+    view: &mut ClipboardModifyView,
+    slot: transfer::EditorSlot,
+    editor: transfer::EditorState,
+) -> bool {
+    let transfer::EditorSlot::Template { row: token, field } = slot else {
+        return false;
+    };
+    let Some(row) = view.management.rows.iter_mut().find(|row| row.token == token) else {
+        return false;
+    };
+    match (field, editor) {
+        (transfer::EditorField::Id, transfer::EditorState::Input(editor)) => row.id = editor,
+        (transfer::EditorField::Label, transfer::EditorState::Input(editor)) => row.label = editor,
+        (transfer::EditorField::Aliases, transfer::EditorState::Input(editor)) => row.aliases = editor,
+        (transfer::EditorField::Body, transfer::EditorState::Textarea(editor)) => row.body = editor,
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn rebind(view: &mut ClipboardModifyView, cx: &mut Context<ClipboardModifyView>) {
+    for row in &mut view.management.rows {
+        row.subscriptions = subscribe_row(row, view.mount.clone(), view.section_revision, cx);
+    }
+}
+
 fn save_templates(
     view: &mut ClipboardModifyView,
     window: &mut Window,

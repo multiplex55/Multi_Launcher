@@ -31,36 +31,12 @@ impl SectionState {
         let pipeline_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter pipelines"));
         let help_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter help"));
-        let subscriptions = [&template_filter, &pipeline_filter, &help_filter]
-            .into_iter()
-            .map(|input| {
-                cx.subscribe(
-                    input,
-                    |view: &mut ClipboardModifyView,
-                     input: Entity<InputState>,
-                     event: &InputEvent,
-                     cx| {
-                        let active = match view.section {
-                            Section::Templates => {
-                                input.entity_id() == view.sections.template_filter.entity_id()
-                            }
-                            Section::SavedPipelines => {
-                                input.entity_id() == view.sections.pipeline_filter.entity_id()
-                            }
-                            Section::Help => {
-                                input.entity_id() == view.sections.help_filter.entity_id()
-                            }
-                            _ => false,
-                        };
-                        if active && matches!(event, InputEvent::Change) {
-                            view.retire_effect_for_edit(cx);
-                            view.section_revision = view.section_revision.wrapping_add(1);
-                            cx.notify();
-                        }
-                    },
-                )
-            })
-            .collect();
+        let subscriptions = subscribe_filters(
+            &template_filter,
+            &pipeline_filter,
+            &help_filter,
+            cx,
+        );
         Self {
             template_filter,
             pipeline_filter,
@@ -70,6 +46,53 @@ impl SectionState {
             _subscriptions: subscriptions,
         }
     }
+}
+
+fn subscribe_filters(
+    template_filter: &Entity<InputState>,
+    pipeline_filter: &Entity<InputState>,
+    help_filter: &Entity<InputState>,
+    cx: &mut Context<ClipboardModifyView>,
+) -> Vec<Subscription> {
+    [template_filter, pipeline_filter, help_filter]
+        .into_iter()
+        .map(|input| {
+            cx.subscribe(
+                input,
+                |view: &mut ClipboardModifyView,
+                 input: Entity<InputState>,
+                 event: &InputEvent,
+                 cx| {
+                    let active = match view.section {
+                        Section::Templates => {
+                            input.entity_id() == view.sections.template_filter.entity_id()
+                        }
+                        Section::SavedPipelines => {
+                            input.entity_id() == view.sections.pipeline_filter.entity_id()
+                        }
+                        Section::Help => {
+                            input.entity_id() == view.sections.help_filter.entity_id()
+                        }
+                        _ => false,
+                    };
+                    if active && matches!(event, InputEvent::Change) {
+                        view.retire_effect_for_edit(cx);
+                        view.section_revision = view.section_revision.wrapping_add(1);
+                        cx.notify();
+                    }
+                },
+            )
+        })
+        .collect()
+}
+
+pub(super) fn rebind(view: &mut ClipboardModifyView, cx: &mut Context<ClipboardModifyView>) {
+    view.sections._subscriptions = subscribe_filters(
+        &view.sections.template_filter,
+        &view.sections.pipeline_filter,
+        &view.sections.help_filter,
+        cx,
+    );
 }
 
 fn matches(query: &str, id: &str, label: &str, aliases: &[String]) -> bool {

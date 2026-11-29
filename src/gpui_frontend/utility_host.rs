@@ -114,6 +114,12 @@ trait HostedUtility: Render + Sized + 'static {
     fn transfer_source_current(&self, _: &RootWindow, _: &Window, _: &App, _: bool) -> bool { true }
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
+    fn begin_editor_transfer(&mut self, _: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { Ok(None) }
+    fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
+    fn commit_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
+    fn restore_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
+    fn recover_lost_source_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<bool, String> { Ok(false) }
+    fn cancel_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt) {}
     fn close_blocked(&self, _: &App) -> bool { false }
     fn activation_lost(&mut self, _: &mut Context<Self>) {}
     fn activated(&mut self, _: &mut Window, _: &mut Context<Self>) {}
@@ -462,6 +468,25 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { super::clipboard_modify_view::ClipboardModifyView::begin_editor_transfer(self, source, target_popout) }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = super::clipboard_modify_view::ClipboardModifyView::prepare_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx);
+        if let Err(error) = &result { self.set_transfer_feedback(error.clone(), cx); }
+        result
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let result = super::clipboard_modify_view::ClipboardModifyView::commit_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx);
+        if let Err(error) = &result { self.set_transfer_feedback(error.clone(), cx); }
+        result
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { super::clipboard_modify_view::ClipboardModifyView::restore_editor_transfer(self, ticket, source, restored, window, cx) }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, source_host_lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        super::clipboard_modify_view::ClipboardModifyView::recover_lost_source_editor_transfer(
+            self, ticket, source, restored, source_host_lost, source_native, native, window, cx,
+        )
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { let _ = super::clipboard_modify_view::ClipboardModifyView::cancel_editor_transfer(self, ticket, source); }
+    fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.popout_body_scroll_handle()) }
     fn close_blocked(&self, _: &App) -> bool { self.blocks_close() }
     fn popout(&self) -> bool { self.popout }
     fn fenced(&self) -> bool { self.admission.is_fenced() }
@@ -504,15 +529,40 @@ impl HostedUtility for super::snippets::SnippetsView {
         }
     }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
-    fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) { if self.has_pending_named() { self.after_host(window, cx); } }
+    fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_pending_named()
+            || self.has_cold_origin()
+            || self.has_pending_host_focus()
+        {
+            self.after_host(window, cx);
+        }
+    }
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
     fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool { self.named_source_current(root, window, cx, modal) }
     fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool { self.named_intent_current(root, cx) }
     fn transfer_requires_activation(&self) -> bool { self.has_pending_named() || self.has_cold_origin() }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
+        super::snippets::SnippetsView::begin_editor_transfer(self, source, target_popout, cx)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::snippets::SnippetsView::prepare_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::snippets::SnippetsView::commit_editor_transfer(self, ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        super::snippets::SnippetsView::restore_editor_transfer(self, ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, source_host_lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        super::snippets::SnippetsView::recover_lost_source_editor_transfer(self, ticket, source, restored, source_host_lost, source_native, native, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        super::snippets::SnippetsView::cancel_editor_transfer(self, ticket, source)
+    }
     fn close_blocked(&self, _: &App) -> bool { self.busy() }
-    fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.outer_scroll.clone()) }
+    fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.popout_outer_scroll_handle()) }
     fn popout(&self) -> bool { self.popout }
     fn fenced(&self) -> bool { self.admission.is_fenced() }
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
@@ -654,6 +704,219 @@ impl HostedUtility for super::file_lock::FileLockView {
 struct UtilityShell<T: HostedUtility> {
     workspace: Entity<T>,
     _activation: Subscription,
+}
+
+fn native_popup_is_lost(native: Option<NativeWindow>) -> bool {
+    native.is_some_and(|native| !native_window_is_valid(native))
+}
+
+fn recover_lost_dock_source<T: HostedUtility>(
+    root: &WeakEntity<RootWindow>,
+    workspace: &Entity<T>,
+    popup: AnyWindowHandle,
+    popup_native: Option<NativeWindow>,
+    root_window: AnyWindowHandle,
+    root_native: Option<NativeWindow>,
+    source: &utility_mount::MountReceipt,
+    ticket: u64,
+    cx: &mut AsyncApp,
+) -> bool {
+    let root_ready = root
+        .update(cx, |root, _| {
+            root.root_window.is_some_and(|window| {
+                window.window_id() == root_window.window_id()
+            }) && root.native_window == root_native
+                && T::workspace(root)
+                    .as_ref()
+                    .is_some_and(|current| current.entity_id() == workspace.entity_id())
+                && T::popup(root).is_none_or(|current| {
+                    current.window.window_id() == popup.window_id()
+                        && current.native == popup_native
+                })
+                && !root.restart_admission.is_fenced()
+                && root_native
+                    .map(native_window_is_valid)
+                    .unwrap_or(!cfg!(windows))
+        })
+        .unwrap_or(false);
+    if !root_ready {
+        return false;
+    }
+
+    // The destroyed popup's close observer cannot retire this mount: the view
+    // already moved to the attached candidate. Remove only that exact stale
+    // registry entry before rebinding its retained editors in the root window.
+    let source_registry_retired = root
+        .update(cx, |root, cx| {
+            if root.root_window.is_none_or(|window| {
+                window.window_id() != root_window.window_id()
+            }) || root.native_window != root_native
+                || T::workspace(root)
+                    .as_ref()
+                    .is_none_or(|current| current.entity_id() != workspace.entity_id())
+            {
+                return false;
+            }
+            let source_popup_is_tracked = T::popup(root).is_some_and(|current| {
+                current.window.window_id() == popup.window_id()
+                    && current.native == popup_native
+            });
+            if source_popup_is_tracked {
+                T::drain(root, cx, true);
+                *T::popup_mut(root) = None;
+            }
+            if T::popup(root).is_some() {
+                return false;
+            }
+            T::remember(root, RememberedPresentation::Docked, cx);
+            cx.notify();
+            true
+        })
+        .unwrap_or(false);
+    if !source_registry_retired {
+        return false;
+    }
+
+    update_kit_window_content(root_window, workspace, cx, |view, window, cx| {
+        if window.window_handle().window_id() != root_window.window_id()
+            || !view.open()
+            || !view.rehosting()
+            || view.fenced()
+        {
+            return false;
+        }
+        let destination = view.receipt();
+        if !view.mounted(root_window.window_id(), false) || !destination.is_current() {
+            view.replace(root_window, root_native, window, cx);
+            view.set_popout(false);
+        }
+        let destination = view.receipt();
+        match T::recover_lost_source_editor_transfer(
+            view,
+            Some(ticket),
+            source,
+            &destination,
+            true,
+            popup_native,
+            root_native,
+            window,
+            cx,
+        ) {
+            Ok(true) => {
+                T::set_rehosting(view, false, cx);
+                T::set_error(
+                    view,
+                    Some(format!(
+                        "The original {} window closed during Dock. Its retained editor state was restored to the launcher.",
+                        T::TITLE,
+                    )),
+                );
+                cx.notify();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                T::set_error(view, Some(error));
+                cx.notify();
+                false
+            }
+        }
+    })
+    .ok()
+    .unwrap_or(false)
+}
+
+fn restore_or_recover_dock_source<T: HostedUtility>(
+    root: &WeakEntity<RootWindow>,
+    workspace: &Entity<T>,
+    popup: AnyWindowHandle,
+    popup_native: Option<NativeWindow>,
+    root_window: AnyWindowHandle,
+    root_native: Option<NativeWindow>,
+    source: &utility_mount::MountReceipt,
+    destination: &utility_mount::MountReceipt,
+    transfer_ticket: Option<u64>,
+    failure_message: Option<String>,
+    cx: &mut AsyncApp,
+) -> bool {
+    if let Some(ticket) = transfer_ticket
+        && native_popup_is_lost(popup_native)
+    {
+        return recover_lost_dock_source(
+            root,
+            workspace,
+            popup,
+            popup_native,
+            root_window,
+            root_native,
+            source,
+            ticket,
+            cx,
+        );
+    }
+
+    let restored = update_kit_window_content(popup, workspace, cx, |view, window, cx| {
+        if !destination.is_current()
+            || transfer_ticket.is_some() && native_popup_is_lost(popup_native)
+        {
+            return false;
+        }
+        view.replace(popup, popup_native, window, cx);
+        view.set_popout(true);
+        if transfer_ticket.is_some() && native_popup_is_lost(popup_native) {
+            return false;
+        }
+        let restored = view.receipt();
+        let editor_restore = if transfer_ticket.is_some() {
+            T::restore_editor_transfer(view, transfer_ticket, source, &restored, window, cx)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &editor_restore {
+            T::set_error(view, Some(error.clone()));
+            cx.notify();
+            return false;
+        } else {
+            if let Some(message) = failure_message.clone() {
+                T::set_error(view, Some(message));
+            }
+            T::set_rehosting(view, false, cx);
+        }
+        if popup_native.is_some_and(|native| {
+            current_foreground_identity() == Some(native.identity)
+        }) {
+            T::focus(view, window, cx);
+        }
+        cx.notify();
+        editor_restore.is_ok()
+    })
+    .unwrap_or(false);
+    if restored {
+        let _ = root.update(cx, |root, cx| {
+            if T::popup(root).is_some_and(|old| old.window.window_id() == popup.window_id()) {
+                T::reattach(root, cx);
+            }
+        });
+        return true;
+    }
+    let Some(ticket) = transfer_ticket else {
+        return false;
+    };
+    let source_lost_after_failed_update = popup_native
+        .map(|native| !native_window_is_valid(native))
+        .unwrap_or(!cfg!(windows));
+    source_lost_after_failed_update
+        && recover_lost_dock_source(
+            root,
+            workspace,
+            popup,
+            popup_native,
+            root_window,
+            root_native,
+            source,
+            ticket,
+            cx,
+        )
 }
 
 fn hosted_source_current<T: HostedUtility>(root: &WeakEntity<RootWindow>, workspace: &Entity<T>, host: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
@@ -1109,17 +1372,42 @@ impl RootWindow {
         {
             return;
         }
+        let transfer_ticket = match workspace.update(cx, |view, cx| {
+            T::begin_editor_transfer(view, &source, popout, cx)
+        }) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                workspace.update(cx, |view, cx| {
+                    T::set_rehosting(view, false, cx);
+                    T::set_error(view, Some(error));
+                    cx.notify();
+                });
+                return;
+            }
+        };
         if let Some(origin) = cold_lock.as_ref() && !self.file_lock_cold_origin_current(origin, cx) {
-            workspace.update(cx, |view, cx| { view.set_rehosting(false, cx); cx.notify(); });
+            workspace.update(cx, |view, cx| {
+                T::cancel_editor_transfer(view, transfer_ticket, &source);
+                T::set_rehosting(view, false, cx);
+                cx.notify();
+            });
             return;
         }
         let Some(permit) = self.restart_admission.admit() else {
+            workspace.update(cx, |view, cx| {
+                T::cancel_editor_transfer(view, transfer_ticket, &source);
+                T::set_rehosting(view, false, cx);
+            });
             if let Some((origin, _)) = inherited.as_ref() {
                 self.abort_file_search_handoff(origin, workspace.entity_id(), &source, &format!("{} is busy.", T::TITLE), cx);
             } else { workspace.update(cx, |view, cx| view.set_rehosting(false, cx)); }
             return;
         };
         let Some(root_window) = self.root_window else {
+            workspace.update(cx, |view, cx| {
+                T::cancel_editor_transfer(view, transfer_ticket, &source);
+                T::set_rehosting(view, false, cx);
+            });
             if let Some((origin, _)) = inherited.as_ref() {
                 self.abort_file_search_handoff(origin, workspace.entity_id(), &source, "The launcher window is unavailable.", cx);
             } else { workspace.update(cx, |view, cx| view.set_rehosting(false, cx)); }
@@ -1139,11 +1427,18 @@ impl RootWindow {
         let root_native = self.native_window;
         cx.spawn(async move |_, cx| {
             let _permit = permit;
+            let transfer_ticket = transfer_ticket;
             let inherited = inherited;
             let cold_lock = cold_lock;
             if let Some(origin) = cold_lock.as_ref()
                 && !root.update(cx, |root, cx| root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false) {
-                let _ = workspace.update(cx, |view, cx| { if source.is_current() { view.set_rehosting(false, cx); cx.notify(); } });
+                let _ = workspace.update(cx, |view, cx| {
+                    if source.is_current() {
+                        T::cancel_editor_transfer(view, transfer_ticket, &source);
+                        view.set_rehosting(false, cx);
+                        cx.notify();
+                    }
+                });
                 return;
             }
             if popout {
@@ -1236,6 +1531,10 @@ impl RootWindow {
                 let (window, _shell) = match opened {
                     Ok(opened) => opened,
                     Err(error) => {
+                        let _ = workspace.update(cx, |view, cx| {
+                            T::cancel_editor_transfer(view, transfer_ticket, &source);
+                            T::set_rehosting(view, false, cx);
+                        });
                         if let Some((origin, _)) = inherited.as_ref() {
                             let _ = root.update(cx, |root, cx| root.abort_file_search_handoff(origin, workspace.entity_id(), &source, "Could not open the destination window.", cx));
                         } else { let _ = workspace.update(cx, |view, cx| {
@@ -1264,10 +1563,28 @@ impl RootWindow {
                         }
                         view.replace(window, native, window_ref, cx);
                         view.set_popout(true);
-                        Ok(native)
+                        let destination = view.receipt();
+                        let prepared = if transfer_ticket.is_some() {
+                            T::prepare_editor_transfer(
+                                view,
+                                transfer_ticket,
+                                &source,
+                                &destination,
+                                true,
+                                native,
+                                window_ref,
+                                cx,
+                            )
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(error) = &prepared {
+                            T::set_error(view, Some(error.clone()));
+                        }
+                        Ok((native, prepared.is_ok()))
                     });
-                let native = match mounted {
-                    Ok(Ok(native)) => native,
+                let (native, transfer_ready) = match mounted {
+                    Ok(Ok((native, transfer_ready))) => (native, transfer_ready),
                     _ => {
                         if let Some((origin, _)) = inherited.as_ref() {
                             let _ = root.update(cx, |root, cx| root.abort_file_search_handoff(origin, workspace.entity_id(), &source, "Could not attach the destination window.", cx));
@@ -1288,6 +1605,13 @@ impl RootWindow {
                             cx,
                         )
                         .await;
+                        let _ = workspace.update(cx, |view, cx| {
+                            T::cancel_editor_transfer(view, transfer_ticket, &source);
+                            if inherited.is_none() {
+                                view.set_rehosting(false, cx);
+                            }
+                            cx.notify();
+                        });
                         if inherited.is_none() { let _ = workspace.update(cx, |view, cx| {
                             view.set_rehosting(false, cx);
                             view.set_error(Some(format!("Could not attach {} window.", T::TITLE)));
@@ -1376,7 +1700,7 @@ impl RootWindow {
                     root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
                 let cold_ready = cold_lock.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false));
-                if installed && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, root_window, cx) {
+                if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, root_window, cx) {
                     if let Some(native) = native {
                         if mounted_receipt.is_current() && native_window_is_valid(native) {
                             displayed = match set_native_window_visible(native, true) {
@@ -1443,6 +1767,25 @@ impl RootWindow {
                 if displayed {
                     displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
                 }
+                if displayed && transfer_ticket.is_some() {
+                    let committed = update_kit_window_content(window, &workspace, cx, |view, window, cx| {
+                        let result = T::commit_editor_transfer(
+                            view,
+                            transfer_ticket,
+                            &source,
+                            &mounted_receipt,
+                            true,
+                            native,
+                            window,
+                            cx,
+                        );
+                        if let Err(error) = &result {
+                            T::set_error(view, Some(error.clone()));
+                        }
+                        result
+                    });
+                    displayed = matches!(committed, Ok(Ok(())));
+                }
                 if installed && displayed && mounted_receipt.is_current() {
                     let _ = root.update(cx, |root, cx| {
                         if let (Some(native), Some(key)) = (native, key) {
@@ -1505,6 +1848,19 @@ impl RootWindow {
                             if mounted_receipt.is_current() {
                                 view.replace(root_window, root_native, window, cx);
                                 view.set_popout(false);
+                                let restored = view.receipt();
+                                if transfer_ticket.is_some()
+                                    && let Err(error) = T::restore_editor_transfer(
+                                        view,
+                                        transfer_ticket,
+                                        &source,
+                                        &restored,
+                                        window,
+                                        cx,
+                                    )
+                                {
+                                    T::set_error(view, Some(error));
+                                }
                                 view.set_rehosting(false, cx);
                                 if inherited.is_none() { view.set_error(Some(format!(
                                     "Could not show {} window.", T::TITLE
@@ -1538,7 +1894,10 @@ impl RootWindow {
                     .ok()
                     .flatten();
                 let Some((popup, popup_native)) = source_popup else {
-                    let _ = workspace.update(cx, |view, cx| view.set_rehosting(false, cx));
+                    let _ = workspace.update(cx, |view, cx| {
+                        T::cancel_editor_transfer(view, transfer_ticket, &source);
+                        T::set_rehosting(view, false, cx);
+                    });
                     return;
                 };
                 let _ = root.update(cx, |root, cx| T::drain(root, cx, true));
@@ -1553,12 +1912,33 @@ impl RootWindow {
                         }
                         view.replace(root_window, root_native, window, cx);
                         view.set_popout(false);
-                        Some(view.receipt())
+                        let destination = view.receipt();
+                        let prepared = if transfer_ticket.is_some() {
+                            T::prepare_editor_transfer(
+                                view,
+                                transfer_ticket,
+                                &source,
+                                &destination,
+                                false,
+                                root_native,
+                                window,
+                                cx,
+                            )
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(error) = &prepared {
+                            T::set_error(view, Some(error.clone()));
+                        }
+                        Some((destination, prepared.is_ok()))
                     })
                     .ok()
                     .flatten();
-                let Some(mount) = mounted else {
-                    let _ = workspace.update(cx, |view, cx| view.set_rehosting(false, cx));
+                let Some((mount, transfer_ready)) = mounted else {
+                    let _ = workspace.update(cx, |view, cx| {
+                        T::cancel_editor_transfer(view, transfer_ticket, &source);
+                        T::set_rehosting(view, false, cx);
+                    });
                     let _ = root.update(cx, |root, cx| {
                         if T::popup(root)
                             .is_some_and(|old| old.window.window_id() == popup.window_id())
@@ -1569,7 +1949,7 @@ impl RootWindow {
                     });
                     return;
                 };
-                let committed = root
+                let committed = transfer_ready && root
                     .update(cx, |root, cx| {
                         if !T::popup(root)
                             .is_some_and(|old| old.window.window_id() == popup.window_id())
@@ -1582,20 +1962,19 @@ impl RootWindow {
                     })
                     .unwrap_or(false);
                 if !committed {
-                    let _ = update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                        if mount.is_current() {
-                            view.replace(popup, popup_native, window, cx);
-                            view.set_popout(true);
-                            view.set_rehosting(false, cx);
-                        }
-                    });
-                    let _ = root.update(cx, |root, cx| {
-                        if T::popup(root)
-                            .is_some_and(|old| old.window.window_id() == popup.window_id())
-                        {
-                            T::reattach(root, cx);
-                        }
-                    });
+                    let _ = restore_or_recover_dock_source(
+                        &root,
+                        &workspace,
+                        popup,
+                        popup_native,
+                        root_window,
+                        root_native,
+                        &source,
+                        &mount,
+                        transfer_ticket,
+                        Some(format!("Could not attach {} to the launcher.", T::TITLE)),
+                        cx,
+                    );
                     return;
                 }
                 {
@@ -1603,25 +1982,19 @@ impl RootWindow {
                         visibility.request_utility_visible(T::KIND, gesture, mount.clone())
                     });
                     let Some((ack, accepted)) = ack else {
-                        let _ =
-                            update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                                if mount.is_current() {
-                                    view.replace(popup, popup_native, window, cx);
-                                    view.set_popout(true);
-                                    view.set_rehosting(false, cx);
-                                    view.set_error(Some(format!(
-                                        "Could not show the launcher to dock {}.",
-                                        T::TITLE
-                                    )));
-                                    if popup_native.is_some_and(|native| {
-                                        current_foreground_identity() == Some(native.identity)
-                                    }) {
-                                        view.focus(window, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        let _ = root.update(cx, |root, cx| T::reattach(root, cx));
+                        let _ = restore_or_recover_dock_source(
+                            &root,
+                            &workspace,
+                            popup,
+                            popup_native,
+                            root_window,
+                            root_native,
+                            &source,
+                            &mount,
+                            transfer_ticket,
+                            Some(format!("Could not show the launcher to dock {}.", T::TITLE)),
+                            cx,
+                        );
                         return;
                     };
                     ack.wait().await;
@@ -1636,26 +2009,41 @@ impl RootWindow {
                                 false,
                             ) && current_foreground_identity() == Some(native.identity)
                         });
+                    let accepted = if accepted && transfer_ticket.is_some() {
+                        let committed = update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
+                            let result = T::commit_editor_transfer(
+                                view,
+                                transfer_ticket,
+                                &source,
+                                &mount,
+                                false,
+                                root_native,
+                                window,
+                                cx,
+                            );
+                            if let Err(error) = &result {
+                                T::set_error(view, Some(error.clone()));
+                            }
+                            result
+                        });
+                        matches!(committed, Ok(Ok(())))
+                    } else {
+                        accepted
+                    };
                     if !accepted {
-                        let _ =
-                            update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                                if mount.is_current() {
-                                    view.replace(popup, popup_native, window, cx);
-                                    view.set_popout(true);
-                                    view.set_rehosting(false, cx);
-                                    view.set_error(Some(format!(
-                                        "Could not focus the launcher to dock {}.",
-                                        T::TITLE
-                                    )));
-                                    if popup_native.is_some_and(|native| {
-                                        current_foreground_identity() == Some(native.identity)
-                                    }) {
-                                        view.focus(window, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        let _ = root.update(cx, |root, cx| T::reattach(root, cx));
+                        let _ = restore_or_recover_dock_source(
+                            &root,
+                            &workspace,
+                            popup,
+                            popup_native,
+                            root_window,
+                            root_native,
+                            &source,
+                            &mount,
+                            transfer_ticket,
+                            Some(format!("Could not focus the launcher to dock {}.", T::TITLE)),
+                            cx,
+                        );
                         return;
                     }
                 }
