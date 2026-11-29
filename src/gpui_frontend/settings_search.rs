@@ -160,8 +160,11 @@ impl RestartDraft {
 
 pub(super) struct SearchSettings {
     root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    attempt: u64,
+    pending_control_sync: Option<PendingControlSync>,
     focus: FocusHandle,
     checkbox_focus: HashMap<Field, FocusHandle>,
     scroll: ScrollHandle,
@@ -174,9 +177,22 @@ pub(super) struct SearchSettings {
     pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
     status: Option<String>,
 }
+
+#[derive(Clone, Copy)]
+enum ControlSyncKind {
+    Loaded,
+    Saved,
+}
+
+struct PendingControlSync {
+    receipt: settings_editor::SettingsOperationReceipt,
+    values: Values,
+    kind: ControlSyncKind,
+}
 impl SearchSettings {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
         focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -216,8 +232,11 @@ impl SearchSettings {
         .collect();
         Self {
             root,
+            host,
             owner,
             mount,
+            attempt: 0,
+            pending_control_sync: None,
             focus,
             checkbox_focus,
             scroll: ScrollHandle::new(),
@@ -231,6 +250,63 @@ impl SearchSettings {
             status: None,
         }
     }
+
+    pub(super) fn native_transfer_controls(&self, cx: &App) -> Vec<settings_host::InputControl> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .map(|(index, input)| settings_host::InputControl {
+                slot: settings_host::InputSlot::Search(index as u8),
+                input: input.clone(),
+                readonly: input.read(cx).presentation().is_readonly(),
+            })
+            .collect()
+    }
+
+    pub(super) fn stage_native_transfer_controls(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<settings_host::InputControl> {
+        self.inputs
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let value = source.read(cx).value().to_string();
+                let input = cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_value(value, window, cx);
+                    input.set_readonly(true, cx);
+                    input
+                });
+                settings_host::InputControl {
+                    slot: settings_host::InputSlot::Search(index as u8),
+                    input,
+                    readonly: source.read(cx).presentation().is_readonly(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn install_native_transfer_controls(
+        &mut self,
+        inputs: [Entity<InputState>; 8],
+        cx: &mut Context<Self>,
+    ) {
+        self.inputs = inputs;
+        self._subscriptions = self
+            .inputs
+            .iter()
+            .map(|input| {
+                cx.subscribe(input, |_: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+    }
+
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
         use settings_navigation::Target::*;
         if self.busy() || !self.mount.is_current() {
@@ -247,6 +323,11 @@ impl SearchSettings {
             StaticX | StaticY | StaticWidth | StaticHeight => !draft.follow_mouse && draft.static_enabled,
             _ => false,
         }
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.checkbox_focus.values().any(|focus| focus.is_focused(window))
+            || self.inputs.iter().any(|input| input.focus_handle(cx).is_focused(window))
     }
     pub(super) fn focus_control(
         &mut self,
@@ -316,6 +397,9 @@ impl SearchSettings {
     pub(super) fn busy(&self) -> bool {
         self.reading || self.pending.is_some()
     }
+    pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
+    }
     pub(super) fn pending_token(&self) -> Option<SettingsBooleanSaveToken> {
         self.pending.as_ref().map(|(token, _)| token.clone())
     }
@@ -327,11 +411,30 @@ impl SearchSettings {
         std::array::from_fn(|i| self.inputs[i].read(cx).value().to_string())
     }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
+        let mut texts = self.texts(cx);
+        let mut placement_text_baseline = self.placement_text_baseline.clone();
+        if let Some(sync) = &self.pending_control_sync
+            && sync
+                .receipt
+                .section_attempt_current(&self.mount, self.attempt)
+        {
+            let canonical = sync.values.texts();
+            match sync.kind {
+                ControlSyncKind::Loaded => texts = canonical,
+                ControlSyncKind::Saved => {
+                    texts[..4].clone_from_slice(&canonical[..4]);
+                    if !sync.values.follow_mouse && sync.values.static_enabled {
+                        texts[4..].clone_from_slice(&canonical[4..]);
+                    }
+                }
+            }
+            placement_text_baseline.clone_from_slice(&texts[4..]);
+        }
         RestartDraft {
             baseline: self.baseline.clone(),
             draft: self.draft.clone(),
-            texts: self.texts(cx),
-            placement_text_baseline: self.placement_text_baseline.clone(),
+            texts,
+            placement_text_baseline,
             busy: self.busy(),
         }
     }
@@ -339,6 +442,41 @@ impl SearchSettings {
         for (input, text) in self.inputs.iter().zip(values.texts()) {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
+    }
+    fn sync_pending_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sync) = self.pending_control_sync.take() else {
+            return;
+        };
+        if !sync
+            .receipt
+            .section_attempt_current(&self.mount, self.attempt)
+        {
+            return;
+        }
+        let current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.settings_shell_session_current(sync.receipt.shell_receipt())
+                && root
+                    .settings_editor
+                    .shell_receipt()
+                    .is_some_and(|shell| {
+                        root.settings_shell_host_current(
+                            &shell,
+                            window.window_handle().window_id(),
+                            cx,
+                        )
+                    })
+        });
+        if !current {
+            self.pending_control_sync = Some(sync);
+            return;
+        }
+        match sync.kind {
+            ControlSyncKind::Loaded => self.set_texts(&sync.values, window, cx),
+            ControlSyncKind::Saved => self.settle_texts(&sync.values, window, cx),
+        }
+        let texts = self.texts(cx);
+        self.placement_text_baseline = std::array::from_fn(|i| texts[i + 4].clone());
     }
     fn set_search_texts(&self, values: &Values, window: &mut Window, cx: &mut Context<Self>) {
         for (input, text) in self.inputs[..4].iter().zip(values.texts().into_iter().take(4)) {
@@ -371,17 +509,13 @@ impl SearchSettings {
             cx.notify();
         });
     }
-    fn installed(&self, host: WindowId, id: EntityId, cx: &App) -> bool {
+    fn shell_installed(&self, host: WindowId, id: EntityId, cx: &App) -> bool {
         self.root.upgrade().is_some_and(|root| {
             let root = root.read(cx);
-            root.settings_editor.open
-                && root
-                    .settings_search
-                    .as_ref()
-                    .is_some_and(|current| current.entity_id() == id)
-                && root
-                    .root_window
-                    .is_some_and(|current| current.window_id() == host)
+            root.settings_search.as_ref().is_some_and(|current| current.entity_id() == id)
+                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                    root.settings_shell_host_current(&shell, host, cx)
+                })
                 && !root.restart_admission.is_fenced()
         })
     }
@@ -390,9 +524,21 @@ impl SearchSettings {
         path: String,
         workers: SettingsSaveWorkerRegistry,
         permit: EffectPermit,
+        visibility_revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = self.host.operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            visibility_revision,
+            window.window_handle().window_id(),
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         self.reading = true;
         let receiver = match workers.begin_scoped_preferences_read(path) {
             Ok(receiver) => receiver,
@@ -403,8 +549,6 @@ impl SearchSettings {
                 return;
             }
         };
-        let host = window.window_handle();
-        let mount = self.mount.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
@@ -423,22 +567,41 @@ impl SearchSettings {
             let Some(entity) = weak.upgrade() else {
                 return;
             };
-            let updated = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                if !read_is_current(
-                    &mount,
+            let _ = entity.update(cx, |view, cx| {
+                if !read_settlement_is_current(
+                    &receipt,
+                    cx.entity_id(),
                     &view.mount,
+                    view.attempt,
                     view.reading,
-                    view.installed(host.window_id(), cx.entity_id(), cx),
                 ) {
+                    return;
+                }
+                let valid = view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        attempt,
+                    ) && root
+                        .settings_search
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == cx.entity_id())
+                        && !root.restart_admission.is_fenced()
+                });
+                if !valid {
                     return;
                 }
                 view.reading = false;
                 match result {
                     Ok(settings) => {
                         let values = Values::from_settings(&settings);
-                        view.set_texts(&values, window, cx);
-                        let texts = values.texts();
-                        view.placement_text_baseline = std::array::from_fn(|i| texts[i + 4].clone());
+                        view.pending_control_sync = Some(PendingControlSync {
+                            receipt: receipt.clone(),
+                            values: values.clone(),
+                            kind: ControlSyncKind::Loaded,
+                        });
                         view.baseline = Some(values.clone());
                         view.draft = Some(values);
                         view.status = None;
@@ -451,16 +614,6 @@ impl SearchSettings {
                 view.clear_wait(cx);
                 cx.notify();
             });
-            if updated.is_err() {
-                let _ = entity.update(cx, |view, cx| {
-                    if mount.is_current() {
-                        view.reading = false;
-                        view.status = Some("Settings window is unavailable.".into());
-                        view.clear_wait(cx);
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
         cx.notify();
@@ -512,19 +665,27 @@ impl SearchSettings {
         };
         let modal = window.has_active_dialog(cx);
         let root_state = root.read(cx);
-        if !self.installed(window.window_handle().window_id(), cx.entity_id(), cx)
+        if !self.shell_installed(window.window_handle().window_id(), cx.entity_id(), cx)
             || modal
             || !window.is_window_active()
-            || !root_state.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || root_state
-                .native_window
-                .is_none_or(|native| current_foreground_identity() != Some(native.identity))
+            || !root_state.settings_interaction_current(window, cx)
         {
             return;
         }
         let Some(permit) = root_state.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = root_state.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let workers = root_state.settings_save_workers.clone();
         let path = root_state.settings_path.clone();
         let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
@@ -538,8 +699,9 @@ impl SearchSettings {
         self.pending = Some((token.clone(), changes.clone()));
         self.status = None;
         self.readonly(true, cx);
-        let host = window.window_handle();
         let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
@@ -557,22 +719,23 @@ impl SearchSettings {
                     }
                 }
             };
+            workers.acknowledge_boolean_preference_save(token.id());
             let Some(entity) = weak.upgrade() else {
                 return;
             };
-            let fallback = mount.clone();
             let mut terminal = None;
-            let updated = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                if !acknowledgement_is_current(
-                    &mount,
+            let mut accepted_ack = None;
+            let _ = entity.update(cx, |view, cx| {
+                if !save_settlement_is_current(
+                    &receipt,
+                    cx.entity_id(),
                     &view.mount,
+                    view.attempt,
                     view.pending.as_ref().map(|(pending, _)| pending.id()),
                     token.id(),
-                ) || !view.installed(host.window_id(), cx.entity_id(), cx)
-                {
+                ) {
                     return;
                 }
-                workers.acknowledge_boolean_preference_save(token.id());
                 view.pending = None;
                 view.readonly(false, cx);
                 let failed = match &result {
@@ -589,67 +752,12 @@ impl SearchSettings {
                 );
                 match result {
                     Ok(ack) if accepted => {
-                        view.settle_texts(&desired, window, cx);
-                        let _ = view.root.update(cx, |root, cx| {
-                            if changes.iter().any(|change| change.field == Field::FollowMouse) {
-                                let mut placement = root.placement_preferences.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                *placement = placement.with_preferences(desired.follow_mouse, desired.static_enabled, desired.static_position, desired.static_size);
-                            }
-                            if apply_acknowledged(&mut root.search_catalog, &changes, &ack) {
-                                let query = root.query.read(cx).value().to_string();
-                                let policy = refresh_policy(&changes, &query);
-                                if policy.completion {
-                                    root.search_completion
-                                        .reset_for_query(&root.search_catalog, &query);
-                                }
-                                if policy.rescore {
-                                    root.refresh_launcher_results_with_viewport(query, false, cx);
-                                } else if root.launcher_results.query == query {
-                                    if policy.relayout {
-                                        root.retire_search_jump_mode();
-                                        root.fresh_search_enter = None;
-                                        root.launcher_results.selected = None;
-                                        let layout = root.search_catalog.resolve_result_layout(
-                                            &query,
-                                            root.enabled_plugins.as_ref(),
-                                        );
-                                        let show_full_path = root
-                                            .enabled_capabilities
-                                            .as_ref()
-                                            .and_then(|caps| caps.get("folders"))
-                                            .is_some_and(|caps| {
-                                                caps.iter().any(|cap| cap == "show_full_path")
-                                            });
-                                        let aliases = if !layout.grid && !show_full_path {
-                                            root.search_catalog.providers.aliased_folder_rows()
-                                        } else {
-                                            HashMap::new()
-                                        };
-                                        decorate_folder_descriptions(
-                                            &mut root.launcher_results.actions,
-                                            layout.grid,
-                                            show_full_path,
-                                            &aliases,
-                                        );
-                                        root.launcher_results.layout = layout;
-                                        root.launcher_results_scroll = ScrollHandle::new();
-                                    }
-                                    if policy.page_jump {
-                                        root.launcher_results.page_jump =
-                                            root.search_catalog.page_jump;
-                                    }
-                                }
-                            }
-                            if root
-                                .settings_actions
-                                .as_ref()
-                                .is_none_or(|actions| !actions.read(cx).restart_draft(cx).dirty())
-                                && root.settings_hotkey.as_ref().is_none_or(|view| !view.read(cx).dirty(cx))
-                            {
-                                clear_stale_settings_restart_status(&mut root.restart_status, true);
-                            }
-                            cx.notify();
+                        view.pending_control_sync = Some(PendingControlSync {
+                            receipt: receipt.clone(),
+                            values: desired.clone(),
+                            kind: ControlSyncKind::Saved,
                         });
+                        accepted_ack = Some(ack.clone());
                         view.status = Some("Search Results settings saved.".into());
                     }
                     Ok(_) => {
@@ -666,23 +774,22 @@ impl SearchSettings {
                 terminal = Some((view.root.clone(), failed));
                 cx.notify();
             });
-            if updated.is_err() {
-                let _ = entity.update(cx, |view, cx| {
-                    if fallback.is_current()
-                        && view
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(pending, _)| pending.id() == token.id())
+            if let Some(ack) = accepted_ack {
+                let _ = root_owner.update(cx, |root, cx| {
+                    if root.settings_operation_session_current(
+                        &receipt,
+                        section,
+                        &mount,
+                        attempt,
+                    ) && root
+                        .settings_search
+                        .as_ref()
+                        .is_some_and(|current| {
+                            current.entity_id() == section
+                                && current.read(cx).attempt_is_current(attempt)
+                        })
                     {
-                        workers.acknowledge_boolean_preference_save(token.id());
-                        view.pending = None;
-                        view.readonly(false, cx);
-                        view.status = Some(
-                            "Settings window is unavailable; reopen Settings to reload.".into(),
-                        );
-                        view.clear_wait(cx);
-                        terminal = Some((view.root.clone(), true));
-                        cx.notify();
+                        apply_root_acknowledgement(root, &changes, &desired, &ack, cx);
                     }
                 });
             }
@@ -695,6 +802,83 @@ impl SearchSettings {
         .detach();
         cx.notify();
     }
+}
+
+fn apply_root_acknowledgement(
+    root: &mut RootWindow,
+    changes: &[Change],
+    desired: &Values,
+    ack: &ScopedSettingsAcknowledgement,
+    cx: &mut Context<RootWindow>,
+) {
+    if changes
+        .iter()
+        .any(|change| change.field == Field::FollowMouse)
+    {
+        let mut placement = root
+            .placement_preferences
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *placement = placement.with_preferences(
+            desired.follow_mouse,
+            desired.static_enabled,
+            desired.static_position,
+            desired.static_size,
+        );
+    }
+    if apply_acknowledged(&mut root.search_catalog, changes, ack) {
+        let query = root.query.read(cx).value().to_string();
+        let policy = refresh_policy(changes, &query);
+        if policy.completion {
+            root.search_completion
+                .reset_for_query(&root.search_catalog, &query);
+        }
+        if policy.rescore {
+            root.refresh_launcher_results_with_viewport(query, false, cx);
+        } else if root.launcher_results.query == query {
+            if policy.relayout {
+                root.retire_search_jump_mode();
+                root.fresh_search_enter = None;
+                root.launcher_results.selected = None;
+                let layout = root
+                    .search_catalog
+                    .resolve_result_layout(&query, root.enabled_plugins.as_ref());
+                let show_full_path = root
+                    .enabled_capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.get("folders"))
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "show_full_path"));
+                let aliases = if !layout.grid && !show_full_path {
+                    root.search_catalog.providers.aliased_folder_rows()
+                } else {
+                    HashMap::new()
+                };
+                decorate_folder_descriptions(
+                    &mut root.launcher_results.actions,
+                    layout.grid,
+                    show_full_path,
+                    &aliases,
+                );
+                root.launcher_results.layout = layout;
+                root.launcher_results_scroll = ScrollHandle::new();
+            }
+            if policy.page_jump {
+                root.launcher_results.page_jump = root.search_catalog.page_jump;
+            }
+        }
+    }
+    if root
+        .settings_actions
+        .as_ref()
+        .is_none_or(|actions| !actions.read(cx).restart_draft(cx).dirty())
+        && root
+            .settings_hotkey
+            .as_ref()
+            .is_none_or(|view| !view.read(cx).dirty(cx))
+    {
+        clear_stale_settings_restart_status(&mut root.restart_status, true);
+    }
+    cx.notify();
 }
 
 fn accept_draft_ack(
@@ -715,22 +899,25 @@ fn accept_draft_ack(
     true
 }
 
-fn read_is_current(
-    issued: &utility_mount::MountReceipt,
-    current: &utility_mount::MountReceipt,
+fn read_settlement_is_current(
+    receipt: &settings_editor::SettingsOperationReceipt,
+    section: EntityId,
+    current_mount: &utility_mount::MountReceipt,
+    attempt: u64,
     reading: bool,
-    installed: bool,
 ) -> bool {
-    reading && installed && issued.is_current() && issued.matches(current)
+    reading && receipt.session_current(section, current_mount, attempt)
 }
 
-fn acknowledgement_is_current(
-    issued: &utility_mount::MountReceipt,
-    current: &utility_mount::MountReceipt,
+fn save_settlement_is_current(
+    receipt: &settings_editor::SettingsOperationReceipt,
+    section: EntityId,
+    current_mount: &utility_mount::MountReceipt,
+    attempt: u64,
     pending: Option<u64>,
     received: u64,
 ) -> bool {
-    issued.is_current() && issued.matches(current) && pending == Some(received)
+    receipt.session_current(section, current_mount, attempt) && pending == Some(received)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -795,7 +982,8 @@ fn apply_acknowledged(
 }
 
 impl Render for SearchSettings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_controls(window, cx);
         let busy = self.busy();
         let scroll = self.scroll.clone();
         let mut panel = div()
@@ -958,18 +1146,23 @@ impl RootWindow {
             return;
         };
         let root = cx.entity().downgrade();
+        let host = self.settings_editor.host_owner();
         let focus = self.settings_search_focus_handle.clone();
-        let view = cx.new(|cx| SearchSettings::new(root, focus, window, cx));
+        let view = cx.new(|cx| SearchSettings::new(root, host, focus, window, cx));
         self.settings_search = Some(view.clone());
         let path = self.settings_path.clone();
         let workers = self.settings_save_workers.clone();
-        view.update(cx, |view, cx| view.read(path, workers, permit, window, cx));
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        view.update(cx, |view, cx| view.read(path, workers, permit, revision, window, cx));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Values, apply_acknowledged, refresh_policy, resolve_count, resolve_float};
+    use super::{
+        Values, apply_acknowledged, read_settlement_is_current, refresh_policy,
+        resolve_count, resolve_float, save_settlement_is_current,
+    };
     use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingValue as Value, Settings};
     #[test]
     fn exact_ack_changes_live_catalog_and_chooses_one_refresh() {
@@ -1075,42 +1268,64 @@ mod tests {
         assert_eq!(baseline, draft);
     }
 
-    #[test]
-    fn stale_read_does_not_publish_into_a_new_settings_mount() {
+    fn search_operation_fixture() -> (
+        super::super::settings_editor::SettingsEditorState,
+        super::super::utility_mount::MountOwner,
+        super::super::utility_mount::MountReceipt,
+        gpui_kit::EntityId,
+        super::super::settings_editor::SettingsOperationReceipt,
+    ) {
+        let mut shell = super::super::settings_editor::SettingsEditorState::default();
+        shell.attach(
+            gpui_kit::WindowId::from(7),
+            super::super::NativeWindow {
+                identity: super::super::ForegroundIdentity {
+                    hwnd: 11,
+                    process_id: 12,
+                    thread_id: 13,
+                },
+            },
+        );
         let owner = super::super::utility_mount::MountOwner::default();
-        let first = owner.attach();
-        assert!(super::read_is_current(&first, &first, true, true));
-        assert!(!super::read_is_current(&first, &first, false, true));
-        assert!(!super::read_is_current(&first, &first, true, false));
-        let next = owner.attach();
-        assert!(!super::read_is_current(&first, &next, true, true));
+        let mount = owner.attach();
+        let section = gpui_kit::EntityId::from(99);
+        let receipt = shell
+            .host_owner()
+            .operation(section, mount.clone(), 5, 21, gpui_kit::WindowId::from(7))
+            .expect("mounted Search should issue a receipt");
+        (shell, owner, mount, section, receipt)
     }
 
     #[test]
-    fn stale_or_retired_ack_cannot_release_current_save() {
-        let owner = super::super::utility_mount::MountOwner::default();
-        let first = owner.attach();
-        assert!(super::acknowledgement_is_current(
-            &first,
-            &first,
-            Some(7),
-            7
+    fn search_read_settlement_requires_exact_live_section_attempt() {
+        let (mut shell, owner, mount, section, receipt) = search_operation_fixture();
+        assert!(read_settlement_is_current(&receipt, section, &mount, 5, true));
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 5, false));
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 6, true));
+        assert!(!read_settlement_is_current(
+            &receipt,
+            gpui_kit::EntityId::from(100),
+            &mount,
+            5,
+            true,
         ));
-        assert!(!super::acknowledgement_is_current(
-            &first,
-            &first,
-            Some(8),
-            7
-        ));
-        let next = owner.attach();
-        assert!(!super::acknowledgement_is_current(
-            &first,
-            &next,
-            Some(7),
-            7
-        ));
-        owner.retire();
-        assert!(!super::acknowledgement_is_current(&next, &next, Some(7), 7));
+        let replacement = owner.attach();
+        assert!(!read_settlement_is_current(&receipt, section, &replacement, 5, true));
+        shell.retire();
+        assert!(!read_settlement_is_current(&receipt, section, &mount, 5, true));
+    }
+
+    #[test]
+    fn search_save_settlement_requires_exact_receipt_and_acknowledgement() {
+        let (mut shell, owner, mount, section, receipt) = search_operation_fixture();
+        assert!(save_settlement_is_current(&receipt, section, &mount, 5, Some(7), 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, None, 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, Some(8), 7));
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 6, Some(7), 7));
+        let replacement = owner.attach();
+        assert!(!save_settlement_is_current(&receipt, section, &replacement, 5, Some(7), 7));
+        shell.retire();
+        assert!(!save_settlement_is_current(&receipt, section, &mount, 5, Some(7), 7));
     }
 
     #[test]

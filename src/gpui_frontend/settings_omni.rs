@@ -37,8 +37,10 @@ fn clear_omni_wait(status: &mut Option<String>) {
 pub(super) const WAIT: &str = "Wait for Omni Search settings to finish.";
 pub(super) struct SettingsOmni {
     root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    attempt: u64,
     baseline: Option<OmniPreferencesSnapshot>,
     draft: Option<OmniSearchSettings>,
     reading: bool,
@@ -48,13 +50,20 @@ pub(super) struct SettingsOmni {
     focus: Vec<FocusHandle>,
 }
 impl SettingsOmni {
-    pub fn new(root: WeakEntity<RootWindow>, reconciliation: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
+        reconciliation: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         Self {
             root,
+            host,
             owner,
             mount,
+            attempt: 0,
             baseline: None,
             draft: None,
             reading: false,
@@ -95,6 +104,9 @@ impl SettingsOmni {
         self.focus[0].focus(window, cx);
         true
     }
+    pub(super) fn owns_focus(&self, window: &Window) -> bool {
+        self.focus.iter().any(|focus| focus.is_focused(window))
+    }
     fn clear_wait(&self, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |root, cx| {
             clear_omni_wait(&mut root.restart_status);
@@ -107,9 +119,21 @@ impl SettingsOmni {
         path: String,
         workers: SettingsSaveWorkerRegistry,
         permit: EffectPermit,
+        visibility_revision: u64,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = self.host.operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            visibility_revision,
+            _window.window_handle().window_id(),
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let receiver = match workers.begin_omni_preferences_read(path.clone()) {
             Ok(receiver) => receiver,
             Err(error) => {
@@ -118,7 +142,6 @@ impl SettingsOmni {
             }
         };
         self.reading = true;
-        let mount = self.mount.clone();
         let host_id = _window.window_handle().window_id();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -136,13 +159,19 @@ impl SettingsOmni {
                 }
             };
             let _ = weak.update(cx, |view, cx| {
-                if !mount.is_current() || !mount.matches(&view.mount) || !view.reading {
+                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
+                    || !view.reading
+                {
                     return;
                 }
                 let valid = view.root.upgrade().is_some_and(|root| {
                     let root = root.read(cx);
-                    root.settings_editor.open
-                        && root
+                    root.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                    ) && root
                             .root_window
                             .is_some_and(|host| host.window_id() == host_id)
                         && root.settings_path == path
@@ -193,10 +222,10 @@ impl SettingsOmni {
             || state.restart_admission.is_fenced()
             || !window.is_window_active()
             || has_active_dialog
-            || !state.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || state
-                .native_window
-                .is_none_or(|native| current_foreground_identity() != Some(native.identity))
+            || !state.settings_interaction_current(window, cx)
+            || !state.settings_editor.shell_receipt().is_some_and(|shell| {
+                state.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            })
             || state
                 .settings_omni
                 .as_ref()
@@ -207,6 +236,17 @@ impl SettingsOmni {
         let Some(permit) = state.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = state.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) =
@@ -220,8 +260,6 @@ impl SettingsOmni {
             };
         self.pending = Some(token.clone());
         self.status = None;
-        let mount = self.mount.clone();
-        let host_id = window.window_handle().window_id();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
@@ -237,9 +275,9 @@ impl SettingsOmni {
                     }
                 }
             };
+            workers.acknowledge_boolean_preference_save(token.id());
             let _ = weak.update(cx, |view, cx| {
-                if !mount.is_current()
-                    || !mount.matches(&view.mount)
+                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || view
                         .pending
                         .as_ref()
@@ -251,11 +289,13 @@ impl SettingsOmni {
                 let root = view.root.upgrade();
                 let valid = root.as_ref().is_some_and(|root| {
                     let state = root.read(cx);
-                    state.settings_editor.open
+                    state.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                    )
                         && !state.restart_admission.is_fenced()
-                        && state
-                            .root_window
-                            .is_some_and(|host| host.window_id() == host_id)
                         && state
                             .enabled_plugins
                             .as_ref()
@@ -267,7 +307,6 @@ impl SettingsOmni {
                             .is_some_and(|current| current.entity_id() == cx.entity_id())
                 });
                 if valid {
-                    workers.acknowledge_boolean_preference_save(token.id());
                     match result {
                         Ok(ack) if acknowledgement_matches(&desired, &ack.snapshot) => {
                             view.baseline = Some(ack.snapshot);
@@ -420,12 +459,14 @@ impl RootWindow {
             return;
         };
         let root = cx.entity().downgrade();
+        let host = self.settings_editor.host_owner();
         let reconciliation = self.omni_reconciliation;
-        let view = cx.new(|cx| SettingsOmni::new(root, reconciliation, cx));
+        let view = cx.new(|cx| SettingsOmni::new(root, host, reconciliation, cx));
         self.settings_omni = Some(view.clone());
         let path = self.settings_path.clone();
         let workers = self.settings_save_workers.clone();
-        view.update(cx, |view, cx| view.read(path, workers, permit, window, cx));
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        view.update(cx, |view, cx| view.read(path, workers, permit, revision, window, cx));
     }
 }
 

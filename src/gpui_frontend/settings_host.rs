@@ -1,0 +1,2674 @@
+//! Checked native hosting for the retained typed Settings shell.
+use super::*;
+use gpui_kit::base::input::{InputTransferReceipt, ValidatedInputTransfer};
+use multi_launcher::settings::{RememberedPresentation, UtilityToolKey};
+
+pub(super) const UTILITY_KEY: &str = "settings";
+pub(super) const DEFAULT_WIDTH: f32 = 640.0;
+pub(super) const MIN_WIDTH: f32 = 460.0;
+pub(super) const MIN_HEIGHT: f32 = 360.0;
+const NATIVE_TITLE: &str = "Multi Launcher Settings";
+
+fn destination_native_window_current(
+    target: Target,
+    native: NativeWindow,
+    _window: WindowId,
+    visibility: &RootVisibility,
+    revision: Option<u64>,
+) -> bool {
+    if !native_window_is_valid(native) {
+        return false;
+    }
+    match target {
+        Target::Popout => {
+            revision.is_none()
+                && native_window_is_visible(native).unwrap_or(false)
+                && current_foreground_identity() == Some(native.identity)
+        }
+        Target::Attached => revision.is_some_and(|revision| {
+            json_utility::native_host_current(visibility, revision, Some(native), false)
+                && current_foreground_identity() == Some(native.identity)
+        }),
+    }
+}
+
+async fn retire_settings_window(
+    root: &WeakEntity<RootWindow>,
+    window: AnyWindowHandle,
+    native_window: Option<NativeWindow>,
+    cx: &mut AsyncApp,
+) {
+    let retiring = RetiringHashWindow { window, native_window };
+    let id = window.window_id();
+    let _ = root.update(cx, |root, _| {
+        if !root.settings_host.retiring.iter().any(|item| item.window.window_id() == id) {
+            root.settings_host.retiring.push(retiring);
+        }
+    });
+    if remove_and_wait_for_hash_window(cx, retiring).await {
+        let _ = root.update(cx, |root, _| {
+            root.settings_host.retiring.retain(|item| item.window.window_id() != id);
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Target {
+    Attached,
+    Popout,
+}
+
+#[derive(Clone)]
+pub(super) enum PopupEntry {
+    Raise,
+    ResetNavigation,
+    Search(String),
+}
+
+struct DeferredSettingsMenuEntry {
+    root: WeakEntity<RootWindow>,
+    entry: PopupEntry,
+    search_epoch: Option<u64>,
+    receipt: settings_editor::SettingsShellReceipt,
+    root_window: WindowId,
+    root_native: NativeWindow,
+    visibility_revision: u64,
+    entry_epoch: u64,
+    focus_epoch: u64,
+    search_command_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeferredMenuEntryDecision {
+    WaitForDismissal,
+    Route,
+    Reject,
+}
+
+fn deferred_menu_entry_decision(
+    exact_intent_current: bool,
+    settings_menu_open: bool,
+    another_menu_open: bool,
+    popup_context_open: bool,
+    active_dialog: bool,
+    external_owner_current: bool,
+) -> DeferredMenuEntryDecision {
+    if !exact_intent_current || another_menu_open || active_dialog {
+        DeferredMenuEntryDecision::Reject
+    } else if settings_menu_open || popup_context_open {
+        DeferredMenuEntryDecision::WaitForDismissal
+    } else if external_owner_current {
+        DeferredMenuEntryDecision::Route
+    } else {
+        DeferredMenuEntryDecision::Reject
+    }
+}
+
+impl DeferredSettingsMenuEntry {
+    fn defer(self, window: &mut Window, cx: &mut App) {
+        window.defer(cx, move |window, app| {
+            let Some(root_entity) = self.root.upgrade() else { return; };
+            let decision = root_entity.update(app, |root, cx| {
+                let exact_intent_current = root.settings_entry_epoch == self.entry_epoch
+                    && root.settings_focus_intent_epoch == self.focus_epoch
+                    && root.search_command_epoch == self.search_command_epoch
+                    && root.root_window.is_some_and(|current| current.window_id() == self.root_window)
+                    && root.native_window == Some(self.root_native)
+                    && root.root_visibility.request_revision.load(Ordering::Acquire)
+                        == self.visibility_revision
+                    && root.root_visibility.active.load(Ordering::Acquire)
+                    && root.root_visibility.visible.load(Ordering::Acquire)
+                    && current_foreground_identity() == Some(self.root_native.identity)
+                    && native_window_is_valid(self.root_native)
+                    && root.settings_popup_source_current(&self.receipt, self.receipt.window);
+                deferred_menu_entry_decision(
+                    exact_intent_current,
+                    root.settings_menu_open,
+                    root.file_menu_open || root.help_menu_open,
+                    context_stack_has_primary(&window.context_stack(), "PopupMenu"),
+                    window.has_active_dialog(cx),
+                    root.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+                )
+            });
+
+            match decision {
+                DeferredMenuEntryDecision::WaitForDismissal => self.defer(window, app),
+                DeferredMenuEntryDecision::Route => {
+                    let _ = root_entity.update(app, |root, cx| {
+                        root.request_settings_popup_entry(
+                            self.entry,
+                            self.search_epoch,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                DeferredMenuEntryDecision::Reject => {}
+            }
+        });
+    }
+}
+
+pub(super) struct DashboardReveal {
+    pub receipt: settings_editor::SettingsShellReceipt,
+    pub gesture: hash_dock::Gesture,
+    pub attempt: u64,
+    pub acknowledgement: hash_dock::UtilityAcknowledgement,
+}
+
+#[derive(Clone)]
+pub(super) struct ColdPopoutIntent {
+    pub receipt: settings_editor::SettingsShellReceipt,
+    pub mount: floating_workspace::MountIdentity,
+    pub navigation_id: EntityId,
+    pub navigation_epoch: u64,
+    pub navigation_query: String,
+    pub initial_focus: FocusHandle,
+    pub search_epoch: Option<u64>,
+    pub entry_epoch: u64,
+    pub focus_epoch: u64,
+    pub root_query: String,
+    pub result_generation: u64,
+    pub visibility_revision: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct TransitionReceipt {
+    mount: utility_mount::MountReceipt,
+    generation: u64,
+    source: settings_editor::SettingsShellReceipt,
+    source_visibility_revision: u64,
+    target: Target,
+    live: Arc<AtomicBool>,
+}
+
+impl TransitionReceipt {
+    fn matches(&self, other: &Self) -> bool {
+        self.mount.matches(&other.mount)
+            && self.generation == other.generation
+            && self.source.matches_exact(&other.source)
+            && self.source_visibility_revision == other.source_visibility_revision
+            && Arc::ptr_eq(&self.live, &other.live)
+            && self.target == other.target
+    }
+
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.mount.is_current()
+    }
+}
+
+pub(super) struct PendingTransition {
+    pub receipt: TransitionReceipt,
+    pub source_controls: Vec<InputControl>,
+    pub destination_window: Option<WindowId>,
+    pub destination_native: Option<NativeWindow>,
+    pub destination_visibility_revision: Option<u64>,
+    pub destination_controls: Option<Vec<InputControl>>,
+    pub prepared: Option<Vec<PreparedInputPair>>,
+    pub candidate: Option<NativeHost>,
+}
+
+pub(super) struct NativeHost {
+    pub window: AnyWindowHandle,
+    pub native: NativeWindow,
+    pub view: Entity<SettingsNativeWindow>,
+    pub receipt: settings_editor::SettingsShellReceipt,
+    pub transition: u64,
+    pub liveness: Arc<AtomicBool>,
+    pub geometry: Option<utility_host::ShellGeometry>,
+}
+
+impl NativeHost {
+    fn current(&self, receipt: &settings_editor::SettingsShellReceipt, window: WindowId) -> bool {
+        self.receipt.matches_exact(receipt)
+            && self.receipt.mount().is_current()
+            && self.window.window_id() == window
+            && self.receipt.window == window
+            && self.native == receipt.native
+            && self.liveness.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    generation: u64,
+    pending: Option<PendingTransition>,
+    native: Option<NativeHost>,
+    recovery: Option<LostNativeRecovery>,
+    cold_popout: Option<ColdPopoutIntent>,
+    pub(super) retiring: Vec<RetiringHashWindow>,
+}
+
+#[derive(Clone)]
+pub(super) struct LostNativeRecovery {
+    pub lost: settings_editor::SettingsShellReceipt,
+    pub attached: settings_editor::SettingsShellReceipt,
+}
+
+impl State {
+    pub(super) fn transition_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        source: settings_editor::SettingsShellReceipt,
+        target: Target,
+        source_controls: Vec<InputControl>,
+        source_visibility_revision: u64,
+    ) -> Option<TransitionReceipt> {
+        if self.pending.is_some() || source.presentation == match target {
+            Target::Attached => settings_editor::SettingsPresentation::Attached,
+            Target::Popout => settings_editor::SettingsPresentation::Popout,
+        } {
+            return None;
+        }
+        let mount = source.mount().clone();
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let receipt = TransitionReceipt {
+            mount,
+            generation: self.generation,
+            source,
+            source_visibility_revision,
+            target,
+            live: Arc::new(AtomicBool::new(true)),
+        };
+        self.pending = Some(PendingTransition {
+            receipt: receipt.clone(),
+            source_controls,
+            destination_window: None,
+            destination_native: None,
+            destination_visibility_revision: None,
+            destination_controls: None,
+            prepared: None,
+            candidate: None,
+        });
+        Some(receipt)
+    }
+
+    pub(super) fn pending_matches(&self, receipt: &TransitionReceipt) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.receipt.matches(receipt))
+            && receipt.is_live()
+    }
+
+    pub(super) fn native_host_current(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        window: WindowId,
+    ) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|host| host.current(receipt, window))
+    }
+
+    pub(super) fn begin_lost_native_recovery(
+        &mut self,
+        lost: settings_editor::SettingsShellReceipt,
+        attached: settings_editor::SettingsShellReceipt,
+    ) {
+        self.recovery = Some(LostNativeRecovery { lost, attached });
+    }
+
+    pub(super) fn lost_native_recovery(&self) -> Option<&LostNativeRecovery> {
+        self.recovery.as_ref()
+    }
+
+    pub(super) fn finish_lost_native_recovery(
+        &mut self,
+        lost: &settings_editor::SettingsShellReceipt,
+        attached: &settings_editor::SettingsShellReceipt,
+    ) -> bool {
+        if !self.recovery.as_ref().is_some_and(|current| {
+            current.lost.matches_exact(lost) && current.attached.matches_exact(attached)
+        }) {
+            return false;
+        }
+        self.recovery = None;
+        true
+    }
+
+    pub(super) fn recovery_pending(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    pub(super) fn set_cold_popout(&mut self, intent: ColdPopoutIntent) {
+        self.cold_popout = Some(intent);
+    }
+
+    pub(super) fn cold_popout(&self) -> Option<&ColdPopoutIntent> {
+        self.cold_popout.as_ref()
+    }
+
+    pub(super) fn take_cold_popout(&mut self) -> Option<ColdPopoutIntent> {
+        self.cold_popout.take()
+    }
+
+    pub(super) fn clear_cold_popout(&mut self) {
+        self.cold_popout = None;
+    }
+
+    pub(super) fn native_receipt(&self) -> Option<settings_editor::SettingsShellReceipt> {
+        self.native.as_ref().map(|host| host.receipt.clone())
+    }
+
+    fn native_view_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+        transition: u64,
+        window: WindowId,
+    ) -> bool {
+        self.native.as_ref().is_some_and(|host| {
+            host.receipt.mount().generation() == mount.generation
+                && host.receipt.mount().owner_identity() == mount.session_epoch
+                && host.receipt.window == window
+                && host.transition == transition
+                && host.receipt.presentation == settings_editor::SettingsPresentation::Popout
+                && host.receipt.mount().is_current()
+        }) || self.pending.as_ref().is_some_and(|pending| {
+            pending.receipt.generation == transition
+                && pending.receipt.mount.generation() == mount.generation
+                && pending.receipt.mount.owner_identity() == mount.session_epoch
+                && pending.receipt.target == Target::Popout
+                && pending.destination_window == Some(window)
+                && pending.candidate.as_ref().is_some_and(|host| {
+                    host.window.window_id() == window
+                        && host.receipt.presentation == settings_editor::SettingsPresentation::Popout
+                })
+        })
+    }
+
+    fn take_native(&mut self, receipt: &settings_editor::SettingsShellReceipt) -> Option<NativeHost> {
+        let exact = self
+            .native
+            .as_ref()
+            .is_some_and(|host| host.receipt.matches_exact(receipt));
+        let host = exact.then(|| self.native.take()).flatten();
+        if let Some(host) = &host {
+            host.liveness.store(false, Ordering::Release);
+        }
+        host
+    }
+
+    pub(super) fn utility_destination_current(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        window: WindowId,
+        root_window: Option<WindowId>,
+        root_native: Option<NativeWindow>,
+    ) -> bool {
+        let slots_match = |slots: Vec<InputSlot>| {
+            input_slot_contract_matches(&slots, &expected_slots())
+        };
+        root_window == Some(window)
+            && root_native.is_some()
+            && self.pending.as_ref().is_some_and(|pending| {
+                pending.receipt.target == Target::Attached
+                    && pending.receipt.mount.matches(mount)
+                    && pending.receipt.mount.is_current()
+                    && pending.destination_window == Some(window)
+                    && pending.destination_native == root_native
+                    && slots_match(pending.source_controls.iter().map(|control| control.slot).collect())
+                    && pending.destination_controls.as_ref().is_some_and(|controls| {
+                        slots_match(controls.iter().map(|control| control.slot).collect())
+                    })
+                    && pending.prepared.as_ref().is_some_and(|pairs| {
+                        pairs.len() == 11
+                            && slots_match(pairs.iter().map(|pair| pair.slot).collect())
+                    })
+            })
+    }
+
+    fn take_pending(&mut self, receipt: &TransitionReceipt) -> Option<PendingTransition> {
+        if self.pending_matches(receipt) {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn abort(&mut self, receipt: &TransitionReceipt) -> Option<PendingTransition> {
+        let pending = self.take_pending(receipt)?;
+        receipt.live.store(false, Ordering::Release);
+        Some(pending)
+    }
+
+    pub(super) fn install_native(&mut self, host: NativeHost) {
+        self.native = Some(host);
+    }
+
+    pub(super) fn take_native_current(
+        &mut self,
+        receipt: &settings_editor::SettingsShellReceipt,
+    ) -> Option<NativeHost> {
+        self.take_native(receipt)
+    }
+
+    pub(super) fn transition(&self) -> Option<&PendingTransition> {
+        self.pending.as_ref()
+    }
+
+    pub(super) fn transition_mut(&mut self) -> Option<&mut PendingTransition> {
+        self.pending.as_mut()
+    }
+
+    pub(super) fn attached_frame_mode(
+        &self,
+        mount: floating_workspace::MountIdentity,
+        editor: &settings_editor::SettingsEditorState,
+    ) -> bool {
+        if !editor.is_current(mount) {
+            return false;
+        }
+        if let Some(pending) = &self.pending {
+            return pending.receipt.mount.generation() == mount.generation
+                && pending.receipt.mount.owner_identity() == mount.session_epoch
+                && matches!(pending.receipt.target, Target::Attached | Target::Popout);
+        }
+        if let Some(recovery) = &self.recovery {
+            return recovery.attached.mount().generation() == mount.generation
+                && recovery.attached.mount().owner_identity() == mount.session_epoch
+                && recovery.attached.is_current(editor)
+                && recovery.attached.presentation == settings_editor::SettingsPresentation::Attached;
+        }
+        editor.shell_receipt().is_some_and(|receipt| {
+            receipt.presentation == settings_editor::SettingsPresentation::Attached
+                && receipt.mount().generation() == mount.generation
+                && receipt.mount().owner_identity() == mount.session_epoch
+        })
+    }
+
+    pub(super) fn native_host_mut(&mut self) -> Option<&mut NativeHost> {
+        self.native.as_mut()
+    }
+
+    pub(super) fn has_native_window(&self) -> bool {
+        self.native.is_some() || !self.retiring.is_empty() || self.recovery.is_some()
+    }
+}
+
+pub(super) struct SettingsNativeWindow {
+    pub root: WeakEntity<RootWindow>,
+    pub mount: floating_workspace::MountIdentity,
+    pub transition: u64,
+    pub native: Option<NativeWindow>,
+    pub receipt: Option<settings_editor::SettingsShellReceipt>,
+    pub candidate_controls: Vec<InputControl>,
+    _window_closed_subscription: Option<Subscription>,
+}
+
+impl Render for SettingsNativeWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root_weak = self.root.clone();
+        let mount = self.mount;
+        let transition = self.transition;
+        let current_window = window.window_handle().window_id();
+        let (palette, metrics) = {
+            let theme = appearance::current(cx);
+            (theme.palette, theme.metrics)
+        };
+        let receipt = self.receipt.clone();
+        let fallback_focus = cx.focus_handle();
+        let (content, committed, transitioning, owner_focus, close_focus) = self.root.upgrade().and_then(|root_entity| {
+            root_entity.update(cx, |root, cx| {
+                if !root.settings_host.native_view_current(
+                    mount,
+                    transition,
+                    current_window,
+                ) {
+                    return None;
+                }
+                let transitioning = root.settings_host.transition_pending();
+                let panel = root.settings_editor_panel(mount, metrics, palette, cx)?;
+                let committed = receipt.as_ref().is_some_and(|receipt| {
+                    root.settings_host.native_host_current(receipt, current_window)
+                        && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
+                });
+                Some((
+                    Some(panel.into_any_element()),
+                    committed,
+                    transitioning,
+                    root.settings_owner_focus_handle.clone(),
+                    root.settings_close_focus_handle.clone(),
+                ))
+            })
+        }).unwrap_or((None, false, false, fallback_focus.clone(), fallback_focus));
+        let dock_root = root_weak.clone();
+        let close_root = root_weak;
+        let dock_button = Button::new("settings-native-dock")
+            .label("Dock")
+            .disabled(content.is_none() || !committed || transitioning || self.native.is_none())
+            .on_click(move |_, window, app| {
+                let _ = dock_root.update(app, |root, cx| {
+                    root.start_settings_dock(window, cx);
+                });
+            });
+        let close_button = Button::new("settings-native-close")
+            .label("Close")
+            .disabled(content.is_none() || !committed || transitioning)
+            .track_focus(&close_focus)
+            .on_click(move |_, window, app| {
+                let closed = close_root
+                    .update(app, |root, cx| {
+                        if root.settings_native_host_is_current(
+                            mount,
+                            transition,
+                            window.window_handle().window_id(),
+                            cx,
+                        ) {
+                            root.cancel_settings_editor(window, cx, false);
+                            !root.settings_editor.open
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if closed {
+                    window.remove_window();
+                }
+            });
+        div()
+            .id("settings-native-shell")
+            .track_focus(&owner_focus)
+            .key_context("SettingsEditor")
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key != "escape"
+                    || event.keystroke.modifiers != Modifiers::default()
+                    || event.is_held
+                {
+                    return;
+                }
+                let (handled, closed_native) = view.root.update(cx, |root, cx| {
+                    if root.settings_native_host_is_current(
+                        mount,
+                        transition,
+                        window.window_handle().window_id(),
+                        cx,
+                    ) {
+                        let handled = root.settings_escape(window, cx);
+                        (handled, handled && !root.settings_editor.open)
+                    } else {
+                        (false, false)
+                    }
+                }).unwrap_or((false, false));
+                if handled {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+                if closed_native {
+                    window.remove_window();
+                }
+            }))
+            .capture_key_up(cx.listener(move |view, event: &KeyUpEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "escape" | "enter") {
+                    let _ = view.root.update(cx, |root, root_cx| {
+                        if !root.settings_native_host_is_current(
+                            mount, transition, window.window_handle().window_id(), root_cx,
+                        ) {
+                            return;
+                        }
+                        if key == "escape" {
+                            root.pane_escape_latched = false;
+                        } else {
+                            root.pane_enter_latched = false;
+                            if let Some(navigation) = root.settings_navigation.clone() {
+                                navigation.update(root_cx, |navigation, _| navigation.release_enter());
+                            }
+                        }
+                    });
+                }
+            }))
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .gap_2()
+            .p(px(metrics.window_padding))
+            .child(
+                div()
+                    .id("settings-native-titlebar")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Settings").text_size(px(metrics.heading_text_size)))
+                    .child(dock_button)
+                    .child(close_button),
+            )
+            .child(content.unwrap_or_else(|| {
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(Label::new("Preparing Settings window…"))
+                    .into_any_element()
+            }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InputSlot {
+    Navigation,
+    Search(u8),
+    ActionsDuration,
+    LauncherHotkey,
+}
+
+#[derive(Clone)]
+pub(super) struct InputControl {
+    pub slot: InputSlot,
+    pub input: Entity<InputState>,
+    pub readonly: bool,
+}
+
+fn preserve_readonly_policy(
+    destination: &mut [InputControl],
+    source: &[(InputSlot, bool)],
+) -> bool {
+    if destination.len() != 11
+        || source.len() != 11
+        || !destination.iter().map(|control| control.slot).eq(source.iter().map(|(slot, _)| *slot))
+    {
+        return false;
+    }
+    for (control, (_, readonly)) in destination.iter_mut().zip(source) {
+        control.readonly = *readonly;
+    }
+    true
+}
+
+pub(super) struct PreparedInputPair {
+    slot: InputSlot,
+    source: Entity<InputState>,
+    destination: Entity<InputState>,
+    receipt: InputTransferReceipt,
+}
+
+pub(super) struct ValidatedInputPair {
+    slot: InputSlot,
+    source: Entity<InputState>,
+    destination: Entity<InputState>,
+    transfer: ValidatedInputTransfer,
+}
+
+pub(super) fn expected_slots() -> [InputSlot; 11] {
+    [
+        InputSlot::Navigation,
+        InputSlot::Search(0),
+        InputSlot::Search(1),
+        InputSlot::Search(2),
+        InputSlot::Search(3),
+        InputSlot::Search(4),
+        InputSlot::Search(5),
+        InputSlot::Search(6),
+        InputSlot::Search(7),
+        InputSlot::ActionsDuration,
+        InputSlot::LauncherHotkey,
+    ]
+}
+
+pub(super) fn input_slot_contract_matches(
+    source: &[InputSlot],
+    destination: &[InputSlot],
+) -> bool {
+    source.len() == 11
+        && destination.len() == 11
+        && source
+            .iter()
+            .zip(destination)
+            .zip(expected_slots())
+            .all(|((source, destination), expected)| {
+                *source == expected && *destination == expected
+            })
+}
+
+pub(super) fn prepare_input_transfer(
+    source: Vec<InputControl>,
+    destination: Vec<InputControl>,
+    cx: &App,
+) -> Result<Vec<PreparedInputPair>, String> {
+    if !input_slot_contract_matches(
+        &source.iter().map(|control| control.slot).collect::<Vec<_>>(),
+        &destination.iter().map(|control| control.slot).collect::<Vec<_>>(),
+    ) || source
+        .iter()
+        .zip(&destination)
+        .any(|(source, destination)| source.input.entity_id() == destination.input.entity_id())
+    {
+        return Err("Settings input controls changed while preparing the native host.".into());
+    }
+    source
+        .into_iter()
+        .zip(destination)
+        .map(|(source, destination)| {
+            let receipt = source
+                .input
+                .read(cx)
+                .preflight_transfer_to(&destination.input.read(cx))
+                .map_err(settings_input_transfer_error)?;
+            Ok(PreparedInputPair {
+                slot: source.slot,
+                source: source.input,
+                destination: destination.input,
+                receipt,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn validate_input_transfer(
+    prepared: Vec<PreparedInputPair>,
+    cx: &App,
+) -> Result<Vec<ValidatedInputPair>, String> {
+    prepared
+        .into_iter()
+        .map(|pair| {
+            let transfer = pair
+                .source
+                .read(cx)
+                .validate_transfer_to(&pair.destination.read(cx), pair.receipt)
+                .map_err(settings_input_transfer_error)?;
+            Ok(ValidatedInputPair {
+                slot: pair.slot,
+                source: pair.source,
+                destination: pair.destination,
+                transfer,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn apply_input_transfer(
+    validated: Vec<ValidatedInputPair>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let mut applied = Vec::new();
+    for pair in validated {
+        match apply_one_input(pair, cx) {
+            Ok(pair) => applied.push(pair),
+            Err((error, source, destination)) => {
+                for (slot, source, destination) in applied.into_iter().rev() {
+                    if let Err(rollback) = reverse_one_input(slot, source, destination, cx) {
+                        return Err(format!(
+                            "{error}; restoring Settings input history also failed: {rollback}"
+                        ));
+                    }
+                }
+                let _ = (source, destination);
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_one_input(
+    pair: ValidatedInputPair,
+    cx: &mut App,
+) -> Result<(InputSlot, Entity<InputState>, Entity<InputState>), (String, Entity<InputState>, Entity<InputState>)> {
+    let ValidatedInputPair {
+        slot,
+        source,
+        destination,
+        transfer,
+    } = pair;
+    let rollback_source = source.clone();
+    let rollback_destination = destination.clone();
+    let source_update = source.clone();
+    let destination_update = destination.clone();
+    let result = source_update
+        .update(cx, |source, cx| {
+            destination_update.update(cx, |destination, cx| {
+                destination.apply_prevalidated_transfer_from(source, transfer, cx)
+            })
+        })
+        .map_err(settings_input_transfer_error);
+    result
+        .map(|()| (slot, rollback_source.clone(), rollback_destination.clone()))
+        .map_err(|error| (error, rollback_source, rollback_destination))
+}
+
+fn reverse_one_input(
+    _slot: InputSlot,
+    source: Entity<InputState>,
+    destination: Entity<InputState>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let receipt = destination
+        .read(cx)
+        .preflight_transfer_to(&source.read(cx))
+        .map_err(settings_input_transfer_error)?;
+    let transfer = destination
+        .read(cx)
+        .validate_transfer_to(&source.read(cx), receipt)
+        .map_err(settings_input_transfer_error)?;
+    destination
+        .update(cx, |destination, cx| {
+            source.update(cx, |source, cx| {
+                source.apply_prevalidated_transfer_from(destination, transfer, cx)
+            })
+        })
+        .map_err(settings_input_transfer_error)
+}
+
+fn settings_input_transfer_error(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => {
+            "Finish the active text composition before changing Settings windows."
+        }
+        TextareaTransferError::NonPlainTextContent => {
+            "A protected Settings field cannot move between windows."
+        }
+        TextareaTransferError::TextMismatch | TextareaTransferError::StaleReceipt => {
+            "A Settings field changed while preparing the other window. Try again."
+        }
+    }.into()
+}
+
+impl RootWindow {
+    pub(super) fn settings_popup_content_owns_focus(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.settings_owner_focus_handle.contains_focused(window, cx)
+            || self.settings_close_focus_handle.is_focused(window)
+            || self.settings_resize_focus_handle.is_focused(window)
+            || self.settings_navigation.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
+    }
+
+    pub(super) fn settings_dashboard_reveal_current(
+        &self,
+        reveal: &DashboardReveal,
+        cx: &App,
+    ) -> bool {
+        let receipt = &reveal.receipt;
+        let root_window = self.root_window.map(|window| window.window_id());
+        let root_native = self.native_window;
+        receipt.presentation == settings_editor::SettingsPresentation::Popout
+            && receipt.mount().is_current()
+            && self.settings_editor.open
+            && self.settings_editor.mount_identity().is_some_and(|mount| {
+                mount.generation == receipt.mount().generation()
+                    && mount.session_epoch == receipt.mount().owner_identity()
+            })
+            && self.settings_dashboard_attempt == reveal.attempt
+            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
+            && self.settings_host.native_host_current(receipt, receipt.window)
+            && self.settings_host.native.as_ref().is_some_and(|host| {
+                host.window.window_id() == receipt.window
+                    && host.native == receipt.native
+                    && host.receipt.matches_exact(receipt)
+            })
+            && root_window.is_some()
+            && root_native.is_some_and(native_window_is_valid)
+            && self.root_visibility.active.load(Ordering::Acquire)
+            && !self.restart_admission.is_fenced()
+            && !self.settings_host.transition_pending()
+            && !self.settings_host.recovery_pending()
+            && !self.settings_operations_busy(cx)
+            && native_window_is_valid(receipt.native)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_settings_dashboard_from_popup(
+        &mut self,
+        popup_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(receipt) = self.settings_editor.shell_receipt() else { return; };
+        let popup_id = popup_window.window_handle().window_id();
+        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else { return; };
+        if receipt.presentation != settings_editor::SettingsPresentation::Popout
+            || receipt.window != popup_id
+            || !self.settings_shell_host_current(&receipt, popup_id, cx)
+            || !popup_window.is_window_active()
+            || popup_window.has_active_dialog(cx)
+            || current_foreground_identity() != Some(receipt.native.identity)
+            || self.settings_transition_busy(cx)
+        {
+            self.settings_editor.status = Some("Finish the current Settings operation before customizing the Dashboard.".into());
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.settings_dashboard_attempt = self.settings_dashboard_attempt.wrapping_add(1).max(1);
+        let attempt = self.settings_dashboard_attempt;
+        let gesture = hash_dock::Gesture {
+            source: receipt.native,
+            foreground_authorized: true,
+            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+        };
+        let Some((acknowledgement, accepted_revision)) = self.root_visibility.request_settings_dashboard_visible(
+            receipt.clone(),
+            gesture,
+            attempt,
+        ) else {
+            self.settings_editor.status = Some("The launcher could not accept the Dashboard reveal request.".into());
+            cx.notify();
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let root_view = cx.entity().clone();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let _ = acknowledgement.wait().await;
+            let revision = accepted_revision.load(Ordering::Acquire);
+            if revision == 0 {
+                return;
+            }
+            let can_open = root.update(cx, |root, _| {
+                root.settings_dashboard_attempt == attempt
+                    && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
+                    && root.settings_host.native_host_current(&receipt, popup_id)
+                    && root.settings_host.native.as_ref().is_some_and(|host| {
+                        host.window.window_id() == popup_id && host.native == receipt.native
+                    })
+                    && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
+                    && root.native_window == Some(root_native)
+                    && root.root_visibility.is_current_visible_revision(revision, root_native)
+                    && current_foreground_identity() == Some(root_native.identity)
+                    && !root.restart_admission.is_fenced()
+            }).unwrap_or(false);
+            if !can_open {
+                return;
+            }
+            let opened = update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                if window.window_handle().window_id() != root_window.window_id()
+                    || !window.is_window_active()
+                    || window.has_active_dialog(cx)
+                    || current_foreground_identity() != Some(root_native.identity)
+                    || !root.root_visibility.is_current_visible_revision(revision, root_native)
+                    || root.settings_dashboard_attempt != attempt
+                    || root.settings_editor.shell_receipt().is_none_or(|current| !current.matches_exact(&receipt))
+                    || !root.settings_host.native_host_current(&receipt, popup_id)
+                    || root.settings_host.transition_pending()
+                    || root.settings_host.recovery_pending()
+                    || root.restart_admission.is_fenced()
+                {
+                    return false;
+                }
+                root.open_dashboard_editor(window, cx);
+                root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).open)
+            }).unwrap_or(false);
+            if !opened {
+                let _ = root.update(cx, |root, cx| {
+                    if root.settings_dashboard_attempt == attempt
+                        && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
+                    {
+                        root.settings_editor.status = Some("The Dashboard editor could not open in the launcher window.".into());
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn settings_popup_source_current(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        popup_window: WindowId,
+    ) -> bool {
+        receipt.presentation == settings_editor::SettingsPresentation::Popout
+            && receipt.window == popup_window
+            && self.settings_editor.open
+            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
+            && self.settings_host.native_host_current(receipt, popup_window)
+            && self.settings_host.native.as_ref().is_some_and(|host| {
+                host.window.window_id() == popup_window && host.native == receipt.native
+            })
+            && native_window_is_valid(receipt.native)
+    }
+
+    fn settings_popup_reentry_current(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        root_window: WindowId,
+        popup_window: WindowId,
+        root_native: NativeWindow,
+        visibility_revision: u64,
+        entry_epoch: u64,
+        search_epoch: Option<u64>,
+        require_launcher_foreground: bool,
+    ) -> bool {
+        let foreground = if require_launcher_foreground {
+            Some(root_native.identity)
+        } else {
+            Some(receipt.native.identity)
+        };
+        self.root_window.is_some_and(|current| current.window_id() == root_window)
+            && self.native_window == Some(root_native)
+            && self.root_visibility.active.load(Ordering::Acquire)
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.request_revision.load(Ordering::Acquire) == visibility_revision
+            && self.settings_entry_epoch == entry_epoch
+            && search_epoch.is_none_or(|attempt| self.search_command_epoch == attempt)
+            && !self.restart_admission.is_fenced()
+            && self.settings_popup_source_current(receipt, popup_window)
+            && current_foreground_identity() == foreground
+    }
+
+    pub(super) fn request_settings_popup_entry(
+        &mut self,
+        entry: PopupEntry,
+        search_epoch: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(receipt) = self.settings_editor.shell_receipt() else { return; };
+        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else { return; };
+        let root_window_id = window.window_handle().window_id();
+        let popup_window = receipt.window;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let contexts = window.context_stack();
+        let menu_origin = search_epoch.is_none()
+            && self.settings_menu_open
+            && self.root_menu_action_routed_focus
+            && context_stack_has_primary(&contexts, "PopupMenu");
+        if menu_origin {
+            self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+            DeferredSettingsMenuEntry {
+                root: cx.entity().downgrade(),
+                entry,
+                search_epoch,
+                receipt,
+                root_window: root_window_id,
+                root_native,
+                visibility_revision: revision,
+                entry_epoch: self.settings_entry_epoch,
+                focus_epoch: self.settings_focus_intent_epoch,
+                search_command_epoch: self.search_command_epoch,
+            }
+            .defer(window, cx);
+            return;
+        }
+        if !self.settings_popup_source_current(&receipt, popup_window)
+            || self.root_window.is_none_or(|current| current.window_id() != root_window_id)
+            || root_window_id != root_window.window_id()
+            || self.native_window != Some(root_native)
+            || !self.root_visibility.active.load(Ordering::Acquire)
+            || !self.root_visibility.visible.load(Ordering::Acquire)
+            || !json_utility::native_host_current(&self.root_visibility, revision, Some(root_native), false)
+            || current_foreground_identity() != Some(root_native.identity)
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || search_epoch.is_some_and(|attempt| self.search_command_epoch != attempt)
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+        let entry_epoch = self.settings_entry_epoch;
+        let popup = self.settings_host.native.as_ref().map(|host| {
+            (host.window, host.view.clone(), host.native)
+        });
+        let Some((popup_handle, popup_view, popup_native)) = popup else { return; };
+        if popup_native != receipt.native || popup_handle.window_id() != popup_window { return; }
+        let root = cx.entity().downgrade();
+        let visibility = self.root_visibility.clone();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let source_current = root.update(cx, |root, _| {
+                root.settings_popup_reentry_current(
+                    &receipt,
+                    root_window_id,
+                    popup_window,
+                    root_native,
+                    revision,
+                    entry_epoch,
+                    search_epoch,
+                    true,
+                )
+            }).unwrap_or(false);
+            if !source_current
+                || !json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+                || current_foreground_identity() != Some(root_native.identity)
+                || !native_window_is_valid(popup_native)
+            {
+                return;
+            }
+            if set_native_window_visible(popup_native, true).is_err()
+                || current_foreground_identity() != Some(root_native.identity)
+                || !json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+            {
+                return;
+            }
+            let source_current_after_show = root.update(cx, |root, _| {
+                root.settings_popup_reentry_current(
+                    &receipt,
+                    root_window_id,
+                    popup_window,
+                    root_native,
+                    revision,
+                    entry_epoch,
+                    search_epoch,
+                    true,
+                )
+            }).unwrap_or(false);
+            if !source_current_after_show
+                || current_foreground_identity() != Some(root_native.identity)
+                || !json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+                || !native_window_is_valid(popup_native)
+                || activate_native_window(popup_native).is_err()
+                || current_foreground_identity() != Some(popup_native.identity)
+            {
+                return;
+            }
+            let popup_window_id = popup_window;
+            let _ = update_kit_window_content(
+                popup_handle,
+                &popup_view,
+                cx,
+                |_, popup_window, app| {
+                    if popup_window.window_handle().window_id() != popup_window_id
+                        || current_foreground_identity() != Some(popup_native.identity)
+                        || !native_window_is_valid(popup_native)
+                    {
+                        return;
+                    }
+                    let Some(root_entity) = root.upgrade() else { return; };
+                    let navigation = root_entity.update(app, |root, _| {
+                        if !root.settings_popup_reentry_current(
+                            &receipt,
+                            root_window_id,
+                            popup_window_id,
+                            root_native,
+                            revision,
+                            entry_epoch,
+                            search_epoch,
+                            false,
+                        ) {
+                            return None;
+                        }
+                        if !matches!(&entry, PopupEntry::Raise) {
+                            root.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
+                        }
+                        root.settings_navigation.clone()
+                    });
+                    if let Some(navigation) = navigation {
+                        match entry {
+                            PopupEntry::Raise => {
+                                let root = root_entity.read(app);
+                                let owns_focus = settings_editor::owns_focus(
+                                    &root.settings_owner_focus_handle,
+                                    &root.settings_close_focus_handle,
+                                    &root.settings_resize_focus_handle,
+                                    popup_window,
+                                    app,
+                                );
+                                if !owns_focus {
+                                    navigation.update(app, |view, cx| view.focus_filter(popup_window, cx));
+                                }
+                            }
+                            PopupEntry::ResetNavigation => navigation.update(app, |view, cx| {
+                                view.reset(popup_window, cx);
+                                view.focus_filter(popup_window, cx);
+                            }),
+                            PopupEntry::Search(query) => navigation.update(app, |view, cx| view.set_query(query, popup_window, cx)),
+                        }
+                    }
+                },
+            );
+            let _ = root.update(cx, |root, cx| {
+                    if root.settings_popup_reentry_current(
+                    &receipt,
+                    root_window_id,
+                    popup_window_id,
+                    root_native,
+                    revision,
+                    entry_epoch,
+                    search_epoch,
+                    false,
+                    ) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn schedule_remembered_settings_popout(
+        &mut self,
+        search_epoch: Option<u64>,
+        expected_navigation_query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return; };
+        if self.utility_presentations.preference(key) != Some(RememberedPresentation::Popout) {
+            return;
+        }
+        let Some(receipt) = self.settings_editor.shell_receipt() else { return; };
+        let Some(mount) = self.settings_editor.mount_identity() else { return; };
+        let Some(navigation) = self.settings_navigation.as_ref() else { return; };
+        if receipt.presentation != settings_editor::SettingsPresentation::Attached { return; }
+        let (navigation_epoch, navigation_query) = navigation.read(cx).query_snapshot(cx);
+        let expected_navigation_query = expected_navigation_query.unwrap_or(navigation_query);
+        self.settings_host.set_cold_popout(ColdPopoutIntent {
+            receipt,
+            mount,
+            navigation_id: navigation.entity_id(),
+            navigation_epoch,
+            navigation_query: expected_navigation_query,
+            initial_focus: navigation.read(cx).filter_focus_handle(cx),
+            search_epoch,
+            entry_epoch: self.settings_entry_epoch,
+            focus_epoch: self.settings_focus_intent_epoch,
+            root_query: self.query.read(cx).value().to_string(),
+            result_generation: self.launcher_results.generation,
+            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+        });
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let Some(root) = weak.upgrade() else { return; };
+            let _ = root.update(app, |root, cx| root.try_start_settings_cold_popout(window, cx));
+        });
+    }
+
+    pub(super) fn try_start_settings_cold_popout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(intent) = self.settings_host.cold_popout().cloned() else { return; };
+        if !self.settings_remembered_popout_intent_current(&intent, window, cx) {
+            self.settings_host.clear_cold_popout();
+            return;
+        }
+        if self.settings_transition_busy(cx) {
+            return;
+        }
+        self.settings_host.take_cold_popout();
+        self.start_settings_popout(window, cx);
+    }
+
+    fn settings_remembered_popout_intent_current(
+        &self,
+        intent: &ColdPopoutIntent,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let Some(navigation) = self.settings_navigation.as_ref() else { return false; };
+        let (current_navigation_epoch, current_navigation_query) = navigation.read(cx).query_snapshot(cx);
+        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return false; };
+        self.settings_editor.is_current(intent.mount)
+            && intent.receipt.presentation == settings_editor::SettingsPresentation::Attached
+            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&intent.receipt))
+            && self.settings_shell_host_current(&intent.receipt, window.window_handle().window_id(), cx)
+            && self.root_window.is_some_and(|root| root.window_id() == window.window_handle().window_id())
+            && self.root_visibility.request_revision.load(Ordering::Acquire) == intent.visibility_revision
+            && self.root_visibility.visible.load(Ordering::Acquire)
+            && self.root_visibility.active.load(Ordering::Acquire)
+            && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && self.settings_navigation.as_ref().is_some_and(|current| current.entity_id() == intent.navigation_id)
+            && current_navigation_epoch == intent.navigation_epoch
+            && current_navigation_query == intent.navigation_query
+            && self.settings_entry_epoch == intent.entry_epoch
+            && self.settings_focus_intent_epoch == intent.focus_epoch
+            && intent.search_epoch.is_none_or(|attempt| self.search_command_epoch == attempt)
+            && self.query.read(cx).value().as_str() == intent.root_query
+            && self.launcher_results.generation == intent.result_generation
+            && intent.initial_focus.is_focused(window)
+            && self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
+    }
+
+    pub(super) fn settings_transition_source_current(
+        &self,
+        receipt: &TransitionReceipt,
+        source_window: WindowId,
+        cx: &App,
+    ) -> bool {
+        if !self.settings_host.pending_matches(receipt)
+            || !self.settings_editor.open
+            || !self.settings_editor.shell_receipt().is_some_and(|current| {
+                current.mount().matches(&receipt.mount) && current.matches_exact(&receipt.source)
+            })
+            || receipt.source.window != source_window
+            || !native_window_is_valid(receipt.source.native)
+        {
+            return false;
+        }
+        match receipt.target {
+            Target::Popout => {
+                self.root_window.is_some_and(|window| window.window_id() == source_window)
+                    && self.native_window == Some(receipt.source.native)
+                    && self.root_visibility.active.load(Ordering::Acquire)
+                    && self.root_visibility.visible.load(Ordering::Acquire)
+                    && self.root_visibility.request_revision.load(Ordering::Acquire)
+                        == receipt.source_visibility_revision
+                    && self.settings_editor.mount_identity().is_some_and(|mount| {
+                        self.floating_workspace.is_mounted(settings_editor::FLOATING_KEY, mount)
+                            && !self.settings_mount_suspended_by_dashboard(mount, cx)
+                    })
+            }
+            Target::Attached => self
+                .settings_host
+                .native_host_current(&receipt.source, source_window),
+        }
+    }
+
+    pub(super) fn start_settings_popout(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(windows) {
+            self.settings_editor.status = Some("Native Settings windows are available on Windows only.".into());
+            cx.notify();
+            return;
+        }
+        let Some(source) = self.settings_editor.shell_receipt() else {
+            return;
+        };
+        let source_window = window.window_handle().window_id();
+        if source.presentation != settings_editor::SettingsPresentation::Attached
+            || !self.settings_editor.open
+            || !self.settings_shell_host_current(&source, source_window, cx)
+            || !window.is_window_active()
+            || current_foreground_identity() != Some(source.native.identity)
+        {
+            self.settings_editor.status = Some("Settings changed hosts; open the current Settings window before moving it.".into());
+            cx.notify();
+            return;
+        }
+        if self.settings_transition_busy(cx) {
+            self.settings_editor.status = Some("Wait for Settings operations to finish before moving the window.".into());
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            self.settings_editor.status = Some("Settings cannot move while GPUI is closing.".into());
+            cx.notify();
+            return;
+        };
+        let Some(source_controls) = self.settings_transfer_controls(cx) else {
+            self.settings_editor.status = Some("Settings controls are not ready to move.".into());
+            cx.notify();
+            return;
+        };
+        if let Err(error) = self.settings_transfer_preflight_source(&source_controls, cx) {
+            self.settings_editor.status = Some(error);
+            cx.notify();
+            return;
+        }
+        let focus = self.settings_transfer_focus(&source_controls, window, cx);
+        let Some(receipt) = self.settings_host.begin(
+            source.clone(),
+            Target::Popout,
+            source_controls.clone(),
+            self.root_visibility.request_revision.load(Ordering::Acquire),
+        ) else {
+            return;
+        };
+        self.set_settings_transfer_controls_readonly(&source_controls, true, cx);
+        self.settings_editor.status = Some("Preparing Settings window…".into());
+        let Some(mount) = self.settings_editor.mount_identity() else {
+            self.abort_settings_transition(&receipt, "Settings mount expired before the window was prepared.".into(), cx);
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let restart_admission = self.restart_admission.clone();
+        let visibility = self.root_visibility.clone();
+        let geometry_key = UtilityToolKey::parse(UTILITY_KEY).ok();
+        let geometry = geometry_key.and_then(|key| {
+            let mut store = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.effective_native_geometry(key)
+        });
+        let sequence = self.hash_geometry_sequence.clone();
+        let wake = self.hash_wake_signal.clone();
+        let dimensions = window.viewport_size();
+        let initial_height = (dimensions.height.as_f32() * 0.5).clamp(MIN_HEIGHT, 720.0);
+        let title = NATIVE_TITLE.to_owned();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(
+                size(px(DEFAULT_WIDTH), px(initial_height)),
+                cx,
+            )),
+            window_min_size: Some(size(px(MIN_WIDTH), px(MIN_HEIGHT))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let open_root = root.clone();
+            let open_receipt = receipt.clone();
+            let opened = cx.update(|app| {
+                gpui_kit::open_window(options, app, move |window, app| {
+                    let native = checked_native_window(window).ok().flatten();
+                    let candidate_controls = open_root.upgrade().and_then(|root_entity| {
+                        root_entity.update(app, |root, cx| {
+                            if !root.settings_transition_source_current(
+                                &open_receipt,
+                                source_window,
+                                cx,
+                            ) || current_foreground_identity()
+                                != Some(open_receipt.source.native.identity)
+                            {
+                                return None;
+                            }
+                            root.stage_settings_transfer_controls(window, cx)
+                        })
+                    }).unwrap_or_default();
+                    let native_receipt = native.map(|native| {
+                        settings_editor::SettingsShellReceipt::candidate(
+                            &open_receipt.source,
+                            window.window_handle().window_id(),
+                            native,
+                            settings_editor::SettingsPresentation::Popout,
+                        )
+                    });
+                    let window_id = window.window_handle().window_id();
+                    let close_root = open_root.clone();
+                    let close_receipt = native_receipt.clone();
+                    window.on_window_should_close(app, move |window, app| {
+                        let Some(host_receipt) = close_receipt.as_ref() else { return false; };
+                        close_root
+                            .update(app, |root, cx| {
+                                if root.settings_host.native_host_current(
+                                    host_receipt,
+                                    window.window_handle().window_id(),
+                                ) {
+                                    root.cancel_settings_editor(window, cx, false);
+                                    !root.settings_editor.open
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                    });
+                    let closed_root = open_root.clone();
+                    let closed_receipt = native_receipt.clone();
+                    let closed_subscription = app.on_window_closed(move |app, closed| {
+                        if closed != window_id { return; }
+                        if let Some(host_receipt) = closed_receipt.as_ref() {
+                            let _ = closed_root.update(app, |root, cx| {
+                                root.settings_native_window_closed(host_receipt, closed, cx);
+                            });
+                        } else {
+                            let _ = closed_root.update(app, |root, _| {
+                                root.settings_host.retiring.retain(|item| item.window.window_id() != closed);
+                            });
+                        }
+                    });
+                    app.new(|_| SettingsNativeWindow {
+                        root: open_root,
+                        mount,
+                        transition: open_receipt.generation,
+                        native,
+                        receipt: native_receipt.clone(),
+                        candidate_controls,
+                        _window_closed_subscription: Some(closed_subscription),
+                    })
+                })
+            });
+            let (candidate_window, candidate_view) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = root.update(cx, |root, cx| {
+                        root.abort_settings_transition(
+                            &receipt,
+                            format!("Could not create the Settings window: {error}"),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let native = cx.update(|app| candidate_view.read(app).native);
+            let controls = cx.update(|app| candidate_view.read(app).candidate_controls.clone());
+            let Some(native) = native else {
+                let _ = root.update(cx, |root, cx| {
+                    root.abort_settings_transition(
+                        &receipt,
+                        "Windows did not provide a valid Settings host handle.".into(),
+                        cx,
+                    );
+                });
+                retire_settings_window(&root, candidate_window, None, cx).await;
+                return;
+            };
+            if controls.len() != 11 {
+                let failure = "Settings could not prepare all 11 destination inputs.";
+                let _ = root.update(cx, |root, cx| {
+                    root.abort_settings_transition(&receipt, failure.into(), cx)
+                });
+                retire_settings_window(&root, candidate_window, Some(native), cx).await;
+                return;
+            }
+            let candidate_receipt = settings_editor::SettingsShellReceipt::candidate(
+                &receipt.source,
+                candidate_window.window_id(),
+                native,
+                settings_editor::SettingsPresentation::Popout,
+            );
+            let host = NativeHost {
+                window: candidate_window,
+                native,
+                view: candidate_view.clone(),
+                receipt: candidate_receipt.clone(),
+                transition: receipt.generation,
+                liveness: Arc::new(AtomicBool::new(true)),
+                geometry: None,
+            };
+            let prepared = root.update(cx, |root, cx| {
+                if !root.settings_transition_source_current(&receipt, source_window, cx)
+                    || root.restart_admission.is_fenced()
+                {
+                    return Err("Settings changed while its native window was being prepared.".to_owned());
+                }
+                let source_controls = root.settings_transfer_controls(cx)
+                    .ok_or_else(|| "Settings input controls closed during preparation.".to_owned())?;
+                let prepared = prepare_input_transfer(source_controls, controls.clone(), cx)?;
+                let pending = root.settings_host.transition_mut()
+                    .filter(|pending| pending.receipt.matches(&receipt))
+                    .ok_or_else(|| "Settings native transition was superseded.".to_owned())?;
+                pending.destination_window = Some(candidate_window.window_id());
+                pending.destination_native = Some(native);
+                pending.destination_controls = Some(controls.clone());
+                pending.prepared = Some(prepared);
+                pending.candidate = Some(host);
+                Ok::<(), String>(())
+            }).unwrap_or_else(|_| Err("Launcher closed while preparing the Settings host.".to_owned()));
+            if let Err(error) = prepared {
+                let _ = root.update(cx, |root, cx| {
+                    root.abort_settings_transition(&receipt, error, cx);
+                });
+                retire_settings_window(&root, candidate_window, Some(native), cx).await;
+                return;
+            }
+            if geometry_key.is_some()
+                && let Some(target) = checked_geometry_target(native)
+                && let Err(error) = restore_native_window_geometry(
+                    target,
+                    geometry,
+                    (MIN_WIDTH as i32, MIN_HEIGHT as i32),
+                    1.0,
+                )
+            {
+                tracing::warn!(%error, "could not restore Settings native geometry");
+            }
+            let shown = root.update(cx, |root, cx| {
+                root.settings_transition_source_current(&receipt, source_window, cx)
+                    && current_foreground_identity() == Some(receipt.source.native.identity)
+                    && !root.restart_admission.is_fenced()
+            }).unwrap_or(false)
+                && native_window_is_valid(native)
+                && set_native_window_visible(native, true).is_ok();
+            let activation_receipt = receipt.clone();
+            let source_native = receipt.source.native;
+            let restart_activation = restart_admission.clone();
+            let activation_visibility = visibility.clone();
+            let source_still_current = root.update(cx, |root, cx| {
+                root.settings_transition_source_current(&receipt, source_window, cx)
+                    && root.root_visibility.request_revision.load(Ordering::Acquire)
+                        == receipt.source_visibility_revision
+                    && current_foreground_identity() == Some(source_native.identity)
+                    && !root.restart_admission.is_fenced()
+            }).unwrap_or(false);
+            let activated = shown && source_still_current && cx.background_executor().spawn(async move {
+                if !activation_receipt.is_live()
+                    || restart_activation.is_fenced()
+                    || activation_visibility.request_revision.load(Ordering::Acquire)
+                        != activation_receipt.source_visibility_revision
+                    || !native_window_is_valid(source_native)
+                    || current_foreground_identity() != Some(source_native.identity)
+                {
+                    return false;
+                }
+                if activate_native_window(native).is_err() { return false; }
+                native_window_is_valid(native)
+                    && native_window_is_visible(native).unwrap_or(false)
+                    && current_foreground_identity() == Some(native.identity)
+            }).await;
+            if !activated {
+                let _ = root.update(cx, |root, cx| {
+                    root.abort_settings_transition(
+                        &receipt,
+                        "Settings could not activate its prepared native window; the attached editor is still available.".into(),
+                        cx,
+                    );
+                });
+                retire_settings_window(&root, candidate_window, Some(native), cx).await;
+                if current_foreground_identity() == Some(receipt.source.native.identity) {
+                    let _ = activate_native_window(receipt.source.native);
+                }
+                return;
+            }
+            let geometry = UtilityToolKey::parse(UTILITY_KEY)
+                .ok()
+                .and_then(|key| {
+                    utility_host::ShellGeometry::attach(
+                        native,
+                        key,
+                        candidate_receipt.mount().clone(),
+                        sequence,
+                        wake,
+                    )
+                    .map_err(|error| tracing::warn!(%error, "could not observe Settings native geometry"))
+                    .ok()
+                });
+            let committed = root.update(cx, |root, cx| {
+                if !root.settings_transition_source_current(&receipt, source_window, cx)
+                    || !native_window_is_valid(native)
+                    || current_foreground_identity() != Some(native.identity)
+                    || !native_window_is_visible(native).unwrap_or(false)
+                    || root.restart_admission.is_fenced()
+                {
+                    return Err("Settings host changed before the native window could commit.".to_owned());
+                }
+                root.commit_settings_host_transition(
+                    &receipt,
+                    candidate_window,
+                    candidate_window.window_id(),
+                    native,
+                    controls.clone(),
+                    Some(candidate_receipt.clone()),
+                    geometry,
+                    cx,
+                )
+            }).unwrap_or_else(|_| Err("Launcher closed before Settings could commit its native host.".to_owned()));
+            if committed.is_err() {
+                let _ = root.update(cx, |root, cx| {
+                    root.abort_settings_transition(
+                        &receipt,
+                        "Settings native transition failed its final host check; the source editor remains available.".into(),
+                        cx,
+                    );
+                });
+                retire_settings_window(&root, candidate_window, Some(native), cx).await;
+                if current_foreground_identity() == Some(receipt.source.native.identity)
+                    && native_window_is_valid(receipt.source.native)
+                {
+                    let _ = activate_native_window(receipt.source.native);
+                }
+                return;
+            }
+            let root_for_focus = root.clone();
+            let _ = update_kit_window_content(
+                candidate_window,
+                &candidate_view,
+                cx,
+                |_, window, app| {
+                    if current_foreground_identity() == Some(native.identity)
+                        && native_window_is_valid(native)
+                        && let Some(root) = root_for_focus.upgrade()
+                    {
+                        let _ = root.update(app, |root, cx| {
+                            if root.settings_native_host_is_current(
+                                mount,
+                                receipt.generation,
+                                window.window_handle().window_id(),
+                                cx,
+                            ) && current_foreground_identity() == Some(native.identity)
+                            {
+                                if let Some(controls) = root.settings_transfer_controls(cx) {
+                                    root.focus_settings_transfer_control(&controls, focus, window, cx);
+                                }
+                            }
+                        });
+                    }
+                },
+            );
+            let _ = root.update(cx, |root, cx| {
+                if root.settings_native_host_is_current(mount, receipt.generation, candidate_window.window_id(), cx) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn settings_attached_frame_mode(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.settings_host
+            .attached_frame_mode(mount, &self.settings_editor)
+    }
+
+    pub(super) fn abort_settings_transition(
+        &mut self,
+        receipt: &TransitionReceipt,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.settings_host.abort(receipt) else {
+            return;
+        };
+        self.restore_settings_transfer_controls_readonly(&pending.source_controls, cx);
+        if pending.receipt.target == Target::Attached {
+            self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
+        }
+        self.settings_editor.status = Some(message);
+        cx.notify();
+    }
+
+    pub(super) fn commit_settings_host_transition(
+        &mut self,
+        receipt: &TransitionReceipt,
+        destination_window: AnyWindowHandle,
+        destination_id: WindowId,
+        destination_native: NativeWindow,
+        controls: Vec<InputControl>,
+        destination_receipt: Option<settings_editor::SettingsShellReceipt>,
+        geometry: Option<utility_host::ShellGeometry>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<NativeHost>, String> {
+        let Some(pending) = self.settings_host.transition() else {
+            return Err("Settings transition was already retired.".into());
+        };
+        let source_controls_current = self.settings_transfer_controls(cx).is_some_and(|controls| {
+            controls.len() == pending.source_controls.len()
+                && controls.iter().zip(&pending.source_controls).all(|(current, captured)| {
+                    current.slot == captured.slot
+                        && current.input.entity_id() == captured.input.entity_id()
+                })
+        });
+        if !pending.receipt.matches(receipt)
+            || !receipt.is_live()
+            || !self.settings_editor.is_current(floating_workspace::MountIdentity {
+                generation: receipt.mount.generation(),
+                session_epoch: receipt.mount.owner_identity(),
+            })
+            || self.settings_operations_busy(cx)
+            || !source_controls_current
+            || !self.settings_transition_source_current(receipt, receipt.source.window, cx)
+            || pending.destination_window != Some(destination_id)
+            || pending.destination_native != Some(destination_native)
+            || pending.destination_controls.as_ref().is_none_or(|staged| {
+                staged.len() != controls.len()
+                    || staged.iter().zip(&controls).any(|(a, b)| {
+                        a.slot != b.slot || a.input.entity_id() != b.input.entity_id()
+                    })
+            })
+            || pending.source_controls.len() != 11
+            || self.settings_editor.mount_identity() != Some(floating_workspace::MountIdentity {
+                generation: receipt.mount.generation(),
+                session_epoch: receipt.mount.owner_identity(),
+            })
+            || !self.settings_transfer_install_owners_current(&controls)
+            || !destination_native_window_current(
+                receipt.target,
+                destination_native,
+                destination_id,
+                &self.root_visibility,
+                pending.destination_visibility_revision,
+            )
+        {
+            return Err("Settings destination changed before input state could commit.".into());
+        }
+        let readonly_policy = pending
+            .source_controls
+            .iter()
+            .map(|control| (control.slot, control.readonly))
+            .collect::<Vec<_>>();
+        match receipt.target {
+            Target::Popout => {
+                let candidate_receipt = destination_receipt.as_ref().ok_or_else(|| {
+                    "Settings popout receipt was not prepared.".to_owned()
+                })?;
+                if candidate_receipt.window != destination_id
+                    || candidate_receipt.native != destination_native
+                    || candidate_receipt.presentation != settings_editor::SettingsPresentation::Popout
+                    || candidate_receipt.mount().generation() != receipt.mount.generation()
+                    || candidate_receipt.mount().owner_identity() != receipt.mount.owner_identity()
+                    || !native_window_is_visible(destination_native).unwrap_or(false)
+                    || current_foreground_identity() != Some(destination_native.identity)
+                    || pending.candidate.as_ref().is_none_or(|candidate| {
+                        candidate.window.window_id() != destination_id
+                            || candidate.native != destination_native
+                            || !candidate.receipt.matches_exact(candidate_receipt)
+                    })
+                {
+                    return Err("Settings popout no longer owns the exact destination window.".into());
+                }
+            }
+            Target::Attached => {
+                if self.root_window.is_none_or(|window| window.window_id() != destination_id)
+                    || destination_native != self.native_window.ok_or_else(|| "Launcher native window is unavailable.".to_owned())?
+                    || !self.floating_workspace.is_mounted(
+                        settings_editor::FLOATING_KEY,
+                        floating_workspace::MountIdentity {
+                            generation: receipt.mount.generation(),
+                            session_epoch: receipt.mount.owner_identity(),
+                        },
+                    )
+                    || !pending.destination_visibility_revision.is_some_and(|revision| {
+                        json_utility::native_host_current(&self.root_visibility, revision, Some(destination_native), false)
+                            && current_foreground_identity() == Some(destination_native.identity)
+                    })
+                {
+                    return Err("Launcher did not positively accept the Settings Dock destination.".into());
+                }
+            }
+        }
+        let mut controls = controls;
+        if !preserve_readonly_policy(&mut controls, &readonly_policy) {
+            return Err("Settings input read-only policy changed before commit.".into());
+        }
+        let prepared = self.settings_host.transition_mut()
+            .filter(|pending| pending.receipt.matches(receipt))
+            .and_then(|pending| pending.prepared.take())
+            .ok_or_else(|| "Settings input transfer was not fully prepared.".to_owned())?;
+        let validated = validate_input_transfer(prepared, cx)?;
+        apply_input_transfer(validated, cx)?;
+        self.install_settings_transfer_controls(&controls, destination_window, cx)?;
+
+        let pending = self.settings_host.take_pending(receipt)
+            .ok_or_else(|| "Settings transition changed after its controls transferred.".to_owned())?;
+        let mount = floating_workspace::MountIdentity {
+            generation: receipt.mount.generation(),
+            session_epoch: receipt.mount.owner_identity(),
+        };
+        let retired = match receipt.target {
+            Target::Popout => {
+                let mut candidate = pending.candidate.ok_or_else(|| {
+                    "Prepared Settings native window disappeared before commit.".to_owned()
+                })?;
+                candidate.geometry = geometry;
+                self.settings_host.install_native(candidate);
+                self.floating_workspace.unmount(settings_editor::FLOATING_KEY);
+                None
+            }
+            Target::Attached => {
+                self.drain_settings_native_geometry(cx, true);
+                let old = self.settings_host.take_native_current(&receipt.source);
+                self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
+                old
+            }
+        };
+        self.settings_editor
+            .replace_host(destination_id, destination_native, match receipt.target {
+                Target::Attached => settings_editor::SettingsPresentation::Attached,
+                Target::Popout => settings_editor::SettingsPresentation::Popout,
+            })
+            .ok_or_else(|| "Settings session closed during native commit.".to_owned())?;
+        if receipt.target == Target::Attached {
+            self.settings_host.retiring.extend(retired.as_ref().map(|host| {
+                RetiringHashWindow {
+                    window: host.window,
+                    native_window: Some(host.native),
+                }
+            }));
+        }
+        receipt.live.store(false, Ordering::Release);
+        self.remember_host_presentation(
+            UTILITY_KEY,
+            match receipt.target {
+                Target::Attached => RememberedPresentation::Docked,
+                Target::Popout => RememberedPresentation::Popout,
+            },
+            cx,
+        );
+        self.settings_editor.status = None;
+        cx.notify();
+        Ok(retired)
+    }
+
+    pub(super) fn start_settings_dock(
+        &mut self,
+        popup_window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.settings_editor.shell_receipt() else { return; };
+        let popup_id = popup_window.window_handle().window_id();
+        if source.presentation != settings_editor::SettingsPresentation::Popout
+            || !self.settings_editor.open
+            || !self.settings_host.native_host_current(&source, popup_id)
+            || !popup_window.is_window_active()
+            || popup_window.has_active_dialog(cx)
+            || current_foreground_identity() != Some(source.native.identity)
+        {
+            self.settings_editor.status = Some("Settings host changed; reopen its current window before docking.".into());
+            cx.notify();
+            return;
+        }
+        if self.settings_transition_busy(cx) {
+            self.settings_editor.status = Some("Wait for Settings operations to finish before docking.".into());
+            cx.notify();
+            return;
+        }
+        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else {
+            self.settings_editor.status = Some("The launcher window is unavailable for docking Settings.".into());
+            cx.notify();
+            return;
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            self.settings_editor.status = Some("Settings cannot change windows while GPUI is closing.".into());
+            cx.notify();
+            return;
+        };
+        let Some(source_controls) = self.settings_transfer_controls(cx) else {
+            self.settings_editor.status = Some("Settings controls are not ready to dock.".into());
+            cx.notify();
+            return;
+        };
+        if let Err(error) = self.settings_transfer_preflight_source(&source_controls, cx) {
+            self.settings_editor.status = Some(error);
+            cx.notify();
+            return;
+        }
+        let focus = self.settings_transfer_focus(&source_controls, popup_window, cx);
+        let source_visibility_revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let Some(receipt) = self.settings_host.begin(
+            source.clone(),
+            Target::Attached,
+            source_controls.clone(),
+            source_visibility_revision,
+        ) else { return; };
+        self.set_settings_transfer_controls_readonly(&source_controls, true, cx);
+        let mount = floating_workspace::MountIdentity {
+            generation: receipt.mount.generation(),
+            session_epoch: receipt.mount.owner_identity(),
+        };
+        self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
+        self.settings_editor.status = Some("Preparing Settings for the launcher…".into());
+        let root = cx.entity().downgrade();
+        let root_view = cx.entity().clone();
+        let visibility = self.root_visibility.clone();
+        let root_window_id = root_window.window_id();
+        let source_native = source.native;
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let staged = update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                if window.window_handle().window_id() != root_window_id
+                    || root.root_window.is_none_or(|handle| handle.window_id() != root_window_id)
+                    || root.native_window != Some(root_native)
+                    || !root.settings_editor.is_current(mount)
+                    || !root.floating_workspace.is_mounted(settings_editor::FLOATING_KEY, mount)
+                    || !root.settings_transition_source_current(&receipt, popup_id, cx)
+                    || root.restart_admission.is_fenced()
+                {
+                    return Err("Settings Dock destination changed during preparation.".to_owned());
+                }
+                let destination_controls = root.stage_settings_transfer_controls(window, cx)
+                    .ok_or_else(|| "Could not prepare all launcher-bound Settings inputs.".to_owned())?;
+                if destination_controls.len() != 11 {
+                    return Err("Could not prepare all 11 launcher-bound Settings inputs.".to_owned());
+                }
+                root.set_settings_transfer_controls_readonly(&destination_controls, true, cx);
+                let current_sources = root.settings_transfer_controls(cx)
+                    .ok_or_else(|| "Settings source inputs disappeared during Dock.".to_owned())?;
+                let expected_sources = root.settings_host.transition()
+                    .filter(|pending| pending.receipt.matches(&receipt))
+                    .map(|pending| pending.source_controls.clone())
+                    .ok_or_else(|| "Settings Dock request was superseded.".to_owned())?;
+                if current_sources.iter().zip(&expected_sources).any(|(a, b)| {
+                    a.slot != b.slot || a.input.entity_id() != b.input.entity_id()
+                }) {
+                    return Err("Settings source inputs changed while Dock was being prepared.".to_owned());
+                }
+                let prepared = prepare_input_transfer(current_sources, destination_controls.clone(), cx)?;
+                let pending = root.settings_host.transition_mut()
+                    .filter(|pending| pending.receipt.matches(&receipt))
+                    .ok_or_else(|| "Settings Dock request was superseded.".to_owned())?;
+                pending.destination_window = Some(root_window_id);
+                pending.destination_native = Some(root_native);
+                pending.destination_controls = Some(destination_controls);
+                pending.prepared = Some(prepared);
+                Ok::<(), String>(())
+            }).unwrap_or_else(|_| Err("The launcher window closed while Settings was preparing to dock.".to_owned()));
+            if let Err(error) = staged {
+                let _ = root.update(cx, |root, cx| root.abort_settings_transition(&receipt, error, cx));
+                return;
+            }
+            let gesture = hash_dock::Gesture {
+                source: source_native,
+                foreground_authorized: true,
+                visibility_revision: receipt.source_visibility_revision,
+            };
+            let Some((ack, accepted_revision)) = visibility.request_utility_visible(
+                utility_mount::UtilityKind::Settings,
+                gesture,
+                receipt.mount.clone(),
+            ) else {
+                let _ = root.update(cx, |root, cx| root.abort_settings_transition(
+                    &receipt,
+                    "The launcher visibility owner could not accept the Settings Dock request.".into(),
+                    cx,
+                ));
+                return;
+            };
+            let _ = ack.wait().await;
+            let revision = accepted_revision.load(Ordering::Acquire);
+            let reveal_current = revision != 0
+                && json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+                && current_foreground_identity() == Some(root_native.identity)
+                && native_window_is_valid(source_native)
+                && update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                    window.window_handle().window_id() == root_window_id
+                        && window.is_window_active()
+                        && !window.has_active_dialog(cx)
+                        && current_foreground_identity() == Some(root_native.identity)
+                        && root.root_window.is_some_and(|handle| handle.window_id() == root_window_id)
+                        && root.native_window == Some(root_native)
+                        && root.settings_dock_destination_current(&receipt.mount, root_window_id, cx)
+                        && root.settings_owner_focus_handle.is_focused(window)
+                        && root.floating_workspace.focused_window() == Some(settings_editor::FLOATING_KEY)
+                        && root.settings_host.transition_mut()
+                            .filter(|pending| pending.receipt.matches(&receipt))
+                            .is_some_and(|pending| {
+                                pending.destination_visibility_revision = Some(revision);
+                                true
+                            })
+                }).unwrap_or(false);
+            if !reveal_current {
+                let _ = root.update(cx, |root, cx| root.abort_settings_transition(
+                    &receipt,
+                    "The launcher did not positively reveal Settings; its native window remains available.".into(),
+                    cx,
+                ));
+                if native_window_is_valid(source_native)
+                    && current_foreground_identity() == Some(root_native.identity)
+                {
+                    let _ = activate_native_window(source_native);
+                }
+                return;
+            }
+            let committed = update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                if window.window_handle().window_id() != root_window_id
+                    || !window.is_window_active()
+                    || current_foreground_identity() != Some(root_native.identity)
+                    || !json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+                    || !root.settings_dock_destination_current(&receipt.mount, root_window_id, cx)
+                {
+                    return Err("The positive Settings Dock receipt was superseded.".to_owned());
+                }
+                let controls = root.settings_host.transition()
+                    .and_then(|pending| pending.destination_controls.clone())
+                    .ok_or_else(|| "Prepared launcher-bound Settings controls disappeared.".to_owned())?;
+                let retired = root.commit_settings_host_transition(
+                    &receipt,
+                    root_window,
+                    root_window_id,
+                    root_native,
+                    controls,
+                    None,
+                    None,
+                    cx,
+                )?;
+                if root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && json_utility::native_host_current(&root.root_visibility, revision, Some(root_native), false)
+                    && root.floating_workspace.focused_window() == Some(settings_editor::FLOATING_KEY)
+                {
+                    if let Some(controls) = root.settings_transfer_controls(cx) {
+                        root.focus_settings_transfer_control(&controls, focus, window, cx);
+                    }
+                }
+                Ok::<Option<NativeHost>, String>(retired)
+            }).unwrap_or_else(|_| Err("The launcher closed before Settings could commit its Dock.".to_owned()));
+            let retired = match committed {
+                Ok(retired) => retired,
+                Err(error) => {
+                    let _ = root.update(cx, |root, cx| root.abort_settings_transition(&receipt, error, cx));
+                    if native_window_is_valid(source_native)
+                        && current_foreground_identity() == Some(root_native.identity)
+                    {
+                        let _ = activate_native_window(source_native);
+                    }
+                    return;
+                }
+            };
+            if let Some(old_host) = retired {
+                let retiring = RetiringHashWindow {
+                    window: old_host.window,
+                    native_window: Some(old_host.native),
+                };
+                if remove_and_wait_for_hash_window(cx, retiring).await {
+                    let id = retiring.window.window_id();
+                    let _ = root.update(cx, |root, _| root.settings_host.retiring.retain(|item| item.window.window_id() != id));
+                }
+            }
+            let _ = root.update(cx, |_, cx| cx.notify());
+        }).detach();
+        cx.notify();
+    }
+    pub(super) fn settings_native_host_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+        transition: u64,
+        window: WindowId,
+        _cx: &App,
+    ) -> bool {
+        let Some(receipt) = self.settings_editor.shell_receipt() else { return false; };
+        receipt.window == window
+            && receipt.presentation == settings_editor::SettingsPresentation::Popout
+            && receipt.mount().generation() == mount.generation
+            && receipt.mount().owner_identity() == mount.session_epoch
+            && self.settings_host.native_host_current(&receipt, window)
+            && self.settings_host.native.as_ref().is_some_and(|host| host.transition == transition)
+    }
+
+    pub(super) fn settings_native_window_closed(
+        &mut self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        window: WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_host.retiring.retain(|retiring| retiring.window.window_id() != window);
+        let staged_candidate = self.settings_host.transition().is_some_and(|pending| {
+            pending.receipt.mount.matches(receipt.mount())
+                && pending.candidate.as_ref().is_some_and(|candidate| {
+                    candidate.window.window_id() == window
+                        && candidate.receipt.matches_exact(receipt)
+                })
+        });
+        if staged_candidate {
+            if let Some(transition) = self.settings_host.transition().map(|pending| pending.receipt.clone()) {
+                self.abort_settings_transition(
+                    &transition,
+                    "The prepared Settings window closed before its host change committed.".into(),
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
+        let lost_source_transition = self.settings_host.transition().is_some_and(|pending| {
+            pending.receipt.target == Target::Attached
+                && pending.receipt.source.matches_exact(receipt)
+                && pending.receipt.source.window == window
+        });
+        if lost_source_transition {
+            if let Some(transition) = self.settings_host.transition().map(|pending| pending.receipt.clone()) {
+                self.abort_settings_transition(
+                    &transition,
+                    "The Settings native source closed while Dock was preparing; its editor state remains retained.".into(),
+                    cx,
+                );
+            }
+        }
+        if self.settings_host.native_host_current(receipt, window) {
+            self.drain_settings_native_geometry(cx, true);
+            self.settings_host.take_native_current(receipt);
+            self.settings_host.clear_cold_popout();
+            self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+            self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
+            self.settings_dashboard_attempt = self.settings_dashboard_attempt.wrapping_add(1).max(1);
+            if self.settings_editor.open {
+                let attached = self.root_window.zip(self.native_window).and_then(|(root, native)| {
+                    self.settings_editor.replace_host(
+                        root.window_id(),
+                        native,
+                        settings_editor::SettingsPresentation::Attached,
+                    )
+                });
+                if let Some(attached) = attached {
+                    self.floating_workspace.mount_preserving_focus(
+                        settings_editor::FLOATING_KEY,
+                        floating_workspace::MountIdentity {
+                            generation: attached.mount().generation(),
+                            session_epoch: attached.mount().owner_identity(),
+                        },
+                    );
+                    self.settings_host.begin_lost_native_recovery(receipt.clone(), attached);
+                    self.settings_editor.status = Some(
+                        "The Settings window closed unexpectedly. Its retained draft is being restored in the launcher.".into(),
+                    );
+                } else {
+                    self.settings_editor.status = Some(
+                        "The Settings window closed unexpectedly. Its draft remains retained; the launcher window is unavailable for recovery.".into(),
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn recover_lost_settings_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(recovery) = self.settings_host.lost_native_recovery().cloned() else { return; };
+        let attached_mount = floating_workspace::MountIdentity {
+            generation: recovery.attached.mount().generation(),
+            session_epoch: recovery.attached.mount().owner_identity(),
+        };
+        if !self.settings_editor.is_current(attached_mount)
+            || !self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&recovery.attached))
+            || self.root_window.is_none_or(|root| root.window_id() != window.window_handle().window_id())
+            || self.native_window != Some(recovery.attached.native)
+            || self.settings_operations_busy(cx)
+        {
+            return;
+        }
+        let Some(source_controls) = self.settings_transfer_controls(cx) else { return; };
+        let Some(mut destination_controls) = self.stage_settings_transfer_controls(window, cx) else { return; };
+        let readonly = source_controls
+            .iter()
+            .map(|control| (control.slot, control.readonly))
+            .collect::<Vec<_>>();
+        if !preserve_readonly_policy(&mut destination_controls, &readonly)
+            || !self.settings_transfer_install_owners_current(&destination_controls)
+        {
+            self.settings_editor.status = Some("Could not restore the Settings input inventory after its native window closed.".into());
+            cx.notify();
+            return;
+        }
+        self.set_settings_transfer_controls_readonly(&destination_controls, true, cx);
+        let moved = prepare_input_transfer(source_controls.clone(), destination_controls.clone(), cx)
+            .and_then(|prepared| validate_input_transfer(prepared, cx))
+            .and_then(|validated| apply_input_transfer(validated, cx));
+        let fallback_message = moved.as_ref().err().map(|error| {
+            format!("The Settings draft text was restored, but caret, selection, scroll, and undo history could not be moved ({error}).")
+        });
+        if let Err(error) = self.install_settings_transfer_controls(
+            &destination_controls,
+            window.window_handle(),
+            cx,
+        ) {
+            if moved.is_ok() {
+                let rollback = prepare_input_transfer(destination_controls.clone(), source_controls.clone(), cx)
+                    .and_then(|prepared| validate_input_transfer(prepared, cx))
+                    .and_then(|validated| apply_input_transfer(validated, cx));
+                self.restore_settings_transfer_controls_readonly(&source_controls, cx);
+                if let Err(rollback_error) = rollback {
+                    self.settings_editor.status = Some(format!(
+                        "Settings control installation and history rollback failed ({error}; {rollback_error}). The text draft remains retained."
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+            self.settings_editor.status = Some(format!("Could not install launcher-bound Settings controls: {error}"));
+            cx.notify();
+            return;
+        }
+        let finished = self.settings_host.finish_lost_native_recovery(&recovery.lost, &recovery.attached);
+        if finished {
+            self.settings_editor.status = fallback_message.or_else(|| Some("Settings draft and editor state were restored in the launcher.".into()));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn settings_dock_destination_current(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        window: WindowId,
+        cx: &App,
+    ) -> bool {
+        self.settings_host.utility_destination_current(
+            mount,
+            window,
+            self.root_window.map(|handle| handle.window_id()),
+            self.native_window,
+        ) && self.settings_editor.mount_identity().is_some_and(|identity| {
+            self.floating_workspace
+                .is_mounted(settings_editor::FLOATING_KEY, identity)
+                && !self.settings_mount_suspended_by_dashboard(identity, cx)
+        })
+    }
+
+    pub(super) fn drain_settings_native_geometry(
+        &mut self,
+        cx: &mut Context<Self>,
+        detach: bool,
+    ) {
+        let (receipt, sample) = {
+            let Some(host) = self.settings_host.native_host_mut() else { return; };
+            let receipt = host.receipt.clone();
+            let sample = host.geometry.as_ref().and_then(utility_host::ShellGeometry::take);
+            if detach {
+                drop(host.geometry.take());
+            }
+            (receipt, sample)
+        };
+        let Some((sample, factory)) = sample else { return; };
+        let Ok(key) = UtilityToolKey::parse(UTILITY_KEY) else { return; };
+        let mut store = self.utility_size_store.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let factory = store.effective_native_geometry(key).is_none().then_some(factory).flatten();
+        let result = store.observe_native_geometry(key, sample, factory);
+        drop(store);
+        match result {
+            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+            Err(error) => {
+                tracing::warn!(%error, "could not save Settings native geometry");
+                if self.settings_editor.open && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt)) {
+                    self.settings_editor.status = Some(format!("Could not save Settings window geometry: {error}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn settings_transfer_controls(&self, cx: &App) -> Option<Vec<InputControl>> {
+        let mut controls = Vec::with_capacity(11);
+        controls.push(
+            self.settings_navigation
+                .as_ref()?
+                .read(cx)
+                .native_transfer_control(cx),
+        );
+        controls.extend(
+            self.settings_search
+                .as_ref()?
+                .read(cx)
+                .native_transfer_controls(cx),
+        );
+        controls.push(
+            self.settings_actions
+                .as_ref()?
+                .read(cx)
+                .native_transfer_control(cx),
+        );
+        controls.push(
+            self.settings_hotkey
+                .as_ref()?
+                .read(cx)
+                .native_transfer_control(cx),
+        );
+        Some(controls)
+    }
+
+    pub(super) fn stage_settings_transfer_controls(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<InputControl>> {
+        let mut controls = Vec::with_capacity(11);
+        let navigation = self.settings_navigation.clone()?;
+        controls.push(navigation.update(cx, |view, cx| {
+            view.stage_native_transfer_control(window, cx)
+        }));
+        let search = self.settings_search.clone()?;
+        controls.extend(search.update(cx, |view, cx| {
+            view.stage_native_transfer_controls(window, cx)
+        }));
+        let actions = self.settings_actions.clone()?;
+        controls.push(actions.update(cx, |view, cx| {
+            view.stage_native_transfer_control(window, cx)
+        }));
+        let hotkey = self.settings_hotkey.clone()?;
+        controls.push(hotkey.update(cx, |view, cx| {
+            view.stage_native_transfer_control(window, cx)
+        }));
+        Some(controls)
+    }
+
+    pub(super) fn set_settings_transfer_controls_readonly(
+        &self,
+        controls: &[InputControl],
+        readonly: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for control in controls {
+            control
+                .input
+                .update(cx, |input, cx| input.set_readonly(readonly, cx));
+        }
+    }
+
+    pub(super) fn restore_settings_transfer_controls_readonly(
+        &self,
+        controls: &[InputControl],
+        cx: &mut Context<Self>,
+    ) {
+        for control in controls {
+            control.input.update(cx, |input, cx| {
+                input.set_readonly(control.readonly, cx)
+            });
+        }
+    }
+
+    pub(super) fn settings_transfer_focus(
+        &self,
+        controls: &[InputControl],
+        window: &Window,
+        cx: &App,
+    ) -> InputSlot {
+        controls
+            .iter()
+            .find(|control| control.input.focus_handle(cx).is_focused(window))
+            .map(|control| control.slot)
+            .unwrap_or(InputSlot::Navigation)
+    }
+
+    pub(super) fn focus_settings_transfer_control(
+        &self,
+        controls: &[InputControl],
+        slot: InputSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(control) = controls.iter().find(|control| control.slot == slot) else {
+            return false;
+        };
+        control.input.focus_handle(cx).focus(window, cx);
+        control.input.focus_handle(cx).is_focused(window)
+    }
+
+    fn settings_transfer_preflight_source(
+        &self,
+        controls: &[InputControl],
+        cx: &App,
+    ) -> Result<(), String> {
+        let slots = controls.iter().map(|control| control.slot).collect::<Vec<_>>();
+        if slots != expected_slots() {
+            return Err("Settings editor controls changed before the host transition.".into());
+        }
+        for control in controls {
+            let state = control.input.read(cx);
+            let _ = state
+                .preflight_transfer_to(&state)
+                .map_err(settings_input_transfer_error)?;
+        }
+        Ok(())
+    }
+
+    fn settings_transition_busy(&self, cx: &App) -> bool {
+        self.settings_host.transition_pending()
+            || self.settings_host.recovery_pending()
+            || self.settings_operations_busy(cx)
+    }
+
+    fn settings_operations_busy(&self, cx: &App) -> bool {
+        self.settings_search.as_ref().is_none_or(|view| view.read(cx).busy())
+            || self.settings_actions.as_ref().is_none_or(|view| view.read(cx).busy())
+            || self.settings_hotkey.as_ref().is_none_or(|view| view.read(cx).busy())
+            || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
+    }
+
+    pub(super) fn install_settings_transfer_controls(
+        &mut self,
+        controls: &[InputControl],
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if controls.len() != 11
+            || !input_slot_contract_matches(
+                &controls.iter().map(|control| control.slot).collect::<Vec<_>>(),
+                &expected_slots(),
+            )
+        {
+            return Err("The Settings native input inventory changed before commit.".into());
+        }
+        let navigation = controls[0].input.clone();
+        let search = std::array::from_fn(|index| controls[index + 1].input.clone());
+        let actions = controls[9].input.clone();
+        let hotkey = controls[10].input.clone();
+        let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
+        let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
+        let actions_owner = self.settings_actions.clone().ok_or_else(|| "Actions settings closed before input commit.".to_owned())?;
+        let hotkey_owner = self.settings_hotkey.clone().ok_or_else(|| "Launcher hotkey settings closed before input commit.".to_owned())?;
+        navigation_owner.update(cx, |view, cx| view.install_native_transfer_control(navigation, cx));
+        search_owner.update(cx, |view, cx| view.install_native_transfer_controls(search, cx));
+        actions_owner.update(cx, |view, cx| view.install_native_transfer_control(actions, cx));
+        hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
+        self.restore_settings_transfer_controls_readonly(controls, cx);
+        Ok(())
+    }
+
+    fn settings_transfer_install_owners_current(&self, controls: &[InputControl]) -> bool {
+        controls.len() == 11
+            && self.settings_navigation.is_some()
+            && self.settings_search.is_some()
+            && self.settings_actions.is_some()
+            && self.settings_hotkey.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DeferredMenuEntryDecision, State, Target, deferred_menu_entry_decision,
+        expected_slots, input_slot_contract_matches,
+    };
+    use crate::gpui_frontend::{
+        ForegroundIdentity, NativeWindow, WindowId,
+        settings_editor::{SettingsEditorState, SettingsPresentation},
+    };
+
+    #[test]
+    fn settings_transfer_inventory_is_exactly_eleven_ordered_controls() {
+        let slots = expected_slots();
+        assert_eq!(slots.len(), 11);
+        assert!(input_slot_contract_matches(&slots, &slots));
+
+        let mut wrong_order = slots;
+        wrong_order.swap(0, 1);
+        assert!(!input_slot_contract_matches(&slots, &wrong_order));
+        assert!(!input_slot_contract_matches(&slots[..10], &slots));
+    }
+
+    #[test]
+    fn deferred_native_menu_entry_waits_for_dismissal_and_rejects_stale_intents() {
+        assert_eq!(
+            deferred_menu_entry_decision(true, true, false, true, false, false),
+            DeferredMenuEntryDecision::WaitForDismissal,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(true, false, false, true, false, false),
+            DeferredMenuEntryDecision::WaitForDismissal,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(false, false, false, false, false, true),
+            DeferredMenuEntryDecision::Reject,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(true, false, true, false, false, true),
+            DeferredMenuEntryDecision::Reject,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(true, false, false, false, true, true),
+            DeferredMenuEntryDecision::Reject,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(true, false, false, false, false, true),
+            DeferredMenuEntryDecision::Route,
+        );
+        assert_eq!(
+            deferred_menu_entry_decision(true, false, false, false, false, false),
+            DeferredMenuEntryDecision::Reject,
+        );
+    }
+
+    #[test]
+    fn stale_host_transition_cannot_abort_a_newer_attempt() {
+        let mut editor = SettingsEditorState::default();
+        editor.attach(
+            WindowId::from(31),
+            NativeWindow {
+                identity: ForegroundIdentity {
+                    hwnd: 32,
+                    process_id: 33,
+                    thread_id: 34,
+                },
+            },
+        );
+        let source = editor.shell_receipt().expect("attached source receipt");
+        let mut state = State::default();
+        let first = state
+            .begin(source.clone(), Target::Popout, Vec::new(), 7)
+            .expect("first Pop Out attempt");
+        assert!(state.pending_matches(&first));
+        assert!(state.abort(&first).is_some());
+        assert!(!first.is_live());
+
+        let second = state
+            .begin(source, Target::Popout, Vec::new(), 8)
+            .expect("replacement Pop Out attempt");
+        assert_ne!(first.generation, second.generation);
+        assert!(state.abort(&first).is_none());
+        assert!(state.pending_matches(&second));
+    }
+
+    #[test]
+    fn lost_popup_recovery_requires_the_exact_lost_and_attached_receipts() {
+        let mut editor = SettingsEditorState::default();
+        editor.attach(
+            WindowId::from(41),
+            NativeWindow {
+                identity: ForegroundIdentity {
+                    hwnd: 42,
+                    process_id: 43,
+                    thread_id: 44,
+                },
+            },
+        );
+        let lost = editor
+            .replace_host(
+                WindowId::from(45),
+                NativeWindow {
+                    identity: ForegroundIdentity {
+                        hwnd: 46,
+                        process_id: 47,
+                        thread_id: 48,
+                    },
+                },
+                SettingsPresentation::Popout,
+            )
+            .expect("popup receipt");
+        let recovered = editor
+            .replace_host(
+                WindowId::from(41),
+                NativeWindow {
+                    identity: ForegroundIdentity {
+                        hwnd: 42,
+                        process_id: 43,
+                        thread_id: 44,
+                    },
+                },
+                SettingsPresentation::Attached,
+            )
+            .expect("recovered attached receipt");
+        let mut state = State::default();
+        state.begin_lost_native_recovery(lost.clone(), recovered.clone());
+        let stale_lost = crate::gpui_frontend::settings_editor::SettingsShellReceipt::candidate(
+            &lost,
+            WindowId::from(49),
+            lost.native(),
+            SettingsPresentation::Popout,
+        );
+        let stale_attached = crate::gpui_frontend::settings_editor::SettingsShellReceipt::candidate(
+            &recovered,
+            WindowId::from(50),
+            recovered.native(),
+            SettingsPresentation::Attached,
+        );
+
+        assert!(!state.finish_lost_native_recovery(&stale_lost, &recovered));
+        assert!(state.recovery_pending());
+        assert!(!state.finish_lost_native_recovery(&lost, &stale_attached));
+        assert!(state.recovery_pending());
+        assert!(state.finish_lost_native_recovery(&lost, &recovered));
+        assert!(!state.recovery_pending());
+    }
+}

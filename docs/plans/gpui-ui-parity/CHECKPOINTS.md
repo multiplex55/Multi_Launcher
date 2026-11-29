@@ -2640,3 +2640,11 @@ Customize Dashboard temporarily makes room for its current editor while retainin
 The locked `fast-dev` launcher check passed in 14.60 s. The focused Nextest build took 46.11 s. Run `9934c86b-52b2-44a7-8bcc-9804182860f6` passed all 48 selected cases in 11.757 s. They include frame sizing and mount retirement, stale navigation, target scroll indices, Dashboard admission and existing checked Settings outcomes.
 
 Matched Windows verification remains open at 1516 × 937 and equal display scaling for compact typed focus, Escape and Close, sibling tools and the Dashboard handoff. Continue with a single checked Settings host receipt and native Pop Out and Dock.
+
+### G06/P0.14 Checked native Settings rehosting
+
+Settings can move between the launcher workspace and a dedicated native window. The same editor session owns its eleven input controls, section scroll, drafts, pending writes and canonical results. Pop Out and Dock validate the current window and transfer the controls before retiring the source. Close, keyboard release and popup recovery respect the current mount and outstanding work. The popup uses the stock Settings size and saved presentation. When a lost window makes a live control transfer unsafe, recovery can retain draft text with an explicit message while transient input state may be lost.
+
+The final locked fast-dev launcher check passed in 13.43s before removal of unused declarations. The grouped test binaries linked in 34.91s after the review fixes, and 61 of 61 focused tests passed in 14.616s (Nextest run `6cc4e30a-6132-43c4-a6cb-ad7f93ffbe33`). Coverage included Settings host ownership, Search save settlement, Settings sections, utility mount and host receipts, floating workspace stacking and Dashboard integration.
+
+Matched Windows replay at 1516 × 937 is pending. Customize Dashboard from the native Settings popup currently reveals the launcher and opens its Dashboard Editor while Settings stays in its popup. Matching the stock inherited native Dashboard Editor is a separate outstanding requirement. Acceptance and inventory counts are unchanged. The next source checkpoint is the retained App Editor floating attachment.

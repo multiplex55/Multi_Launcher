@@ -1093,6 +1093,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::ClipboardModify => &mut root.clipboard_modify_retiring,
         utility_mount::UtilityKind::Snippets => &mut root.snippets_retiring,
         utility_mount::UtilityKind::QuickNotes => &mut root.quick_notes_retiring,
+        utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
     }
 }
 

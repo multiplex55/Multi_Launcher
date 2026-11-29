@@ -29,17 +29,10 @@ fn reconciliation_visible(
     visibility: &RootVisibility,
     revision: u64,
     native: NativeWindow,
+    popout: bool,
 ) -> bool {
-    #[cfg(windows)]
-    {
-        visibility.is_current_visible_revision(revision, native)
-            && current_foreground_identity() == Some(native.identity)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (visibility, revision, native);
-        false
-    }
+    json_utility::native_host_current(visibility, revision, Some(native), popout)
+        && current_foreground_identity() == Some(native.identity)
 }
 
 #[derive(Clone)]
@@ -51,8 +44,10 @@ pub(super) struct RecoveryProof {
 
 pub(super) struct SettingsHotkey {
     root: WeakEntity<RootWindow>,
+    host_owner: settings_editor::SettingsHostOwner,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    attempt: u64,
     host: AnyWindowHandle,
     input: Entity<InputState>,
     _subscription: Subscription,
@@ -64,11 +59,13 @@ pub(super) struct SettingsHotkey {
     reconciliation_owner: Arc<AtomicBool>,
     proof: Arc<Mutex<Option<RecoveryProof>>>,
     status: Option<String>,
+    pending_text_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
 }
 
 impl SettingsHotkey {
     fn new(
         root: WeakEntity<RootWindow>,
+        host_owner: settings_editor::SettingsHostOwner,
         reconciliation_owner: Arc<AtomicBool>,
         proof: Arc<Mutex<Option<RecoveryProof>>>,
         window: &mut Window,
@@ -85,8 +82,10 @@ impl SettingsHotkey {
         let reconciliation = reconciliation_owner.load(Ordering::Acquire);
         Self {
             root,
+            host_owner,
             owner,
             mount,
+            attempt: 0,
             host: window.window_handle(),
             input,
             _subscription: subscription,
@@ -98,27 +97,91 @@ impl SettingsHotkey {
             reconciliation_owner,
             proof,
             status: reconciliation.then(|| format!("The previous hotkey save requires reconciliation. Check the saved and active routes, or {RECOVERY}")),
+            pending_text_sync: None,
         }
+    }
+
+    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::LauncherHotkey,
+            input: self.input.clone(),
+            readonly: self.reconciliation
+                || self.baseline.is_none()
+                || self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn stage_native_transfer_control(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> settings_host::InputControl {
+        let value = self.input.read(cx).value().to_string();
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("F2");
+            input.set_value(value, window, cx);
+            input.set_readonly(true, cx);
+            input
+        });
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::LauncherHotkey,
+            input,
+            readonly: self.reconciliation
+                || self.baseline.is_none()
+                || self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn install_native_transfer_control(
+        &mut self,
+        input: Entity<InputState>,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.input = input;
+        self.host = window;
+        self._subscription = cx.subscribe(&self.input, |_: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
     }
 
     pub fn busy(&self) -> bool {
         self.reading || self.ticket.is_some()
     }
+    pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
+    }
     pub fn dirty(&self, cx: &App) -> bool {
         self.baseline.as_ref().is_some_and(|baseline| {
-            self.input.read(cx).value().as_str() != baseline.value.as_deref().unwrap_or("")
+            let baseline = baseline.value.as_deref().unwrap_or("");
+            if let Some((_, text)) = self.pending_text_sync.as_ref().filter(|(receipt, _)| {
+                receipt.section_attempt_current(&self.mount, self.attempt)
+            }) {
+                text != baseline
+            } else {
+                self.input.read(cx).value().as_str() != baseline
+            }
         })
     }
     pub fn restart_draft(&self, cx: &App) -> Option<(Option<String>, String)> {
         self.baseline.as_ref().map(|baseline| {
             (
                 baseline.value.clone(),
-                self.input.read(cx).value().to_string(),
+                self.pending_text_sync
+                    .as_ref()
+                    .filter(|(receipt, _)| receipt.section_attempt_current(&self.mount, self.attempt))
+                    .map(|(_, text)| text.clone())
+                    .unwrap_or_else(|| self.input.read(cx).value().to_string()),
             )
         })
     }
     pub fn can_focus(&self) -> bool {
         self.mount.is_current() && !self.busy() && self.baseline.is_some()
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
     }
     pub fn focus_control(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.can_focus() {
@@ -138,20 +201,55 @@ impl SettingsHotkey {
     }
 
     fn current(&self, window: &Window, cx: &App) -> bool {
+        let window_id = window.window_handle().window_id();
         self.mount.is_current()
-            && self.host.window_id() == window.window_handle().window_id()
+            && self.host.window_id() == window_id
             && self.root.upgrade().is_some_and(|root| {
                 let root = root.read(cx);
-                root.settings_editor.open
+                let Some(shell) = self.host_owner.receipt() else {
+                    return false;
+                };
+                let revision = root.root_visibility.request_revision.load(Ordering::Acquire);
+                root.settings_shell_host_current(&shell, window_id, cx)
                     && !root.restart_admission.is_fenced()
                     && root.action_sheet.is_none()
                     && root.settings_hotkey.is_some()
-                    && root.root_visibility.active.load(Ordering::Acquire)
-                    && root.root_visibility.visible.load(Ordering::Acquire)
-                    && root.native_window.is_some_and(|native| {
-                        current_foreground_identity() == Some(native.identity)
-                    })
+                    && json_utility::native_host_current(
+                        &root.root_visibility,
+                        revision,
+                        Some(shell.native()),
+                        shell.presentation == settings_editor::SettingsPresentation::Popout,
+                    )
             })
+    }
+
+    fn sync_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((receipt, text)) = self.pending_text_sync.take() else {
+            return;
+        };
+        if !receipt.section_attempt_current(&self.mount, self.attempt) {
+            return;
+        }
+        let current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.settings_shell_session_current(receipt.shell_receipt())
+                && root
+                    .settings_editor
+                    .shell_receipt()
+                    .is_some_and(|shell| {
+                        root.settings_shell_host_current(
+                            &shell,
+                            window.window_handle().window_id(),
+                            cx,
+                        )
+                    })
+        });
+        if !current {
+            self.pending_text_sync = Some((receipt, text));
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     fn read(&mut self, cx: &mut Context<Self>) {
@@ -165,9 +263,31 @@ impl SettingsHotkey {
         let Some(permit) = root.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(shell) = self.host_owner.receipt() else {
+            return;
+        };
+        if !root.settings_shell_host_current(&shell, self.host.window_id(), cx)
+            || !root
+                .settings_hotkey
+                .as_ref()
+                .is_some_and(|current| current.entity_id() == cx.entity_id())
+        {
+            return;
+        }
+        // Reading establishes the model baseline. It is safe while the shell is
+        // mounted even if the launcher loses foreground before the worker returns.
+        let Some(receipt) = self.host_owner.operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            root.root_visibility.request_revision.load(Ordering::Acquire),
+            self.host.window_id(),
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let path = root.settings_path.clone();
-        let host = self.host;
-        let receipt = self.mount.clone();
         self.reading = true;
         self.input
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -177,28 +297,43 @@ impl SettingsHotkey {
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = task.await;
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) {
-                        return;
-                    }
-                    view.reading = false;
-                    view.input
-                        .update(cx, |input, cx| input.set_readonly(view.reconciliation, cx));
-                    match result {
-                        Ok(baseline) => {
-                            let text = baseline.value.clone().unwrap_or_default();
-                            view.baseline = Some(baseline);
-                            view.input
-                                .update(cx, |input, cx| input.set_value(text, window, cx));
-                        }
-                        Err(error) => {
-                            view.status = Some(format!("Could not read launcher hotkey: {error}"))
-                        }
-                    }
-                    cx.notify();
+            let Some(view) = weak.upgrade() else { return; };
+            let _ = view.update(cx, |view, cx| {
+                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
+                    || !view.reading
+                {
+                    return;
+                }
+                let valid = view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                    ) && root
+                        .settings_hotkey
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == cx.entity_id())
                 });
-            }
+                if !valid {
+                    return;
+                }
+                view.reading = false;
+                view.input
+                    .update(cx, |input, cx| input.set_readonly(view.reconciliation, cx));
+                match result {
+                    Ok(baseline) => {
+                        let text = baseline.value.clone().unwrap_or_default();
+                        view.pending_text_sync = Some((receipt, text));
+                        view.baseline = Some(baseline);
+                    }
+                    Err(error) => {
+                        view.status = Some(format!("Could not read launcher hotkey: {error}"))
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -265,6 +400,17 @@ impl SettingsHotkey {
         let Some(permit) = root.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = root.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let wake = self.wake.clone();
         let ticket = match root.settings_save_workers.begin_launcher_hotkey_save(
             root.settings_path.clone(),
@@ -279,6 +425,7 @@ impl SettingsHotkey {
                 return;
             }
         };
+        let ticket_id = ticket.id();
         if let Ok(mut proof) = self.proof.lock() {
             *proof = Some(RecoveryProof {
                 baseline,
@@ -287,55 +434,136 @@ impl SettingsHotkey {
             });
         }
         self.ticket = Some(ticket);
+        let workers = root.settings_save_workers.clone();
         self.input
             .update(cx, |input, cx| input.set_readonly(true, cx));
         self.status = Some("Saving launcher hotkey…".into());
         let signal = self.wake.clone();
-        let receipt = self.mount.clone();
-        let host = self.host;
+        let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             while signal.wait().await {
                 let Some(view) = weak.upgrade() else { break; };
-                let done = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) { return true; }
-                    let Some(ticket) = view.ticket.as_ref() else { return true; };
+                let mut terminal_hotkey = None;
+                let mut done = false;
+                let _ = view.update(cx, |view, cx| {
+                    let operation_current = receipt.session_current(
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                    );
+                    let Some(ticket) = view.ticket.as_ref().filter(|ticket| ticket.id() == ticket_id) else {
+                        done = true;
+                        return;
+                    };
                     let (events, disconnected) = drain_events(|| ticket.try_recv());
                     for event in events { match event {
-                        LauncherHotkeySaveEvent::ReconciliationRequired(message) => { view.reconciliation = true; view.reconciliation_owner.store(true, Ordering::Release); view.status = Some(message); cx.notify(); }
+                        LauncherHotkeySaveEvent::ReconciliationRequired(message) => {
+                            if operation_current {
+                                view.reconciliation = true;
+                                view.reconciliation_owner.store(true, Ordering::Release);
+                                view.input.update(cx, |input, cx| input.set_readonly(true, cx));
+                                view.status = Some(message);
+                                cx.notify();
+                            }
+                        }
                         LauncherHotkeySaveEvent::Completed { result, reconciliation_required } => {
-                            let id = view.ticket.take().map(|ticket| ticket.id());
-                            view.reconciliation = reconciliation_required;
-                            view.reconciliation_owner.store(reconciliation_required, Ordering::Release);
-                            view.input.update(cx, |input, cx| input.set_readonly(reconciliation_required, cx));
+                            let id = view
+                                .ticket
+                                .as_ref()
+                                .filter(|ticket| ticket.id() == ticket_id)
+                                .map(|ticket| ticket.id());
+                            if id.is_some() {
+                                view.ticket.take();
+                                if result.is_ok() || !reconciliation_required {
+                                    workers.acknowledge_boolean_preference_save(ticket_id);
+                                }
+                                let _ = root_owner.update(cx, |root, cx| {
+                                    let active = root.invocation.turn().is_some_and(|turn| {
+                                        turn.current() && result.as_ref().is_ok_and(|ack| {
+                                            turn.generation() == ack.applied.generation.0
+                                        })
+                                    });
+                                    if active && let Ok(ack) = &result {
+                                        let mut lines = root.quick_help_hotkeys.to_vec();
+                                        if let Some(line) = lines.first_mut() {
+                                            line.chord = ack.snapshot.value.clone().unwrap_or_else(|| "F2".into());
+                                        }
+                                        root.quick_help_hotkeys = lines.into();
+                                        cx.notify();
+                                    }
+                                    terminal_hotkey = Some((active, result.clone(), ticket_id));
+                                });
+                            }
+                            if operation_current {
+                                view.reconciliation = reconciliation_required;
+                                view.reconciliation_owner.store(reconciliation_required, Ordering::Release);
+                                view.input.update(cx, |input, cx| input.set_readonly(reconciliation_required, cx));
+                            }
                             match result {
                                 Ok(ack) => {
-                                    let active = view.root.update(cx, |root, cx| {
-                                        let active = root.invocation.turn().is_some_and(|turn| turn.current() && turn.generation() == ack.applied.generation.0);
+                                    let active = terminal_hotkey.as_ref().is_some_and(|(active, _, _)| *active);
+                                    if operation_current {
                                         if active {
-                                            let mut lines = root.quick_help_hotkeys.to_vec();
-                                            if let Some(line) = lines.first_mut() { line.chord = ack.snapshot.value.clone().unwrap_or_else(|| "F2".into()); }
-                                            root.quick_help_hotkeys = lines.into(); cx.notify();
-                                            let others_clean = root.settings_search.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty()) && root.settings_actions.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty()) && root.command_help.pending.is_none();
-                                            clear_stale_settings_restart_status(&mut root.restart_status, others_clean);
+                                            let text = ack.snapshot.value.clone().unwrap_or_default();
+                                            view.pending_text_sync = Some((receipt.clone(), text));
+                                            view.baseline = Some(ack.snapshot);
+                                            if let Ok(mut proof) = view.proof.lock() { *proof = None; }
+                                            view.status = Some("Launcher hotkey saved and active.".into());
+                                        } else {
+                                            view.reconciliation = true;
+                                            view.reconciliation_owner.store(true, Ordering::Release);
+                                            view.input.update(cx, |input, cx| input.set_readonly(true, cx));
+                                            view.status = Some(format!("The saved hotkey could not be confirmed active. {RECOVERY}"));
                                         }
-                                        if let Some(id) = id { root.settings_save_workers.acknowledge_boolean_preference_save(id); }
-                                        active
-                                    }).unwrap_or(false);
-                                    if active { let text = ack.snapshot.value.clone().unwrap_or_default(); view.input.update(cx, |input, cx| input.set_value(text, window, cx)); view.baseline = Some(ack.snapshot); if let Ok(mut proof) = view.proof.lock() { *proof = None; } view.status = Some("Launcher hotkey saved and active.".into()); }
-                                    else { view.reconciliation = true; view.reconciliation_owner.store(true, Ordering::Release); view.input.update(cx, |input, cx| input.set_readonly(true, cx)); view.status = Some(format!("The saved hotkey could not be confirmed active. {RECOVERY}")); }
+                                    }
                                 }
                                 Err(error) => {
-                                    if !view.reconciliation { if let Ok(mut proof) = view.proof.lock() { *proof = None; } if let Some(id) = id { let _ = view.root.update(cx, |root, _| root.settings_save_workers.acknowledge_boolean_preference_save(id)); } }
-                                    view.status = Some(if view.reconciliation { format!("{error} {RECOVERY}") } else { error });
+                                    if operation_current {
+                                        if !view.reconciliation { if let Ok(mut proof) = view.proof.lock() { *proof = None; } }
+                                        view.status = Some(if view.reconciliation { format!("{error} {RECOVERY}") } else { error });
+                                    }
                                 }
                             }
-                            cx.notify(); return true;
+                            done = true;
+                            cx.notify();
                         }
                     } }
-                    if disconnected { view.ticket.take(); view.reconciliation = true; view.reconciliation_owner.store(true, Ordering::Release); view.input.update(cx, |input, cx| input.set_readonly(true, cx)); view.status = Some(format!("Hotkey save ended without a terminal receipt. Check the saved and active routes, or {RECOVERY}")); cx.notify(); return true; }
-                    false
-                }).unwrap_or(true);
+                    if disconnected && !done {
+                        if operation_current {
+                            if view.ticket.as_ref().is_some_and(|ticket| ticket.id() == ticket_id) {
+                                view.ticket.take();
+                            }
+                            view.reconciliation = true;
+                            view.reconciliation_owner.store(true, Ordering::Release);
+                            view.input.update(cx, |input, cx| input.set_readonly(true, cx));
+                            view.status = Some(format!("Hotkey save ended without a terminal receipt. Check the saved and active routes, or {RECOVERY}"));
+                        }
+                        done = true;
+                        cx.notify();
+                    }
+                });
+                if done {
+                    let _ = root_owner.update(cx, |root, cx| {
+                        if root.settings_operation_session_current(
+                            &receipt,
+                            section,
+                            &mount,
+                            attempt,
+                        ) && root.settings_hotkey.as_ref().is_some_and(|current| {
+                            current.entity_id() == section
+                                && current.read(cx).attempt_is_current(attempt)
+                        }) {
+                            let others_clean = root.settings_search.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty())
+                                && root.settings_actions.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty())
+                                && root.command_help.pending.is_none();
+                            clear_stale_settings_restart_status(&mut root.restart_status, others_clean);
+                            cx.notify();
+                        }
+                    });
+                }
                 if done { break; }
             }
         }).detach();
@@ -357,6 +585,17 @@ impl SettingsHotkey {
         let Some(permit) = root.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(operation) = root.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let path = root.settings_path.clone();
         let owner = root.invocation.clone();
         let Some(proof) = self.proof.lock().ok().and_then(|proof| proof.clone()) else {
@@ -366,15 +605,17 @@ impl SettingsHotkey {
             cx.notify();
             return;
         };
-        let Some(native) = root.native_window else {
-            return;
-        };
         let visibility = root.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let revision = operation.visibility_revision();
+        let native = operation.shell_receipt().native();
+        let popout = operation.shell_receipt().presentation == settings_editor::SettingsPresentation::Popout;
         let workers = root.settings_save_workers.clone();
-        let receipt = self.mount.clone();
-        let effect_receipt = receipt.clone();
-        let host = self.host;
+        let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
+        let host_owner = self.host_owner.clone();
+        let effect_operation = operation.clone();
+        let effect_mount = mount.clone();
         self.reading = true;
         self.input
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -383,8 +624,10 @@ impl SettingsHotkey {
             Settings::with_exact_launcher_hotkey_snapshot(path, &effect_proof.baseline, || {
                 owner
                     .with_generation(effect_proof.generation, |active| {
-                        if !effect_receipt.is_current()
-                            || !reconciliation_visible(&visibility, revision, native)
+                        if !effect_operation.session_current(section, &effect_mount, attempt)
+                            || !host_owner.matches(effect_operation.shell_receipt())
+                            || !reconciliation_visible(&visibility, revision, native, popout)
+                            || !native_window_is_valid(native)
                             || parse_hotkey(effect_proof.baseline.value.as_deref().unwrap_or("F2"))
                                 != Some(active)
                         {
@@ -403,30 +646,76 @@ impl SettingsHotkey {
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = task.await;
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) { return; }
-                    view.reading = false;
-                    view.status = Some(match result {
-                        Ok(()) => {
-                            view.reconciliation = false; view.reconciliation_owner.store(false, Ordering::Release);
-                            view.input.update(cx, |input, cx| input.set_readonly(false, cx));
-                            view.baseline = Some(proof.baseline);
-                            if let Ok(mut saved) = view.proof.lock() { *saved = None; }
-                            "The saved and active prior launcher hotkey are confirmed. You can retry the edit.".into()
-                        }
-                        Err(error) => format!("Hotkey state remains unresolved ({error}). {RECOVERY}"),
-                    });
-                    cx.notify();
+            let succeeded = result.is_ok();
+            let Some(view) = weak.upgrade() else { return; };
+            let _ = view.update(cx, |view, cx| {
+                if !operation.session_current(cx.entity_id(), &view.mount, view.attempt)
+                    || !view.reading
+                {
+                    return;
+                }
+                let valid = view.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    root.settings_operation_session_current(
+                        &operation,
+                        section,
+                        &view.mount,
+                        view.attempt,
+                    ) && root
+                        .settings_hotkey
+                        .as_ref()
+                        .is_some_and(|current| current.entity_id() == section)
                 });
-            }
+                if !valid {
+                    return;
+                }
+                view.reading = false;
+                match result {
+                    Ok(()) => {
+                        view.reconciliation = false;
+                        view.reconciliation_owner.store(false, Ordering::Release);
+                        view.input.update(cx, |input, cx| input.set_readonly(false, cx));
+                        view.baseline = Some(proof.baseline);
+                        if let Ok(mut saved) = view.proof.lock() {
+                            *saved = None;
+                        }
+                        view.status = Some("The saved and active prior launcher hotkey are confirmed. You can retry the edit.".into());
+                    }
+                    Err(error) => {
+                        view.status = Some(format!("Hotkey state remains unresolved ({error}). {RECOVERY}"));
+                    }
+                }
+                cx.notify();
+            });
+            let _ = root_owner.update(cx, |root, cx| {
+                if operation.session_current(section, &mount, attempt)
+                    && root.settings_operation_session_current(
+                        &operation,
+                        section,
+                        &mount,
+                        attempt,
+                    )
+                    && root.settings_hotkey.as_ref().is_some_and(|current| {
+                        current.entity_id() == section
+                            && current.read(cx).attempt_is_current(attempt)
+                    })
+                    && succeeded
+                {
+                    let others_clean = root.settings_search.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty())
+                        && root.settings_actions.as_ref().is_none_or(|view| !view.read(cx).restart_draft(cx).dirty())
+                        && root.command_help.pending.is_none();
+                    clear_stale_settings_restart_status(&mut root.restart_status, others_clean);
+                    cx.notify();
+                }
+            });
         }).detach();
         cx.notify();
     }
 }
 
 impl Render for SettingsHotkey {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_text(window, cx);
         let busy = self.busy();
         let mount = self.mount.clone();
         div()
@@ -493,9 +782,12 @@ impl RootWindow {
             return;
         }
         let root = cx.entity().downgrade();
+        let host_owner = self.settings_editor.host_owner();
         let reconciliation = self.hotkey_reconciliation.clone();
         let proof = self.hotkey_reconciliation_proof.clone();
-        let view = cx.new(|cx| SettingsHotkey::new(root, reconciliation, proof, window, cx));
+        let view = cx.new(|cx| {
+            SettingsHotkey::new(root, host_owner, reconciliation, proof, window, cx)
+        });
         self.settings_hotkey = Some(view.clone());
         window.defer(cx, move |_, app| view.update(app, |view, cx| view.read(cx)));
     }

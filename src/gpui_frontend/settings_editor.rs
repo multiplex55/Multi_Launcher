@@ -19,12 +19,202 @@ pub(super) enum SettingsOpenOrigin {
     Menu,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsPresentation {
+    Attached,
+    Popout,
+}
+
+#[derive(Clone)]
+pub(super) struct SettingsShellReceipt {
+    mount: utility_mount::MountReceipt,
+    pub window: WindowId,
+    pub native: NativeWindow,
+    pub presentation: SettingsPresentation,
+}
+
+impl SettingsShellReceipt {
+    pub(super) fn mount(&self) -> &utility_mount::MountReceipt {
+        &self.mount
+    }
+}
+
+impl SettingsShellReceipt {
+    fn matches(&self, other: &Self) -> bool {
+        self.mount.matches(&other.mount)
+            && self.window == other.window
+            && self.native == other.native
+            && self.presentation == other.presentation
+    }
+
+    pub(super) fn is_current(&self, editor: &SettingsEditorState) -> bool {
+        self.mount.is_current()
+            && editor
+                .mount
+                .as_ref()
+                .is_some_and(|current| current.matches(&self.mount))
+            && editor.presentation == Some(self.presentation)
+    }
+
+    pub(super) fn native(&self) -> NativeWindow {
+        self.native
+    }
+
+    pub(super) fn matches_exact(&self, other: &Self) -> bool {
+        self.matches(other)
+    }
+
+    pub(super) fn candidate(
+        source: &Self,
+        window: WindowId,
+        native: NativeWindow,
+        presentation: SettingsPresentation,
+    ) -> Self {
+        Self {
+            mount: source.mount.clone(),
+            window,
+            native,
+            presentation,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct SettingsHostOwner {
+    current: Arc<Mutex<Option<SettingsShellReceipt>>>,
+}
+
+impl SettingsHostOwner {
+    fn install(&self, receipt: SettingsShellReceipt) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(receipt);
+    }
+
+    fn retire(&self) {
+        *self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub(super) fn operation(
+        &self,
+        section: EntityId,
+        section_mount: utility_mount::MountReceipt,
+        attempt: u64,
+        visibility_revision: u64,
+        window: WindowId,
+    ) -> Option<SettingsOperationReceipt> {
+        let shell = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        (shell.mount.is_current() && shell.window == window).then_some(SettingsOperationReceipt {
+            shell,
+            section,
+            section_mount,
+            attempt,
+            visibility_revision,
+        })
+    }
+
+    pub(super) fn matches(&self, receipt: &SettingsShellReceipt) -> bool {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|current| current.matches(receipt))
+    }
+
+    pub(super) fn receipt(&self) -> Option<SettingsShellReceipt> {
+        self.current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SettingsOperationReceipt {
+    shell: SettingsShellReceipt,
+    section: EntityId,
+    section_mount: utility_mount::MountReceipt,
+    attempt: u64,
+    visibility_revision: u64,
+}
+
+impl SettingsOperationReceipt {
+    pub(super) fn section_attempt_current(
+        &self,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+    ) -> bool {
+        self.shell.mount.is_current()
+            && self.section_mount.is_current()
+            && self.section_mount.matches(section_mount)
+            && self.attempt == attempt
+    }
+
+    pub(super) fn session_current(
+        &self,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+    ) -> bool {
+        self.section_attempt_current(section_mount, attempt)
+            && self.section == section
+    }
+
+    pub(super) fn host_current(
+        &self,
+        owner: &SettingsHostOwner,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+        window: WindowId,
+    ) -> bool {
+        self.session_current(section, section_mount, attempt)
+            && self.shell.window == window
+            && owner.matches(&self.shell)
+    }
+
+    pub(super) fn shell_receipt(&self) -> &SettingsShellReceipt {
+        &self.shell
+    }
+
+    pub(super) fn visibility_revision(&self) -> u64 {
+        self.visibility_revision
+    }
+
+    pub(super) fn visible_current(
+        &self,
+        root_visibility: &RootVisibility,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+        window: WindowId,
+    ) -> bool {
+        self.session_current(section, section_mount, attempt)
+            && self.shell.window == window
+            && root_visibility.active.load(Ordering::Acquire)
+            && root_visibility.visible.load(Ordering::Acquire)
+            && root_visibility.request_revision.load(Ordering::Acquire)
+                == self.visibility_revision
+            && current_foreground_identity() == Some(self.shell.native.identity)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SettingsEditorState {
     pub open: bool,
     pub status: Option<String>,
     owner: utility_mount::MountOwner,
     mount: Option<utility_mount::MountReceipt>,
+    presentation: Option<SettingsPresentation>,
+    host: SettingsHostOwner,
 }
 
 pub(super) struct DashboardHandoff {
@@ -38,13 +228,25 @@ pub(super) struct DashboardHandoff {
 }
 
 impl SettingsEditorState {
-    pub(super) fn attach(&mut self) -> floating_workspace::MountIdentity {
+    pub(super) fn attach(
+        &mut self,
+        window: WindowId,
+        native: NativeWindow,
+    ) -> floating_workspace::MountIdentity {
         let mount = self.owner.attach();
         let identity = floating_workspace::MountIdentity {
             generation: mount.generation(),
             session_epoch: mount.owner_identity(),
         };
+        let receipt = SettingsShellReceipt {
+            mount: mount.clone(),
+            window,
+            native,
+            presentation: SettingsPresentation::Attached,
+        };
         self.mount = Some(mount);
+        self.presentation = Some(SettingsPresentation::Attached);
+        self.host.install(receipt);
         self.open = true;
         identity
     }
@@ -54,6 +256,8 @@ impl SettingsEditorState {
         self.status = None;
         self.owner.retire();
         self.mount = None;
+        self.presentation = None;
+        self.host.retire();
     }
 
     pub(super) fn mount_identity(&self) -> Option<floating_workspace::MountIdentity> {
@@ -71,6 +275,278 @@ impl SettingsEditorState {
                     && mount.generation() == identity.generation
                     && mount.owner_identity() == identity.session_epoch
             })
+    }
+
+    pub(super) fn host_owner(&self) -> SettingsHostOwner {
+        self.host.clone()
+    }
+
+    pub(super) fn shell_receipt(&self) -> Option<SettingsShellReceipt> {
+        self.host
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn replace_host(
+        &mut self,
+        window: WindowId,
+        native: NativeWindow,
+        presentation: SettingsPresentation,
+    ) -> Option<SettingsShellReceipt> {
+        let mount = self.mount.as_ref()?.clone();
+        let receipt = SettingsShellReceipt {
+            mount,
+            window,
+            native,
+            presentation,
+        };
+        self.presentation = Some(presentation);
+        self.host.install(receipt.clone());
+        Some(receipt)
+    }
+}
+
+impl RootWindow {
+    pub(super) fn settings_interaction_current(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let Some(shell) = self.settings_editor.shell_receipt() else { return false; };
+        self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            && match shell.presentation {
+                SettingsPresentation::Attached => {
+                    self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                }
+                SettingsPresentation::Popout => {
+                    window.is_window_active()
+                        && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                        && current_foreground_identity() == Some(shell.native.identity)
+                }
+            }
+    }
+
+    pub(super) fn settings_shell_session_current(
+        &self,
+        receipt: &SettingsShellReceipt,
+    ) -> bool {
+        self.settings_editor.open
+            && receipt.mount.is_current()
+            && self
+                .settings_editor
+                .mount
+                .as_ref()
+                .is_some_and(|mount| mount.matches(&receipt.mount))
+    }
+
+    pub(super) fn settings_shell_host_current(
+        &self,
+        receipt: &SettingsShellReceipt,
+        window: WindowId,
+        cx: &App,
+    ) -> bool {
+        let shell_is_current = match receipt.presentation {
+            SettingsPresentation::Attached => {
+                self.root_window
+                    .is_some_and(|current| current.window_id() == window)
+                    && self.native_window == Some(receipt.native)
+                    && self.settings_editor.mount_identity().is_some_and(|mount| {
+                        self.floating_workspace.is_mounted(FLOATING_KEY, mount)
+                            && !self.settings_mount_suspended_by_dashboard(mount, cx)
+                    })
+                    && json_utility::native_host_current(
+                        &self.root_visibility,
+                        self.root_visibility.request_revision.load(Ordering::Acquire),
+                        Some(receipt.native),
+                        false,
+                    )
+            }
+            SettingsPresentation::Popout => {
+                self.settings_host.native_host_current(receipt, window)
+                    && json_utility::native_host_current(
+                        &self.root_visibility,
+                        self.root_visibility.request_revision.load(Ordering::Acquire),
+                        Some(receipt.native),
+                        true,
+                    )
+            }
+        };
+        self.settings_shell_session_current(receipt)
+            && receipt.is_current(&self.settings_editor)
+            && self.settings_editor.host.matches(receipt)
+            && receipt.window == window
+            && shell_is_current
+            && native_window_is_valid(receipt.native)
+    }
+
+    pub(super) fn capture_settings_operation(
+        &self,
+        section: EntityId,
+        section_mount: utility_mount::MountReceipt,
+        attempt: u64,
+        window: WindowId,
+        cx: &App,
+    ) -> Option<SettingsOperationReceipt> {
+        // A painted control can deliver one last click after staging begins.
+        // Do not admit new work against the source shell while its controls
+        // are being frozen and transferred. Existing receipts continue to
+        // use the separate settlement predicates below.
+        if !self.settings_editor.open || self.settings_host.transition_pending() {
+            return None;
+        }
+        let shell = self.settings_editor.shell_receipt()?;
+        if !self.settings_shell_host_current(&shell, window, cx) {
+            return None;
+        }
+        let native = shell.native;
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        if !json_utility::native_host_current(
+            &self.root_visibility,
+            revision,
+            Some(native),
+            shell.presentation == SettingsPresentation::Popout,
+        ) {
+            return None;
+        }
+        self.settings_editor.host.operation(
+            section,
+            section_mount,
+            attempt,
+            revision,
+            window,
+        )
+    }
+
+    pub(super) fn settings_operation_session_current(
+        &self,
+        receipt: &SettingsOperationReceipt,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+    ) -> bool {
+        self.settings_editor.open
+            && self
+                .settings_editor
+                .mount
+                .as_ref()
+                .is_some_and(|mount| mount.matches(receipt.shell_receipt().mount()))
+            && receipt.session_current(section, section_mount, attempt)
+    }
+
+    pub(super) fn settings_operation_host_current(
+        &self,
+        receipt: &SettingsOperationReceipt,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+        window: WindowId,
+        cx: &App,
+    ) -> bool {
+        self.settings_operation_session_current(receipt, section, section_mount, attempt)
+            && receipt.host_current(
+                &self.settings_editor.host,
+                section,
+                section_mount,
+                attempt,
+                window,
+            )
+            && self.settings_shell_host_current(receipt.shell_receipt(), window, cx)
+    }
+
+    pub(super) fn settings_operation_visible_current(
+        &self,
+        receipt: &SettingsOperationReceipt,
+        section: EntityId,
+        section_mount: &utility_mount::MountReceipt,
+        attempt: u64,
+        window: WindowId,
+        cx: &App,
+    ) -> bool {
+        self.settings_operation_host_current(
+            receipt,
+            section,
+            section_mount,
+            attempt,
+            window,
+            cx,
+        ) && match receipt.shell_receipt().presentation {
+            SettingsPresentation::Attached => {
+                receipt.visible_current(
+                    &self.root_visibility,
+                    section,
+                    section_mount,
+                    attempt,
+                    window,
+                ) && json_utility::native_host_current(
+                    &self.root_visibility,
+                    receipt.visibility_revision(),
+                    Some(receipt.shell_receipt().native),
+                    false,
+                )
+            }
+            SettingsPresentation::Popout => {
+                receipt.session_current(section, section_mount, attempt)
+                    && receipt.shell_receipt().window == window
+                    && self.settings_shell_host_current(
+                        receipt.shell_receipt(),
+                        window,
+                        cx,
+                    )
+                    && current_foreground_identity()
+                        == Some(receipt.shell_receipt().native.identity)
+            }
+        }
+    }
+}
+
+impl RootWindow {
+    pub(super) fn settings_editor_panel(
+        &self,
+        mount: floating_workspace::MountIdentity,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<SettingsEditorPanel> {
+        if !self.settings_editor.is_current(mount) {
+            return None;
+        }
+        let transitioning = self.settings_host.transition_pending()
+            || self.settings_host.recovery_pending();
+        let busy = transitioning
+            || self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy());
+        let visible = !transitioning;
+        Some(SettingsEditorPanel {
+            root: cx.entity().downgrade(),
+            mount,
+            navigation: visible.then(|| self.settings_navigation.clone()).flatten(),
+            scroll: if transitioning {
+                ScrollHandle::new()
+            } else {
+                self.settings_panel_scroll.clone()
+            },
+            search: visible.then(|| self.settings_search.clone()).flatten(),
+            actions: visible.then(|| self.settings_actions.clone()).flatten(),
+            hotkey: visible.then(|| self.settings_hotkey.clone()).flatten(),
+            omni: visible.then(|| self.settings_omni.clone()).flatten(),
+            busy,
+            status: if transitioning {
+                self.settings_editor.status.clone().or_else(|| Some("Moving Settings to the selected window…".to_owned()))
+            } else {
+                self.settings_editor.status.clone()
+            },
+            index_busy: transitioning || self.indexed_applications.busy(),
+            index_status: self.indexed_applications.status.clone(),
+            width: FLOATING_WIDTH,
+            metrics,
+            palette,
+            settings_owner_focus_handle: self.settings_owner_focus_handle.clone(),
+            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+        })
     }
 }
 
@@ -181,6 +657,23 @@ impl RenderOnce for SettingsEditorPanel {
                     .disabled(self.busy)
                     .on_click(move |_, window, app| {
                         let _ = dashboard_root.update(app, |root, cx| {
+                            if root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                shell.presentation == SettingsPresentation::Popout
+                                    && root.settings_shell_host_current(
+                                        &shell,
+                                        window.window_handle().window_id(),
+                                        cx,
+                                    )
+                            }) {
+                                #[cfg(windows)]
+                                root.start_settings_dashboard_from_popup(window, cx);
+                                #[cfg(not(windows))]
+                                {
+                                    root.settings_editor.status = Some("Native Settings actions are available on Windows only.".into());
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             if !root.settings_editor.is_current(mount)
                                 || !root.floating_workspace.is_mounted(FLOATING_KEY, mount)
                                 || root
@@ -260,10 +753,12 @@ impl RenderOnce for SettingsEditorPanel {
                 Button::new("settings-reload-application-index")
                     .label("Reload application index")
                     .disabled(self.index_busy || self.busy)
-                    .on_click(move |_, _, app| {
+                    .on_click(move |_, window, app| {
                         let _ = reload_root.update(app, |root, cx| {
                             if root.settings_editor.is_current(mount)
-                                && root.floating_workspace.is_mounted(FLOATING_KEY, mount)
+                                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                                })
                             {
                                 root.reload_application_index(cx);
                             }
@@ -283,15 +778,25 @@ impl RenderOnce for SettingsEditorPanel {
                     .label("Cancel")
                     .disabled(self.busy)
                     .on_click(move |_, window, app| {
-                        let _ = cancel_root.update(app, |root, cx| {
+                        let closed_native = cancel_root.update(app, |root, cx| {
                             if root.settings_editor.is_current(cancel_mount)
-                                && root
-                                    .floating_workspace
-                                    .is_mounted(FLOATING_KEY, cancel_mount)
+                                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                                })
                             {
+                                let native = root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                    shell.presentation == SettingsPresentation::Popout
+                                        && shell.window == window.window_handle().window_id()
+                                });
                                 root.cancel_settings_editor(window, cx, true);
+                                native && !root.settings_editor.open
+                            } else {
+                                false
                             }
-                        });
+                        }).unwrap_or(false);
+                        if closed_native {
+                            window.remove_window();
+                        }
                     }),
             )
     }
@@ -340,6 +845,12 @@ pub(super) fn floating_frame(
                 root.cancel_settings_editor(window, cx, true);
             }
         }));
+    let popout_button = Button::new("settings-floating-popout")
+        .label("Pop Out")
+        .disabled(busy)
+        .on_click(cx.listener(|root, _, window, cx| {
+            root.start_settings_popout(window, cx);
+        }));
     let title_bar = div()
         .id("settings-floating-titlebar")
         .role(Role::Group)
@@ -377,6 +888,7 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("Settings").text_size(px(metrics.heading_text_size))),
         )
+        .child(popout_button)
         .child(close_button);
     let resize_handle = div()
         .id("settings-floating-resize-handle")
@@ -581,18 +1093,27 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsEditorState, default_size};
-    use crate::gpui_frontend::AppliedWindowSize;
+    use super::{SettingsEditorState, SettingsPresentation, default_size};
+    use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
+    use gpui_kit::{EntityId, WindowId};
 
     #[test]
     fn close_and_reopen_issue_a_new_exact_workspace_mount() {
         let mut state = SettingsEditorState::default();
-        let first = state.attach();
+        let window = WindowId::from(1);
+        let native = NativeWindow {
+            identity: ForegroundIdentity {
+                hwnd: 1,
+                process_id: 2,
+                thread_id: 3,
+            },
+        };
+        let first = state.attach(window, native);
         assert!(state.is_current(first));
         state.retire();
         assert!(!state.is_current(first));
 
-        let second = state.attach();
+        let second = state.attach(window, native);
         assert!(state.is_current(second));
         assert_ne!(first.generation, second.generation);
         assert_eq!(first.session_epoch, second.session_epoch);
@@ -631,5 +1152,132 @@ mod tests {
                 height: 720.0,
             }
         );
+    }
+
+    #[test]
+    fn settings_operation_receipts_bind_shell_section_and_attempt_but_not_visibility() {
+        let mut state = SettingsEditorState::default();
+        let shell = state.attach(
+            WindowId::from(7),
+            NativeWindow {
+                identity: ForegroundIdentity {
+                    hwnd: 11,
+                    process_id: 12,
+                    thread_id: 13,
+                },
+            },
+        );
+        let section_owner = utility_mount::MountOwner::default();
+        let section_mount = section_owner.attach();
+        let section = EntityId::from(99);
+        let receipt = state
+            .host_owner()
+            .operation(
+                section,
+                section_mount.clone(),
+                5,
+                21,
+                WindowId::from(7),
+            )
+            .expect("attached Settings shell should issue work receipts");
+
+        assert!(receipt.session_current(section, &section_mount, 5));
+        assert!(!receipt.session_current(section, &section_mount, 6));
+        assert!(!receipt.session_current(EntityId::from(100), &section_mount, 5));
+        assert!(!receipt.session_current(
+            section,
+            &utility_mount::MountOwner::default().attach(),
+            5,
+        ));
+        assert!(receipt.host_current(
+            &state.host_owner(),
+            section,
+            &section_mount,
+            5,
+            WindowId::from(7),
+        ));
+
+        state.retire();
+        assert!(!receipt.session_current(section, &section_mount, 5));
+        assert_eq!(shell.generation, 1);
+    }
+
+    #[test]
+    fn rehosting_changes_exact_shell_receipt_without_replacing_the_settings_session() {
+        let mut state = SettingsEditorState::default();
+        let attached_window = WindowId::from(20);
+        let attached_native = NativeWindow {
+            identity: ForegroundIdentity {
+                hwnd: 21,
+                process_id: 22,
+                thread_id: 23,
+            },
+        };
+        let mount = state.attach(attached_window, attached_native);
+        let attached = state.shell_receipt().expect("attached shell receipt");
+        let section_owner = utility_mount::MountOwner::default();
+        let section_mount = section_owner.attach();
+        let section = EntityId::from(24);
+        let attached_operation = state
+            .host_owner()
+            .operation(section, section_mount.clone(), 1, 3, attached_window)
+            .expect("attached operation receipt");
+
+        let popup_window = WindowId::from(25);
+        let popup_native = NativeWindow {
+            identity: ForegroundIdentity {
+                hwnd: 26,
+                process_id: 27,
+                thread_id: 28,
+            },
+        };
+        let popup = state
+            .replace_host(
+                popup_window,
+                popup_native,
+                SettingsPresentation::Popout,
+            )
+            .expect("same retained mount can move to a popup");
+        let current_popup = state.shell_receipt().expect("popup shell receipt");
+
+        assert!(state.is_current(mount));
+        assert_eq!(attached.mount().generation(), popup.mount().generation());
+        assert_eq!(attached.mount().owner_identity(), popup.mount().owner_identity());
+        assert!(current_popup.matches_exact(&popup));
+        assert!(!current_popup.matches_exact(&attached));
+        assert!(attached_operation.session_current(section, &section_mount, 1));
+        assert!(!attached_operation.host_current(
+            &state.host_owner(),
+            section,
+            &section_mount,
+            1,
+            attached_window,
+        ));
+
+        let popup_operation = state
+            .host_owner()
+            .operation(section, section_mount.clone(), 2, 4, popup_window)
+            .expect("popup shell can issue its own operation receipt");
+        assert!(popup_operation.host_current(
+            &state.host_owner(),
+            section,
+            &section_mount,
+            2,
+            popup_window,
+        ));
+
+        state
+            .replace_host(attached_window, attached_native, SettingsPresentation::Attached)
+            .expect("same mount can return to the attached shell");
+        assert!(popup_operation.session_current(section, &section_mount, 2));
+        assert!(!popup_operation.host_current(
+            &state.host_owner(),
+            section,
+            &section_mount,
+            2,
+            popup_window,
+        ));
+        state.retire();
+        assert!(!popup_operation.session_current(section, &section_mount, 2));
     }
 }

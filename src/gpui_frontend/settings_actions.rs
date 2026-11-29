@@ -118,8 +118,12 @@ impl RestartDraft {
 
 pub(super) struct ActionsSettings {
     root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    attempt: u64,
+    aux_attempt: u64,
+    pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
     checkbox_focus: HashMap<Field, FocusHandle>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
@@ -134,6 +138,7 @@ pub(super) struct ActionsSettings {
 impl ActionsSettings {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -160,8 +165,12 @@ impl ActionsSettings {
         .collect();
         Self {
             root,
+            host,
             owner,
             mount,
+            attempt: 0,
+            aux_attempt: 0,
+            pending_duration_sync: None,
             checkbox_focus,
             scroll: ScrollHandle::new(),
             baseline: None,
@@ -174,6 +183,47 @@ impl ActionsSettings {
             clipboard_status: None,
         }
     }
+
+    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::ActionsDuration,
+            input: self.duration.clone(),
+            readonly: self.duration.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn stage_native_transfer_control(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> settings_host::InputControl {
+        let value = self.duration.read(cx).value().to_string();
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("0.1–5.0 seconds");
+            input.set_value(value, window, cx);
+            input.set_readonly(true, cx);
+            input
+        });
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::ActionsDuration,
+            input,
+            readonly: self.duration.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn install_native_transfer_control(
+        &mut self,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.duration = input;
+        self._duration_sub = cx.subscribe(&self.duration, |_: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn can_focus(&self, target: settings_navigation::Target) -> bool {
         use settings_navigation::Target::*;
         if self.busy() || !self.mount.is_current() {
@@ -187,6 +237,10 @@ impl ActionsSettings {
             Duration => draft.toasts,
             _ => false,
         }
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.checkbox_focus.values().any(|focus| focus.is_focused(window))
+            || self.duration.focus_handle(cx).is_focused(window)
     }
     pub(super) fn focus_control(
         &mut self,
@@ -228,13 +282,53 @@ impl ActionsSettings {
     pub(super) fn busy(&self) -> bool {
         self.reading || self.pending.is_some()
     }
+    pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
+        self.attempt == attempt
+    }
+    fn auxiliary_attempt_is_current(&self, attempt: u64) -> bool {
+        self.aux_attempt == attempt
+    }
     pub(super) fn restart_draft(&self, cx: &App) -> RestartDraft {
+        let mut duration_text = self.duration.read(cx).value().to_string();
+        if let Some((receipt, text)) = &self.pending_duration_sync
+            && receipt.section_attempt_current(&self.mount, self.attempt)
+        {
+            duration_text.clone_from(text);
+        }
         RestartDraft {
             baseline: self.baseline.clone(),
             draft: self.draft.clone(),
-            duration_text: self.duration.read(cx).value().to_string(),
+            duration_text,
             busy: self.busy(),
         }
+    }
+    fn sync_pending_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((receipt, text)) = self.pending_duration_sync.take() else {
+            return;
+        };
+        if !receipt.section_attempt_current(&self.mount, self.attempt) {
+            return;
+        }
+        let current = self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            root.settings_shell_session_current(receipt.shell_receipt())
+                && root
+                    .settings_editor
+                    .shell_receipt()
+                    .is_some_and(|shell| {
+                        root.settings_shell_host_current(
+                            &shell,
+                            window.window_handle().window_id(),
+                            cx,
+                        )
+                    })
+        });
+        if !current {
+            self.pending_duration_sync = Some((receipt, text));
+            return;
+        }
+        self.duration
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
     pub(super) fn retire(&mut self) {
         self.owner.retire();
@@ -255,9 +349,21 @@ impl ActionsSettings {
         path: String,
         workers: SettingsSaveWorkerRegistry,
         permit: EffectPermit,
+        visibility_revision: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = self.host.operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            visibility_revision,
+            window.window_handle().window_id(),
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         self.reading = true;
         self.status = None;
         let receiver = match workers.begin_scoped_preferences_read(path) {
@@ -269,8 +375,6 @@ impl ActionsSettings {
                 return;
             }
         };
-        let host = window.window_handle();
-        let mount = self.mount.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
@@ -289,31 +393,34 @@ impl ActionsSettings {
             let Some(entity) = weak.upgrade() else {
                 return;
             };
-            let updated = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                if !mount.is_current() || !mount.matches(&view.mount) || !view.reading {
+            let _ = entity.update(cx, |view, cx| {
+                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt) || !view.reading {
                     return;
                 }
-                let installed = view.root.upgrade().is_some_and(|root| {
+                let valid = view.root.upgrade().is_some_and(|root| {
                     let root = root.read(cx);
-                    root.settings_editor.open
+                    root.settings_operation_session_current(
+                        &receipt,
+                        cx.entity_id(),
+                        &view.mount,
+                        view.attempt,
+                    )
                         && root
                             .settings_actions
                             .as_ref()
                             .is_some_and(|current| current.entity_id() == cx.entity_id())
-                        && root
-                            .root_window
-                            .is_some_and(|current| current.window_id() == host.window_id())
                 });
-                if !installed {
+                if !valid {
                     return;
                 }
                 view.reading = false;
                 match result {
                     Ok(settings) => {
                         let values = Values::from_settings(&settings);
-                        view.duration.update(cx, |input, cx| {
-                            input.set_value(values.duration.to_string(), window, cx)
-                        });
+                        view.pending_duration_sync = Some((
+                            receipt.clone(),
+                            values.duration.to_string(),
+                        ));
                         view.baseline = Some(values.clone());
                         view.draft = Some(values);
                         view.status = None;
@@ -327,16 +434,6 @@ impl ActionsSettings {
                 view.clear_wait(cx);
                 cx.notify();
             });
-            if updated.is_err() {
-                let _ = entity.update(cx, |view, cx| {
-                    if mount.is_current() {
-                        view.reading = false;
-                        view.status = Some("Settings window is unavailable.".into());
-                        view.clear_wait(cx);
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
         cx.notify();
@@ -348,14 +445,27 @@ impl ActionsSettings {
         if !state.settings_editor.open || state.restart_admission.is_fenced() || state.clipboard_modify_startup.pending
             || state.clipboard_modify_startup.refresh_pending
             || !state.settings_actions.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
-            || state.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
-            || !state.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
-        let Some(native) = state.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+            || !state.settings_interaction_current(window, cx)
+            || !state.settings_editor.shell_receipt().is_some_and(|shell| state.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)) { return; }
+        let Some(shell) = state.settings_editor.shell_receipt() else { return; };
+        let native = shell.native;
+        let popout = shell.presentation == super::settings_editor::SettingsPresentation::Popout;
         let Some(path) = state.clipboard_modify_startup.runtime.as_ref().map(|runtime| runtime.store.path.clone()) else { return; };
         let Some(permit) = state.restart_admission.admit() else { return; };
         let Some(focus) = window.focused(cx) else { return; };
+        let attempt = self.aux_attempt.wrapping_add(1).max(1);
+        let entity_id = cx.entity_id();
+        let Some(operation) = state.capture_settings_operation(
+            entity_id,
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else { return; };
+        self.aux_attempt = attempt;
+        let host_owner = self.host.clone();
         let visibility = state.root_visibility.clone(); let admission = state.restart_admission.clone();
-        let host_revision = visibility.request_revision.load(Ordering::Acquire);
+        let host_revision = operation.visibility_revision();
         let mount = self.mount.clone(); let worker_mount = mount.clone();
         let lease = Arc::new(AtomicBool::new(true)); let revoked = lease.clone();
         let guard = cx.on_blur(&focus, window, move |_, _, _| { revoked.store(false, Ordering::Release); });
@@ -364,12 +474,16 @@ impl ActionsSettings {
             root.clipboard_modify_startup.refresh_pending = true; cx.notify(); true
         }) { return; }
         self.clipboard_status = None;
-        let worker_lease = lease.clone(); let presentation_visibility = visibility.clone();
+        let worker_lease = lease.clone();
+        let worker_operation = operation.clone();
         let task = cx.background_executor().spawn(async move {
             clipboard_modify_startup::open_configuration_with(&path, &|| worker_mount.is_current()
+                && worker_operation.session_current(entity_id, &worker_mount, attempt)
+                && host_owner.matches(worker_operation.shell_receipt())
                 && worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+                && native_window_is_valid(native)
                 && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&visibility, host_revision, Some(native), false),
+                && json_utility::native_host_current(&visibility, host_revision, Some(native), popout),
                 |path, current| multi_launcher::actions::exec::launch_association_if_current(path, current))
         });
         let host = window.window_handle(); let weak_root = root.downgrade();
@@ -383,15 +497,21 @@ impl ActionsSettings {
             });
             let _ = host.update(cx, |_, window, cx| {
                 let active = lease.load(Ordering::Acquire) && focus.is_focused(window) && window.is_window_active()
-                    && !window.has_active_dialog(cx) && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(&presentation_visibility, host_revision, Some(native), false);
-                let _ = weak.update(cx, |view, cx| {
-                    if !active || !mount.is_current() || !mount.matches(&view.mount) || !view.root.upgrade().is_some_and(|root| {
-                        let root = root.read(cx); root.settings_editor.open && root.settings_actions.as_ref().is_some_and(|current| current.entity_id() == cx.entity_id())
-                            && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                    }) { return; }
-                    view.clipboard_status = Some(if result.is_ok() { "Opened configuration." } else { "Configuration could not be opened." }.into()); cx.notify();
-                });
+                    && !window.has_active_dialog(cx)
+                    && weak.upgrade().is_some_and(|view| view.read(cx).root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.settings_operation_visible_current(&operation, entity_id, &mount, attempt, window.window_handle().window_id(), cx)
+                            && root.settings_actions.as_ref().is_some_and(|current| current.entity_id() == entity_id)
+                    }));
+                if active {
+                    let _ = weak.update(cx, |view, cx| {
+                        if operation.session_current(entity_id, &mount, attempt)
+                            && view.auxiliary_attempt_is_current(attempt)
+                        {
+                            view.clipboard_status = Some(if result.is_ok() { "Opened configuration." } else { "Configuration could not be opened." }.into()); cx.notify();
+                        }
+                    });
+                }
             });
         }).detach();
         cx.notify();
@@ -404,14 +524,27 @@ impl ActionsSettings {
             || state.clipboard_modify_startup.refresh_pending || state.external_launch.clipboard_effect_pending()
             || state.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).configuration_reload_blocked())
             || !state.settings_actions.as_ref().is_some_and(|view| view.entity_id() == cx.entity_id())
-            || state.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
-            || !state.external_owner_is_current(window.focused(cx).as_ref(), window, cx) { return; }
-        let Some(native) = state.native_window.filter(|native| current_foreground_identity() == Some(native.identity)) else { return; };
+            || !state.settings_interaction_current(window, cx)
+            || !state.settings_editor.shell_receipt().is_some_and(|shell| state.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)) { return; }
+        let Some(shell) = state.settings_editor.shell_receipt() else { return; };
+        let native = shell.native;
+        let popout = shell.presentation == super::settings_editor::SettingsPresentation::Popout;
         let Some(runtime) = state.clipboard_modify_startup.runtime.clone() else { return; };
         let Some(permit) = state.restart_admission.admit() else { return; };
         let Some(focus) = window.focused(cx) else { return; };
+        let attempt = self.aux_attempt.wrapping_add(1).max(1);
+        let entity_id = cx.entity_id();
+        let Some(operation) = state.capture_settings_operation(
+            entity_id,
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else { return; };
+        self.aux_attempt = attempt;
+        let host_owner = self.host.clone();
         let visibility = state.root_visibility.clone(); let admission = state.restart_admission.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let revision = operation.visibility_revision();
         let mount = self.mount.clone(); let worker_mount = mount.clone();
         let lease = Arc::new(AtomicBool::new(true)); let revoked = lease.clone();
         let guard = cx.on_blur(&focus, window, move |_, _, _| { revoked.store(false, Ordering::Release); });
@@ -421,12 +554,16 @@ impl ActionsSettings {
             cx.notify(); true
         }) { return; }
         self.clipboard_status = None;
-        let presentation_visibility = visibility.clone();
         let worker_lease = lease.clone();
+        let worker_operation = operation.clone();
         let task = cx.background_executor().spawn(async move {
-            runtime.store.refresh_checked(&|| worker_mount.is_current() && worker_lease.load(Ordering::Acquire)
+            runtime.store.refresh_checked(&|| worker_mount.is_current()
+                && worker_operation.session_current(entity_id, &worker_mount, attempt)
+                && host_owner.matches(worker_operation.shell_receipt())
+                && worker_lease.load(Ordering::Acquire)
                 && !admission.is_fenced() && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&visibility, revision, Some(native), false))
+                && native_window_is_valid(native)
+                && json_utility::native_host_current(&visibility, revision, Some(native), popout))
         });
         let host = window.window_handle(); let weak_root = root.downgrade();
         cx.spawn(async move |weak, cx| {
@@ -440,22 +577,23 @@ impl ActionsSettings {
             };
             let presentation_current = host.update(cx, |_, window, cx| {
                 let active = lease.load(Ordering::Acquire) && window.is_window_active() && !window.has_active_dialog(cx)
-                    && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(&presentation_visibility, revision, Some(native), false);
+                    && current_foreground_identity() == Some(native.identity);
                 weak.upgrade().is_some_and(|view| {
-                    let entity_id = view.entity_id();
                     let view = view.read(cx);
                     mount.is_current() && mount.matches(&view.mount) && focus.is_focused(window)
                         && active
                         && view.root.upgrade().is_some_and(|root| {
                             let root = root.read(cx);
-                            root.settings_editor.open && root.settings_actions.as_ref().is_some_and(|current| current.entity_id() == entity_id)
-                                && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                            root.settings_operation_visible_current(&operation, entity_id, &mount, attempt, window.window_handle().window_id(), cx)
+                                && root.settings_actions.as_ref().is_some_and(|current| current.entity_id() == entity_id)
                         })
                 })
             }).unwrap_or(false);
             let mut target = None;
             let _ = weak_root.update(cx, |root, cx| {
+                // A successful checked reload publishes a catalog independently of
+                // whether Settings stayed open. Its exact runtime/catalog receipt is
+                // the authority for the live adoption and Search refresh.
                 if let Ok(multi_launcher::clipboard_modify::store::CheckedCatalogRead::Loaded(catalog)) = &result {
                     if root.clipboard_modify_startup.runtime.as_ref().is_some_and(|runtime| clipboard_modify_startup::catalog_is_current(runtime, catalog)) {
                         root.clipboard_modify_startup.diagnostic = None;
@@ -476,7 +614,11 @@ impl ActionsSettings {
                 if root.launcher_search_error.as_deref() == Some(clipboard_modify_view::BLOCK_WAIT) || root.launcher_search_error.as_deref() == Some(clipboard_modify_view::LAUNCHER_EFFECT_WAIT) { root.launcher_search_error = None; }
                 cx.notify();
             });
-            if presentation_current { let _ = host.update(cx, |_, _, cx| { let _ = weak.update(cx, |view, cx| { view.clipboard_status = Some(status.to_owned()); cx.notify(); }); }); }
+            if presentation_current { let _ = host.update(cx, |_, _, cx| { let _ = weak.update(cx, |view, cx| {
+                if operation.session_current(entity_id, &mount, attempt)
+                    && view.auxiliary_attempt_is_current(attempt)
+                { view.clipboard_status = Some(status.to_owned()); cx.notify(); }
+            }); }); }
         }).detach();
         cx.notify();
     }
@@ -519,19 +661,27 @@ impl ActionsSettings {
                 .settings_actions
                 .as_ref()
                 .is_some_and(|view| view.entity_id() == cx.entity_id())
-            || state
-                .root_window
-                .is_none_or(|host| host.window_id() != window.window_handle().window_id())
-            || !state.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || state
-                .native_window
-                .is_none_or(|native| current_foreground_identity() != Some(native.identity))
+            || !state.settings_interaction_current(window, cx)
+            || !state.settings_editor.shell_receipt().is_some_and(|shell| {
+                state.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            })
         {
             return;
         }
         let Some(permit) = state.restart_admission.admit() else {
             return;
         };
+        let attempt = self.attempt.wrapping_add(1).max(1);
+        let Some(receipt) = state.capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            attempt,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return;
+        };
+        self.attempt = attempt;
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
@@ -546,8 +696,9 @@ impl ActionsSettings {
         self.status = None;
         self.duration
             .update(cx, |input, cx| input.set_readonly(true, cx));
-        let host = window.window_handle();
         let mount = self.mount.clone();
+        let section = cx.entity_id();
+        let root_owner = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = loop {
@@ -565,12 +716,13 @@ impl ActionsSettings {
                     }
                 }
             };
+            workers.acknowledge_boolean_preference_save(token.id());
             let Some(entity) = weak.upgrade() else {
                 return;
             };
-            let fallback = mount.clone();
-            let updated = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                if !mount.is_current()
+            let mut acknowledged = None;
+            let _ = entity.update(cx, |view, cx| {
+                if !receipt.session_current(cx.entity_id(), &view.mount, view.attempt)
                     || !mount.matches(&view.mount)
                     || view
                         .pending
@@ -579,46 +731,18 @@ impl ActionsSettings {
                 {
                     return;
                 }
-                let installed = view.root.upgrade().is_some_and(|root| {
-                    let root = root.read(cx);
-                    root.settings_editor.open
-                        && root
-                            .settings_actions
-                            .as_ref()
-                            .is_some_and(|current| current.entity_id() == cx.entity_id())
-                        && root
-                            .root_window
-                            .is_some_and(|current| current.window_id() == host.window_id())
-                        && !root.restart_admission.is_fenced()
-                });
-                if !installed {
-                    return;
-                }
-                workers.acknowledge_boolean_preference_save(token.id());
                 view.pending = None;
                 view.duration
                     .update(cx, |input, cx| input.set_readonly(false, cx));
-                match result {
+                match &result {
                     Ok(ack) if ack_matches(&changes, &ack) => {
                         view.baseline = Some(desired.clone());
                         view.draft = Some(desired.clone());
-                        view.duration.update(cx, |input, cx| {
-                            input.set_value(desired.duration.to_string(), window, cx)
-                        });
-                        let _ = view.root.update(cx, |root, cx| {
-                            if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
-                                root.require_confirm_destructive = value;
-                            }
-                            apply_if_acknowledged(
-                                &mut root.external_launch_preferences,
-                                &changes,
-                                &ack,
-                            );
-                            if root.restart_status.as_deref() == Some(WAIT) {
-                                root.restart_status = None;
-                            }
-                            cx.notify();
-                        });
+                        view.pending_duration_sync = Some((
+                            receipt.clone(),
+                            desired.duration.to_string(),
+                        ));
+                        acknowledged = Some(ack.clone());
                         view.status = Some("Actions and Feedback settings saved.".into());
                     }
                     Ok(_) => {
@@ -638,22 +762,29 @@ impl ActionsSettings {
                 view.clear_wait(cx);
                 cx.notify();
             });
-            if updated.is_err() {
-                let _ = entity.update(cx, |view, cx| {
-                    if fallback.is_current()
-                        && view
-                            .pending
-                            .as_ref()
-                            .is_some_and(|(pending, _)| pending.id() == token.id())
+            if let Some(ack) = acknowledged {
+                let _ = root_owner.update(cx, |root, cx| {
+                    if root.settings_operation_session_current(
+                        &receipt,
+                        section,
+                        &mount,
+                        attempt,
+                    ) && root.settings_actions.as_ref().is_some_and(|current| {
+                        current.entity_id() == section
+                            && current.read(cx).attempt_is_current(attempt)
+                    })
                     {
-                        workers.acknowledge_boolean_preference_save(token.id());
-                        view.pending = None;
-                        view.duration
-                            .update(cx, |input, cx| input.set_readonly(false, cx));
-                        view.status = Some(
-                            "Settings window is unavailable; reopen Settings to reload.".into(),
+                        if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
+                            root.require_confirm_destructive = value;
+                        }
+                        apply_if_acknowledged(
+                            &mut root.external_launch_preferences,
+                            &changes,
+                            &ack,
                         );
-                        view.clear_wait(cx);
+                        if root.restart_status.as_deref() == Some(WAIT) {
+                            root.restart_status = None;
+                        }
                         cx.notify();
                     }
                 });
@@ -722,6 +853,7 @@ fn apply_acknowledged(settings: &mut external_launch::Settings, changes: &[Chang
 
 impl Render for ActionsSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_pending_control(window, cx);
         let busy = self.busy();
         let scroll = self.scroll.clone();
         let mut panel = div()
@@ -874,11 +1006,13 @@ impl RootWindow {
             return;
         };
         let root = cx.entity().downgrade();
-        let view = cx.new(|cx| ActionsSettings::new(root, window, cx));
+        let host = self.settings_editor.host_owner();
+        let view = cx.new(|cx| ActionsSettings::new(root, host, window, cx));
         self.settings_actions = Some(view.clone());
         let path = self.settings_path.clone();
         let workers = self.settings_save_workers.clone();
-        view.update(cx, |view, cx| view.read(path, workers, permit, window, cx));
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        view.update(cx, |view, cx| view.read(path, workers, permit, revision, window, cx));
     }
 }
 

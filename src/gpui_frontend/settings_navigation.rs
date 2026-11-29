@@ -130,6 +130,7 @@ fn navigation_receipt_current(
 
 pub(super) struct SettingsNavigation {
     root: WeakEntity<RootWindow>,
+    host: settings_editor::SettingsHostOwner,
     frame_mount: floating_workspace::MountIdentity,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
@@ -145,6 +146,7 @@ pub(super) struct SettingsNavigation {
 impl SettingsNavigation {
     pub(super) fn new(
         root: WeakEntity<RootWindow>,
+        host: settings_editor::SettingsHostOwner,
         frame_mount: floating_workspace::MountIdentity,
         search: Option<Entity<settings_search::SearchSettings>>,
         actions: Option<Entity<settings_actions::ActionsSettings>>,
@@ -175,6 +177,7 @@ impl SettingsNavigation {
         if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
+            host,
             frame_mount,
             owner,
             mount,
@@ -191,6 +194,48 @@ impl SettingsNavigation {
     pub(super) fn retire(&mut self) {
         self.owner.retire();
     }
+
+    pub(super) fn native_transfer_control(&self, cx: &App) -> settings_host::InputControl {
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::Navigation,
+            input: self.input.clone(),
+            readonly: self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn stage_native_transfer_control(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> settings_host::InputControl {
+        let value = self.input.read(cx).value().to_string();
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Search settings");
+            input.set_value(value, window, cx);
+            input.set_readonly(true, cx);
+            input
+        });
+        settings_host::InputControl {
+            slot: settings_host::InputSlot::Navigation,
+            input,
+            readonly: self.input.read(cx).presentation().is_readonly(),
+        }
+    }
+
+    pub(super) fn install_native_transfer_control(
+        &mut self,
+        input: Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.input = input;
+        self._sub = cx.subscribe(&self.input, |view: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                view.query_epoch = view.query_epoch.wrapping_add(1);
+                cx.notify();
+            }
+        });
+    }
+
     pub(super) fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.mount.is_current() {
             return;
@@ -200,6 +245,20 @@ impl SettingsNavigation {
             .update(cx, |input, cx| input.set_value(query, window, cx));
         self.input.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+    pub(super) fn query_snapshot(&self, cx: &App) -> (u64, String) {
+        (self.query_epoch, self.input.read(cx).value().to_string())
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.input.focus_handle(cx).is_focused(window)
+            || self.results_focus.values().any(|focus| focus.is_focused(window))
+    }
+    pub(super) fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+    pub(super) fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
     }
     pub(super) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.focus.contains_focused(window, cx) || self.input.read(cx).value().trim().is_empty()
@@ -241,6 +300,27 @@ impl SettingsNavigation {
             return true;
         };
         let root = self.root.clone();
+        let Some(root_entity) = root.upgrade() else {
+            return true;
+        };
+        let Some(receipt) = root_entity.read(cx).capture_settings_operation(
+            cx.entity_id(),
+            self.mount.clone(),
+            self.query_epoch,
+            window.window_handle().window_id(),
+            cx,
+        ) else {
+            return true;
+        };
+        if !receipt.host_current(
+            &self.host,
+            cx.entity_id(),
+            &self.mount,
+            self.query_epoch,
+            window.window_handle().window_id(),
+        ) {
+            return true;
+        }
         let frame_mount = self.frame_mount;
         let weak = cx.entity().downgrade();
         let issued = self.mount.clone();
@@ -248,7 +328,7 @@ impl SettingsNavigation {
         let query = self.input.read(cx).value().to_string();
         let focus = self.input.focus_handle(cx);
         window.defer(cx, move |window, app| {
-            navigate(root, weak, frame_mount, issued, epoch, query, target, focus, window, app)
+            navigate(root, weak, receipt, frame_mount, issued, epoch, query, target, focus, window, app)
         });
         true
     }
@@ -259,9 +339,9 @@ impl SettingsNavigation {
         };
         let root = root.read(cx);
         if !root.settings_editor.is_current(self.frame_mount)
-            || !root
-                .floating_workspace
-                .is_mounted(super::settings_editor::FLOATING_KEY, self.frame_mount)
+            || root.settings_editor.shell_receipt().is_none_or(|shell| {
+                !root.settings_shell_host_current(&shell, shell.window, cx)
+            })
         {
             return Vec::new();
         }
@@ -294,6 +374,7 @@ impl SettingsNavigation {
 fn navigate(
     root: WeakEntity<RootWindow>,
     weak: WeakEntity<SettingsNavigation>,
+    receipt: settings_editor::SettingsOperationReceipt,
     frame_mount: floating_workspace::MountIdentity,
     issued: utility_mount::MountReceipt,
     epoch: u64,
@@ -328,6 +409,9 @@ fn navigate(
     {
         return;
     }
+    if !receipt.session_current(nav.entity_id(), &nav_state.mount, epoch) {
+        return;
+    }
     let state = root_entity.read(app);
     let target_live = if target == Target::OmniCategories {
         state.settings_omni.as_ref().is_some_and(|view| view.read(app).can_focus())
@@ -345,25 +429,26 @@ fn navigate(
             .is_some_and(|view| view.read(app).can_focus(target))
     };
     if !target_live
+        || !state.settings_operation_visible_current(
+            &receipt,
+            nav.entity_id(),
+            &nav_state.mount,
+            epoch,
+            window.window_handle().window_id(),
+            app,
+        )
         || !issued.is_current()
         || !state.settings_editor.is_current(frame_mount)
-        || !state
-            .floating_workspace
-            .is_mounted(super::settings_editor::FLOATING_KEY, frame_mount)
+        || state.settings_editor.shell_receipt().is_none_or(|shell| {
+            !state.settings_shell_host_current(&shell, window.window_handle().window_id(), app)
+        })
         || state.restart_admission.is_fenced()
-        || state
-            .root_window
-            .is_none_or(|host| host.window_id() != window.window_handle().window_id())
-        || !state.root_visibility.visible.load(Ordering::Acquire)
         || !state.root_visibility.active.load(Ordering::Acquire)
         || state
             .settings_navigation
             .as_ref()
             .is_none_or(|current| current.entity_id() != nav.entity_id())
-        || !state.external_owner_is_current(window.focused(app).as_ref(), window, app)
-        || state
-            .native_window
-            .is_none_or(|native| current_foreground_identity() != Some(native.identity))
+        || !state.settings_interaction_current(window, app)
     {
         return;
     }
@@ -374,24 +459,28 @@ fn navigate(
         };
         let _ = root.update(app, |root, cx| {
             let valid = root.settings_editor.is_current(frame_mount)
-                && root
-                    .floating_workspace
-                    .is_mounted(super::settings_editor::FLOATING_KEY, frame_mount)
+                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                })
                 && root
                     .settings_navigation
                     .as_ref()
                     .is_some_and(|current| current.entity_id() == nav.entity_id())
-                && root
-                    .root_window
-                    .is_some_and(|host| host.window_id() == window.window_handle().window_id())
                 && !root.restart_admission.is_fenced()
                 && !window.has_active_dialog(cx)
                 && window.is_window_active()
-                && root
-                    .native_window
-                    .is_some_and(|native| current_foreground_identity() == Some(native.identity))
-                && root.external_owner_is_current(Some(&focus), window, cx);
-            if !valid {
+                && focus.is_focused(window)
+                && root.settings_interaction_current(window, cx);
+            if !valid
+                || !root.settings_operation_visible_current(
+                    &receipt,
+                    nav.entity_id(),
+                    &nav.read(cx).mount,
+                    epoch,
+                    window.window_handle().window_id(),
+                    cx,
+                )
+            {
                 return;
             }
             let state = nav.read(cx);
@@ -480,6 +569,7 @@ impl Render for SettingsNavigation {
             let expected_query = query.clone();
             let weak = cx.entity().downgrade();
             let root = self.root.clone();
+            let host = self.host.clone();
             let frame_mount = self.frame_mount;
             panel = panel.child(
                 Button::new(SharedString::from(format!("settings-result-{target:?}")))
@@ -487,9 +577,29 @@ impl Render for SettingsNavigation {
                     .tab_stop(true)
                     .track_focus(&focus)
                     .on_click(move |_, window, app| {
+                        let Some(nav) = weak.upgrade() else { return; };
+                        let section = nav.entity_id();
+                        let Some(root_entity) = root.upgrade() else { return; };
+                        let Some(receipt) = root_entity.read(app).capture_settings_operation(
+                            section,
+                            issued.clone(),
+                            epoch,
+                            window.window_handle().window_id(),
+                            app,
+                        ) else { return; };
+                        if !receipt.host_current(
+                            &host,
+                            section,
+                            &issued,
+                            epoch,
+                            window.window_handle().window_id(),
+                        ) {
+                            return;
+                        }
                         navigate(
                             root.clone(),
                             weak.clone(),
+                            receipt,
                             frame_mount,
                             issued.clone(),
                             epoch,

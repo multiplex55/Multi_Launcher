@@ -113,6 +113,12 @@ impl FloatingWorkspace {
     /// Mounting a new native/GPUI view keeps its internal position while
     /// invalidating input issued by the replaced view.
     pub fn mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
+        if self.update_mount(key, mount) {
+            self.raise(key);
+        }
+    }
+
+    fn update_mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) -> bool {
         let index = self.window_index(key).unwrap_or_else(|| {
             let stagger = self.windows.len() as f32 * 24.0;
             self.windows.push(FloatingWindowState {
@@ -126,21 +132,17 @@ impl FloatingWorkspace {
             self.windows.len() - 1
         });
 
-        if self.windows[index].mount != Some(mount) {
-            self.clear_capture_for(key);
-            self.windows[index].mount = Some(mount);
-            self.raise(key);
+        if self.windows[index].mount == Some(mount) {
+            return false;
         }
+        self.clear_capture_for(key);
+        self.windows[index].mount = Some(mount);
+        true
     }
 
-    /// Mount a recovered window without changing the current keyboard-focus owner.
+    /// Mount a recovered window at its previous stack order without taking focus.
     pub fn mount_preserving_focus(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
-        let focused = self.focused;
-        self.mount(key, mount);
-        self.focused = focused.filter(|focused| {
-            self.window_index(*focused)
-                .is_some_and(|index| self.windows[index].mount.is_some())
-        });
+        self.update_mount(key, mount);
     }
 
     /// Rebind a retained window after its toolkit mount changes while keeping
@@ -633,6 +635,7 @@ mod tests {
         workspace.mount_preserving_focus(recovered, mount(2));
         assert!(workspace.is_mounted(recovered, mount(2)));
         assert_eq!(workspace.focused_window(), Some(current));
+        assert_eq!(workspace.mounted_order(), vec![recovered, current]);
     }
 
     #[test]
