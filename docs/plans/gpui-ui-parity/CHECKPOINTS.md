@@ -2790,3 +2790,7 @@ On 7667ed02d, PID 2492 kept the native Mouse Gestures popup open while the launc
 ### P0.18 checked binding enablement
 
 The GPUI manager now toggles the exact selected Set Query binding or supported executable binding without changing siblings. The checked transaction rejects stale gesture records. Focused Nextest run a4359974-1ac0-49c0-b301-1005e752c125 passed. The locked launcher build passed and Windows PID 15064 disabled SECOND while leaving TEST enabled, confirmed in the disposable database after a clean exit. The replay exposed an invisible check indicator. The final styling applies the same indicator dimensions and semantic colors as the gesture checkbox and passed the locked launcher check. Execute binding toggle and final indicator appearance have not been separately replayed.
+
+### P0.18 multiple Execute bindings
+
+The GPUI manager lists each supported Execute binding independently and offers a blank Add Execute binding choice. The retained editor projects the selected binding, checks that selection before saving or toggling enablement, and selects newly appended bindings after commit. The locked launcher build passed. In the disposable Windows profile, PID 21692 selected NOTEPAD, showed its path, and disabled it while preserving the enabled CALC sibling. Add Execute binding presented blank fields. Neither action was launched, and the process exited 0. Saving a third native Execute entry, additional binding modes, and the recorder remain open.

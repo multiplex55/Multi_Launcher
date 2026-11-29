@@ -193,6 +193,7 @@ pub(super) struct GestureEditor {
     selected: Option<usize>,
     selected_basis: Option<multi_launcher::mouse_gestures::db::GestureEntry>,
     selected_query: Option<usize>,
+    selected_execute: Option<usize>,
     pending_bind_open: bool,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
@@ -237,7 +238,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, selected_query: None, pending_bind_open: false, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, selected_execute: None, pending_bind_open: false, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -414,6 +415,7 @@ impl GestureEditor {
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
         self.selected = Some(index);
         self.selected_query = row.bindings.iter().position(|binding| binding.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+        self.selected_execute = row.bindings.iter().position(editable_executable);
         self.selected_basis = Some(row.clone());
         self.renaming = false;
         self.pending_projection = Some(RowProjection::Selection);
@@ -436,7 +438,7 @@ impl GestureEditor {
             self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Execute) {
-            let executable = row.bindings.iter().find(|item| editable_executable(item));
+            let executable = self.selected_execute.and_then(|index| row.bindings.get(index));
             self.execute_label.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.label.as_str()), window, cx));
             self.execute_target.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.action.as_str()), window, cx));
             self.execute_args.update(cx, |input, cx| input.set_value(executable.and_then(|item| item.args.as_deref()).unwrap_or(""), window, cx));
@@ -460,7 +462,7 @@ impl GestureEditor {
         let preferences = self.snapshot.as_ref().is_some_and(|snapshot| self.enabled != snapshot.enabled || self.practice != snapshot.practice_mode);
         let row = self.selected_basis.as_ref().is_some_and(|row| {
             let binding = self.selected_query.and_then(|index| row.bindings.get(index));
-            let executable = row.bindings.iter().find(|item| editable_executable(item));
+            let executable = self.selected_execute.and_then(|index| row.bindings.get(index));
             let projection = self.pending_projection;
             projection != Some(RowProjection::Selection)
                 && ((projection != Some(RowProjection::Directions)
@@ -670,6 +672,7 @@ impl GestureEditor {
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
+        let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
         let new_query = matches!(edit, Some(GestureEdit::SetQuery { binding: None, .. }));
         let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
         let edited = edit.is_some();
@@ -725,6 +728,7 @@ impl GestureEditor {
                                 view.selected = None;
                                 view.selected_basis = None;
                                 view.selected_query = None;
+                                view.selected_execute = None;
                                 view.status = Some("Gesture deleted.".into());
                             }
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
@@ -734,6 +738,7 @@ impl GestureEditor {
                                 view.pending_projection = if added {
                                     view.selected = Some(index);
                                     view.selected_query = None;
+                                    view.selected_execute = None;
                                     view.renaming = false;
                                     add_rename = !view.pending_bind_open;
                                     Some(RowProjection::Selection)
@@ -742,7 +747,10 @@ impl GestureEditor {
                                 } else if new_query {
                                     view.selected_query = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
                                     Some(RowProjection::Query)
-                                } else if execute && view.selected_basis.as_ref().is_some_and(|row| row.bindings.iter().any(editable_executable)) {
+                                } else if execute {
+                                    if new_execute {
+                                        view.selected_execute = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
+                                    }
                                     Some(RowProjection::Execute)
                                 } else {
                                     None
@@ -1007,14 +1015,13 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let editable_execute = (row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four)
-            .then(|| row.bindings.iter().position(editable_executable)).flatten();
-        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(binding_index, binding)| binding.kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery && Some(*binding_index) != editable_execute) {
+        let four_way = row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four;
+        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (binding.kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery && !editable_executable(binding))) {
             panel = panel.child(div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}"))).child(Label::new(format!("{} (read-only)", binding.label))));
         }
-        if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
+        if four_way {
             panel = self.render_directions_and_query(panel, index, &row, busy, cx);
-            panel = self.render_executable(panel, index, row, editable_execute, busy, cx);
+            panel = self.render_executable(panel, index, row, busy, cx);
         } else {
             panel = panel.child(Label::new("This direction mode is read-only."));
         }
@@ -1199,6 +1206,8 @@ impl GestureEditor {
                         && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
                         && (expected.bindings[binding].kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery
                             || view.selected_query == Some(binding))
+                        && (expected.bindings[binding].kind != multi_launcher::mouse_gestures::db::BindingKind::Execute
+                            || view.selected_execute == Some(binding))
                     {
                         view.run(Some(GestureEdit::BindingEnabled { index, expected: expected.clone(), binding, enabled: next }), window, cx);
                     }
@@ -1207,25 +1216,60 @@ impl GestureEditor {
     }
 
     #[inline(never)]
+    fn render_executable_choices(
+        &self,
+        mut panel: Stateful<Div>,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let existing = row.bindings.iter().enumerate().filter(|(_, entry)| editable_executable(entry));
+        let choices = existing.map(|(index, entry)| (Some(index), entry.label.clone()))
+            .chain(std::iter::once((None, "Add Execute binding".to_owned())));
+        for (binding, label) in choices {
+            let mount = self.mount.clone();
+            let expected = row.clone();
+            panel = panel.child(Button::new(("gesture-execute-binding", binding.map_or(0, |index| index + 1)))
+                .label(label)
+                .selected(self.selected_execute == binding)
+                .disabled(busy || self.dirty(cx))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.busy && !view.dirty(cx) && mount.is_current() && mount.matches(&view.mount)
+                        && view.current(window, cx) && view.selected == Some(index)
+                        && view.selected_basis.as_ref() == Some(&expected)
+                        && view.selected_execute != binding
+                    {
+                        view.selected_execute = binding;
+                        view.pending_projection = Some(RowProjection::Execute);
+                        view.project_pending_row(window, cx);
+                        cx.notify();
+                    }
+                })));
+        }
+        panel
+    }
+
+    #[inline(never)]
     fn render_executable(
         &self,
         mut panel: Stateful<Div>,
         index: usize,
         row: multi_launcher::mouse_gestures::db::GestureEntry,
-        editable_execute: Option<usize>,
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if let Some(binding) = editable_execute {
+        let executable = self.selected_execute;
+        panel = self.render_executable_choices(panel, index, &row, busy, cx);
+        if let Some(binding) = executable {
             panel = self.render_binding_enabled(panel, index, &row, binding, busy, cx);
         }
         panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Executable binding name"));
         panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Executable path"));
         panel = panel.child(Input::new(&self.execute_args).readonly(busy).aria_label("Executable arguments"));
-        let executable = editable_execute;
         let execute_mount = self.mount.clone();
         panel = panel.child(Button::new("gesture-save-execute").label("Save Execute").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if !execute_mount.is_current() || !execute_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&row) { return; }
+            if !execute_mount.is_current() || !execute_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&row) || view.selected_execute != executable { return; }
             let label = view.execute_label.read(cx).value().to_string();
             let target = view.execute_target.read(cx).value().to_string();
             let raw_args = view.execute_args.read(cx).value().to_string();
