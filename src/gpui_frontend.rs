@@ -5620,6 +5620,9 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::AppEditor => {
                     self.app_editor.is_current_mount(mount)
                 }
+                floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                    self.app_editor.is_current_form_mount(key, mount)
+                }
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5885,6 +5888,9 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::AppEditor => {
                     self.app_editor.ensure_floating_focus(window, cx);
                 }
+                floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                    self.app_editor.ensure_form_focus(window, cx);
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5907,6 +5913,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MultiManagerPaths
                 | floating_workspace::FloatingWindowKey::Settings
                 | floating_workspace::FloatingWindowKey::AppEditor
+                | floating_workspace::FloatingWindowKey::AppEditorForm(_)
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5965,6 +5972,9 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::AppEditor => {
                 self.app_editor.ensure_floating_focus(window, cx);
+            }
+            floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                self.app_editor.ensure_form_focus(window, cx);
             }
             _ => return,
         }
@@ -6107,6 +6117,16 @@ impl RootWindow {
                     self.app_editor.focus_resize_handle(window, cx)
                 }
             },
+            floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                match payload.capture.kind {
+                    floating_workspace::PointerKind::Move => {
+                        self.app_editor.ensure_form_focus(window, cx)
+                    }
+                    floating_workspace::PointerKind::Resize => {
+                        self.app_editor.focus_form_resize_handle(window, cx)
+                    }
+                }
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6226,6 +6246,12 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, add_action::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::AppEditorForm(_) => Some((
+                add_action::FORM_FLOATING_MIN_SIZE,
+                add_action::FORM_FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, add_action::FORM_FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6277,6 +6303,9 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::AppEditor => {
                 self.app_editor.resize_handle_is_focused(window)
+            }
+            floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                self.app_editor.form_resize_handle_is_focused(window)
             }
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -6389,7 +6418,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
             | floating_workspace::FloatingWindowKey::Settings
-            | floating_workspace::FloatingWindowKey::AppEditor => {
+            | floating_workspace::FloatingWindowKey::AppEditor
+            | floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6450,6 +6480,9 @@ impl RootWindow {
             }
             Some(floating_workspace::FloatingWindowKey::AppEditor) => {
                 self.app_editor.ensure_floating_focus(window, cx);
+            }
+            Some(floating_workspace::FloatingWindowKey::AppEditorForm(_)) => {
+                self.app_editor.ensure_form_focus(window, cx);
             }
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
@@ -14592,6 +14625,8 @@ impl Render for RootWindow {
             ))
         });
         let floating_app_editor_frame = self.render_app_editor_frame(window, cx, metrics, palette);
+        let floating_app_editor_form_frame =
+            self.render_app_editor_form_frame(window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -15147,6 +15182,7 @@ impl Render for RootWindow {
         let mut floating_snippets_frame = floating_snippets_frame;
         let mut floating_settings_frame = floating_settings_frame;
         let mut floating_app_editor_frame = floating_app_editor_frame;
+        let mut floating_app_editor_form_frame = floating_app_editor_form_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15182,6 +15218,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == add_action::FLOATING_KEY
                 && let Some(frame) = floating_app_editor_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if matches!(key, floating_workspace::FloatingWindowKey::AppEditorForm(_))
+                && let Some(frame) = floating_app_editor_form_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {

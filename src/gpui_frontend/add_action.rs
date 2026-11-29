@@ -17,6 +17,18 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 8192.0,
     height: 8192.0,
 };
+pub(super) const FORM_FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 620.0,
+    height: 460.0,
+};
+pub(super) const FORM_FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 420.0,
+    height: 300.0,
+};
+pub(super) const FORM_FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 8192.0,
+    height: 8192.0,
+};
 pub(super) const FLOATING_TITLE_HEIGHT: f32 = 36.0;
 
 fn floating_mount_identity(receipt: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
@@ -24,6 +36,17 @@ fn floating_mount_identity(receipt: &utility_mount::MountReceipt) -> floating_wo
         generation: receipt.generation(),
         session_epoch: receipt.owner_identity(),
     }
+}
+
+fn form_window_id(receipt: &utility_mount::MountReceipt) -> floating_workspace::AppEditorFormWindowId {
+    floating_workspace::AppEditorFormWindowId(
+        receipt.owner_identity(),
+        receipt.generation(),
+    )
+}
+
+fn form_window_key(receipt: &utility_mount::MountReceipt) -> floating_workspace::FloatingWindowKey {
+    floating_workspace::FloatingWindowKey::AppEditorForm(form_window_id(receipt))
 }
 
 fn app_editor_mount_matches(
@@ -144,6 +167,8 @@ pub(super) struct AppEditorState {
     mount: Option<utility_mount::MountReceipt>,
     collapsed: bool,
     body_scroll: ScrollHandle,
+    form_mount_owner: utility_mount::MountOwner,
+    form_mount: Option<utility_mount::MountReceipt>,
     draft: Option<AddAppDraft>,
     filter: Option<Entity<InputState>>,
     filter_subscription: Option<Subscription>,
@@ -169,6 +194,8 @@ pub(super) struct AppEditorState {
     new_focus: FocusHandle,
     arguments_focus: FocusHandle,
     resize_focus: FocusHandle,
+    form_focus: FocusHandle,
+    form_resize_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
 }
 
@@ -296,6 +323,7 @@ struct AddAppDraft {
     path: AppDraftField,
     args: AppDraftField,
     show_args: bool,
+    collapsed: bool,
     scroll: ScrollHandle,
     _focus_subscriptions: Vec<Subscription>,
 }
@@ -320,6 +348,8 @@ impl AppEditorState {
             mount: None,
             collapsed: false,
             body_scroll: ScrollHandle::new(),
+            form_mount_owner: utility_mount::MountOwner::default(),
+            form_mount: None,
             draft: None,
             filter: None,
             filter_subscription: None,
@@ -345,6 +375,8 @@ impl AppEditorState {
             new_focus: cx.focus_handle(),
             arguments_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            form_focus: cx.focus_handle(),
+            form_resize_focus: cx.focus_handle(),
             return_focus: None,
         }
     }
@@ -354,6 +386,19 @@ impl AppEditorState {
         let identity = floating_mount_identity(&receipt);
         self.mount = Some(receipt);
         identity
+    }
+
+    fn attach_form_mount(
+        &mut self,
+    ) -> (
+        floating_workspace::FloatingWindowKey,
+        floating_workspace::MountIdentity,
+    ) {
+        let receipt = self.form_mount_owner.attach();
+        let key = form_window_key(&receipt);
+        let identity = floating_mount_identity(&receipt);
+        self.form_mount = Some(receipt);
+        (key, identity)
     }
 
     pub(super) fn floating_mount_identity(&self) -> Option<floating_workspace::MountIdentity> {
@@ -367,17 +412,64 @@ impl AppEditorState {
         self.open && app_editor_mount_matches(self.mount.as_ref(), expected)
     }
 
+    pub(super) fn current_form_mount(
+        &self,
+    ) -> Option<(
+        floating_workspace::FloatingWindowKey,
+        floating_workspace::MountIdentity,
+    )> {
+        let receipt = self.form_mount.as_ref()?;
+        (self.open && self.draft.is_some() && receipt.is_current())
+            .then(|| (form_window_key(receipt), floating_mount_identity(receipt)))
+    }
+
+    pub(super) fn is_current_form_mount(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+        expected: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.current_form_mount() == Some((key, expected))
+    }
+
+    fn retire_form_mount(&mut self) -> Option<floating_workspace::FloatingWindowKey> {
+        let key = self.form_mount.as_ref().map(form_window_key);
+        self.form_mount_owner.retire();
+        self.form_mount = None;
+        key
+    }
+
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
         self.owner_focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn owns_form_focus(&self, window: &Window, cx: &App) -> bool {
+        self.form_focus.contains_focused(window, cx)
+            || self.form_resize_focus.is_focused(window)
     }
 
     pub(super) fn focus_default(&self, window: &mut Window, cx: &mut Context<RootWindow>) {
         if self.collapsed {
             self.owner_focus.focus(window, cx);
-        } else if let Some(draft) = &self.draft {
-            draft.label.focus_handle(cx).focus(window, cx);
+        } else if self.draft.is_some() {
+            if let Some(filter) = &self.filter {
+                filter.focus_handle(cx).focus(window, cx);
+            } else {
+                self.owner_focus.focus(window, cx);
+            }
         } else {
             self.new_focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn focus_form_default(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        if self.draft.as_ref().is_some_and(|draft| draft.collapsed) {
+            self.form_focus.focus(window, cx);
+        } else if let Some(draft) = &self.draft {
+            draft.label.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -404,12 +496,34 @@ impl AppEditorState {
         }
     }
 
+    pub(super) fn ensure_form_focus(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        if !self.owns_form_focus(window, cx) {
+            self.focus_form_default(window, cx);
+        }
+    }
+
     pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<RootWindow>) {
         self.resize_focus.focus(window, cx);
     }
 
     pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
         self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn focus_form_resize_handle(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) {
+        self.form_resize_focus.focus(window, cx);
+    }
+
+    pub(super) fn form_resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.form_resize_focus.is_focused(window)
     }
 
     fn retire_mount(&mut self) {
@@ -497,7 +611,7 @@ impl AppEditorState {
     }
 
     pub(super) fn owns_focus_for_escape(&self, window: &Window, cx: &App) -> bool {
-        self.owns_floating_focus(window, cx)
+        self.owns_floating_focus(window, cx) || self.owns_form_focus(window, cx)
     }
     pub(super) fn close_wait_status(&self) -> &'static str {
         if self.sheet_lease.is_some() { APP_EDIT_READ_STATUS } else if self.picker.pending.is_some() { APP_PICKER_STATUS } else { APP_WRITE_CLOSE_STATUS }
@@ -730,7 +844,6 @@ impl RootWindow {
         {
             return;
         }
-        self.app_editor.collapsed = false;
         let baseline = original
             .map(|row| AddAppSnapshot {
                 label: row.label,
@@ -790,7 +903,7 @@ impl RootWindow {
             last_viewport = viewport;
             if !window.is_window_active()
                 || !root.app_editor.is_current_draft(draft_id)
-                || !root.app_editor.owns_floating_focus(window, cx)
+                || !root.app_editor.owns_form_focus(window, cx)
             {
                 return;
             }
@@ -811,6 +924,7 @@ impl RootWindow {
         self.app_editor.draft = Some(AddAppDraft {
             mode,
             show_args: baseline.show_args,
+            collapsed: false,
             baseline,
             label,
             description,
@@ -819,15 +933,26 @@ impl RootWindow {
             scroll,
             _focus_subscriptions: subscriptions,
         });
-        if focus && let Some(draft) = &self.app_editor.draft {
-            draft.label.focus_handle(cx).focus(window, cx);
+        let (form_key, form_mount) = self.app_editor.attach_form_mount();
+        self.floating_workspace.mount(form_key, form_mount);
+        if focus {
+            self.app_editor.focus_form_default(window, cx);
         }
         self.app_editor.status = None;
         cx.notify();
     }
 
-    fn browse_app_path(&mut self, draft_id: EntityId, path_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    fn browse_app_path(
+        &mut self,
+        draft_id: EntityId,
+        path_id: EntityId,
+        form_key: floating_workspace::FloatingWindowKey,
+        form_mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.app_editor.is_current_draft(draft_id) || self.restart_admission.is_fenced()
+            || !self.app_editor.is_current_form_mount(form_key, form_mount)
             || !self.app_editor.draft.as_ref().is_some_and(|draft| draft.path.entity_id() == path_id)
             || !window.is_window_active()
             || window.has_active_dialog(cx) || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
@@ -994,6 +1119,7 @@ impl RootWindow {
         let Some(receipt) = self.app_editor.begin_write() else {
             return;
         };
+        let form_receipt = self.app_editor.current_form_mount();
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             write().map(CatalogSnapshot::from_rows)
@@ -1004,12 +1130,28 @@ impl RootWindow {
             let result = task.await;
             let _ = window_handle.update(cx, |_, window, app| {
                 let _ = root.update(app, |root, cx| {
-                    let restore = result.is_ok()
+                    let form_restore = result.is_ok()
                         && root.app_editor.open
                         && window.is_window_active()
-                        && root.app_editor.owner_focus.contains_focused(window, cx)
+                        && form_receipt.is_some_and(|(key, mount)| {
+                            root.app_editor.is_current_form_mount(key, mount)
+                                && root.app_editor.owns_form_focus(window, cx)
+                        })
+                        && !root.restart_admission.is_fenced();
+                    let catalog_restore = result.is_ok()
+                        && form_receipt.is_none()
+                        && root
+                            .app_editor
+                            .floating_mount_identity()
+                            .is_some_and(|mount| root.app_editor.is_current_mount(mount))
+                        && window.is_window_active()
+                        && root.app_editor.owns_floating_focus(window, cx)
                         && !root.restart_admission.is_fenced();
                     let failed = result.is_err();
+                    let retire_form = !failed
+                        && form_receipt.is_some_and(|(key, mount)| {
+                            root.app_editor.is_current_form_mount(key, mount)
+                        });
                     let verified_folders = result.as_ref().ok().map(|snapshot| snapshot.verified_folders.clone());
                     if root.app_editor.finish_write(receipt, result) {
                         if let Some(verified_folders) = verified_folders {
@@ -1020,8 +1162,14 @@ impl RootWindow {
                                 draft.scroll.scroll_to_item(5);
                             }
                         }
+                        if retire_form {
+                            if let Some(key) = root.app_editor.retire_form_mount() {
+                                root.floating_workspace.retire(key);
+                            }
+                        }
                         clear_app_diagnostic(&mut root.restart_status);
-                        if restore {
+                        if form_restore || catalog_restore {
+                            root.floating_workspace.raise(FLOATING_KEY);
                             root.app_editor.focus_after_draft(return_to_new, window, cx);
                         }
                         cx.notify();
@@ -1037,18 +1185,28 @@ impl RootWindow {
         if self.app_editor.operation_pending() {
             return;
         }
+        let restore_catalog = self.app_editor.owns_form_focus(window, cx)
+            && !self.restart_admission.is_fenced();
         let Some(draft) = self.app_editor.draft.take() else {
             return;
         };
+        if let Some(key) = self.app_editor.retire_form_mount() {
+            self.floating_workspace.retire(key);
+        }
         self.app_editor.status = if self.app_editor.catalog_stale {
             Some("App selection is stale. Refresh and select it again.".into())
         } else {
             None
         };
         clear_app_diagnostic(&mut self.restart_status);
-        if self.app_editor.owns_floating_focus(window, cx)
-            && !self.restart_admission.is_fenced()
-        {
+        if restore_catalog {
+            if self
+                .app_editor
+                .floating_mount_identity()
+                .is_some_and(|mount| self.app_editor.is_current_mount(mount))
+            {
+                self.floating_workspace.raise(FLOATING_KEY);
+            }
             self.app_editor.focus_after_draft(matches!(draft.mode, DraftMode::Add), window, cx);
         }
         cx.notify();
@@ -1091,18 +1249,54 @@ impl RootWindow {
         }
     }
 
-    fn toggle_app_editor_collapsed(
+    fn close_app_editor_form_frame(
         &mut self,
+        key: floating_workspace::FloatingWindowKey,
         mount: floating_workspace::MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.app_editor.is_current_mount(mount) {
-            return;
+        if self.app_editor.is_current_form_mount(key, mount) {
+            self.cancel_add_app(window, cx);
         }
-        self.floating_workspace.raise(FLOATING_KEY);
-        self.app_editor.collapsed = !self.app_editor.collapsed;
-        self.app_editor.focus_default(window, cx);
+    }
+
+    fn cancel_app_editor_form(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_editor.is_current_form_mount(key, mount) {
+            self.cancel_add_app(window, cx);
+        }
+    }
+
+    fn toggle_app_editor_collapsed(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match key {
+            FLOATING_KEY if self.app_editor.is_current_mount(mount) => {
+                self.floating_workspace.raise(key);
+                self.app_editor.collapsed = !self.app_editor.collapsed;
+                self.app_editor.focus_default(window, cx);
+            }
+            floating_workspace::FloatingWindowKey::AppEditorForm(_)
+                if self.app_editor.is_current_form_mount(key, mount) =>
+            {
+                self.floating_workspace.raise(key);
+                if let Some(draft) = self.app_editor.draft.as_mut() {
+                    draft.collapsed = !draft.collapsed;
+                }
+                self.app_editor.focus_form_default(window, cx);
+            }
+            _ => return,
+        }
         cx.notify();
     }
 
@@ -1146,7 +1340,93 @@ impl RootWindow {
             palette,
         );
         Some(floating_frame(
-            panel,
+            panel.into_any_element(),
+            FLOATING_KEY,
+            mount,
+            self.app_editor.collapsed,
+            self.app_editor.operation_pending() || self.app_editor.draft.is_some(),
+            self.app_editor.owner_focus.clone(),
+            self.app_editor.resize_focus.clone(),
+            Some(self.app_editor.body_scroll.clone()),
+            "App Editor",
+            fitted,
+            title_capture,
+            resize_capture,
+            palette,
+            metrics,
+            window,
+            cx,
+        ))
+    }
+
+    pub(super) fn render_app_editor_form_frame(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Option<AnyElement> {
+        let (key, mount) = self.app_editor.current_form_mount()?;
+        if !self.app_editor.is_current_form_mount(key, mount) {
+            return None;
+        }
+        self.floating_workspace.mount(key, mount);
+        if !self.floating_workspace_mount_is_current(key, mount, cx) {
+            return None;
+        }
+        let available = self
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+        let preferred = self
+            .floating_workspace
+            .preferred_size(key, FORM_FLOATING_DEFAULT_SIZE);
+        let fitted = self.floating_workspace.fitted_rect(key, preferred, available)?;
+        let title_capture = self.floating_workspace.reserve_capture(
+            key,
+            mount,
+            floating_workspace::PointerKind::Move,
+        )?;
+        let resize_capture = self.floating_workspace.reserve_capture(
+            key,
+            mount,
+            floating_workspace::PointerKind::Resize,
+        )?;
+        let panel = AddAppFormPanel::new(
+            cx.entity().downgrade(),
+            &self.app_editor,
+            key,
+            mount,
+            (fitted.fitted.width - 2.0 * metrics.panel_padding).max(1.0),
+            (fitted.fitted.height - FLOATING_TITLE_HEIGHT - 2.0 * metrics.panel_padding)
+                .max(40.0),
+            metrics,
+            palette,
+        )?;
+        let collapsed = self
+            .app_editor
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.collapsed);
+        let title = if self
+            .app_editor
+            .draft
+            .as_ref()
+            .is_some_and(|draft| matches!(&draft.mode, DraftMode::Edit(_)))
+        {
+            "Edit App"
+        } else {
+            "Add App"
+        };
+        Some(floating_frame(
+            panel.into_any_element(),
+            key,
+            mount,
+            collapsed,
+            self.app_editor.operation_pending(),
+            self.app_editor.form_focus.clone(),
+            self.app_editor.form_resize_focus.clone(),
+            None,
+            title,
             fitted,
             title_capture,
             resize_capture,
@@ -1162,20 +1442,31 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.app_editor.open
-            || !quick_help_escape_capture_should_close(
-                &window.context_stack(),
-                self.app_editor.owns_floating_focus(window, cx),
-            )
-        {
+        if !self.app_editor.open {
             return false;
         }
-        if self.app_editor.draft.is_some() {
-            self.cancel_add_app(window, cx);
-        } else {
-            self.close_app_editor(window, cx);
+
+        let form = self.app_editor.current_form_mount();
+        if let Some((key, mount)) = form.filter(|_| {
+            self.app_editor.owns_form_focus(window, cx)
+                && quick_help_escape_capture_should_close(&window.context_stack(), true)
+        }) {
+            self.pane_escape_latched = true;
+            self.cancel_app_editor_form(key, mount, window, cx);
+            return true;
         }
-        true
+
+        if self.app_editor.owns_floating_focus(window, cx)
+            && quick_help_escape_capture_should_close(&window.context_stack(), true)
+        {
+            // The catalog remains open while its separate draft form is live.
+            if self.app_editor.draft.is_some() {
+                return true;
+            }
+            self.close_app_editor(window, cx);
+            return true;
+        }
+        false
     }
 }
 
@@ -1187,14 +1478,8 @@ pub(super) struct AppEditorPanel {
     viewport_height: f32,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
     palette: multi_launcher::gui::theme::SemanticPalette,
-    owner_focus: FocusHandle,
     new_focus: FocusHandle,
-    arguments_focus: FocusHandle,
-    resize_focus: FocusHandle,
-    browse_focus: FocusHandle,
-    body_scroll: ScrollHandle,
-    collapsed: bool,
-    draft: Option<AddAppPanelDraft>,
+    has_draft: bool,
     filter: Option<Entity<InputState>>,
     catalog: Arc<[CatalogAction]>,
     catalog_revision: u64,
@@ -1208,6 +1493,23 @@ pub(super) struct AppEditorPanel {
     indexed_matches: Arc<Vec<usize>>,
     status: Option<String>,
     pending: bool,
+}
+
+#[derive(IntoElement)]
+struct AddAppFormPanel {
+    root: WeakEntity<RootWindow>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    width: f32,
+    viewport_height: f32,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    arguments_focus: FocusHandle,
+    browse_focus: FocusHandle,
+    draft: AddAppPanelDraft,
+    status: Option<String>,
+    pending: bool,
+    catalog_stale: bool,
 }
 
 struct AddAppPanelDraft {
@@ -1237,14 +1539,9 @@ impl AppEditorPanel {
             viewport_height,
             metrics,
             palette,
-            owner_focus: state.owner_focus.clone(),
             new_focus: state.new_focus.clone(),
-            arguments_focus: state.arguments_focus.clone(),
-            resize_focus: state.resize_focus.clone(),
-            browse_focus: state.browse_focus.clone(),
-            body_scroll: state.body_scroll.clone(),
-            collapsed: state.collapsed,
-            status: state.status.clone(),
+            has_draft: state.draft.is_some(),
+            status: state.draft.is_none().then(|| state.status.clone()).flatten(),
             filter: state.filter.clone(),
             catalog: state.catalog.clone(),
             catalog_revision: state.catalog_revision,
@@ -1257,7 +1554,33 @@ impl AppEditorPanel {
             indexed_generation: state.indexed_generation,
             indexed_matches: state.indexed_matches.clone(),
             pending: state.operation_pending(),
-            draft: state.draft.as_ref().map(|draft| AddAppPanelDraft {
+        }
+    }
+}
+
+impl AddAppFormPanel {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        state: &AppEditorState,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        width: f32,
+        viewport_height: f32,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Option<Self> {
+        let draft = state.draft.as_ref()?;
+        Some(Self {
+            root,
+            key,
+            mount,
+            width,
+            viewport_height,
+            metrics,
+            palette,
+            arguments_focus: state.arguments_focus.clone(),
+            browse_focus: state.browse_focus.clone(),
+            draft: AddAppPanelDraft {
                 label: draft.label.clone(),
                 description: draft.description.clone(),
                 path: draft.path.clone(),
@@ -1265,8 +1588,11 @@ impl AppEditorPanel {
                 show_args: draft.show_args,
                 editing: matches!(&draft.mode, DraftMode::Edit(_)),
                 scroll: draft.scroll.clone(),
-            }),
-        }
+            },
+            status: state.status.clone(),
+            pending: state.operation_pending(),
+            catalog_stale: state.catalog_stale,
+        })
     }
 }
 
@@ -1352,7 +1678,7 @@ impl RenderOnce for AppEditorPanel {
         let metrics = self.metrics;
         let mount = self.mount;
         let mut panel = div()
-            .id("app-editor")
+            .id("app-editor-catalog")
             .flex()
             .flex_col()
             .gap_y(px(metrics.item_spacing_y))
@@ -1361,276 +1687,325 @@ impl RenderOnce for AppEditorPanel {
             .text_color(appearance::to_hsla(self.palette.primary_text))
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height));
-        if let Some(draft) = self.draft {
-            let draft_id = draft.label.entity_id();
-            let checkbox_root = self.root.clone();
-            let args_state = draft.args.clone();
-            let arguments_focus = self.arguments_focus.clone();
-            let checkbox = Checkbox::new("add-app-arguments")
-                .checked(draft.show_args)
-                .disabled(self.pending)
-                .track_focus(&self.arguments_focus)
-                .accessibility_label("Add arguments")
-                .on_change(move |state, _, window, app| {
-                    let _ = checkbox_root.update(app, |root, cx| {
-                        if !root.app_editor.is_current_mount(mount)
-                            || !root.app_editor.is_current_draft(draft_id)
-                        {
-                            return;
-                        }
-                        if let Some(draft) = root.app_editor.draft.as_mut() {
-                            let enabled = state == CheckboxState::Checked;
-                            if !enabled && args_state.focus_handle(cx).is_focused(window) {
-                                arguments_focus.focus(window, cx);
-                            }
-                            draft.show_args = enabled;
-                            cx.notify();
-                        }
-                    });
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_x(px(metrics.item_spacing_x))
-                        .child(
-                            CheckboxIndicator::new()
-                                .checked(draft.show_args)
-                                .size(px(18.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(appearance::to_hsla(self.palette.control_border))
-                                .when(draft.show_args, |indicator| {
-                                    indicator.bg(appearance::to_hsla(self.palette.accent))
-                                })
-                                .items_center()
-                                .justify_center()
-                                .child(if draft.show_args { "✓" } else { "" }),
-                        )
-                        .child(Label::new("Add arguments")),
+
+        let new_root = self.root.clone();
+        let close_root = self.root.clone();
+        let refresh_root = self.root.clone();
+        let filter_text = self
+            .filter
+            .as_ref()
+            .map(|filter| catalog_filter(filter.read(app).value().as_str()))
+            .unwrap_or_default();
+        let catalog = self.catalog.clone();
+        let indexed_actions = self.indexed_actions.clone();
+        let indexed_matches = self.indexed_matches.clone();
+        let indexed_generation = self.indexed_generation;
+        let revision = self.catalog_revision;
+        let row_root = self.root.clone();
+        let saved_group_focus = self.saved_group_focus.clone();
+        let pending = self.pending;
+        let has_draft = self.has_draft;
+        let stale = self.catalog_stale;
+        let loading = self.catalog_loading;
+        let catalog_error = self.catalog_error.clone();
+        let catalog_list = list(self.catalog_list.clone(), move |slot, _, _| {
+            if slot == 0 {
+                return render_saved_catalog_group(
+                    &catalog,
+                    &filter_text,
+                    revision,
+                    mount,
+                    &row_root,
+                    &saved_group_focus,
+                    pending || has_draft,
+                    stale,
+                    loading,
+                    catalog_error.as_deref(),
+                    metrics,
                 );
-            let cancel_root = self.root.clone();
-            let submit_root = self.root.clone();
-            let browse_root = self.root.clone();
-            let path_id = draft.path.entity_id();
-            let tab_root = self.root.clone();
-            panel = panel.capture_key_down(move |event: &KeyDownEvent, window, app| {
+            }
+            let Some(&ordinal) = indexed_matches.get(slot - 1) else {
+                return div().into_any_element();
+            };
+            let Some(action) = indexed_actions.get(ordinal) else {
+                return div().into_any_element();
+            };
+            render_indexed_catalog_row(action, indexed_generation, ordinal, metrics)
+        });
+        let viewport_height = if self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            window.viewport_size().height.as_f32()
+        };
+        let reserved_height = 2.0 * metrics.panel_padding
+            + metrics.heading_text_size.max(metrics.line_height)
+            + 4.0 * metrics.row_min_height
+            + 7.0 * metrics.item_spacing_y
+            + if self.status.is_some() {
+                metrics.line_height + metrics.item_spacing_y
+            } else {
+                0.0
+            };
+        let body_height = (viewport_height - reserved_height).max(40.0);
+        panel = panel
+            .children(
+                self.filter
+                    .as_ref()
+                    .map(|filter| Input::new(filter).aria_label("Filter apps")),
+            )
+            .child(
+                div()
+                    .id("app-catalog-list")
+                    .w_full()
+                    .h(px(body_height))
+                    .flex_shrink_0()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(catalog_list.size_full()),
+            )
+            .children(self.status.map(Label::new))
+            .child(
+                Button::new("app-editor-refresh")
+                    .label("Refresh")
+                    .disabled(self.pending || self.has_draft)
+                    .on_click(move |_, window, app| {
+                        let _ = refresh_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_mount(mount) {
+                                root.refresh_app_catalog(window, cx);
+                            }
+                        });
+                    }),
+            )
+            .child(
+                Button::new("app-editor-new")
+                    .label("New App")
+                    .disabled(self.pending || self.has_draft)
+                    .track_focus(&self.new_focus)
+                    .on_click(move |_, window, app| {
+                        let _ = new_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_mount(mount) {
+                                root.new_app_draft(window, cx);
+                            }
+                        });
+                    }),
+            )
+            .child(
+                Button::new("app-editor-close")
+                    .label("Close")
+                    .disabled(self.pending || self.has_draft)
+                    .on_click(move |_, window, app| {
+                        let _ = close_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_mount(mount) {
+                                root.close_app_editor(window, cx);
+                            }
+                        });
+                    }),
+            );
+        panel
+    }
+}
+
+impl RenderOnce for AddAppFormPanel {
+    fn render(self, _window: &mut Window, _app: &mut App) -> impl IntoElement {
+        let metrics = self.metrics;
+        let mount = self.mount;
+        let key = self.key;
+        let draft = self.draft;
+        let draft_id = draft.label.entity_id();
+        let checkbox_root = self.root.clone();
+        let args_state = draft.args.clone();
+        let arguments_focus = self.arguments_focus.clone();
+        let checkbox = Checkbox::new("add-app-arguments")
+            .checked(draft.show_args)
+            .disabled(self.pending)
+            .track_focus(&self.arguments_focus)
+            .accessibility_label("Add arguments")
+            .on_change(move |state, _, window, app| {
+                let _ = checkbox_root.update(app, |root, cx| {
+                    if !root.app_editor.is_current_form_mount(key, mount)
+                        || !root.app_editor.is_current_draft(draft_id)
+                    {
+                        return;
+                    }
+                    if let Some(draft) = root.app_editor.draft.as_mut() {
+                        let enabled = state == CheckboxState::Checked;
+                        if !enabled && args_state.focus_handle(cx).is_focused(window) {
+                            arguments_focus.focus(window, cx);
+                        }
+                        draft.show_args = enabled;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_x(px(metrics.item_spacing_x))
+                    .child(
+                        CheckboxIndicator::new()
+                            .checked(draft.show_args)
+                            .size(px(18.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(appearance::to_hsla(self.palette.control_border))
+                            .when(draft.show_args, |indicator| {
+                                indicator.bg(appearance::to_hsla(self.palette.accent))
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(if draft.show_args { "✓" } else { "" }),
+                    )
+                    .child(Label::new("Add arguments")),
+            );
+        let cancel_root = self.root.clone();
+        let submit_root = self.root.clone();
+        let browse_root = self.root.clone();
+        let path_id = draft.path.entity_id();
+        let tab_root = self.root.clone();
+        let mut panel = div()
+            .id("app-editor-add-edit-form")
+            .key_context("AppEditorForm")
+            .flex()
+            .flex_col()
+            .gap_y(px(metrics.item_spacing_y))
+            .w(px(self.width))
+            .max_w_full()
+            .text_color(appearance::to_hsla(self.palette.primary_text))
+            .text_size(px(metrics.body_text_size))
+            .line_height(px(metrics.line_height))
+            .capture_key_down(move |event: &KeyDownEvent, window, app| {
                 if event.keystroke.key != "tab" || !window.is_window_active() {
                     return;
                 }
                 let _ = tab_root.update(app, |root, cx| {
-                    if root.app_editor.is_current_mount(mount)
+                    if root.app_editor.is_current_form_mount(key, mount)
                         && root.app_editor.is_current_draft(draft_id)
-                        && root.app_editor.owner_focus.contains_focused(window, cx)
+                        && root.app_editor.form_focus.contains_focused(window, cx)
                     {
                         cx.notify();
                     }
                 });
             });
-            let reserved_height = 2.0 * metrics.panel_padding
-                + metrics.heading_text_size.max(metrics.line_height)
-                + metrics.line_height
-                + metrics.row_min_height
-                + 2.0 * metrics.button_padding_y
-                + 4.0 * metrics.item_spacing_y;
-            let body_height = (self.viewport_height - reserved_height).max(40.0);
-            let body = div()
-                .id("add-app-body")
-                .flex()
-                .flex_col()
-                .gap_y(px(metrics.item_spacing_y))
-                .max_h(px(body_height))
-                .flex_shrink_0()
-                .overflow_y_scroll()
-                .track_scroll(&draft.scroll)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .child(Label::new("Label"))
-                        .child(draft.label.render("Label", self.pending)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .child(Label::new("Description"))
-                        .child(draft.description.render("Description", self.pending)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .child(Label::new("Path"))
-                        .child(draft.path.render("Path", self.pending))
-                        .child(Button::new("add-app-browse").label("Browse…").track_focus(&self.browse_focus)
-                            .disabled(self.pending).on_click(move |_, window, app| {
+
+        let reserved_height = 2.0 * metrics.panel_padding
+            + metrics.row_min_height
+            + 2.0 * metrics.button_padding_y
+            + 4.0 * metrics.item_spacing_y;
+        let body_height = (self.viewport_height - reserved_height).max(40.0);
+        let body = div()
+            .id("add-app-body")
+            .flex()
+            .flex_col()
+            .gap_y(px(metrics.item_spacing_y))
+            .max_h(px(body_height))
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .track_scroll(&draft.scroll)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .child(Label::new("Label"))
+                    .child(draft.label.render("Label", self.pending)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .child(Label::new("Description"))
+                    .child(draft.description.render("Description", self.pending)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .child(Label::new("Path"))
+                    .child(draft.path.render("Path", self.pending))
+                    .child(
+                        Button::new("add-app-browse")
+                            .label("Browse…")
+                            .track_focus(&self.browse_focus)
+                            .disabled(self.pending)
+                            .on_click(move |_, window, app| {
                                 let _ = browse_root.update(app, |root, cx| {
-                                    if root.app_editor.is_current_mount(mount) {
-                                        root.browse_app_path(draft_id, path_id, window, cx);
+                                    if root.app_editor.is_current_form_mount(key, mount) {
+                                        root.browse_app_path(
+                                            draft_id,
+                                            path_id,
+                                            key,
+                                            mount,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 });
-                            })),
-                )
-                .child(div().flex_shrink_0().child(checkbox))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .when(draft.show_args, |row| {
-                            row.child(Label::new("Args"))
-                                .child(draft.args.render("Args", self.pending))
-                        }),
-                )
-                .child(div().flex_shrink_0().children(self.status.map(Label::new)));
-            panel = panel
-                .child(Label::new(if draft.editing {
-                    "Edit App"
-                } else {
-                    "Add App"
-                }))
-                .child(body)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_x(px(metrics.item_spacing_x))
-                        .child(
-                            Button::new("add-app-submit")
-                                .label(if draft.editing { "Save" } else { "Add" })
-                                .disabled(self.pending || (draft.editing && self.catalog_stale))
-                                .on_click(move |_, window, app| {
-                                    let _ = submit_root.update(app, |root, cx| {
-                                        if root.app_editor.is_current_mount(mount)
-                                            && root.app_editor.is_current_draft(draft_id)
-                                        {
-                                            root.submit_add_app(window, cx);
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("add-app-cancel")
-                                .label("Cancel")
-                                .disabled(self.pending)
-                                .on_click(move |_, window, app| {
-                                    let _ = cancel_root.update(app, |root, cx| {
-                                        if root.app_editor.is_current_mount(mount)
-                                            && root.app_editor.is_current_draft(draft_id)
-                                        {
-                                            root.cancel_add_app(window, cx);
-                                        }
-                                    });
-                                }),
-                        ),
-                );
-        } else {
-            let new_root = self.root.clone();
-            let close_root = self.root.clone();
-            let refresh_root = self.root.clone();
-            let filter_text = self
-                .filter
-                .as_ref()
-                .map(|filter| catalog_filter(filter.read(app).value().as_str()))
-                .unwrap_or_default();
-            let catalog = self.catalog.clone();
-            let indexed_actions = self.indexed_actions.clone();
-            let indexed_matches = self.indexed_matches.clone();
-            let indexed_generation = self.indexed_generation;
-            let revision = self.catalog_revision;
-            let row_root = self.root.clone();
-            let saved_group_focus = self.saved_group_focus.clone();
-            let pending = self.pending;
-            let stale = self.catalog_stale;
-            let loading = self.catalog_loading;
-            let catalog_error = self.catalog_error.clone();
-            let catalog_list = list(self.catalog_list.clone(), move |slot, _, _| {
-                if slot == 0 {
-                    return render_saved_catalog_group(
-                        &catalog, &filter_text, revision, mount, &row_root, &saved_group_focus, pending, stale,
-                        loading, catalog_error.as_deref(), metrics,
-                    );
-                }
-                let Some(&ordinal) = indexed_matches.get(slot - 1) else { return div().into_any_element(); };
-                let Some(action) = indexed_actions.get(ordinal) else { return div().into_any_element(); };
-                render_indexed_catalog_row(action, indexed_generation, ordinal, metrics)
-            });
-            let viewport_height = if self.viewport_height > 0.0 {
-                self.viewport_height
-            } else {
-                window.viewport_size().height.as_f32()
-            };
-            let reserved_height = 2.0 * metrics.panel_padding
-                + metrics.heading_text_size.max(metrics.line_height)
-                + 4.0 * metrics.row_min_height
-                + 7.0 * metrics.item_spacing_y
-                + if self.status.is_some() { metrics.line_height + metrics.item_spacing_y } else { 0.0 };
-            let body_height = (viewport_height - reserved_height).max(40.0);
-            panel = panel
-                .children(
-                    self.filter
-                        .as_ref()
-                        .map(|filter| Input::new(filter).aria_label("Filter apps")),
-                )
-                .child(
-                    div()
-                        .id("app-catalog-list")
-                        .w_full()
-                        .h(px(body_height))
-                        .flex_shrink_0()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(catalog_list.size_full()),
-                )
-                .children(self.status.map(Label::new))
-                .child(
-                    Button::new("app-editor-refresh")
-                        .label("Refresh")
-                        .disabled(self.pending)
-                        .on_click(move |_, window, app| {
-                            let _ = refresh_root.update(app, |root, cx| {
-                                if root.app_editor.is_current_mount(mount) {
-                                    root.refresh_app_catalog(window, cx);
-                                }
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("app-editor-new")
-                        .label("New App")
-                        .disabled(self.pending)
-                        .track_focus(&self.new_focus)
-                        .on_click(move |_, window, app| {
-                            let _ = new_root.update(app, |root, cx| {
-                                if root.app_editor.is_current_mount(mount) {
-                                    root.new_app_draft(window, cx);
-                                }
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("app-editor-close")
-                        .label("Close")
-                        .disabled(self.pending)
-                        .on_click(move |_, window, app| {
-                            let _ = close_root.update(app, |root, cx| {
-                                if root.app_editor.is_current_mount(mount) {
-                                    root.close_app_editor(window, cx);
-                                }
-                            });
-                        }),
-                );
-        }
+                            }),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(checkbox))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .when(draft.show_args, |row| {
+                        row.child(Label::new("Args"))
+                            .child(draft.args.render("Args", self.pending))
+                    }),
+            )
+            .children(self.status.map(Label::new));
+        panel = panel
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_x(px(metrics.item_spacing_x))
+                    .child(
+                        Button::new("add-app-submit")
+                            .label(if draft.editing { "Save" } else { "Add" })
+                            .disabled(
+                                self.pending || (draft.editing && self.catalog_stale),
+                            )
+                            .on_click(move |_, window, app| {
+                                let _ = submit_root.update(app, |root, cx| {
+                                    if root.app_editor.is_current_form_mount(key, mount)
+                                        && root.app_editor.is_current_draft(draft_id)
+                                    {
+                                        root.submit_add_app(window, cx);
+                                    }
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("add-app-cancel")
+                            .label("Cancel")
+                            .disabled(self.pending)
+                            .on_click(move |_, window, app| {
+                                let _ = cancel_root.update(app, |root, cx| {
+                                    root.cancel_app_editor_form(key, mount, window, cx);
+                                });
+                            }),
+                    ),
+            );
         panel
     }
 }
 
 fn floating_frame(
-    panel: AppEditorPanel,
+    panel: AnyElement,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    collapsed: bool,
+    close_blocked: bool,
+    owner_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    body_scroll: Option<ScrollHandle>,
+    title: &'static str,
     rect: floating_workspace::FittedFloatingRect,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
@@ -1639,15 +2014,24 @@ fn floating_frame(
     window: &Window,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
-    let rect = app_editor_frame_rect(rect, panel.collapsed);
-    let mount = panel.mount;
+    let rect = app_editor_frame_rect(rect, collapsed);
     let root = cx.entity().downgrade();
-    let owner_focus = panel.owner_focus.clone();
-    let resize_focus = panel.resize_focus.clone();
-    let body_scroll = panel.body_scroll.clone();
-    let collapsed = panel.collapsed;
-    let pending = panel.pending;
-    let close_blocked = pending || panel.draft.is_some();
+    let id_suffix = match key {
+        FLOATING_KEY => "catalog".to_owned(),
+        floating_workspace::FloatingWindowKey::AppEditorForm(id) => {
+            format!("form-{}-{}", id.0, id.1)
+        }
+        _ => "stale".to_owned(),
+    };
+    let title_id = format!("app-editor-floating-titlebar-{id_suffix}");
+    let drag_id = format!("app-editor-floating-drag-region-{id_suffix}");
+    let close_id = format!("app-editor-window-close-{id_suffix}");
+    let collapse_id = format!("app-editor-collapse-{id_suffix}");
+    let resize_id = format!("app-editor-floating-resize-handle-{id_suffix}");
+    let content_id = format!("app-editor-floating-content-{id_suffix}");
+    let body_id = format!("app-editor-floating-body-scroll-{id_suffix}");
+    let frame_id = format!("app-editor-floating-frame-{id_suffix}");
+    let aria = format!("{title} floating window");
     let title_payload = super::FloatingWorkspacePointerPayload {
         capture: title_capture,
         resize: None,
@@ -1665,9 +2049,9 @@ fn floating_frame(
     let close_root = root.clone();
     let collapse_root = root.clone();
     let title_bar = div()
-        .id("app-editor-floating-titlebar")
+        .id(SharedString::from(title_id))
         .role(Role::Group)
-        .aria_label("App Editor title bar")
+        .aria_label(format!("{title} title bar"))
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -1679,9 +2063,9 @@ fn floating_frame(
         .text_color(appearance::to_hsla(palette.primary_text))
         .child(
             div()
-                .id("app-editor-floating-drag-region")
+                .id(SharedString::from(drag_id))
                 .role(Role::Group)
-                .aria_label("App Editor title bar drag region")
+                .aria_label(format!("{title} title bar drag region"))
                 .flex()
                 .flex_1()
                 .h_full()
@@ -1699,36 +2083,40 @@ fn floating_frame(
                     }),
                 )
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
-                .child(Label::new("App Editor").text_size(px(metrics.heading_text_size))),
+                .child(Label::new(title).text_size(px(metrics.heading_text_size))),
         )
         .child(
-            Button::new("app-editor-collapse")
+            Button::new(SharedString::from(collapse_id))
                 .label(if collapsed { "▢" } else { "—" })
                 .on_click(move |_, window, app| {
                     let _ = collapse_root.update(app, |root, cx| {
-                        root.toggle_app_editor_collapsed(mount, window, cx);
+                        root.toggle_app_editor_collapsed(key, mount, window, cx);
                     });
                 }),
         )
         .child(
-            Button::new("app-editor-window-close")
+            Button::new(SharedString::from(close_id))
                 .label("Close")
                 .disabled(close_blocked)
                 .on_click(move |_, window, app| {
-                    let _ = close_root.update(app, |root, cx| {
-                        root.close_app_editor_frame(mount, window, cx);
+                    let _ = close_root.update(app, |root, cx| match key {
+                        FLOATING_KEY => root.close_app_editor_frame(mount, window, cx),
+                        floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                            root.close_app_editor_form_frame(key, mount, window, cx)
+                        }
+                        _ => {}
                     });
                 }),
         );
     let resize_handle = div()
-        .id("app-editor-floating-resize-handle")
+        .id(SharedString::from(resize_id))
         .absolute()
         .right_0()
         .bottom_0()
         .size(px(26.0))
         .cursor(CursorStyle::ResizeUpLeftDownRight)
         .role(Role::Button)
-        .aria_label("Resize App Editor window")
+        .aria_label(format!("Resize {title} window"))
         .key_context("AppEditor")
         .track_focus(&resize_focus)
         .tab_index(0)
@@ -1750,7 +2138,7 @@ fn floating_frame(
         .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
             if event.keystroke.modifiers == Modifiers::default()
                 && root.resize_floating_workspace_by_key(
-                    FLOATING_KEY,
+                    key,
                     mount,
                     event.keystroke.key.as_str(),
                     window,
@@ -1762,31 +2150,39 @@ fn floating_frame(
         }))
         .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
     let focused = owner_focus.contains_focused(window, cx) || resize_focus.is_focused(window);
+    let mut body_content = div()
+        .id(SharedString::from(body_id))
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .p(px(metrics.panel_padding))
+        .child(panel);
+    if let Some(scroll) = body_scroll.as_ref() {
+        body_content = body_content
+            .overflow_y_scroll()
+            .track_scroll(scroll);
+    } else {
+        body_content = body_content.overflow_hidden();
+    }
     let body = div()
-        .id("app-editor-floating-content")
+        .id(SharedString::from(content_id))
         .relative()
         .flex()
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(
-            div()
-                .id("app-editor-floating-body-scroll")
-                .flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&body_scroll)
-                .p(px(metrics.panel_padding))
-                .child(panel),
-        )
+        .child(body_content)
         .child(resize_handle);
-    let body = if collapsed { div().into_any_element() } else { body.into_any_element() };
+    let body = if collapsed {
+        div().into_any_element()
+    } else {
+        body.into_any_element()
+    };
     floating_workspace::floating_frame(
-        SharedString::from("app-editor-floating-frame"),
-        "App Editor floating window",
+        SharedString::from(frame_id),
+        aria,
         rect,
         appearance::to_hsla(palette.panel_surface),
         appearance::to_hsla(if focused {
@@ -1800,27 +2196,28 @@ fn floating_frame(
     )
     .track_focus(&owner_focus)
     .key_context("AppEditor")
+    .occlude()
     .on_drop(cx.listener(move |root, paths: &ExternalPaths, window, cx| {
-        if root.app_editor.is_current_mount(mount) {
+        if root.floating_workspace_mount_is_current(key, mount, cx) {
             root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
         }
     }))
     .capture_any_mouse_down(cx.listener(move |root, _, _, cx| {
-        if root.app_editor.is_current_mount(mount) {
+        if root.floating_workspace_mount_is_current(key, mount, cx) {
             root.capture_root_pointer_down(cx);
         }
     }))
     .on_mouse_down(
         MouseButton::Left,
         cx.listener(move |root, _, window, cx| {
-            root.raise_floating_utility_preserving_child_focus(FLOATING_KEY, mount, window, cx);
+            root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
         }),
     )
     .on_drag_move(cx.listener(
         move |root, event: &DragMoveEvent<super::FloatingWorkspacePointerPayload>, _, cx| {
             let payload = event.drag(cx).clone();
             root.update_floating_workspace_pointer_drag(
-                FLOATING_KEY,
+                key,
                 &payload,
                 event.event.position,
                 cx,
@@ -2035,6 +2432,69 @@ mod tests {
         assert!(!workspace.finish_capture(stale_capture));
         assert_eq!(workspace.focused_window(), Some(super::FLOATING_KEY));
         assert_eq!(workspace.preferred_size(super::FLOATING_KEY, super::FLOATING_DEFAULT_SIZE), preferred);
+    }
+
+    #[test]
+    fn app_editor_form_mount_is_distinct_and_retirement_preserves_catalog() {
+        let catalog_owner = super::utility_mount::MountOwner::default();
+        let form_owner = super::utility_mount::MountOwner::default();
+        let mut workspace = super::floating_workspace::FloatingWorkspace::default();
+
+        let catalog_receipt = catalog_owner.attach();
+        let catalog_mount = floating_mount_identity(&catalog_receipt);
+        workspace.mount(super::FLOATING_KEY, catalog_mount);
+        let catalog_size = super::PreferredWindowSize {
+            width: 810.0,
+            height: 590.0,
+        };
+        assert!(workspace.set_preferred_size(super::FLOATING_KEY, catalog_size));
+
+        let first_form_receipt = form_owner.attach();
+        let first_form_key = super::form_window_key(&first_form_receipt);
+        let first_form_mount = floating_mount_identity(&first_form_receipt);
+        assert_ne!(first_form_key, super::FLOATING_KEY);
+        workspace.mount(first_form_key, first_form_mount);
+        assert!(workspace.set_preferred_size(
+            first_form_key,
+            super::PreferredWindowSize {
+                width: 700.0,
+                height: 500.0,
+            },
+        ));
+        let stale_drag = workspace
+            .reserve_capture(
+                first_form_key,
+                first_form_mount,
+                super::floating_workspace::PointerKind::Move,
+            )
+            .unwrap();
+
+        form_owner.retire();
+        let replacement_receipt = form_owner.attach();
+        let replacement_key = super::form_window_key(&replacement_receipt);
+        let replacement_mount = floating_mount_identity(&replacement_receipt);
+        assert_ne!(replacement_key, first_form_key);
+        workspace.retire(first_form_key);
+        workspace.mount(replacement_key, replacement_mount);
+
+        assert!(!workspace.capture_is_current(stale_drag));
+        assert!(workspace.is_mounted(super::FLOATING_KEY, catalog_mount));
+        assert!(workspace.is_mounted(replacement_key, replacement_mount));
+        assert_eq!(
+            workspace.preferred_size(super::FLOATING_KEY, catalog_size),
+            catalog_size
+        );
+        assert_eq!(
+            workspace.preferred_size(
+                replacement_key,
+                super::FORM_FLOATING_DEFAULT_SIZE,
+            ),
+            super::FORM_FLOATING_DEFAULT_SIZE
+        );
+        assert_eq!(
+            workspace.mounted_order(),
+            [super::FLOATING_KEY, replacement_key]
+        );
     }
 
     #[test]

@@ -10,6 +10,8 @@ Select `target_repair_ui_uses_explicit_typed_picker_and_confirm`, `target_repair
 
 `G06-EGUI-PLUGIN-APP-EDITORS` verifies the actual owned Add App draft label and Cancel. `G06-EGUI-CUSTOM-ACTION-SAVE` verifies an invalid path keeps the draft and an exact valid path persists it. `G06-EGUI-EXISTING-ACTION-EDIT` verifies prefilled values, Cancel and Save with the exact optional arguments. `G06-EGUI-ACTION-REMOVE-REPAIR` verifies the typed replacement path and saved row. `G06-EGUI-REPAIR-FILE-PICKER-CANCEL` verifies owned picker cancellation. `G06-EGUI-REPAIR-NATIVE-FILE-SELECTION` verifies the selected exact file populates the draft, restores focus and commits only after explicit confirmation. Folder selection, repair failure/recovery and GPUI remain pending. [Validation log](../VALIDATION_LOG.md)
 
+Add and checked Edit now open a separate attached form while keeping the App Editor catalog, filter and list mounted. The form retains the checked draft and native Browse owner across Save and Cancel. Matched Windows replay and true Repair remain open. [App authoring frame checkpoint](../CHECKPOINTS.md#p002g06-standalone-attached-add-and-edit-app)
+
 ## First native Add App packet
 
 1. Move Add App candidate validation into `src/actions` and reuse it from the existing egui Add adapter. Require an existing nonempty Path, retain Label and Description exactly, and keep exact nonblank Args when enabled. Add appends one row through `actions::update_actions`, including duplicate labels or paths. Preserve the egui indexed-tail publication and the separate Edit and Repair owners.

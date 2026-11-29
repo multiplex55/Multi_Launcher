@@ -26,6 +26,7 @@ pub(super) enum FloatingWindowKey {
     MultiManagerPaths,
     Settings,
     AppEditor,
+    AppEditorForm(AppEditorFormWindowId),
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
@@ -41,6 +42,9 @@ pub(super) struct ClipboardModifyWindowId(pub u64, pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct SnippetsWindowId(pub u64, pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct AppEditorFormWindowId(pub u64, pub u64);
 
 pub(super) const HASH_GENERATOR_WINDOW: FloatingWindowKey = FloatingWindowKey::HashGenerator;
 

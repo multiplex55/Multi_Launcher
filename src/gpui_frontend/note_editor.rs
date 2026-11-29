@@ -2224,7 +2224,8 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
             | floating_workspace::FloatingWindowKey::Settings
-            | floating_workspace::FloatingWindowKey::AppEditor => 0,
+            | floating_workspace::FloatingWindowKey::AppEditor
+            | floating_workspace::FloatingWindowKey::AppEditorForm(_) => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -3633,7 +3634,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
             | floating_workspace::FloatingWindowKey::Settings
-            | floating_workspace::FloatingWindowKey::AppEditor => None,
+            | floating_workspace::FloatingWindowKey::AppEditor
+            | floating_workspace::FloatingWindowKey::AppEditorForm(_) => None,
         };
         if let Some(source) = quick_parent.as_ref() {
             let existing = view.read(cx);
