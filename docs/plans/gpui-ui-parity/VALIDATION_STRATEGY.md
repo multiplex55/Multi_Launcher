@@ -1,5 +1,7 @@
 # Validation strategy
 
+Record representative actual captures, their provenance and structural differences using the [visual parity directive](VISUAL_PARITY.md).
+
 **Planning status:** no validation in this document has been run. Commands below are verified source-based examples or clearly identified requirements for future tests. Evidence fields must remain pending until an execution receipt exists.
 
 **Reference inspected:** `multiplex55/Multi_Launcher` master at `f7bc610a86bcad1c14b69dce65b1d804df1b7934`, merged November 21, 2026. The implementation bootstrap records its actual base and reconciles later changes before relying on this reference.

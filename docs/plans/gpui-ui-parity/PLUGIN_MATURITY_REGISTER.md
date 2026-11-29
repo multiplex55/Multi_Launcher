@@ -1,5 +1,7 @@
 # Plugin Maturity Register
 
+Stage 3 also requires recognizable ordinary structure and representative actual visual comparison. Broader visual refinement and final acceptance remain at Stage 4 and Stage 5. [Visual parity directive](VISUAL_PARITY.md)
+
 The built-in inventory comes from the [passive stock declaration](../../../src/plugin.rs#L128) shared with PluginManager registration. It has 91 identifiers on Windows and 89 on other platforms. Only built-in `file_operations` and `downloads_triage` are registration-gated to Windows. Runtime support and GPUI admission can be narrower. Dynamic libraries are tracked in the original parity matrix. [Installed GPUI provider list](../../../src/gpui_frontend/search_providers.rs#L211) · [GPUI dispatch](../../../src/gpui_frontend.rs)
 
 Each row describes the registered route as scoped here. Shared services, a registered identifier, an item in Help, an admitted Search row and functional execution are distinct. Stage 2 requires focused working-route evidence. Stage 3 requires essential native smoke for that workflow. Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md), [Goal Register](GOAL_REGISTER.md) and [original parity matrix](PARITY_MATRIX.md).

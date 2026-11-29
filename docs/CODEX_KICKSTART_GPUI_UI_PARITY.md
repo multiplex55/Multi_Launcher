@@ -12,7 +12,7 @@ Use these steps at startup, resumption, plan reconstruction, after compaction, a
 2. Read this Kickstart, [AGENTS.md](../AGENTS.md), nested instructions and the current agent configuration.
 3. Read the authoritative [User Priorities](plans/gpui-ui-parity/USER_PRIORITIES.md).
 4. Read the [Daily-Driver Windowing contract](plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md).
-5. Read the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md).
+5. Read the [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) and [Visual Parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md).
 6. Read the [Plugin Maturity Register](plans/gpui-ui-parity/PLUGIN_MATURITY_REGISTER.md).
 7. Read the [Daily-Driver Readiness Register](plans/gpui-ui-parity/DAILY_DRIVER_READINESS.md).
 8. Reconcile [Progress](plans/gpui-ui-parity/PROGRESS.md) and [Checkpoints](plans/gpui-ui-parity/CHECKPOINTS.md) with the actual branch, source and working tree.

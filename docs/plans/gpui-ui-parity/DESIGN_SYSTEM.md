@@ -1,5 +1,7 @@
 # Visual design contract
 
+Use [actual egui references and paired GPUI captures](VISUAL_PARITY.md) to establish control placement, grouping, density and window proportions.
+
 Status: G04 appearance mapping is implemented and verified with scoped token tests and native Hash behavior on the default and egui-saved larger profiles. Comparable desktop screenshots and narrow-window visual acceptance remain pending.
 
 ## Preserve the application while improving presentation

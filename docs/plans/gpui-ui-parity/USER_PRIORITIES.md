@@ -1,5 +1,7 @@
 # GPUI migration user priorities
 
+Apply [screenshot-guided structural parity](VISUAL_PARITY.md) within this feature order, beginning with P0 and the immediately relevant P1 tools.
+
 This is the authority for user-defined migration scheduling on `feat/gpui-ui-parity`. Deliver a genuinely usable GPUI daily driver as early as possible by migrating frequently used workflows in breadth. Complete the original GUI-by-GUI parity program afterward, using the shared application engine and preserving egui compatibility, data integrity, verified behavior and all original acceptance criteria. G00–G26 retain their existing scope and owners.
 
 ## Implementation maturity

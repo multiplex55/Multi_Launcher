@@ -1,5 +1,7 @@
 # Codex Goal: complete Multi Launcher GPUI UI parity
 
+Use the [screenshot-guided visual parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md) for structural comparisons and ordinary daily-driver acceptance.
+
 **Required startup and resumption.** Every Planner, Implementer, Reviewer and orchestrator follows the [Kickstart startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md) governs user-defined scheduling. The [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) governs batching and verification. This Goal defines scope and final acceptance. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
 
 ## Assignment
