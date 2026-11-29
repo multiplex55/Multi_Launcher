@@ -192,6 +192,7 @@ pub(super) struct GestureEditor {
     snapshot: Option<GestureEditorSnapshot>,
     selected: Option<usize>,
     selected_basis: Option<multi_launcher::mouse_gestures::db::GestureEntry>,
+    selected_query: Option<usize>,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
     renaming: bool,
@@ -235,7 +236,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -411,6 +412,7 @@ impl GestureEditor {
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
         self.selected = Some(index);
+        self.selected_query = row.bindings.iter().position(|binding| binding.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
         self.selected_basis = Some(row.clone());
         self.renaming = false;
         self.pending_projection = Some(RowProjection::Selection);
@@ -425,7 +427,7 @@ impl GestureEditor {
             self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Query) {
-            let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+            let binding = self.selected_query.and_then(|index| row.bindings.get(index));
             self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
             self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
         }
@@ -456,7 +458,7 @@ impl GestureEditor {
     fn dirty(&self, cx: &App) -> bool {
         let preferences = self.snapshot.as_ref().is_some_and(|snapshot| self.enabled != snapshot.enabled || self.practice != snapshot.practice_mode);
         let row = self.selected_basis.as_ref().is_some_and(|row| {
-            let binding = row.bindings.iter().find(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+            let binding = self.selected_query.and_then(|index| row.bindings.get(index));
             let executable = row.bindings.iter().find(|item| editable_executable(item));
             let projection = self.pending_projection;
             projection != Some(RowProjection::Selection)
@@ -682,6 +684,7 @@ impl GestureEditor {
                             if deleted {
                                 view.selected = None;
                                 view.selected_basis = None;
+                                view.selected_query = None;
                                 view.status = Some("Gesture deleted.".into());
                             }
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
@@ -690,12 +693,14 @@ impl GestureEditor {
                                 view.selected_basis = view.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)).cloned();
                                 view.pending_projection = if added {
                                     view.selected = Some(index);
+                                    view.selected_query = None;
                                     view.renaming = false;
                                     add_rename = true;
                                     Some(RowProjection::Selection)
                                 } else if directions {
                                     Some(RowProjection::Directions)
                                 } else if new_query {
+                                    view.selected_query = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
                                     Some(RowProjection::Query)
                                 } else if execute && view.selected_basis.as_ref().is_some_and(|row| row.bindings.iter().any(editable_executable)) {
                                     Some(RowProjection::Execute)
@@ -1063,20 +1068,39 @@ impl GestureEditor {
             let tokens = view.tokens.read(cx).value().to_string();
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
         })));
-        let binding = row.bindings.iter().position(|item| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+        let binding = self.selected_query;
         let query_mount = self.mount.clone();
         let query_row = row.clone();
-        if binding.is_none() {
-            return panel.child(Button::new("gesture-bind-query").label("Bind Set Query").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(Button::new("gesture-bind-query").label("Bind Set Query").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
                 if query_mount.is_current() && query_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&query_row) {
                     view.open_query_binding(index, query_row.clone(), window, cx);
                 }
-            })));
+        })));
+        for (binding_index, entry) in row.bindings.iter().enumerate().filter(|(_, item)| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery) {
+            let mount = self.mount.clone();
+            let expected = row.clone();
+            panel = panel.child(Button::new(("gesture-query-binding", binding_index))
+                .label(entry.label.clone()).selected(binding == Some(binding_index)).disabled(busy || self.dirty(cx))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !view.busy && !view.dirty(cx) && mount.is_current() && mount.matches(&view.mount)
+                        && view.current(window, cx) && view.selected == Some(index)
+                        && view.selected_basis.as_ref() == Some(&expected)
+                        && view.selected_query != Some(binding_index)
+                    {
+                        view.selected_query = Some(binding_index);
+                        view.pending_projection = Some(RowProjection::Query);
+                        view.project_pending_row(window, cx);
+                        cx.notify();
+                    }
+                })));
         }
+        if binding.is_none() { return panel; }
+        let query_mount = self.mount.clone();
+        let query_row = row.clone();
         panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
         panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
         panel = panel.child(Button::new("gesture-save-query").label("Save Set Query").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
-            if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) { return; }
+            if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) || view.selected_query != binding { return; }
             let label = view.binding.read(cx).value().to_string();
             let query = view.query.read(cx).value().to_string();
             view.run(Some(GestureEdit::SetQuery { index, expected: query_row.clone(), binding, label, query }), window, cx);
