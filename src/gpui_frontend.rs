@@ -3620,12 +3620,13 @@ fn intercept_root_pane_escape(
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane");
     let note_editor = context_stack_has_primary(&event.context_stack, "NoteEditorPane")
         || context_stack_has_primary(&event.context_stack, "NoteEditorWindow");
+    let calculation_pad = context_stack_has_primary(&event.context_stack, "CalculationPad");
     let multi_manager = context_stack_has_primary(&event.context_stack, "MultiManagerPane");
     let multi_manager_paths = context_stack_has_primary(&event.context_stack, "MultiManagerPathsPane");
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !quick_notes && !note_editor && !multi_manager && !multi_manager_paths && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -3671,6 +3672,29 @@ fn intercept_root_pane_escape(
         || !state.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
         || !state.native_window.is_some_and(|native| receipt.hwnd == native.identity.hwnd
             && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)) { return false; }
+    if calculation_pad {
+        let view = state.calculation_pad_view.clone();
+        let mount = view
+            .as_ref()
+            .map(|view| view.read(cx).floating_mount_identity());
+        let workspace_mounted = mount.is_some_and(|mount| {
+            state.floating_workspace.is_mounted(
+                floating_workspace::CALCULATION_PAD_WINDOW,
+                mount,
+            )
+        });
+        let handled = view.zip(mount).is_some_and(|(view, mount)| {
+            workspace_mounted
+                && view.update(cx, |view, cx| {
+                    view.floating_mount_is_current(mount)
+                        && view.handle_escape(window, cx, receipt.held)
+                })
+        });
+        if handled && !receipt.held {
+            root.update(cx, |root, _| root.pane_escape_latched = true);
+        }
+        return handled;
+    }
     if plugin_editor {
         let view = state.plugin_editor.clone();
         return view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, Some(receipt.held))));
@@ -3754,6 +3778,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
         && !context_stack_has_primary(context_stack, "NoteEditorPane")
+        && !context_stack_has_primary(context_stack, "CalculationPad")
         && !context_stack_has_primary(context_stack, "MultiManagerPane")
         && !context_stack_has_primary(context_stack, "DownloadsTriagePane")
         && !context_stack_has_primary(context_stack, "PluginEditorPane")
@@ -5639,24 +5664,40 @@ impl RootWindow {
         }
     }
 
-    fn floating_note_capture_is_current(
+    fn floating_workspace_mount_is_current(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        cx: &App,
+    ) -> bool {
+        self.floating_workspace.is_mounted(key, mount)
+            && match key {
+                floating_workspace::FloatingWindowKey::HashGenerator => false,
+                floating_workspace::FloatingWindowKey::NoteEditor(_) => self
+                    .note_editors
+                    .editor_by_window_key(key, cx)
+                    .is_some_and(|editor| {
+                        let view = editor.read(cx);
+                        view.open && view.floating_mount_identity() == mount
+                    }),
+                floating_workspace::FloatingWindowKey::CalculationPad => self
+                    .calculation_pad_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+            }
+    }
+
+    fn floating_workspace_capture_is_current(
         &self,
         payload: floating_workspace::PointerCapturePayload,
         cx: &App,
     ) -> bool {
-        let floating_workspace::FloatingWindowKey::NoteEditor(_) = payload.window else {
-            return false;
-        };
         self.floating_workspace.capture_is_current(payload)
-            && self.floating_workspace.is_mounted(payload.window, payload.mount)
-            && self.note_editors.editor_by_window_key(payload.window, cx).is_some_and(|editor| {
-                let view = editor.read(cx);
-                view.open && view.floating_mount_identity() == payload.mount
-            })
-            && self.floating_note_host_is_current()
+            && self.floating_workspace_mount_is_current(payload.window, payload.mount, cx)
+            && self.floating_workspace_host_is_current()
     }
 
-    fn floating_note_host_is_current(&self) -> bool {
+    fn floating_workspace_host_is_current(&self) -> bool {
         !self.restart_admission.is_fenced()
             && self.native_window.is_some_and(|native| {
                 current_foreground_identity() == Some(native.identity)
@@ -5669,27 +5710,37 @@ impl RootWindow {
             })
     }
 
-    fn raise_floating_note_window(
+    fn raise_floating_workspace_window(
         &mut self,
         key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.note_editors.editor_by_window_key(key, cx) else {
-            return;
-        };
-        if !editor.read(cx).open || !self.floating_note_host_is_current() {
+        if !self.floating_workspace_mount_is_current(key, mount, cx)
+            || !self.floating_workspace_host_is_current()
+        {
             return;
         }
         if self.floating_workspace.raise(key) {
-            if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
-                editor.update(cx, |view, cx| view.ensure_focus(window, cx));
+            match key {
+                floating_workspace::FloatingWindowKey::NoteEditor(_) => {
+                    if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
+                        editor.update(cx, |view, cx| view.ensure_focus(window, cx));
+                    }
+                }
+                floating_workspace::FloatingWindowKey::CalculationPad => {
+                    if let Some(view) = &self.calculation_pad_view {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
+                floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
         }
     }
 
-    fn begin_floating_note_pointer_capture(
+    fn begin_floating_workspace_pointer_capture(
         &mut self,
         payload: &FloatingWorkspacePointerPayload,
         position: Point<Pixels>,
@@ -5697,13 +5748,8 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let key = payload.capture.window;
-        if !matches!(key, floating_workspace::FloatingWindowKey::NoteEditor(_))
-            || !self.floating_workspace.is_mounted(key, payload.capture.mount)
-            || !self.note_editors.editor_by_window_key(key, cx).is_some_and(|editor| {
-                let view = editor.read(cx);
-                view.open && view.floating_mount_identity() == payload.capture.mount
-            })
-            || !self.floating_note_host_is_current()
+        if !self.floating_workspace_mount_is_current(key, payload.capture.mount, cx)
+            || !self.floating_workspace_host_is_current()
             || !self.floating_workspace.begin_capture(
                 payload.capture,
                 position.x.as_f32(),
@@ -5713,20 +5759,35 @@ impl RootWindow {
         {
             return;
         }
-        if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
-            match payload.capture.kind {
-                floating_workspace::PointerKind::Move => {
-                    editor.update(cx, |view, cx| view.focus_content(window, cx));
-                }
-                floating_workspace::PointerKind::Resize => {
-                    editor.update(cx, |view, cx| view.focus_resize_handle(window, cx));
+        match key {
+            floating_workspace::FloatingWindowKey::NoteEditor(_) => {
+                if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
+                    match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            editor.update(cx, |view, cx| view.focus_content(window, cx));
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            editor.update(cx, |view, cx| view.focus_resize_handle(window, cx));
+                        }
+                    }
                 }
             }
+            floating_workspace::FloatingWindowKey::CalculationPad => {
+                if let Some(view) = &self.calculation_pad_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus_content(window, cx),
+                        floating_workspace::PointerKind::Resize => {
+                            view.focus_resize_handle(window, cx)
+                        }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
     }
 
-    fn update_floating_note_pointer_drag(
+    fn update_floating_workspace_pointer_drag(
         &mut self,
         target: floating_workspace::FloatingWindowKey,
         payload: &FloatingWorkspacePointerPayload,
@@ -5734,8 +5795,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if payload.capture.window != target
-            || !matches!(target, floating_workspace::FloatingWindowKey::NoteEditor(_))
-            || !self.floating_note_capture_is_current(payload.capture, cx)
+            || !self.floating_workspace_capture_is_current(payload.capture, cx)
         {
             return;
         }
@@ -5751,37 +5811,82 @@ impl RootWindow {
                     available,
                 )
             }
-            floating_workspace::PointerKind::Resize => self.floating_workspace.update_resize(
-                payload.capture,
-                position.x.as_f32(),
-                position.y.as_f32(),
-                note_editor::FLOATING_MIN_SIZE,
-                note_editor::FLOATING_MAX_SIZE,
-            ),
+            floating_workspace::PointerKind::Resize => {
+                let Some((minimum, maximum, _)) =
+                    self.floating_workspace_size_policy(target, cx)
+                else {
+                    return;
+                };
+                self.floating_workspace.update_resize(
+                    payload.capture,
+                    position.x.as_f32(),
+                    position.y.as_f32(),
+                    minimum,
+                    maximum,
+                )
+            }
         };
         if changed {
             cx.notify();
         }
     }
 
-    fn resize_floating_note_by_key(
+    fn floating_workspace_size_policy(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+        cx: &App,
+    ) -> Option<(PreferredWindowSize, PreferredWindowSize, PreferredWindowSize)> {
+        match key {
+            floating_workspace::FloatingWindowKey::NoteEditor(_) => {
+                let editor = self.note_editors.editor_by_window_key(key, cx)?;
+                Some((
+                    note_editor::FLOATING_MIN_SIZE,
+                    note_editor::FLOATING_MAX_SIZE,
+                    editor.read(cx).preferred_size(),
+                ))
+            }
+            floating_workspace::FloatingWindowKey::CalculationPad => Some((
+                calculation_pad::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.calculation_pad_view
+                    .as_ref()
+                    .map(|view| view.read(cx).preferred_size())?,
+            )),
+            floating_workspace::FloatingWindowKey::HashGenerator => None,
+        }
+    }
+
+    fn resize_floating_workspace_by_key(
         &mut self,
         key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
         key_name: &str,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !matches!(key, floating_workspace::FloatingWindowKey::NoteEditor(_))
-            || !self.floating_note_host_is_current()
-            || !self.note_editors.editor_by_window_key(key, cx).is_some_and(|editor| {
-                editor.read(cx).resize_handle_is_focused(window)
-            })
+        if !self.floating_workspace_mount_is_current(key, mount, cx)
+            || !self.floating_workspace_host_is_current()
         {
             return false;
         }
-        let fallback = self.note_editors.editor_by_window_key(key, cx)
-            .map(|editor| editor.read(cx).preferred_size())
-            .unwrap_or(note_editor::FLOATING_FACTORY_SIZE);
+        let resize_focused = match key {
+            floating_workspace::FloatingWindowKey::NoteEditor(_) => self
+                .note_editors
+                .editor_by_window_key(key, cx)
+                .is_some_and(|editor| editor.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::CalculationPad => self
+                .calculation_pad_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::HashGenerator => false,
+        };
+        if !resize_focused {
+            return false;
+        }
+        let Some((minimum, maximum, fallback)) = self.floating_workspace_size_policy(key, cx)
+        else {
+            return false;
+        };
         let mut preferred = self.floating_workspace.preferred_size(key, fallback);
         let step = match key_name {
             "ArrowLeft" => { preferred.width -= 16.0; true }
@@ -5796,20 +5901,14 @@ impl RootWindow {
         if !self.floating_workspace.raise(key) {
             return false;
         }
-        preferred.width = preferred.width.clamp(
-            note_editor::FLOATING_MIN_SIZE.width,
-            note_editor::FLOATING_MAX_SIZE.width,
-        );
-        preferred.height = preferred.height.clamp(
-            note_editor::FLOATING_MIN_SIZE.height,
-            note_editor::FLOATING_MAX_SIZE.height,
-        );
+        preferred.width = preferred.width.clamp(minimum.width, maximum.width);
+        preferred.height = preferred.height.clamp(minimum.height, maximum.height);
         self.floating_workspace.set_preferred_size(key, preferred);
         cx.notify();
         true
     }
 
-    fn finish_floating_note_pointer_capture(
+    fn finish_floating_workspace_pointer_capture(
         &mut self,
         event: &MouseUpEvent,
         cx: &mut Context<Self>,
@@ -5820,7 +5919,7 @@ impl RootWindow {
         let Some(capture) = self.floating_workspace.active_capture() else {
             return;
         };
-        if !self.floating_note_capture_is_current(capture.payload, cx) {
+        if !self.floating_workspace_capture_is_current(capture.payload, cx) {
             if self.floating_workspace.finish_capture(capture.payload) {
                 cx.notify();
             }
@@ -5848,12 +5947,19 @@ impl RootWindow {
                     );
                 }
                 floating_workspace::PointerKind::Resize => {
+                    let Some((minimum, maximum, _)) =
+                        self.floating_workspace_size_policy(capture.payload.window, cx)
+                    else {
+                        let _ = self.floating_workspace.finish_capture(capture.payload);
+                        cx.notify();
+                        return;
+                    };
                     self.floating_workspace.update_resize(
                         capture.payload,
                         pointer_x,
                         pointer_y,
-                        note_editor::FLOATING_MIN_SIZE,
-                        note_editor::FLOATING_MAX_SIZE,
+                        minimum,
+                        maximum,
                     );
                 }
             }
@@ -5875,8 +5981,33 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::HashGenerator => {
                 self.finish_floating_hash_pointer_capture(event, cx)
             }
-            floating_workspace::FloatingWindowKey::NoteEditor(_) => {
-                self.finish_floating_note_pointer_capture(event, cx)
+            floating_workspace::FloatingWindowKey::NoteEditor(_)
+            | floating_workspace::FloatingWindowKey::CalculationPad => {
+                self.finish_floating_workspace_pointer_capture(event, cx)
+            }
+        }
+    }
+
+    fn focus_focused_floating_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.floating_workspace.focused_window() {
+            Some(key @ floating_workspace::FloatingWindowKey::NoteEditor(_)) => {
+                if let Some(view) = self.note_editors.editor_by_window_key(key, cx) {
+                    view.update(cx, |view, cx| view.focus_content(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::HashGenerator) => {
+                if let Some(view) = self.hash_window.view().cloned() {
+                    view.update(cx, |tool, cx| tool.focus_handle.focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::CalculationPad) => {
+                if let Some(view) = &self.calculation_pad_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            None => {
+                self.query.focus_handle(cx).focus(window, cx);
+                self.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
             }
         }
     }
@@ -12167,6 +12298,29 @@ impl Render for RootWindow {
         };
         let scale = window.scale_factor();
         let floating_note_views = self.note_editors.floating_views(cx);
+        let floating_calculation_pad_view = self
+            .calculation_pad_view
+            .as_ref()
+            .filter(|view| view.read(cx).open)
+            .cloned();
+        let floating_calculation_pad_mount = floating_calculation_pad_view
+            .as_ref()
+            .map(|view| view.read(cx).floating_mount_identity());
+        if let (Some(mount), Some(view)) = (
+            floating_calculation_pad_mount,
+            floating_calculation_pad_view.as_ref(),
+        ) {
+            if view.read(cx).floating_mount_is_current(mount) {
+                self.floating_workspace
+                    .mount(floating_workspace::CALCULATION_PAD_WINDOW, mount);
+            } else {
+                self.floating_workspace
+                    .unmount(floating_workspace::CALCULATION_PAD_WINDOW);
+            }
+        } else {
+            self.floating_workspace
+                .unmount(floating_workspace::CALCULATION_PAD_WINDOW);
+        }
         let root_controls_width = launcher_column_width(
             window.viewport_size().width.as_f32(),
             metrics.window_padding,
@@ -12375,7 +12529,7 @@ impl Render for RootWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
-                        root.begin_floating_note_pointer_capture(
+                        root.begin_floating_workspace_pointer_capture(
                             &title_mouse_down,
                             event.position,
                             window,
@@ -12403,7 +12557,7 @@ impl Render for RootWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {
-                        root.begin_floating_note_pointer_capture(
+                        root.begin_floating_workspace_pointer_capture(
                             &resize_mouse_down,
                             event.position,
                             window,
@@ -12415,7 +12569,7 @@ impl Render for RootWindow {
                 .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.modifiers == Modifiers::default()
-                        && root.resize_floating_note_by_key(window_key, event.keystroke.key.as_str(), window, cx)
+                        && root.resize_floating_workspace_by_key(window_key, mount, event.keystroke.key.as_str(), window, cx)
                     {
                         cx.stop_propagation();
                     }
@@ -12453,13 +12607,13 @@ impl Render for RootWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |root, _, window, cx| {
-                    root.raise_floating_note_window(window_key, window, cx);
+                    root.raise_floating_workspace_window(window_key, mount, window, cx);
                 }),
             )
             .on_drag_move(cx.listener(
                 move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
                     let payload = event.drag(cx).clone();
-                    root.update_floating_note_pointer_drag(
+                    root.update_floating_workspace_pointer_drag(
                         window_key,
                         &payload,
                         event.event.position,
@@ -12470,6 +12624,244 @@ impl Render for RootWindow {
             .into_any_element();
             floating_note_frames.insert(*key, frame);
         }
+        let floating_calculation_pad_frame = floating_calculation_pad_view
+            .as_ref()
+            .zip(floating_calculation_pad_mount)
+            .and_then(|(view, mount)| {
+                if !view.read(cx).floating_mount_is_current(mount)
+                    || !self.floating_workspace.is_mounted(
+                        floating_workspace::CALCULATION_PAD_WINDOW,
+                        mount,
+                    )
+                {
+                    return None;
+                }
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let fitted = self.floating_workspace.fitted_rect(
+                    floating_workspace::CALCULATION_PAD_WINDOW,
+                    self.floating_workspace.preferred_size(
+                        floating_workspace::CALCULATION_PAD_WINDOW,
+                        calculation_pad::FLOATING_DEFAULT_SIZE,
+                    ),
+                    available,
+                )?;
+                let resize_focus = view.read(cx).resize_focus_handle();
+                let close_disabled = view.read(cx).close_button_disabled();
+                let body_scroll = view.read(cx).floating_body_scroll_handle();
+                let Some(title_capture) = self.floating_workspace.reserve_capture(
+                    floating_workspace::CALCULATION_PAD_WINDOW,
+                    mount,
+                    floating_workspace::PointerKind::Move,
+                ) else {
+                    return None;
+                };
+                let title_payload = FloatingWorkspacePointerPayload {
+                    capture: title_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let title_mouse_down = title_payload.clone();
+                let title_drag = title_payload;
+                let Some(resize_capture) = self.floating_workspace.reserve_capture(
+                    floating_workspace::CALCULATION_PAD_WINDOW,
+                    mount,
+                    floating_workspace::PointerKind::Resize,
+                ) else {
+                    return None;
+                };
+                let resize_payload = FloatingWorkspacePointerPayload {
+                    capture: resize_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let resize_mouse_down = resize_payload.clone();
+                let resize_drag = resize_payload;
+                let title_drag_region = div()
+                    .id("calculation-pad-floating-drag-region")
+                    .role(Role::Group)
+                    .aria_label("Calculation Pad title bar")
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .h(px(36.0))
+                    .px(px(metrics.panel_padding))
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.primary_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &title_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .child(Label::new("Calculation Pad").text_size(px(metrics.heading_text_size)));
+                let pad_to_close = view.clone();
+                let close_button = Button::new("calculation-pad-floating-close")
+                    .label("Close")
+                    .disabled(close_disabled)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let pad = pad_to_close.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = pad.update(cx, |view, cx| {
+                                view.close_from_floating_frame(mount, window, cx)
+                            });
+                        });
+                    }));
+                let title_bar = div()
+                    .id("calculation-pad-floating-titlebar")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(36.0))
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .child(title_drag_region)
+                    .child(close_button);
+                let key = floating_workspace::CALCULATION_PAD_WINDOW;
+                let escape_action_pad = view.clone();
+                let escape_key_pad = view.clone();
+                let resize_handle = div()
+                    .id("calculation-pad-floating-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(26.0))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .role(Role::Button)
+                    .aria_label("Resize Calculation Pad window")
+                    .key_context("CalculationPad")
+                    .track_focus(&resize_focus)
+                    .tab_index(0)
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &resize_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .capture_action(cx.listener(move |_, _: &gpui_kit::base::input::Escape, window, cx| {
+                        if escape_action_pad.read(cx).has_escape_state(mount) {
+                            let pad = escape_action_pad.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = pad.update(cx, |view, cx| {
+                                    if view.floating_mount_is_current(mount) {
+                                        view.handle_escape(window, cx, false);
+                                    }
+                                });
+                            });
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape"
+                            && event.keystroke.modifiers == Modifiers::default()
+                            && !event.is_held
+                            && escape_key_pad.read(cx).has_escape_state(mount)
+                        {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            let pad = escape_key_pad.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = pad.update(cx, |view, cx| {
+                                    if view.floating_mount_is_current(mount) {
+                                        view.handle_escape(window, cx, false);
+                                    }
+                                });
+                            });
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers == Modifiers::default()
+                            && root.resize_floating_workspace_by_key(
+                                key,
+                                mount,
+                                event.keystroke.key.as_str(),
+                                window,
+                                cx,
+                            )
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+                let focused = view.read(cx).owns_floating_focus(window, cx);
+                let frame = floating_workspace::floating_frame(
+                    SharedString::from("calculation-pad-floating-frame"),
+                    SharedString::from("Calculation Pad floating window"),
+                    fitted,
+                    appearance::to_hsla(palette.panel_surface),
+                    appearance::to_hsla(if focused {
+                        palette.focus
+                    } else {
+                        palette.control_border
+                    }),
+                    metrics.corner_radius,
+                    title_bar,
+                    div()
+                        .id("calculation-pad-floating-content")
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("calculation-pad-floating-scroll")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .min_w(px(0.0))
+                                .overflow_y_scroll()
+                                .track_scroll(&body_scroll)
+                                .child(view.clone()),
+                        )
+                        .child(resize_handle),
+                )
+                .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+                    root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+                }))
+                .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                    root.capture_root_pointer_down(cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |root, _, window, cx| {
+                        root.raise_floating_workspace_window(key, mount, window, cx);
+                    }),
+                )
+                .on_drag_move(cx.listener(
+                    move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                        let payload = event.drag(cx).clone();
+                        root.update_floating_workspace_pointer_drag(
+                            key,
+                            &payload,
+                            event.event.position,
+                            cx,
+                        );
+                    },
+                ))
+                .into_any_element();
+                Some(frame)
+            });
         let floating_hash_frame = docked_hash.as_ref().and_then(|(view, mount_generation)| {
             let mount = floating_hash_mount?;
             let session_epoch = self
@@ -13302,9 +13694,6 @@ impl Render for RootWindow {
         if let Some(view) = self.multi_manager_paths.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.calculation_pad_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.timer_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -13325,7 +13714,11 @@ impl Render for RootWindow {
         }
         // ScrollHandle bounds update during prepaint. Re-render either tool
         // when that measured body viewport changes, including native resizes.
-        if docked_hash.is_some() || self.app_editor.open || !floating_note_views.is_empty() {
+        if docked_hash.is_some()
+            || self.app_editor.open
+            || !floating_note_views.is_empty()
+            || floating_calculation_pad_view.is_some()
+        {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
             root_scroll = root_scroll.child(canvas(
@@ -13395,9 +13788,14 @@ impl Render for RootWindow {
         }
         workspace = workspace.child(root_scroll);
         let mut floating_hash_frame = floating_hash_frame;
+        let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::CALCULATION_PAD_WINDOW
+                && let Some(frame) = floating_calculation_pad_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {

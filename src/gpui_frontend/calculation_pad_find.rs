@@ -118,6 +118,32 @@ impl FindOwner {
             epoch: 0,
         }
     }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn goto_reveal_receipt_current(
+        &self,
+        basis: EvaluationBasis,
+        mount: &utility_mount::MountReceipt,
+        visibility_revision: u64,
+        epoch: u64,
+        require_painted: bool,
+    ) -> bool {
+        self.open
+            && self.goto
+            && self.epoch == epoch
+            && self.basis == Some(basis)
+            && (!require_painted
+                || self.goto_painted.as_ref().is_some_and(|receipt| {
+                    receipt.basis == basis
+                        && receipt.mount.matches(mount)
+                        && receipt.mount.is_current()
+                        && receipt.visibility_revision == visibility_revision
+                        && receipt.epoch == epoch
+                }))
+    }
 }
 
 impl CalculationPadView {
@@ -137,7 +163,15 @@ impl CalculationPadView {
         self.find.replace = false;
         self.find.basis = Some(basis);
         self.find.goto_input.focus_handle(cx).focus(window, cx);
-        self.reveal_source(window, cx);
+        self.reveal_goto_source(
+            basis,
+            self.mount.clone(),
+            self.visibility.request_revision.load(Ordering::Acquire),
+            self.find.epoch,
+            false,
+            window,
+            cx,
+        );
         cx.notify();
         true
     }
@@ -160,7 +194,15 @@ impl CalculationPadView {
             self.find.goto_error = None;
             self.editor.update(cx, |editor, cx| editor.set_selected_range(range.start..range.start, cx));
             self.editor.focus_handle(cx).focus(window, cx);
-            self.reveal_source(window, cx);
+            self.reveal_goto_source(
+                receipt.basis,
+                receipt.mount.clone(),
+                receipt.visibility_revision,
+                receipt.epoch,
+                true,
+                window,
+                cx,
+            );
         } else {
             self.find.goto_error = Some("Enter an existing physical line number.".into());
         }
@@ -242,7 +284,8 @@ impl CalculationPadView {
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.find.open
-            || !self.focus.contains_focused(window, cx)
+            || (!self.focus.contains_focused(window, cx)
+                && !self.resize_focus.is_focused(window))
             || !self.current(window, cx)
             || self
                 .session

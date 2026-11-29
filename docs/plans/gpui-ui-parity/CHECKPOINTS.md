@@ -2536,3 +2536,13 @@ A hidden-launcher Dock waits for the positive checked reveal before moving editi
 The locked `fast-dev` launcher check passed. The scoped launcher test build reused its compiled dependencies after test-only import corrections and linked in 35.62 s. Nextest run `4962f7b1-0771-4f25-8cb2-66a6af46da9a` passed all 30 selected cases in 6.957 s. The pinned GPUI Kit patch now covers ordinary single-line inputs as well as Textarea. Its isolated locked `test-support` run `3fde9708-f5d0-465a-995f-992f3d9e6968` passed all ten selected cases in 0.411 s, including actual undo and redo, reversed Unicode selection, rendered scroll, composition refusal, and refusal before history moves when a receipt, input pair or masking state changes.
 
 Matched Windows replay remains open at 1516 × 937 with equal display scale. Check dirty Dock and Pop Out with two notes, Find and preview scroll, keyboard ownership, inherited links, hidden launcher reveal, Save-and-Close, and recovery after native destruction. Retain the earlier scoped editor and windowing evidence. Continue with Calculation Pad as the next concurrent workspace adopter.
+
+### P0.11 Attached floating Calculation Pad
+
+The retained Pad now occupies an independent workspace frame alongside Hash and Note Editors. The exact launcher command raises its current session. Pointer and keyboard resizing use the current Pad mount. The resize grip stays reachable outside the tool’s scroll surface. The covered launcher background receives no clicks, and Explorer drops still reach the existing checked handler. Moving or raising the frame retains the current document and evaluation basis.
+
+Frame Close uses the retained document command and retires the frame only after successful no-source settlement. Dirty Cancel and failed save preserve the frame and draft. Checked result navigation and Go to line use their own receipts to restore the source caret and reveal it in the Pad’s frame. The anchored Search header stays outside the scrolling body.
+
+The scoped locked `fast-dev` launcher check passed. The checkpoint test link took 26.98 s. Nextest run `94df018f-5374-4cbf-8b5f-ad1e08aaa74b` passed all 22 selected cases in 6.450 s. The same binary passed the four additional Go to line and Find cases in 0.815 s in run `1c5911ea-5310-4e29-9d30-8f5c42e337f3`.
+
+At 1516 × 937 and matched scale, replay two notes, Hash and Pad concurrently. Check frame move, resize and overlap, retained editing after query changes, offscreen source reveal, and dirty Close independently of the other tools. Desktop replay remains paused. Continue with checked Pad Dock and Pop Out before adopting the remaining tools.

@@ -18,7 +18,10 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 pub(super) enum FloatingWindowKey {
     HashGenerator,
     NoteEditor(NoteEditorWindowId),
+    CalculationPad,
 }
+
+pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct NoteEditorWindowId(pub u64);
@@ -521,7 +524,8 @@ pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        FloatingRect, FloatingWindowKey, FloatingWorkspace, HASH_GENERATOR_WINDOW, MountIdentity,
+        CALCULATION_PAD_WINDOW, FloatingRect, FloatingWindowKey, FloatingWorkspace,
+        HASH_GENERATOR_WINDOW, MountIdentity,
         NoteEditorWindowId, PointerKind, fit_rect,
     };
     use crate::gpui_frontend::{AppliedWindowSize, PreferredWindowSize};
@@ -920,5 +924,54 @@ mod tests {
             width: 1200.0,
             height: 900.0,
         }).is_none());
+    }
+
+    #[test]
+    fn calculation_pad_coexists_with_notes_and_hash_and_rejects_stale_capture() {
+        let mut workspace = FloatingWorkspace::default();
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(41));
+        workspace.mount(HASH_GENERATOR_WINDOW, mount(1));
+        workspace.mount(note, mount(2));
+        workspace.mount(CALCULATION_PAD_WINDOW, mount(3));
+
+        assert_eq!(
+            workspace.mounted_order(),
+            vec![HASH_GENERATOR_WINDOW, note, CALCULATION_PAD_WINDOW]
+        );
+        assert!(workspace.is_focused(CALCULATION_PAD_WINDOW));
+        assert!(workspace.raise(note));
+        assert!(workspace.is_focused(note));
+        assert_eq!(
+            workspace.mounted_order(),
+            vec![HASH_GENERATOR_WINDOW, CALCULATION_PAD_WINDOW, note]
+        );
+
+        let capture = workspace
+            .reserve_capture(CALCULATION_PAD_WINDOW, mount(3), PointerKind::Move)
+            .unwrap();
+        let geometry = workspace
+            .fitted_rect(
+                CALCULATION_PAD_WINDOW,
+                PreferredWindowSize {
+                    width: 900.0,
+                    height: 650.0,
+                },
+                AppliedWindowSize {
+                    width: 1200.0,
+                    height: 900.0,
+                },
+            )
+            .unwrap();
+        assert!(workspace.begin_capture(capture, 100.0, 100.0, geometry));
+        workspace.mount(CALCULATION_PAD_WINDOW, mount(4));
+
+        assert!(!workspace.capture_is_current(capture));
+        assert!(!workspace.finish_capture(capture));
+        assert!(workspace.is_mounted(CALCULATION_PAD_WINDOW, mount(4)));
+        assert_eq!(workspace.focused_window(), Some(CALCULATION_PAD_WINDOW));
+
+        workspace.retire(CALCULATION_PAD_WINDOW);
+        assert_eq!(workspace.mounted_order(), vec![HASH_GENERATOR_WINDOW, note]);
+        assert_eq!(workspace.focused_window(), Some(note));
     }
 }

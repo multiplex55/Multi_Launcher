@@ -10,10 +10,6 @@ use multi_launcher::settings::{NoteSettings, NoteViewMode};
 use std::collections::HashMap;
 
 pub(super) const WAIT: &str = "Save or discard the Note Editor draft before closing.";
-pub(super) const FLOATING_FACTORY_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 420.0,
-    height: 320.0,
-};
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 460.0,
     height: 360.0,
@@ -1792,22 +1788,7 @@ impl NoteEditor {
                 && root.context_favorite_popup.is_none()
                 && !context_stack_has_primary(&window.context_stack(), "PopupMenu");
             if current {
-                match root.floating_workspace.focused_window() {
-                    Some(key @ floating_workspace::FloatingWindowKey::NoteEditor(_)) => {
-                        if let Some(view) = root.note_editors.editor_by_window_key(key, cx) {
-                            view.update(cx, |view, cx| view.focus_content(window, cx));
-                        }
-                    }
-                    Some(floating_workspace::FloatingWindowKey::HashGenerator) => {
-                        if let Some(view) = root.hash_window.view().cloned() {
-                            view.update(cx, |tool, cx| tool.focus_handle.focus(window, cx));
-                        }
-                    }
-                    None => {
-                        root.query.focus_handle(cx).focus(window, cx);
-                        root.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
-                    }
-                }
+                root.focus_focused_floating_window(window, cx);
             }
             cx.notify();
         });
@@ -2126,7 +2107,8 @@ impl Render for NoteEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
-            floating_workspace::FloatingWindowKey::HashGenerator => 0,
+            floating_workspace::FloatingWindowKey::HashGenerator
+            | floating_workspace::FloatingWindowKey::CalculationPad => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -3351,7 +3333,8 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => self.note_native_hosts.get(id).map(|host| {
                 (host.window, host.native, host.receipt)
             }),
-            floating_workspace::FloatingWindowKey::HashGenerator => None,
+            floating_workspace::FloatingWindowKey::HashGenerator
+            | floating_workspace::FloatingWindowKey::CalculationPad => None,
         };
         view.update(cx, |view, cx| {
             if canonical_source_conflicts(

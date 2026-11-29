@@ -458,11 +458,6 @@ impl RootWindow {
                     .as_ref()
                     .is_some_and(|v| v.read(cx).open),
             )
-            + usize::from(
-                self.calculation_pad_view
-                    .as_ref()
-                    .is_some_and(|v| v.read(cx).open),
-            )
             + usize::from(self.timer_view.as_ref().is_some_and(|v| v.read(cx).open))
     }
 }

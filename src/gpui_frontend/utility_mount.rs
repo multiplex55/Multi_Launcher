@@ -52,6 +52,10 @@ impl MountOwner {
     }
 }
 impl MountReceipt {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn matches(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner.0, &other.owner.0) && self.generation == other.generation
     }

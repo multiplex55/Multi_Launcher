@@ -11,6 +11,14 @@ use multi_launcher::calculation_pad::{
 use multi_launcher::plugin::Plugin;
 
 pub(super) const WAIT: &str = "Finish the Calculation Pad operation, or save or discard its changes before closing.";
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 900.0,
+    height: 650.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 420.0,
+    height: 300.0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopyTarget {
@@ -76,9 +84,70 @@ enum DocumentCommand {
     Resolve(calculation_pad::TransitionDecision),
 }
 
+#[derive(Clone)]
+enum SourceRevealReceipt {
+    GoTo {
+        basis: EvaluationBasis,
+        mount: utility_mount::MountReceipt,
+        visibility_revision: u64,
+        epoch: u64,
+        require_painted: bool,
+    },
+    Result {
+        basis: EvaluationBasis,
+        line: LineId,
+        mount: utility_mount::MountReceipt,
+        visibility_revision: u64,
+        serial: u64,
+    },
+}
+
 fn document_receipt_current(session: Option<&CalculationPadSession>, basis: Option<EvaluationBasis>, pending: Option<calculation_pad::PendingTransition>, revision: u64, expected_revision: u64) -> bool {
     session.is_some_and(|session| session.evaluation_basis() == basis && session.pending_transition() == pending)
         && revision == expected_revision
+}
+
+fn close_settlement_is_terminal(
+    close_command: bool,
+    succeeded: bool,
+    session: Option<&CalculationPadSession>,
+) -> bool {
+    close_command && succeeded && session.is_some_and(|session| session.source().is_none())
+}
+
+fn close_command_may_retire(command: &DocumentCommand) -> bool {
+    matches!(
+        command,
+        DocumentCommand::Close | DocumentCommand::Resolve(_) | DocumentCommand::SaveAs(_)
+    )
+}
+
+fn attached_pad_reveal_receipt_current(
+    open: bool,
+    issued_mount: floating_workspace::MountIdentity,
+    current_mount: floating_workspace::MountIdentity,
+    workspace_mounted: bool,
+) -> bool {
+    open && issued_mount == current_mount && workspace_mounted
+}
+
+fn source_reveal_receipt_current(
+    session: Option<&CalculationPadSession>,
+    basis: EvaluationBasis,
+    line: LineId,
+    editor: &str,
+    composing: bool,
+    current_serial: u64,
+    issued_serial: u64,
+) -> bool {
+    current_serial == issued_serial
+        && !composing
+        && session.is_some_and(|session| {
+            session.pending_transition().is_none()
+                && session.evaluation_basis() == Some(basis)
+                && session.source() == Some(editor)
+                && session.line_ids().is_some_and(|lines| lines.contains(&line))
+        })
 }
 
 fn copy_basis_is_current(session: Option<&CalculationPadSession>, basis: EvaluationBasis) -> bool {
@@ -124,6 +193,7 @@ pub(super) struct CalculationPadView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     editor: Entity<TextareaState>,
+    floating_body_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
     _editor_subscription: Subscription,
@@ -132,6 +202,7 @@ pub(super) struct CalculationPadView {
     document_revision: u64,
     save_name: Entity<InputState>,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
     document_lease: Option<Arc<AtomicBool>>,
     document_focus_guard: Option<Subscription>,
     document_active_guard: Option<Subscription>,
@@ -219,6 +290,7 @@ impl CalculationPadView {
             owner,
             mount,
             editor,
+            floating_body_scroll: ScrollHandle::new(),
             find,
             format: format::FormatOwner::new(cx),
             _editor_subscription: subscription,
@@ -227,6 +299,7 @@ impl CalculationPadView {
             document_revision: 0,
             save_name,
             focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
             document_lease: None,
             document_focus_guard: None,
             document_active_guard: None,
@@ -247,6 +320,108 @@ impl CalculationPadView {
         self.open && (self.session.as_ref().is_none_or(|session| session.is_dirty() || session.pending_transition().is_some()) || self.pending_copy || self.format.busy || (self.format.dirty() && !self.format.uncertain))
     }
     pub(super) fn format_requires_relaunch(&self) -> bool { self.format.uncertain }
+
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: 0,
+        }
+    }
+
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+
+    pub(super) fn preferred_size(&self) -> PreferredWindowSize {
+        FLOATING_DEFAULT_SIZE
+    }
+
+    pub(super) fn floating_body_scroll_handle(&self) -> ScrollHandle {
+        self.floating_body_scroll.clone()
+    }
+
+    fn reveal_floating_source(&self) {
+        self.floating_body_scroll.scroll_to_top_of_item(0);
+    }
+
+    pub(super) fn resize_focus_handle(&self) -> FocusHandle {
+        self.resize_focus.clone()
+    }
+
+    pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.focus_handle(cx).focus(window, cx);
+    }
+
+    pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_focus.focus(window, cx);
+    }
+
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_floating_focus(window, cx) {
+            self.focus_content(window, cx);
+        }
+    }
+
+    pub(super) fn close_button_disabled(&self) -> bool {
+        !self.open
+            || self.session.is_none()
+            || self.pending_copy
+            || self.format.busy
+            || self.format.dirty() && !self.format.uncertain
+            || self.session.as_ref().is_some_and(|session| session.pending_transition().is_some())
+    }
+
+    pub(super) fn close_from_floating_frame(
+        &mut self,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_mount_is_current(mount)
+            || !self.root.upgrade().is_some_and(|root| {
+                root.read(cx).floating_workspace.is_mounted(
+                    floating_workspace::CALCULATION_PAD_WINDOW,
+                    mount,
+                )
+            })
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else { return; };
+        self.document_command(
+            DocumentCommand::Close,
+            session.evaluation_basis(),
+            session.pending_transition(),
+            self.document_revision,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        _held: bool,
+    ) -> bool {
+        self.dismiss_result_context(window, cx) || self.close_find(window, cx)
+    }
+
+    pub(super) fn has_escape_state(&self, mount: floating_workspace::MountIdentity) -> bool {
+        self.floating_mount_is_current(mount)
+            && (self.result_context.is_some() || self.find.is_open())
+    }
     fn revoke_copy(&mut self) {
         if let Some(lease) = &self.copy_lease {
             lease.store(false, Ordering::Release);
@@ -281,6 +456,7 @@ impl CalculationPadView {
         }));
         self.document_lease = Some(lease.clone());
         let worker_lease = lease.clone();
+        let close_command = close_command_may_retire(&command);
         let save_transition = expected_pending.is_some() && matches!(command, DocumentCommand::SaveAs(_) | DocumentCommand::Resolve(calculation_pad::TransitionDecision::Save));
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
@@ -331,19 +507,43 @@ impl CalculationPadView {
                 }
                 let needs_name = matches!(&result, Err(calculation_pad::SessionError::SaveAsRequired));
                 let partial_save = save_transition && was_dirty && result.is_err() && view.session.as_ref().is_some_and(|session| !session.is_dirty() && session.pending_transition().is_some());
+                let close_settled = close_settlement_is_terminal(
+                    close_command,
+                    result.is_ok(),
+                    view.session.as_ref(),
+                );
                 view.message = result.err().map(|error| if partial_save { format!("Saved the current Pad, but could not complete the requested action: {error}") } else { error.to_string() });
                 if needs_name && lease.load(Ordering::Acquire) && window.is_window_active() && view.focus.contains_focused(window, cx) {
                     view.message = Some("Enter a name in Save As, then choose Save As to continue.".into());
                     view.save_name.focus_handle(cx).focus(window, cx);
                 }
-                if view.session.as_ref().is_some_and(|session| session.source().is_none()) {
+                if close_settled {
                     view.reset_find(window, cx);
+                    let floating_mount = view.floating_mount_identity();
+                    let restore_focus = lease.load(Ordering::Acquire)
+                        && view.owns_floating_focus(window, cx)
+                        && window.is_window_active();
                     view.open = false;
                     view.result_context = None;
                     view.result_focus.clear();
                     view.owner.retire();
-                    if lease.load(Ordering::Acquire) && view.focus.contains_focused(window, cx) && window.is_window_active() && let Some(root) = view.root.upgrade() {
-                        root.update(cx, |root, cx| root.query.focus_handle(cx).focus(window, cx));
+                    if let Some(root) = view.root.upgrade() {
+                        root.update(cx, |root, cx| {
+                            let pad_owned_stack = root.floating_workspace.focused_window()
+                                == Some(floating_workspace::CALCULATION_PAD_WINDOW);
+                            if root.floating_workspace.is_mounted(
+                                floating_workspace::CALCULATION_PAD_WINDOW,
+                                floating_mount,
+                            ) {
+                                root.floating_workspace.retire(
+                                    floating_workspace::CALCULATION_PAD_WINDOW,
+                                );
+                            }
+                            if restore_focus && pad_owned_stack {
+                                root.focus_focused_floating_window(window, cx);
+                            }
+                            cx.notify();
+                        });
                     }
                 } else {
                     view.set_editor_from_session(window, cx);
@@ -387,23 +587,149 @@ impl CalculationPadView {
         let composing = self.editor.update(cx, |editor, cx| editor.marked_text_range(window, cx).is_some());
         navigation_source_is_current(self.session.as_ref(), basis, self.editor.read(cx).value().as_str(), composing)
     }
-    fn reveal_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn displayed_evaluation_has_line(&self, basis: EvaluationBasis, line: LineId) -> bool {
+        self.session
+            .as_ref()
+            .and_then(|session| session.displayed_evaluation())
+            .is_some_and(|evaluation| {
+                evaluation.basis == basis && evaluation.lines.iter().any(|row| row.id == line)
+            })
+    }
+    pub(super) fn reveal_goto_source(
+        &self,
+        basis: EvaluationBasis,
+        mount: utility_mount::MountReceipt,
+        visibility_revision: u64,
+        epoch: u64,
+        require_painted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_source(
+            SourceRevealReceipt::GoTo {
+                basis,
+                mount,
+                visibility_revision,
+                epoch,
+                require_painted,
+            },
+            window,
+            cx,
+        );
+    }
+    fn reveal_source(
+        &self,
+        receipt: SourceRevealReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mount, revision) = match &receipt {
+            SourceRevealReceipt::GoTo {
+                mount,
+                visibility_revision,
+                ..
+            }
+            | SourceRevealReceipt::Result {
+                mount,
+                visibility_revision,
+                ..
+            } => (mount.clone(), *visibility_revision),
+        };
         let root = self.root.clone();
         let entity = cx.entity_id();
-        let mount = self.mount.clone();
+        let view = cx.entity().downgrade();
+        let floating_mount = self.floating_mount_identity();
         let host = window.window_handle().window_id();
-        let revision = self.visibility.request_revision.load(Ordering::Acquire);
         let Some(focused) = window.focused(cx) else { return; };
         window.defer(cx, move |window, cx| {
-            let _ = root.update(cx, |root, cx| {
-                if mount.is_current() && window.is_window_active()
-                    && focused.is_focused(window)
-                    && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
-                    && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            let Some(root_entity) = root.upgrade() else { return; };
+            let root_is_current = {
+                let root = root_entity.read(cx);
+                root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && root.root_window.is_some_and(|root| root.window_id() == host)
+                    && root.floating_workspace_host_is_current()
+                    && root.floating_workspace.is_mounted(
+                        floating_workspace::CALCULATION_PAD_WINDOW,
+                        floating_mount,
+                    )
                     && root.calculation_pad_view.as_ref().is_some_and(|view| {
-                        view.entity_id() == entity && view.read(cx).mount.matches(&mount)
-                    }) && root.root_window.is_some_and(|window| window.window_id() == host) {
-                    root.reveal_calculation_pad(host, cx);
+                        view.entity_id() == entity
+                    })
+            };
+            if !root_is_current || !mount.is_current() || !window.is_window_active()
+                || !focused.is_focused(window)
+            {
+                return;
+            }
+            let source_revealed = view.update(cx, |view, cx| {
+                let composing = view.editor.update(cx, |editor, cx| {
+                    editor.marked_text_range(window, cx).is_some()
+                });
+                let editor_value = view.editor.read(cx).value();
+                let editor = editor_value.as_str();
+                let source_receipt_current = match &receipt {
+                    SourceRevealReceipt::GoTo {
+                        basis,
+                        mount,
+                        visibility_revision,
+                        epoch,
+                        require_painted,
+                    } => {
+                        navigation_source_is_current(
+                            view.session.as_ref(),
+                            *basis,
+                            editor,
+                            composing,
+                        ) && view.find.goto_reveal_receipt_current(
+                            *basis,
+                            mount,
+                            *visibility_revision,
+                            *epoch,
+                            *require_painted,
+                        )
+                    }
+                    SourceRevealReceipt::Result {
+                        basis,
+                        line,
+                        serial,
+                        ..
+                    } => {
+                        source_reveal_receipt_current(
+                            view.session.as_ref(),
+                            *basis,
+                            *line,
+                            editor,
+                            composing,
+                            view.result_context_serial,
+                            *serial,
+                        ) && view.displayed_evaluation_has_line(*basis, *line)
+                    }
+                };
+                view.open
+                    && view.mount.matches(&mount)
+                    && view.floating_mount_identity() == floating_mount
+                    && view.visibility.request_revision.load(Ordering::Acquire) == revision
+                    && view.current(window, cx)
+                    && source_receipt_current
+                    && focused.is_focused(window)
+                    && window.is_window_active()
+                    && {
+                        view.reveal_floating_source();
+                        true
+                    }
+            }).unwrap_or(false);
+            if !source_revealed {
+                return;
+            }
+            let _ = root_entity.update(cx, |root, cx| {
+                if root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && root.root_window.is_some_and(|root| root.window_id() == host)
+                    && root.floating_workspace.is_mounted(
+                        floating_workspace::CALCULATION_PAD_WINDOW,
+                        floating_mount,
+                    )
+                {
+                    root.raise_calculation_pad_window(host, floating_mount, window, cx);
                 }
             });
         });
@@ -420,7 +746,17 @@ impl CalculationPadView {
         let offset = location.source_range.start;
         self.editor.update(cx, |editor, cx| editor.set_selected_range(offset..offset, cx));
         self.editor.focus_handle(cx).focus(window, cx);
-        self.reveal_source(window, cx);
+        self.reveal_source(
+            SourceRevealReceipt::Result {
+                basis,
+                line,
+                mount: mount.clone(),
+                visibility_revision: revision,
+                serial,
+            },
+            window,
+            cx,
+        );
         self.result_context = None;
         cx.notify();
     }
@@ -704,6 +1040,8 @@ impl Render for CalculationPadView {
             .flex_col()
             .gap_2()
             .p_3()
+            .w_full()
+            .min_w(px(0.0))
             .child(Label::new("Calculation Pad"))
             .child(Label::new(format!("{name}{}", if dirty { " · Unsaved" } else { "" })))
             ;
@@ -989,6 +1327,9 @@ impl RootWindow {
             view.editor.focus_handle(cx).focus(window, cx);
             cx.notify();
         });
+        let mount = view.read(cx).floating_mount_identity();
+        self.floating_workspace
+            .mount(floating_workspace::CALCULATION_PAD_WINDOW, mount);
         let format_view = view.clone();
         window.defer(cx, move |_, cx| {
             format_view.update(cx, |view, cx| {
@@ -997,30 +1338,50 @@ impl RootWindow {
                 }
             });
         });
-        self.reveal_calculation_pad(window.window_handle().window_id(), cx);
+        self.raise_calculation_pad_window(window.window_handle().window_id(), mount, window, cx);
     }
 
-    fn reveal_calculation_pad(&mut self, id: WindowId, cx: &mut Context<Self>) {
-        let index = self.clipboard_scroll_item(id, cx)
-            + usize::from(self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
-            + usize::from(self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
-            + usize::from(self.snippets_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
-            + usize::from(self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
-            + usize::from(self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false)))
-            + usize::from(self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).open));
-        self.root_scroll.scroll_to_top_of_item(index);
-        cx.notify();
+    fn raise_calculation_pad_window(
+        &mut self,
+        host: WindowId,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.root_window.is_some_and(|root| root.window_id() == host)
+            || window.window_handle().window_id() != host
+            || !self.floating_workspace_host_is_current()
+            || !self.calculation_pad_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                attached_pad_reveal_receipt_current(
+                    view.open && view.mount.is_current(),
+                    mount,
+                    view.floating_mount_identity(),
+                    self.floating_workspace.is_mounted(floating_workspace::CALCULATION_PAD_WINDOW, mount),
+                )
+            })
+        {
+            return;
+        }
+        if self
+            .floating_workspace
+            .raise(floating_workspace::CALCULATION_PAD_WINDOW)
+        {
+            if let Some(view) = &self.calculation_pad_view {
+                view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+            }
+            cx.notify();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyTarget, copy_basis_is_current, copy_payload, current_provider, document_receipt_current};
+    use super::{
+        CopyTarget, attached_pad_reveal_receipt_current, close_command_may_retire,
+        close_settlement_is_terminal, source_reveal_receipt_current,
+        copy_basis_is_current, copy_payload, current_provider, document_receipt_current,
+    };
 
     #[test]
     fn source_navigation_rejects_stale_basis_queued_edit_and_composition() {
@@ -1045,13 +1406,30 @@ mod tests {
         let basis = session.evaluation_basis().unwrap();
         let lines = session.line_ids().unwrap();
         let first = lines[0]; let second = lines[1];
+        assert!(source_reveal_receipt_current(
+            Some(&session), basis, first, "1\n2", false, 7, 7
+        ));
+        assert!(!source_reveal_receipt_current(
+            Some(&session), basis, first, "1\n2", false, 8, 7
+        ));
+        assert!(!source_reveal_receipt_current(
+            Some(&session), basis, first, "1\nchanged", false, 7, 7
+        ));
+        assert!(!source_reveal_receipt_current(
+            Some(&session), basis, first, "1\n2", true, 7, 7
+        ));
         let context = Some((basis, first, 5, 7));
         assert!(super::result_context_current(context, basis, first, 5, 7));
         assert!(!super::result_context_current(context, basis, second, 5, 7));
         assert!(!super::result_context_current(context, basis, first, 5, 8));
         assert!(!super::result_context_current(context, basis, first, 6, 7));
+        session.replace_source("1").unwrap();
+        let updated_basis = session.evaluation_basis().unwrap();
+        assert!(!source_reveal_receipt_current(
+            Some(&session), updated_basis, second, "1", false, 7, 7
+        ));
     }
-    use multi_launcher::calculation_pad::CalculationPadSession;
+    use multi_launcher::calculation_pad::{self, CalculationPadSession};
     use multi_launcher::plugin::Plugin;
     use std::collections::HashSet;
     #[test]
@@ -1086,6 +1464,92 @@ mod tests {
         let basis = session.evaluation_basis();
         session.request_new().unwrap();
         assert!(!document_receipt_current(Some(&session), basis, None, 4, 4));
+    }
+
+    #[test]
+    fn attached_pad_reveal_requires_exact_open_workspace_mount() {
+        let owner = super::utility_mount::MountOwner::default();
+        let first_receipt = owner.attach();
+        let mount = super::floating_workspace::MountIdentity {
+            generation: first_receipt.generation(),
+            session_epoch: 0,
+        };
+        owner.retire();
+        let reopened_receipt = owner.attach();
+        let reopened = super::floating_workspace::MountIdentity {
+            generation: reopened_receipt.generation(),
+            session_epoch: 0,
+        };
+        assert!(!first_receipt.is_current());
+        assert!(reopened_receipt.is_current());
+        assert!(attached_pad_reveal_receipt_current(true, mount, mount, true));
+        assert!(!attached_pad_reveal_receipt_current(true, mount, reopened, true));
+        assert!(!attached_pad_reveal_receipt_current(false, mount, mount, true));
+        assert!(!attached_pad_reveal_receipt_current(true, mount, mount, false));
+    }
+
+    #[test]
+    fn close_decision_cancel_keeps_pad_open_and_reopen_reuses_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = multi_launcher::platform::app_data::AppDataRoot::from_settings_path(
+            temp.path().join("settings.json"),
+        )
+        .unwrap();
+        let mut session = CalculationPadSession::new(&root);
+        session.replace_source("unsaved = 4").unwrap();
+        assert!(close_command_may_retire(&super::DocumentCommand::Close));
+        assert!(close_command_may_retire(&super::DocumentCommand::Resolve(
+            calculation_pad::TransitionDecision::Save,
+        )));
+        assert!(close_command_may_retire(&super::DocumentCommand::SaveAs(
+            "owned name".to_owned(),
+        )));
+        assert!(!close_command_may_retire(&super::DocumentCommand::Save));
+        assert!(!close_command_may_retire(&super::DocumentCommand::New));
+
+        assert!(matches!(
+            session.request_close().unwrap(),
+            calculation_pad::TransitionOutcome::DecisionRequired
+        ));
+        assert!(!close_settlement_is_terminal(true, true, Some(&session)));
+        assert!(matches!(
+            session
+                .resolve_pending(calculation_pad::TransitionDecision::Cancel)
+                .unwrap(),
+            calculation_pad::TransitionOutcome::Cancelled
+        ));
+        assert_eq!(session.source(), Some("unsaved = 4"));
+        assert!(!close_settlement_is_terminal(true, true, Some(&session)));
+        assert!(!close_settlement_is_terminal(true, false, Some(&session)));
+
+        assert!(matches!(
+            session.request_close().unwrap(),
+            calculation_pad::TransitionOutcome::DecisionRequired
+        ));
+        session
+            .resolve_pending(calculation_pad::TransitionDecision::Discard)
+            .unwrap();
+        assert!(session.source().is_none());
+        assert!(close_settlement_is_terminal(true, true, Some(&session)));
+        assert!(!close_settlement_is_terminal(false, true, Some(&session)));
+        assert!(!close_settlement_is_terminal(true, false, Some(&session)));
+
+        session.request_new().unwrap();
+        assert!(session.source().is_some());
+        let old_mount = super::floating_workspace::MountIdentity {
+            generation: 13,
+            session_epoch: 0,
+        };
+        let new_mount = super::floating_workspace::MountIdentity {
+            generation: 14,
+            session_epoch: 0,
+        };
+        assert!(!attached_pad_reveal_receipt_current(
+            true, old_mount, new_mount, true
+        ));
+        assert!(attached_pad_reveal_receipt_current(
+            true, new_mount, new_mount, true
+        ));
     }
 
     #[test]
