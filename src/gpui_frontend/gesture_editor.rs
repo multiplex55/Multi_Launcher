@@ -532,6 +532,36 @@ impl GestureEditor {
         if self.mount.is_current() && self.current(window, cx) && window.has_active_dialog(cx) { self.name.focus_handle(cx).focus(window, cx); }
     }
 
+    fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let owner = owner.clone();
+            let mount = mount.clone();
+            let expected = expected.clone();
+            alert.title(Label::new("Delete gesture?"))
+                .description(Label::new(format!("Delete {} and its bindings?", expected.label)))
+                .close_button(true).keyboard(false).confirm()
+                .on_ok(move |_, window, app| {
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    let expected = expected.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if mount.is_current() && mount.matches(&view.mount)
+                                && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+                                && !view.dirty(cx)
+                            {
+                                view.run(Some(GestureEdit::Delete { index, expected }), window, cx);
+                            }
+                        });
+                    });
+                    true
+                })
+        });
+    }
+
     fn run(&mut self, edit: Option<GestureEdit>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let Some(root) = self.root.upgrade() else { return; };
@@ -546,6 +576,7 @@ impl GestureEditor {
         let owner = self.owner.clone();
         let snapshot = self.snapshot.clone();
         let added = matches!(edit, Some(GestureEdit::Add));
+        let deleted = matches!(edit, Some(GestureEdit::Delete { .. }));
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
@@ -598,6 +629,11 @@ impl GestureEditor {
                             } else if let Some(old) = &view.snapshot {
                                 snapshot.enabled = old.enabled;
                                 snapshot.practice_mode = old.practice_mode;
+                            }
+                            if deleted {
+                                view.selected = None;
+                                view.selected_basis = None;
+                                view.status = Some("Gesture deleted.".into());
                             }
                             let selection = if added { snapshot.database.gestures.len().checked_sub(1) } else { view.selected.filter(|index| *index < snapshot.database.gestures.len()) };
                             view.snapshot = Some(snapshot);
@@ -887,6 +923,15 @@ impl GestureEditor {
         let rename_mount = self.mount.clone();
         controls = controls.child(Button::new("gesture-rename").label("Rename").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if rename_mount.is_current() && rename_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&rename_row) { view.present_rename(window, cx); }
+        })));
+        let expected = row.clone();
+        let mount = self.mount.clone();
+        controls = controls.child(Button::new("gesture-delete").label("Delete").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
+            if mount.is_current() && mount.matches(&view.mount)
+                && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+            {
+                view.confirm_delete(index, expected.clone(), window, cx);
+            }
         })));
         if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
             controls = self.render_enablement(controls, index, row, busy, window, cx);

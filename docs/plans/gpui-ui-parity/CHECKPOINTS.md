@@ -2766,3 +2766,7 @@ The checked native utility geometry subclass now applies the stock 980 × 760 lo
 ### P0.18 keyboard delivery after Dock
 
 PID 11356 replayed the dirty attached-to-native-to-attached round trip on the candidate built for 912ac1a4a. The disposable profile had both Paste Sequence shortcuts unset. The Directions draft was U before Pop Out. The next ordinary key produced UR in the native editor. After Dock retired that popup, the first ordinary key, without a focus click, produced URD in Directions while Search stayed MG EDIT. Three Backspaces cleared the draft from the same field, and the app exited 0. Ctrl+Z and Ctrl+Y did not visibly change the restored draft in this replay. Ordinary typing and deletion are verified. Shortcut and history delivery still require investigation. Continue with the Bind action authoring and remaining readiness gates.
+
+### P0.18 confirmed Delete action
+
+The GPUI catalog now offers Delete alongside Rename for the selected gesture. Cancel leaves the draft and database untouched. Confirmation rechecks the retained mount and selected row before the existing checked transaction validates the published revision and exact database bytes. Unsaved drafts must be resolved before deletion. A successful delete clears selection so a shifted row cannot inherit the deleted gesture's draft. The locked fast-dev launcher check passed. Focused Nextest run 8796610c-839e-4f41-a97b-01513e3bdb58 passed the stale-row and sibling-preservation regression. Live confirmation and cancel replay remain open.

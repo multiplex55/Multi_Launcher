@@ -19,6 +19,7 @@ pub struct GestureEditorSnapshot {
 #[derive(Clone, Debug)]
 pub enum GestureEdit {
     Add,
+    Delete { index: usize, expected: GestureEntry },
     Rename { index: usize, expected: GestureEntry, label: String },
     Tokens { index: usize, expected: GestureEntry, tokens: String },
     SetQuery { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, query: String },
@@ -48,11 +49,12 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
     match edit {
+        GestureEdit::Delete { .. } => { db.gestures.remove(index); }
         GestureEdit::Rename { label, .. } => {
             anyhow::ensure!(!label.trim().is_empty(), "Gesture name cannot be empty");
             db.gestures[index].label = label;
@@ -178,6 +180,21 @@ mod tests {
     use super::{apply_edit, GestureEdit};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
+
+    #[test]
+    fn checked_delete_rejects_stale_row_and_preserves_sibling() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let original = db.clone();
+        let edit = GestureEdit::Delete { index: 0, expected: original.gestures[0].clone() };
+        db.gestures.swap(0, 1);
+        assert!(apply_edit(&mut db, edit.clone()).is_err());
+        assert_eq!(db.gestures, vec![original.gestures[1].clone(), original.gestures[0].clone()]);
+        db.gestures.swap(0, 1);
+        apply_edit(&mut db, edit).unwrap();
+        assert_eq!(db.gestures, vec![original.gestures[1].clone()]);
+    }
 
     #[cfg(windows)]
     #[test]
