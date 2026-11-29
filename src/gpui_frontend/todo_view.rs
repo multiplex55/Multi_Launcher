@@ -442,11 +442,6 @@ impl RootWindow {
                     .as_ref()
                     .is_some_and(|v| v.read(cx).open),
             )
-            + usize::from(
-                self.multi_manager_paths
-                    .as_ref()
-                    .is_some_and(|v| v.read(cx).open),
-            )
             + usize::from(self.timer_view.as_ref().is_some_and(|v| v.read(cx).open))
     }
 }

@@ -2618,3 +2618,13 @@ Reopening raises the existing view. Exact mount identity guards pointer capture 
 The locked `fast-dev` launcher check passed in 9.15 s. The focused Nextest build took 25.48 s. Run `ed5da990-8486-435a-a038-1914a727d52a` passed all 31 selected cases in 7.669 s. The batch includes retained frame geometry through same-session reopen, stale capture, exact Restore and Reconnect routes, capture overlays, binding snapshots, and checked retirement.
 
 Matched Windows replay stays open at 1516 × 937 and equal display scaling for frame sizing, compact scrolling, focus, capture and placement with owned windows, and the supported saved geometry settings. Continue with the separate retained MultiManager Paths form.
+
+### P0.10 Attached floating MultiManager Paths
+
+Exact `mm settings` opens the retained Paths form in a separate movable and resizable frame. GPUI starts it at 560 × 360 logical pixels with a 360 × 220 minimum. The stock egui form uses intrinsic sizing. The frame keeps its same-session rectangle and the form scrolls independently of the launcher.
+
+Raising the open form retains the current draft. A fresh mount after Cancel rereads canonical settings and invalidates old frame actions. The workspace replaces only a clean Paths form with no deferred read, pending operation or unresolved change. Unverified path writes retain the launcher reconciliation guard. The same grouped checked Save handles both paths and Auto-reconnect windows on load. The old launcher row and obsolete reveal offsets are removed.
+
+The locked `fast-dev` launcher check passed in 7.48 s. The focused Nextest build took 24.24 s. Run `8a3036ac-5db2-4944-9617-06fa8debbf31` passed all 33 selected cases in 8.085 s, including stale frame capture, same-session geometry, scheduled-load admission, and the MultiManager restore and workspace contracts. The existing checked source-path and Auto-reconnect transaction evidence remains applicable to the unchanged writer.
+
+Matched Windows replay remains open at 1516 × 937 and equal display scaling for compact Save and Cancel, Escape from the frame controls, workspace switching and canonical readback. The remaining stock MultiManager controls stay in the typed Settings backlog. Continue with G06/P0.14 floating Settings attachment.

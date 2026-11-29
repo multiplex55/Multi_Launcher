@@ -5,10 +5,31 @@ use multi_launcher::settings::{
 };
 
 pub(super) const WAIT: &str = "Save or Cancel MultiManager settings before closing.";
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::MultiManagerPaths;
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 360.0,
+    height: 220.0,
+};
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 560.0,
+    height: 360.0,
+};
+
+fn can_retire_for_workspace(
+    open: bool,
+    load_scheduled: bool,
+    pending: bool,
+    uncertain: bool,
+    dirty: bool,
+) -> bool {
+    !open || (!load_scheduled && !pending && !uncertain && !dirty)
+}
 
 pub(super) struct PathsView {
     pub open: bool,
     pending: bool,
+    load_scheduled: bool,
     uncertain: bool,
     root: WeakEntity<RootWindow>,
     owner: utility_mount::MountOwner,
@@ -17,8 +38,11 @@ pub(super) struct PathsView {
     native: NativeWindow,
     visibility: RootVisibility,
     focus: FocusHandle,
+    title_close_focus: FocusHandle,
+    resize_focus: FocusHandle,
     auto_focus: FocusHandle,
     save_focus: FocusHandle,
+    body_scroll: ScrollHandle,
     auto_reconnect_on_load: bool,
     revision: u64,
     workspace: Entity<InputState>,
@@ -57,6 +81,7 @@ impl PathsView {
         Self {
             open: true,
             pending: false,
+            load_scheduled: false,
             uncertain: false,
             root,
             owner,
@@ -65,8 +90,11 @@ impl PathsView {
             native,
             visibility,
             focus: cx.focus_handle(),
+            title_close_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
             auto_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(),
             auto_reconnect_on_load: true,
             revision: 0,
             workspace,
@@ -86,24 +114,28 @@ impl PathsView {
             bindings: self.bindings.read(cx).value().to_string(),
         }
     }
+    fn dirty(&self, cx: &App) -> bool {
+        self.baseline.as_ref().is_some_and(|baseline| {
+            baseline.paths != self.draft(cx)
+                || baseline.auto_reconnect_on_load != self.auto_reconnect_on_load
+        })
+    }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
         self.open
-            && (self.pending
-                || (!self.uncertain
-                    && self
-                        .baseline
-                        .as_ref()
-                        .is_some_and(|v| v.paths != self.draft(cx)
-                            || v.auto_reconnect_on_load != self.auto_reconnect_on_load)))
+            && (self.load_scheduled || self.pending || (!self.uncertain && self.dirty(cx)))
     }
     pub(super) fn retire_for_workspace(&mut self, cx: &App) -> bool {
-        if !self.open {
-            return true;
-        }
-        if self.uncertain || self.pending || self.blocks_close(cx) {
+        if !can_retire_for_workspace(
+            self.open,
+            self.load_scheduled,
+            self.pending,
+            self.uncertain,
+            self.dirty(cx),
+        ) {
             return false;
         }
         self.open = false;
+        self.load_scheduled = false;
         self.owner.retire();
         true
     }
@@ -112,13 +144,75 @@ impl PathsView {
             lease.store(false, Ordering::Release);
         }
     }
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.workspace.focus_handle(cx).is_focused(window)
+            || self.bindings.focus_handle(cx).is_focused(window)
+            || self.auto_focus.is_focused(window)
+            || self.save_focus.is_focused(window)
+            || self.title_close_focus.is_focused(window)
+            || self.resize_focus.is_focused(window)
+    }
+    pub(super) fn pane_focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+    pub(super) fn resize_focus_handle(&self) -> FocusHandle {
+        self.resize_focus.clone()
+    }
+    pub(super) fn body_scroll_handle(&self) -> ScrollHandle {
+        self.body_scroll.clone()
+    }
+    pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+    pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_focus.focus(window, cx);
+    }
+    pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.focus_handle(cx).focus(window, cx);
+    }
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_floating_focus(window, cx) {
+            self.focus_content(window, cx);
+        }
+    }
+    fn floating_close_button(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Button::new("multi-manager-paths-window-close")
+            .label("Close")
+            .disabled(self.pending)
+            .track_focus(&self.title_close_focus)
+            .tab_index(0)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if key == FLOATING_KEY && view.floating_mount_is_current(mount) {
+                    view.cancel(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open
             && self.mount.is_current()
             && self.host.window_id() == window.window_handle().window_id()
             && window.is_window_active()
             && !window.has_active_dialog(cx)
-            && self.focus.contains_focused(window, cx)
+            && self.owns_floating_focus(window, cx)
             && current_foreground_identity() == Some(self.native.identity)
             && json_utility::native_host_current(
                 &self.visibility,
@@ -133,6 +227,7 @@ impl PathsView {
             })
     }
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_scheduled = false;
         if !self.open || self.pending {
             return;
         }
@@ -229,18 +324,61 @@ impl PathsView {
         if self.pending || !self.current(window, cx) {
             return;
         }
+        let owns_focus = self.owns_floating_focus(window, cx);
+        let pane_focus = self.focus.clone();
+        let workspace_focus = self.workspace.focus_handle(cx);
+        let bindings_focus = self.bindings.focus_handle(cx);
+        let auto_focus = self.auto_focus.clone();
+        let save_focus = self.save_focus.clone();
+        let close_focus = self.title_close_focus.clone();
+        let resize_focus = self.resize_focus.clone();
+        let receipt = self.mount.clone();
+        let native = self.native;
+        let visibility = self.visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let entity = cx.entity_id();
         self.open = false;
+        self.load_scheduled = false;
         self.owner.retire();
         self.clear_wait(cx);
         let root = self.root.clone();
         window.defer(cx, move |window, cx| {
             let _ = root.update(cx, |root, cx| {
-                if window.is_window_active()
-                    && current_foreground_identity() == root.native_window.map(|v| v.identity)
+                let closed = root.multi_manager_paths.as_ref().is_some_and(|view| {
+                    view.entity_id() == entity
+                        && !view.read(cx).open
+                        && receipt.matches(&view.read(cx).mount)
+                });
+                if !closed {
+                    return;
+                }
+                root.floating_workspace.unmount(FLOATING_KEY);
+                let focus_still_owned = window.focused(cx).is_none_or(|current| {
+                    pane_focus.contains(&current, window)
+                        || workspace_focus.contains(&current, window)
+                        || bindings_focus.contains(&current, window)
+                        || auto_focus.contains(&current, window)
+                        || save_focus.contains(&current, window)
+                        || close_focus.contains(&current, window)
+                        || resize_focus.contains(&current, window)
+                });
+                if owns_focus
+                    && focus_still_owned
+                    && root.root_window.is_some_and(|host| {
+                        host.window_id() == window.window_handle().window_id()
+                    })
+                    && root.native_window == Some(native)
+                    && window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(
+                        &visibility,
+                        visibility_revision,
+                        Some(native),
+                        false,
+                    )
                 {
                     root.query.focus_handle(cx).focus(window, cx);
-                    root.root_scroll
-                        .scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
                 }
                 cx.notify();
             });
@@ -373,21 +511,11 @@ impl Render for PathsView {
         let weak = cx.entity().downgrade();
         div()
             .id("multi-manager-paths")
-            .key_context("MultiManagerPathsPane")
-            .track_focus(&self.focus)
             .flex()
             .flex_col()
             .gap_2()
             .w_full()
             .p_3()
-            .capture_action(
-                cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if view.current(window, cx) {
-                        view.cancel(window, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
             .child(Label::new("MultiManager source paths"))
             .child(Label::new("Workspaces"))
             .child(
@@ -478,30 +606,258 @@ impl RootWindow {
         else {
             return;
         };
-        if let Some(view) = &self.multi_manager_paths {
-            if view.read(cx).open {
-                view.update(cx, |view, cx| {
-                    view.workspace.focus_handle(cx).focus(window, cx)
+        let view = if let Some(existing) = &self.multi_manager_paths {
+            let existing = existing.clone();
+            let host = window.window_handle();
+            let visibility = self.root_visibility.clone();
+            let (mount, load) = existing.update(cx, |view, _| {
+                if !view.open {
+                    view.open = true;
+                    view.mount = view.owner.attach();
+                    view.host = host;
+                    view.native = native;
+                    view.visibility = visibility;
+                    view.baseline = None;
+                    view.status = None;
+                    view.uncertain = false;
+                    view.load_scheduled = false;
+                    view.attempt = view.attempt.wrapping_add(1);
+                }
+                let load = view.baseline.is_none() && !view.pending && !view.load_scheduled;
+                if load {
+                    view.load_scheduled = true;
+                }
+                (view.mount.clone(), load)
+            });
+            self.floating_workspace.mount(FLOATING_KEY, mount_identity(&mount));
+            self.raise_floating_workspace_window(FLOATING_KEY, mount_identity(&mount), window, cx);
+            if load {
+                window.defer(cx, move |window, cx| {
+                    existing.update(cx, |view, cx| {
+                        if view.open && mount.is_current() && mount.matches(&view.mount) {
+                            view.load(window, cx);
+                        }
+                    });
                 });
-                self.root_scroll.scroll_to_top_of_item(
-                    self.multi_manager_scroll_item(window.window_handle().window_id(), cx),
-                );
-                return;
             }
-        }
-        let root = cx.entity().downgrade();
-        let visibility = self.root_visibility.clone();
-        let view = cx.new(|cx| PathsView::new(root, native, visibility, window, cx));
-        self.multi_manager_paths = Some(view.clone());
+            cx.notify();
+            return;
+        } else {
+            let root = cx.entity().downgrade();
+            let visibility = self.root_visibility.clone();
+            let view = cx.new(|cx| PathsView::new(root, native, visibility, window, cx));
+            self.multi_manager_paths = Some(view.clone());
+            view.update(cx, |view, _| view.load_scheduled = true);
+            view
+        };
+        let mount = view.read(cx).mount.clone();
+        self.floating_workspace.mount(FLOATING_KEY, mount_identity(&mount));
+        self.raise_floating_workspace_window(FLOATING_KEY, mount_identity(&mount), window, cx);
         window.defer(cx, move |window, cx| {
             view.update(cx, |view, cx| {
-                view.workspace.focus_handle(cx).focus(window, cx);
-                view.load(window, cx);
+                if view.open && mount.is_current() && mount.matches(&view.mount) {
+                    view.load(window, cx);
+                }
             });
         });
-        self.root_scroll.scroll_to_top_of_item(
-            self.multi_manager_scroll_item(window.window_handle().window_id(), cx),
-        );
         cx.notify();
+    }
+}
+
+fn mount_identity(mount: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
+    floating_workspace::MountIdentity {
+        generation: mount.generation(),
+        session_epoch: mount.owner_identity(),
+    }
+}
+
+pub(super) fn floating_frame(
+    view: Entity<PathsView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    title_capture: floating_workspace::PointerCapturePayload,
+    resize_capture: floating_workspace::PointerCapturePayload,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+) -> AnyElement {
+    let resize_focus = view.read(cx).resize_focus_handle();
+    let pane_focus = view.read(cx).pane_focus_handle();
+    let body_scroll = view.read(cx).body_scroll_handle();
+    let title_payload = super::FloatingWorkspacePointerPayload {
+        capture: title_capture,
+        resize: None,
+        geometry: fitted,
+    };
+    let title_mouse_down = title_payload.clone();
+    let title_drag = title_payload;
+    let resize_payload = super::FloatingWorkspacePointerPayload {
+        capture: resize_capture,
+        resize: None,
+        geometry: fitted,
+    };
+    let resize_mouse_down = resize_payload.clone();
+    let resize_drag = resize_payload;
+    let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let escape_owner = view.downgrade();
+    let escape_action = move |_: &gpui_kit::base::input::Escape, window: &mut Window, app: &mut App| {
+        let _ = escape_owner.update(app, |view, cx| {
+            if view.floating_mount_is_current(mount) && view.current(window, cx) {
+                view.cancel(window, cx);
+                cx.stop_propagation();
+            }
+        });
+    };
+    let title_bar = div()
+        .id("multi-manager-paths-floating-titlebar")
+        .role(Role::Group)
+        .aria_label("MultiManager Paths title bar")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w_full()
+        .h(px(36.0))
+        .px(px(metrics.panel_padding))
+        .gap_2()
+        .bg(appearance::to_hsla(palette.panel_surface))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(
+            div()
+                .id("multi-manager-paths-floating-drag-region")
+                .role(Role::Group)
+                .aria_label("MultiManager Paths title bar drag region")
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                        root.begin_floating_workspace_pointer_capture(
+                            &title_mouse_down,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                .child(Label::new("MultiManager Paths").text_size(px(metrics.heading_text_size))),
+        )
+        .child(close_button);
+    let resize_handle = div()
+        .id("multi-manager-paths-floating-resize-handle")
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .size(px(26.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize MultiManager Paths window")
+        .key_context("MultiManagerPathsPane")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .bg(appearance::to_hsla(palette.panel_surface))
+        .text_color(appearance::to_hsla(palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(
+                    &resize_mouse_down,
+                    event.position,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    key,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+    let focused = view.read(cx).owns_floating_focus(window, cx);
+    floating_workspace::floating_frame(
+        SharedString::from("multi-manager-paths-floating-frame"),
+        "MultiManager Paths floating window",
+        fitted,
+        appearance::to_hsla(palette.panel_surface),
+        appearance::to_hsla(if focused {
+            palette.focus
+        } else {
+            palette.control_border
+        }),
+        metrics.corner_radius,
+        title_bar,
+        div()
+            .id("multi-manager-paths-floating-content")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("multi-manager-paths-floating-body-scroll")
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&body_scroll)
+                    .child(view.clone()),
+            )
+            .child(resize_handle),
+    )
+    .capture_action(escape_action)
+    .track_focus(&pane_focus)
+    .key_context("MultiManagerPathsPane")
+    .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+        root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+    }))
+    .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+        root.capture_root_pointer_down(cx);
+    }))
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |root, _, window, cx| {
+            root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+        }),
+    )
+    .on_drag_move(cx.listener(
+        move |root, event: &DragMoveEvent<super::FloatingWorkspacePointerPayload>, _, cx| {
+            let payload = event.drag(cx).clone();
+            root.update_floating_workspace_pointer_drag(key, &payload, event.event.position, cx);
+        },
+    ))
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_retire_for_workspace;
+
+    #[test]
+    fn workspace_admission_rejects_scheduled_load_pending_dirty_or_uncertain_paths() {
+        assert!(can_retire_for_workspace(false, false, false, false, false));
+        assert!(can_retire_for_workspace(true, false, false, false, false));
+        assert!(!can_retire_for_workspace(true, true, false, false, false));
+        assert!(!can_retire_for_workspace(true, false, false, false, true));
+        assert!(!can_retire_for_workspace(true, false, true, false, false));
+        assert!(!can_retire_for_workspace(true, false, false, true, false));
     }
 }

@@ -2612,45 +2612,13 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn multi_manager_scroll_item(&self, id: WindowId, cx: &App) -> usize {
-        let history = self
-            .clipboard_history
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self
-            .snippet_fill
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        let tempfile = self
-            .tempfile_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        let folder = self
-            .folder_size_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let lock = self
-            .file_lock_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let duplicates = self
-            .duplicate_finder_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        self.clipboard_scroll_item(id, cx)
-                + usize::from(history)
-                + usize::from(fill)
-                + usize::from(tempfile)
-                + usize::from(folder)
-                + usize::from(lock)
-                + usize::from(duplicates)
-    }
-
     fn retire_clean_multi_manager_paths(&mut self, cx: &mut Context<Self>) -> bool {
         let ready = !self.multi_manager_paths_uncertain && self.multi_manager_paths.as_ref().is_none_or(|view| view.update(cx, |view, cx| view.retire_for_workspace(cx)));
         if !ready {
             self.launcher_search_error = Some("Save or Cancel MultiManager paths before opening a workspace; relaunch if reconciliation is required.".into());
             cx.notify();
+        } else {
+            self.floating_workspace.unmount(super::multi_manager_paths::FLOATING_KEY);
         }
         ready
     }

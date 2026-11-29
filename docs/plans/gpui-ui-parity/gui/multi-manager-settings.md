@@ -1,6 +1,6 @@
 # MultiManager Settings
 
-G24 owns `multi-manager-settings`. Exact `mm settings` opens the dedicated root settings form independently of the workspace editor.
+G24 owns `multi-manager-settings`. Exact `mm settings` opens the dedicated retained Paths form in an independent attached frame. [MultiManager Paths attachment checkpoint](../CHECKPOINTS.md#p010-attached-floating-multimanager-paths)
 
 | Criterion | Source-backed behavior |
 | --- | --- |
