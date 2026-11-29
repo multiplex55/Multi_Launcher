@@ -2586,3 +2586,13 @@ The canonical Snippets writer checks the watched owner, complete row snapshot, e
 The locked `fast-dev` library and launcher check passed in 12.01 s. The grouped Nextest link took 16m 02s. Run `5df8fd6e-f627-43a3-aa16-6c68b1592ffa` passed all 24 launcher and command cases in 5.529 s. After correcting the fixture reset that attempted to save over deliberately malformed bytes, the library-only relink took 2m 59s. Run `ffed9875-e3c6-4fec-9689-ef80e85d445c` passed all nine persistence and command cases in 1.990 s.
 
 Matched native execution and egui readback remain open for first creation, existing updates, no-op and ordinary launcher clear/hide at 1516 × 937 with equal display scaling. The owned paired Windows profiles are prepared. Continue P0.09 Quick Notes floating attachment and checked native hosting.
+
+### P0.09 Attached floating Quick Notes
+
+The retained Quick Notes list now opens in its own movable and resizable frame beneath Search. The stock default is 360 × 240 logical pixels with a 200 × 150 minimum. Reopening raises the same view and preserves its filter, list offset and draft. The fitted body keeps the virtualized list and draft controls within the frame. Long status text has a bounded scroll area.
+
+The frame uses exact mount identity, workspace drag capture, title and grip focus, and workspace stacking. Dirty drafts and pending saves still block Close and Escape. A successful Close restores Search focus only if the retiring frame owned it and the launcher still has authority. The background scroll stays independent. Todo and MultiManager no longer count Quick Notes as an inline row. Exact row Open still checks the note, mount, version, filter and current focus before opening its own Note Editor.
+
+The locked `fast-dev` launcher check passed in 12.62 s. The corrected focused Nextest build took 31.31 s. Run `15aa33e0-b379-4136-a3e9-8f421f38ca99` passed all 29 selected cases in 6.819 s, covering mount and capture retirement, draft Close, checked row receipts, same-target Note Remove and shared workspace behavior.
+
+Matched Windows replay stays open at 1516 × 937 with equal display scaling, including compact Save and Cancel, title and grip keyboard focus, movement, background scroll and coexistence with Note Editor. Continue checked Quick Notes Pop Out and Dock, retained editor-state transfer, and exact native-parent Note Editor Open.

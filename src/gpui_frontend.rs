@@ -3621,7 +3621,8 @@ fn intercept_root_pane_escape(
     let folder_size = context_stack_has_primary(&event.context_stack, "FolderSizePane");
     let file_lock = context_stack_has_primary(&event.context_stack, "FileLockPane");
     let duplicate_finder = context_stack_has_primary(&event.context_stack, "DuplicateFinderPane");
-    let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane");
+    let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
+        || context_stack_has_primary(&event.context_stack, "QuickNotesWindow");
     let note_editor = context_stack_has_primary(&event.context_stack, "NoteEditorPane")
         || context_stack_has_primary(&event.context_stack, "NoteEditorWindow");
     let calculation_pad = context_stack_has_primary(&event.context_stack, "CalculationPad");
@@ -3781,6 +3782,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "FileLockPane")
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
+        && !context_stack_has_primary(context_stack, "QuickNotesWindow")
         && !context_stack_has_primary(context_stack, "NoteEditorPane")
         && !context_stack_has_primary(context_stack, "CalculationPad")
         && !context_stack_has_primary(context_stack, "MultiManagerPane")
@@ -5677,6 +5679,15 @@ impl RootWindow {
         self.floating_workspace.is_mounted(key, mount)
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
+                floating_workspace::FloatingWindowKey::QuickNotes(_) => self
+                    .quick_notes_view
+                    .as_ref()
+                    .is_some_and(|view| {
+                        let view = view.read(cx);
+                        view.open
+                            && view.floating_workspace_key() == key
+                            && view.floating_mount_identity() == mount
+                    }),
                 floating_workspace::FloatingWindowKey::NoteEditor(_) => self
                     .note_editors
                     .editor_by_window_key(key, cx)
@@ -5889,6 +5900,11 @@ impl RootWindow {
                         editor.update(cx, |view, cx| view.ensure_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::QuickNotes(_) => {
+                    if let Some(view) = &self.quick_notes_view {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::CalculationPad => {
                     if let Some(view) = &self.calculation_pad_view {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
@@ -5921,6 +5937,7 @@ impl RootWindow {
             key,
             floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
+                | floating_workspace::FloatingWindowKey::QuickNotes(_)
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5929,6 +5946,15 @@ impl RootWindow {
             return;
         }
         match key {
+            floating_workspace::FloatingWindowKey::QuickNotes(_) => {
+                if let Some(view) = &self.quick_notes_view {
+                    view.update(cx, |view, cx| {
+                        if !view.contains_focus(window, cx) {
+                            view.focus_content(window, cx);
+                        }
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::ClipboardModify(_) => {
                 if let Some(view) = &self.clipboard_modify_view {
                     view.update(cx, |view, cx| {
@@ -5972,6 +5998,20 @@ impl RootWindow {
             return;
         }
         match key {
+            floating_workspace::FloatingWindowKey::QuickNotes(_) => {
+                if let Some(view) = &self.quick_notes_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            if !view.contains_focus(window, cx) {
+                                view.focus_content(window, cx);
+                            }
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            view.focus_resize_handle(window, cx)
+                        }
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::NoteEditor(_) => {
                 if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
                     match payload.capture.kind {
@@ -6077,6 +6117,12 @@ impl RootWindow {
         cx: &App,
     ) -> Option<(PreferredWindowSize, PreferredWindowSize, PreferredWindowSize)> {
         match key {
+            floating_workspace::FloatingWindowKey::QuickNotes(_) => Some((
+                quick_notes::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, quick_notes::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::NoteEditor(_) => {
                 let editor = self.note_editors.editor_by_window_key(key, cx)?;
                 Some((
@@ -6124,6 +6170,10 @@ impl RootWindow {
             return false;
         }
         let resize_focused = match key {
+            floating_workspace::FloatingWindowKey::QuickNotes(_) => self
+                .quick_notes_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::NoteEditor(_) => self
                 .note_editors
                 .editor_by_window_key(key, cx)
@@ -6243,7 +6293,8 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::HashGenerator => {
                 self.finish_floating_hash_pointer_capture(event, cx)
             }
-            floating_workspace::FloatingWindowKey::NoteEditor(_)
+            floating_workspace::FloatingWindowKey::QuickNotes(_)
+            | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_) => {
@@ -6254,6 +6305,11 @@ impl RootWindow {
 
     fn focus_focused_floating_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.floating_workspace.focused_window() {
+            Some(floating_workspace::FloatingWindowKey::QuickNotes(_)) => {
+                if let Some(view) = &self.quick_notes_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
             Some(key @ floating_workspace::FloatingWindowKey::NoteEditor(_)) => {
                 if let Some(view) = self.note_editors.editor_by_window_key(key, cx) {
                     view.update(cx, |view, cx| view.focus_content(window, cx));
@@ -12640,6 +12696,19 @@ impl Render for RootWindow {
         };
         let scale = window.scale_factor();
         let floating_note_views = self.note_editors.floating_views(cx);
+        let floating_quick_notes = self.quick_notes_view.clone().and_then(|view| {
+            let (key, mount) = {
+                let view_state = view.read(cx);
+                (view_state.floating_workspace_key(), view_state.floating_mount_identity())
+            };
+            if view.read(cx).floating_mount_is_current(mount) {
+                self.floating_workspace.mount(key, mount);
+                Some((view, key, mount))
+            } else {
+                self.floating_workspace.unmount(key);
+                None
+            }
+        });
         let floating_calculation_pad_view = self
             .calculation_pad_view
             .as_ref()
@@ -13438,6 +13507,44 @@ impl Render for RootWindow {
                     ))
                     .into_any_element(),
                 )
+            });
+        let floating_quick_notes_frame = floating_quick_notes
+            .as_ref()
+            .and_then(|(view, key, mount)| {
+                if !self.floating_workspace_mount_is_current(*key, *mount, cx) {
+                    return None;
+                }
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let fitted = self.floating_workspace.fitted_rect(
+                    *key,
+                    self.floating_workspace
+                        .preferred_size(*key, quick_notes::FLOATING_DEFAULT_SIZE),
+                    available,
+                )?;
+                let title_capture = self.floating_workspace.reserve_capture(
+                    *key,
+                    *mount,
+                    floating_workspace::PointerKind::Move,
+                )?;
+                let resize_capture = self.floating_workspace.reserve_capture(
+                    *key,
+                    *mount,
+                    floating_workspace::PointerKind::Resize,
+                )?;
+                Some(quick_notes::floating_frame(
+                    view.clone(),
+                    *key,
+                    *mount,
+                    fitted,
+                    title_capture,
+                    resize_capture,
+                    palette,
+                    metrics,
+                    window,
+                    cx,
+                ))
             });
         let floating_snippets_frame = floating_snippets
             .as_ref()
@@ -14440,9 +14547,6 @@ impl Render for RootWindow {
         if let Some(view) = self.duplicate_finder_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.quick_notes_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.multi_manager_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -14472,6 +14576,7 @@ impl Render for RootWindow {
         if docked_hash.is_some()
             || self.app_editor.open
             || !floating_note_views.is_empty()
+            || floating_quick_notes.is_some()
             || floating_calculation_pad_view.is_some()
             || floating_clipboard_modify.is_some()
             || floating_snippets.is_some()
@@ -14545,12 +14650,17 @@ impl Render for RootWindow {
         }
         workspace = workspace.child(root_scroll);
         let mut floating_hash_frame = floating_hash_frame;
+        let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
         let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
         let mut floating_snippets_frame = floating_snippets_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if matches!(key, floating_workspace::FloatingWindowKey::QuickNotes(_))
+                && let Some(frame) = floating_quick_notes_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == floating_workspace::CALCULATION_PAD_WINDOW

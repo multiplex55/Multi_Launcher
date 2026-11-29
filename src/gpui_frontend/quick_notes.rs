@@ -57,6 +57,33 @@ struct Row {
     search: String,
     preview: String,
 }
+
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 360.0,
+    height: 240.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 200.0,
+    height: 150.0,
+};
+
+fn floating_workspace_key(
+    mount: &utility_mount::MountReceipt,
+) -> floating_workspace::FloatingWindowKey {
+    floating_workspace::FloatingWindowKey::QuickNotes(
+        floating_workspace::QuickNotesWindowId(mount.owner_identity()),
+    )
+}
+
+fn floating_mount_identity(
+    mount: &utility_mount::MountReceipt,
+) -> floating_workspace::MountIdentity {
+    floating_workspace::MountIdentity {
+        generation: mount.generation(),
+        session_epoch: mount.owner_identity(),
+    }
+}
+
 struct Draft {
     original: Option<Note>,
     baseline: String,
@@ -102,6 +129,30 @@ fn row_receipt_current(
         && issued_filter == current_filter
 }
 
+fn open_row_receipt_current(
+    mount: &utility_mount::MountReceipt,
+    current: &utility_mount::MountReceipt,
+    issued_version: u64,
+    current_version: u64,
+    issued_filter: &str,
+    current_filter: &str,
+    rows: &[Row],
+    note: &Note,
+) -> bool {
+    row_receipt_current(
+        mount,
+        current,
+        issued_version,
+        current_version,
+        issued_filter,
+        current_filter,
+    ) && rows.iter().any(|row| {
+        &row.note == note
+            && (issued_filter.is_empty()
+                || row.search.contains(&issued_filter.to_lowercase()))
+    })
+}
+
 pub(super) struct QuickNotesView {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -112,6 +163,8 @@ pub(super) struct QuickNotesView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
+    title_close_focus: FocusHandle,
+    resize_focus: FocusHandle,
     filter: Entity<InputState>,
     body: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
@@ -146,7 +199,7 @@ impl QuickNotesView {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes"));
-        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(5, 12));
+        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
         let subscriptions = vec![
             cx.subscribe(&filter, |view: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -175,6 +228,8 @@ impl QuickNotesView {
             owner,
             mount,
             focus: cx.focus_handle(),
+            title_close_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
             filter,
             body,
             _subscriptions: subscriptions,
@@ -202,6 +257,64 @@ impl QuickNotesView {
             self.draft.as_ref().map(|draft| draft.baseline.as_str()),
             self.body.read(cx).value().as_str(),
         )
+    }
+    pub(super) fn floating_workspace_key(&self) -> floating_workspace::FloatingWindowKey {
+        floating_workspace_key(&self.mount)
+    }
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_mount_identity(&self.mount)
+    }
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+    pub(super) fn resize_focus_handle(&self) -> FocusHandle {
+        self.resize_focus.clone()
+    }
+    pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.title_close_focus.is_focused(window)
+            || self.resize_focus.is_focused(window)
+    }
+    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.owns_floating_focus(window, cx)
+    }
+    pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.is_some() {
+            self.body.focus_handle(cx).focus(window, cx);
+        } else {
+            self.filter.focus_handle(cx).focus(window, cx);
+        }
+    }
+    fn floating_close_button(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        Button::new("quick-notes-window-close")
+            .label("Close")
+            .track_focus(&self.title_close_focus)
+            .tab_index(0)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.floating_workspace_key() == key && view.floating_mount_is_current(mount) {
+                    view.close(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+    pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_focus.focus(window, cx);
+    }
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_floating_focus(window, cx) {
+            self.focus_content(window, cx);
+        }
     }
     fn draft_target_slug(&self, cx: &App) -> Option<String> {
         let draft = self.draft.as_ref()?;
@@ -241,18 +354,16 @@ impl QuickNotesView {
         self.open
             && self.draft.is_none()
             && !self.pending
-            && row_receipt_current(
+            && open_row_receipt_current(
                 mount,
                 &self.mount,
                 version,
                 self.version,
                 filter,
                 self.filter.read(cx).value().as_str(),
+                &self.rows,
+                note,
             )
-            && self.rows.iter().any(|row| {
-                &row.note == note
-                    && (filter.is_empty() || row.search.contains(&filter.to_lowercase()))
-            })
     }
     pub(super) fn handle_escape(
         &mut self,
@@ -260,7 +371,7 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
-        if !self.open || !self.focus.contains_focused(window, cx) || !self.current(window, cx) {
+        if !self.open || !self.owns_floating_focus(window, cx) || !self.current(window, cx) {
             return false;
         }
         if !held && !self.pending {
@@ -284,7 +395,7 @@ impl QuickNotesView {
         }
         true
     }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.current(window, cx) {
             return;
         }
@@ -293,8 +404,8 @@ impl QuickNotesView {
             cx.notify();
             return;
         }
-        let owns = self.focus.contains_focused(window, cx);
-        let focus = self.focus.clone();
+        let owns = self.owns_floating_focus(window, cx);
+        let focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let root = self.root.clone();
         let entity = cx.entity_id();
         let native = self.native;
@@ -330,8 +441,6 @@ impl QuickNotesView {
                                     .is_none_or(|current| focus.contains(&current, window));
                         if valid {
                             root.query.focus_handle(cx).focus(window, cx);
-                            root.root_scroll
-                                .scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
                         }
                         cx.notify();
                     });
@@ -544,6 +653,164 @@ impl QuickNotesView {
     }
 }
 
+pub(super) fn floating_frame(
+    view: Entity<QuickNotesView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    title_capture: floating_workspace::PointerCapturePayload,
+    resize_capture: floating_workspace::PointerCapturePayload,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+) -> AnyElement {
+    let resize_focus = view.read(cx).resize_focus_handle();
+    let title_payload = super::FloatingWorkspacePointerPayload {
+        capture: title_capture,
+        resize: None,
+        geometry: fitted,
+    };
+    let title_mouse_down = title_payload.clone();
+    let title_drag = title_payload;
+    let resize_payload = super::FloatingWorkspacePointerPayload {
+        capture: resize_capture,
+        resize: None,
+        geometry: fitted,
+    };
+    let resize_mouse_down = resize_payload.clone();
+    let resize_drag = resize_payload;
+    let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let title_bar = div()
+        .id("quick-notes-floating-titlebar")
+        .role(Role::Group)
+        .aria_label("Quick Notes title bar")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w_full()
+        .h(px(36.0))
+        .px(px(metrics.panel_padding))
+        .gap_2()
+        .bg(appearance::to_hsla(palette.panel_surface))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .child(
+            div()
+                .id("quick-notes-floating-drag-region")
+                .role(Role::Group)
+                .aria_label("Quick Notes title bar drag region")
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                        root.begin_floating_workspace_pointer_capture(
+                            &title_mouse_down,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                .child(Label::new("Quick Notes").text_size(px(metrics.heading_text_size))),
+        )
+        .child(close_button);
+    let resize_handle = div()
+        .id("quick-notes-floating-resize-handle")
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .size(px(26.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize Quick Notes window")
+        .key_context("QuickNotesWindow")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .bg(appearance::to_hsla(palette.panel_surface))
+        .text_color(appearance::to_hsla(palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(
+                    &resize_mouse_down,
+                    event.position,
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    key,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+    let focused = view.read(cx).owns_floating_focus(window, cx);
+    floating_workspace::floating_frame(
+        SharedString::from("quick-notes-floating-frame"),
+        "Quick Notes floating window",
+        fitted,
+        appearance::to_hsla(palette.panel_surface),
+        appearance::to_hsla(if focused {
+            palette.focus
+        } else {
+            palette.control_border
+        }),
+        metrics.corner_radius,
+        title_bar,
+        div()
+            .id("quick-notes-floating-content")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .child(view.clone())
+            .child(resize_handle),
+    )
+    .key_context("QuickNotesWindow")
+    .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+        root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+    }))
+    .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+        root.capture_root_pointer_down(cx);
+    }))
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(move |root, _, window, cx| {
+            root.raise_floating_utility_preserving_child_focus(key, mount, window, cx);
+        }),
+    )
+    .on_drag_move(cx.listener(
+        move |root, event: &DragMoveEvent<super::FloatingWorkspacePointerPayload>, _, cx| {
+            let payload = event.drag(cx).clone();
+            root.update_floating_workspace_pointer_drag(
+                key,
+                &payload,
+                event.event.position,
+                cx,
+            );
+        },
+    ))
+    .into_any_element()
+}
+
 impl Drop for QuickNotesView {
     fn drop(&mut self) {
         self.owner.retire();
@@ -558,7 +825,7 @@ impl Render for QuickNotesView {
             .track_focus(&self.focus)
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if view.focus.contains_focused(window, cx) {
+                    if view.owns_floating_focus(window, cx) {
                         let root = view.root.clone();
                         let latched = root
                             .update(cx, |root, _| {
@@ -576,22 +843,39 @@ impl Render for QuickNotesView {
             )
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .w_full()
+            .h_full()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
             .p_3()
-            .child(Label::new("Quick Notes"));
+            .overflow_hidden();
         if let Some(message) = &self.message {
-            panel = panel.child(Label::new(message.clone()));
+            panel = panel.child(
+                div()
+                    .id("quick-notes-status")
+                    .flex_shrink_0()
+                    .w_full()
+                    .max_h(px(24.0))
+                    .overflow_y_scroll()
+                    .child(Label::new(message.clone())),
+            );
         }
         if self.loading {
             panel = panel.child(Label::new("Loading notes…"));
         }
         if self.draft.is_some() {
             panel = panel
-                .child(Textarea::new(&self.body).aria_label("Note text"))
+                .child(
+                    Textarea::new(&self.body)
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .aria_label("Note text"),
+                )
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(
                             Button::new("quick-notes-save")
@@ -626,10 +910,16 @@ impl Render for QuickNotesView {
             let mount = self.mount.clone();
             let version = self.version;
             panel = panel
-                .child(Input::new(&self.filter).aria_label("Filter notes"))
-                .child(Button::new("quick-notes-add").label("Add note").on_click(
-                    cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx)),
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(Input::new(&self.filter).flex_1().aria_label("Filter notes"))
+                        .child(Button::new("quick-notes-add").label("Add note").on_click(
+                            cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx)),
+                        )),
+                );
             let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, _, _| {
                 range
                     .filter_map(|index| {
@@ -724,15 +1014,12 @@ impl Render for QuickNotesView {
                     .collect::<Vec<_>>()
             })
             .track_scroll(&self.scroll)
-            .h(px(300.0))
+            .flex_1()
+            .min_h(px(0.0))
             .w_full();
             panel = panel.child(list);
         }
-        panel.child(
-            Button::new("quick-notes-close")
-                .label("Close")
-                .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
-        )
+        panel
     }
 }
 
@@ -876,41 +1163,12 @@ impl RootWindow {
             self.quick_notes_view = Some(view.clone());
             view
         };
-        let id = window.window_handle().window_id();
-        let history = self
-            .clipboard_history
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self
-            .snippet_fill
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        let tempfile = self
-            .tempfile_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        let folder = self
-            .folder_size_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let lock = self
-            .file_lock_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let duplicates = self
-            .duplicate_finder_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).open);
-        let _ = view;
-        self.root_scroll.scroll_to_top_of_item(
-            self.clipboard_scroll_item(id, cx)
-                + usize::from(history)
-                + usize::from(fill)
-                + usize::from(tempfile)
-                + usize::from(folder)
-                + usize::from(lock)
-                + usize::from(duplicates),
-        );
+        let (key, mount) = {
+            let view = view.read(cx);
+            (view.floating_workspace_key(), view.floating_mount_identity())
+        };
+        self.floating_workspace.mount(key, mount);
+        self.raise_floating_workspace_window(key, mount, window, cx);
         cx.notify();
     }
 }
@@ -1006,6 +1264,161 @@ mod tests {
         assert!(!row_receipt_current(&mount, &mount, 1, 1, "a", "b"));
         owner.retire();
         assert!(!row_receipt_current(&mount, &mount, 1, 1, "a", "a"));
+    }
+
+    fn note(slug: &str, path: &str) -> super::Note {
+        super::Note {
+            title: slug.into(),
+            path: path.into(),
+            content: format!("# {slug}"),
+            tags: vec![],
+            links: vec![],
+            slug: slug.into(),
+            alias: None,
+            aliases: vec![],
+            entity_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn quick_note_open_receipt_keeps_exact_row_and_rejects_replaced_projection() {
+        let owner = super::super::utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let expected = note("alpha", "alpha.md");
+        let rows = vec![super::Row {
+            note: expected.clone(),
+            search: "alpha meeting notes".into(),
+            preview: "meeting notes".into(),
+        }];
+        assert!(super::open_row_receipt_current(
+            &mount,
+            &mount,
+            7,
+            7,
+            "meet",
+            "meet",
+            &rows,
+            &expected,
+        ));
+        assert!(!super::open_row_receipt_current(
+            &mount,
+            &mount,
+            7,
+            7,
+            "meet",
+            "meet",
+            &rows,
+            &note("alpha", "replacement.md"),
+        ));
+        assert!(!super::open_row_receipt_current(
+            &mount,
+            &mount,
+            7,
+            8,
+            "meet",
+            "meet",
+            &rows,
+            &expected,
+        ));
+        assert!(!super::open_row_receipt_current(
+            &mount,
+            &mount,
+            7,
+            7,
+            "meet",
+            "other",
+            &rows,
+            &expected,
+        ));
+        let _replacement = owner.attach();
+        assert!(!super::open_row_receipt_current(
+            &mount,
+            &mount,
+            7,
+            7,
+            "meet",
+            "meet",
+            &rows,
+            &expected,
+        ));
+    }
+
+    #[test]
+    fn dirty_quick_note_draft_blocks_close_until_unchanged_or_pending_write_settles() {
+        assert!(!draft_blocks(false, Some("saved"), "saved"));
+        assert!(draft_blocks(false, Some("saved"), "changed"));
+        assert!(draft_blocks(true, Some("saved"), "saved"));
+        assert!(draft_blocks(false, Some(""), "new note"));
+    }
+
+    #[test]
+    fn quick_notes_frame_reopen_raises_retained_mount_and_revokes_stale_capture() {
+        use super::super::floating_workspace::{
+            FloatingRect, FloatingWorkspace, FloatingWindowKey, MountIdentity,
+            NoteEditorWindowId, PointerKind,
+        };
+
+        let owner = super::super::utility_mount::MountOwner::default();
+        let first_receipt = owner.attach();
+        let key = super::floating_workspace_key(&first_receipt);
+        let first_mount = super::floating_mount_identity(&first_receipt);
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(key, first_mount);
+        let editor = FloatingWindowKey::NoteEditor(NoteEditorWindowId(41));
+        workspace.mount(
+            editor,
+            MountIdentity {
+                generation: 1,
+                session_epoch: 1,
+            },
+        );
+        assert!(workspace.raise(key));
+        assert_eq!(workspace.focused_window(), Some(key));
+
+        let preferred = super::super::PreferredWindowSize {
+            width: 412.0,
+            height: 286.0,
+        };
+        assert!(workspace.set_preferred_size(key, preferred));
+        let capture = workspace.reserve_capture(key, first_mount, PointerKind::Move).unwrap();
+        let rect = super::super::floating_workspace::FittedFloatingRect {
+            requested: FloatingRect {
+                x: 20.0,
+                y: 20.0,
+                width: preferred.width,
+                height: preferred.height,
+            },
+            fitted: FloatingRect {
+                x: 20.0,
+                y: 20.0,
+                width: preferred.width,
+                height: preferred.height,
+            },
+        };
+        assert!(workspace.begin_capture(capture, 24.0, 28.0, rect));
+        assert!(workspace.capture_is_current(capture));
+        owner.retire();
+        assert!(!first_receipt.is_current());
+        workspace.unmount(key);
+        assert!(!workspace.capture_is_current(capture));
+
+        let reopened_receipt = owner.attach();
+        let reopened_mount = super::floating_mount_identity(&reopened_receipt);
+        assert_eq!(super::floating_workspace_key(&reopened_receipt), key);
+        assert_ne!(first_mount, reopened_mount);
+        workspace.mount(key, reopened_mount);
+        assert!(!workspace.capture_is_current(capture));
+        assert!(workspace.active_capture().is_none());
+        assert_eq!(workspace.focused_window(), Some(key));
+        assert_eq!(
+            workspace.preferred_size(key, super::FLOATING_DEFAULT_SIZE),
+            preferred
+        );
+
+        let other_key = super::floating_workspace_key(
+            &super::super::utility_mount::MountOwner::default().attach(),
+        );
+        assert_ne!(other_key, key);
     }
 
     #[test]

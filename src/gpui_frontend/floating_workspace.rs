@@ -17,6 +17,7 @@ const POINTER_DRAG_THRESHOLD: f32 = 2.0;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum FloatingWindowKey {
     HashGenerator,
+    QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
@@ -27,6 +28,9 @@ pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct NoteEditorWindowId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct QuickNotesWindowId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct ClipboardModifyWindowId(pub u64, pub u64);
