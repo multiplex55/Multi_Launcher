@@ -27,6 +27,14 @@ pub(super) enum FloatingWindowKey {
     Settings,
     AppEditor,
     AppEditorForm(AppEditorFormWindowId),
+    FolderBookmarkForm(FolderBookmarkFormKind),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum FolderBookmarkFormKind {
+    FolderAlias,
+    BookmarkAdd,
+    BookmarkAlias,
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;

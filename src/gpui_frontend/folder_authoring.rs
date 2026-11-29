@@ -8,6 +8,9 @@ pub(super) const WAIT: &str = "Wait for the Folder operation to finish.";
 pub(super) struct State { serial: u64, pending: bool, reviewing: bool, feedback: Option<String>, lease: Option<Arc<AtomicBool>> }
 impl State {
     pub(super) fn busy(&self) -> bool { self.pending }
+    pub(super) fn is_reviewing(&self, serial: u64) -> bool { self.pending && self.serial == serial && self.reviewing }
+    pub(super) fn feedback(&self) -> Option<String> { self.feedback.clone() }
+    pub(super) fn set_feedback(&mut self, message: impl Into<String>) { self.feedback = Some(message.into()); }
     pub(super) fn revoke(&mut self) { if let Some(lease) = &self.lease { lease.store(false, Ordering::Release); } }
     fn begin(&mut self) -> Option<u64> {
         if self.pending { return None; }
@@ -38,9 +41,9 @@ fn refresh_folder_query(query: &str, folder_rows: bool, force: bool) -> bool {
 }
 
 #[derive(Clone)]
-struct Receipt { serial: u64, native: NativeWindow, revision: u64, focus: Option<FocusHandle>, search: Option<SearchReceipt> }
+pub(super) struct Receipt { pub(super) serial: u64, pub(super) native: NativeWindow, pub(super) revision: u64, pub(super) focus: Option<FocusHandle>, pub(super) search: Option<SearchReceipt> }
 #[derive(Clone)]
-struct SearchReceipt { generation: u64, row: usize, query: String, action: Action, source: ActivationSource, settings: external_launch::Settings, secondary: bool, omni: Option<Arc<omni_search::Projection>> }
+pub(super) struct SearchReceipt { pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) source: ActivationSource, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>> }
 struct Prepared { entry: Option<FolderEntry>, completion: Option<external_launch::WorkerResult> }
 
 #[derive(Clone)]
@@ -60,20 +63,22 @@ fn completion(receipt: &CompletionData, command: StorageCommand) -> external_lau
 }
 
 #[derive(Clone, Copy)]
-enum Review { Alias, Remove }
+pub(super) enum Review { Alias, Remove }
 
 impl RootWindow {
-    fn finish_folder_authoring(&mut self, serial: u64) -> bool {
+    pub(super) fn finish_folder_authoring(&mut self, serial: u64) -> bool {
         if !self.folder_authoring.finish(serial) { return false; }
+        self.folder_bookmark_forms.clear_folder_if_serial(serial, &mut self.floating_workspace);
         if self.restart_status.as_deref() == Some(WAIT) { self.restart_status = None; }
         true
     }
-    fn finish_folder_review(&mut self, serial: u64) -> bool {
+    pub(super) fn finish_folder_review(&mut self, serial: u64) -> bool {
         if !self.folder_authoring.finish_review(serial) { return false; }
+        self.folder_bookmark_forms.clear_folder_if_serial(serial, &mut self.floating_workspace);
         if self.restart_status.as_deref() == Some(WAIT) { self.restart_status = None; }
         true
     }
-    fn folder_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn folder_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.folder_presentation_current(receipt, window, cx)
             && receipt.search.as_ref().is_none_or(|search| match &search.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&search.query, &search.action, multi_launcher::plugins::omni_search::OmniSource::Folder, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => self.search_catalog.providers.folder_row_is_current(&search.query, &search.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) })
     }
@@ -193,6 +198,10 @@ impl RootWindow {
 
     fn show_folder_review(&mut self, receipt: Receipt, entry: FolderEntry, review: Review, window: &mut Window, cx: &mut Context<Self>) {
         if !self.folder_authoring.begin_review(receipt.serial) { return; }
+        if matches!(review, Review::Alias) {
+            self.open_folder_alias_form(receipt, entry, window, cx);
+            return;
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(entry.alias.clone().unwrap_or_default()));
         let initial_alias = input.read(cx).value().to_string();
         let focus = cx.focus_handle(); let cancel_focus = cx.focus_handle(); let root = cx.entity().downgrade();
@@ -239,7 +248,7 @@ impl RootWindow {
                                         && !context_stack_has_primary(&window.context_stack(), "AlertDialog") {
                                         let displayed = input.read(cx).value().to_string();
                                         let alias = if displayed == initial_alias { entry.alias.clone().unwrap_or_default() } else { displayed };
-                                        root.commit_folder_review(save_receipt.clone(), entry.clone(), review, alias, window, cx);
+                                        root.commit_folder_review(save_receipt.clone(), entry.clone(), review, alias, None, window, cx);
                                     } else {
                                         root.folder_authoring.feedback = Some("Folder selection changed. Cancel and reopen it from current Search results.".into()); cx.notify();
                                     }
@@ -247,22 +256,35 @@ impl RootWindow {
                             }))))
         });
     }
-    fn commit_folder_review(
+    pub(super) fn commit_folder_review(
         &mut self,
         receipt: Receipt,
         entry: FolderEntry,
         review: Review,
         alias: String,
+        form_ticket: Option<folder_bookmark_forms::FormTicket>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
+        if form_ticket.is_some_and(|ticket| ticket.serial != receipt.serial
+            || !self.floating_workspace.is_mounted(ticket.key, ticket.mount)
+            || !self.folder_bookmark_forms.is_ticket_current(ticket)) {
+            return;
+        }
         if !self.folder_authoring.claim_review(receipt.serial) {
             return;
         }
-        window.close_dialog(cx);
+        if let Some(ticket) = form_ticket {
+            if !self.folder_bookmark_forms.unmount_submitted(ticket, &mut self.floating_workspace) {
+                return;
+            }
+            if let Some(focus) = &receipt.focus { focus.focus(window, cx); }
+        } else {
+            window.close_dialog(cx);
+        }
         let lease = Arc::new(AtomicBool::new(true));
         self.folder_authoring.lease = Some(lease.clone());
         if receipt

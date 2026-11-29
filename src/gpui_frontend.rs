@@ -4,6 +4,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 mod action_sheet;
 mod context_authoring;
 mod folder_authoring;
+mod folder_bookmark_forms;
 mod omni_search;
 mod external_drop;
 mod bookmark_authoring;
@@ -2488,6 +2489,7 @@ struct RootWindow {
     app_editor: add_action::AppEditorState,
     omni_search: omni_search::Owner,
     folder_authoring: folder_authoring::State,
+    folder_bookmark_forms: folder_bookmark_forms::State,
     external_drop: external_drop::State,
     bookmark_authoring: bookmark_authoring::State,
     plugin_editor: Option<Entity<plugin_editor::PluginEditorView>>,
@@ -5623,6 +5625,9 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
                     self.app_editor.is_current_form_mount(key, mount)
                 }
+                floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
+                    self.folder_bookmark_forms.is_current(key, mount)
+                }
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5891,6 +5896,13 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
                     self.app_editor.ensure_form_focus(window, cx);
                 }
+                floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
+                    if let Some(ticket) = self.folder_bookmark_forms.ticket_for(key, mount) {
+                        if !self.folder_bookmark_forms.owns_focus(ticket, window, cx) {
+                            self.folder_bookmark_forms.focus_default(ticket, window, cx);
+                        }
+                    }
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5914,6 +5926,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::Settings
                 | floating_workspace::FloatingWindowKey::AppEditor
                 | floating_workspace::FloatingWindowKey::AppEditorForm(_)
+                | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5975,6 +5988,13 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
                 self.app_editor.ensure_form_focus(window, cx);
+            }
+            floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
+                if let Some(ticket) = self.folder_bookmark_forms.ticket_for(key, mount) {
+                    if !self.folder_bookmark_forms.owns_focus(ticket, window, cx) {
+                        self.folder_bookmark_forms.focus_default(ticket, window, cx);
+                    }
+                }
             }
             _ => return,
         }
@@ -6127,6 +6147,20 @@ impl RootWindow {
                     }
                 }
             }
+            floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
+                if let Some(ticket) = self.folder_bookmark_forms.ticket_for(key, payload.capture.mount) {
+                    match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            if !self.folder_bookmark_forms.owns_focus(ticket, window, cx) {
+                                self.folder_bookmark_forms.focus_default(ticket, window, cx);
+                            }
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            self.folder_bookmark_forms.focus_resize(ticket, window, cx);
+                        }
+                    }
+                }
+            }
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6252,6 +6286,12 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, add_action::FORM_FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => Some((
+                folder_bookmark_forms::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, folder_bookmark_forms::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6307,6 +6347,10 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
                 self.app_editor.form_resize_handle_is_focused(window)
             }
+            floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => self
+                .folder_bookmark_forms
+                .ticket_for(key, mount)
+                .is_some_and(|ticket| self.folder_bookmark_forms.resize_focus_is_focused(ticket, window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -6419,7 +6463,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
             | floating_workspace::FloatingWindowKey::Settings
             | floating_workspace::FloatingWindowKey::AppEditor
-            | floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+            | floating_workspace::FloatingWindowKey::AppEditorForm(_)
+            | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6483,6 +6528,11 @@ impl RootWindow {
             }
             Some(floating_workspace::FloatingWindowKey::AppEditorForm(_)) => {
                 self.app_editor.ensure_form_focus(window, cx);
+            }
+            Some(key @ floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)) => {
+                if let Some(ticket) = self.folder_bookmark_forms.current_ticket().filter(|ticket| ticket.key == key) {
+                    self.folder_bookmark_forms.focus_default(ticket, window, cx);
+                }
             }
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
@@ -14627,6 +14677,8 @@ impl Render for RootWindow {
         let floating_app_editor_frame = self.render_app_editor_frame(window, cx, metrics, palette);
         let floating_app_editor_form_frame =
             self.render_app_editor_form_frame(window, cx, metrics, palette);
+        let floating_folder_bookmark_form_frame =
+            self.render_current_folder_bookmark_frame(window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -14820,6 +14872,14 @@ impl Render for RootWindow {
                     return;
                 }
                 if event.is_held && root.pane_escape_latched { window.prevent_default(); cx.stop_propagation(); return; }
+                if let Some(ticket) = root.folder_bookmark_forms.current_ticket()
+                    && root.folder_bookmark_forms.owns_focus(ticket, window, cx)
+                    && root.cancel_folder_bookmark_form(ticket, true, window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if root.app_editor_escape(window, cx) {
                     cx.stop_propagation();
                 } else if quick_help_escape_capture_should_close(
@@ -14856,7 +14916,12 @@ impl Render for RootWindow {
                 }
             }))
             .on_action(cx.listener(|root, _: &gpui_kit::base::input::Escape, window, cx| {
-                  if root.pane_escape_latched && root.app_editor.open && root.app_editor.owns_focus_for_escape(window, cx) {
+                  if let Some(ticket) = root.folder_bookmark_forms.current_ticket()
+                      && root.folder_bookmark_forms.owns_focus(ticket, window, cx)
+                      && root.cancel_folder_bookmark_form(ticket, true, window, cx)
+                  {
+                      cx.stop_propagation();
+                  } else if root.pane_escape_latched && root.app_editor.open && root.app_editor.owns_focus_for_escape(window, cx) {
                       cx.stop_propagation();
                   } else if root.app_editor_escape(window, cx) {
                       cx.stop_propagation();
@@ -15104,6 +15169,7 @@ impl Render for RootWindow {
             || floating_clipboard_modify.is_some()
             || floating_snippets.is_some()
             || floating_settings_mount.is_some()
+            || self.folder_bookmark_forms.current_ticket().is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15183,6 +15249,7 @@ impl Render for RootWindow {
         let mut floating_settings_frame = floating_settings_frame;
         let mut floating_app_editor_frame = floating_app_editor_frame;
         let mut floating_app_editor_form_frame = floating_app_editor_form_frame;
+        let mut floating_folder_bookmark_form_frame = floating_folder_bookmark_form_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15222,6 +15289,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if matches!(key, floating_workspace::FloatingWindowKey::AppEditorForm(_))
                 && let Some(frame) = floating_app_editor_form_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if matches!(key, floating_workspace::FloatingWindowKey::FolderBookmarkForm(_))
+                && let Some(frame) = floating_folder_bookmark_form_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -17735,6 +17806,7 @@ pub(crate) fn run_foundation_window(
                 app_editor: add_action::AppEditorState::new(cx),
                 omni_search: omni_search::Owner::default(),
                 folder_authoring: folder_authoring::State::default(),
+                folder_bookmark_forms: folder_bookmark_forms::State::default(),
                 external_drop: external_drop::State::default(),
                 bookmark_authoring: bookmark_authoring::State::default(),
                 plugin_editor: None,

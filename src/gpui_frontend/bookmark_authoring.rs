@@ -8,6 +8,9 @@ pub(super) const WAIT: &str = "Wait for the Bookmark operation to finish.";
 pub(super) struct State { serial: u64, pending: bool, reviewing: bool, feedback: Option<String>, lease: Option<Arc<AtomicBool>> }
 impl State {
     pub(super) fn busy(&self) -> bool { self.pending }
+    pub(super) fn is_reviewing(&self, serial: u64) -> bool { self.pending && self.serial == serial && self.reviewing }
+    pub(super) fn feedback(&self) -> Option<String> { self.feedback.clone() }
+    pub(super) fn set_feedback(&mut self, message: impl Into<String>) { self.feedback = Some(message.into()); }
     pub(super) fn revoke(&mut self) { if let Some(lease) = &self.lease { lease.store(false, Ordering::Release); } }
     fn begin(&mut self) -> Option<u64> {
         if self.pending { return None; }
@@ -35,7 +38,7 @@ pub(super) fn normalized_add_bypass(action: &Action, current: bool) -> bool {
     current && matches!(parse_action(action), Ok(Command::Storage(StorageCommand::BookmarkAdd(_))))
 }
 
-fn retained_alias(displayed: &str, initial_projection: &str, authored: &str) -> String {
+pub(super) fn retained_alias(displayed: &str, initial_projection: &str, authored: &str) -> String {
     if displayed == initial_projection { authored.to_owned() } else { displayed.to_owned() }
 }
 
@@ -46,7 +49,7 @@ fn refresh_bookmark_query(query: &str, bookmark_rows: bool, force: bool) -> bool
 }
 
 #[derive(Clone)]
-struct Receipt { serial: u64, generation: u64, row: usize, query: String, action: Action, native: NativeWindow, revision: u64, source: ActivationSource, focus: Option<FocusHandle>, settings: external_launch::Settings, secondary: bool, omni: Option<Arc<omni_search::Projection>> }
+pub(super) struct Receipt { pub(super) serial: u64, pub(super) generation: u64, pub(super) row: usize, pub(super) query: String, pub(super) action: Action, pub(super) native: NativeWindow, pub(super) revision: u64, pub(super) source: ActivationSource, pub(super) focus: Option<FocusHandle>, pub(super) settings: external_launch::Settings, pub(super) secondary: bool, pub(super) omni: Option<Arc<omni_search::Projection>> }
 struct Prepared { entry: Option<BookmarkEntry>, completion: Option<external_launch::WorkerResult> }
 
 #[derive(Clone)]
@@ -66,20 +69,22 @@ fn completion(receipt: &CompletionData, command: StorageCommand) -> external_lau
 }
 
 #[derive(Clone, Copy)]
-enum Review { Add, Alias, Remove }
+pub(super) enum Review { Add, Alias, Remove }
 
 impl RootWindow {
-    fn finish_bookmark_authoring(&mut self, serial: u64) -> bool {
+    pub(super) fn finish_bookmark_authoring(&mut self, serial: u64) -> bool {
         if !self.bookmark_authoring.finish(serial) { return false; }
+        self.folder_bookmark_forms.clear_bookmark_if_serial(serial, &mut self.floating_workspace);
         if self.restart_status.as_deref() == Some(WAIT) { self.restart_status = None; }
         true
     }
-    fn finish_bookmark_review(&mut self, serial: u64) -> bool {
+    pub(super) fn finish_bookmark_review(&mut self, serial: u64) -> bool {
         if !self.bookmark_authoring.finish_review(serial) { return false; }
+        self.folder_bookmark_forms.clear_bookmark_if_serial(serial, &mut self.floating_workspace);
         if self.restart_status.as_deref() == Some(WAIT) { self.restart_status = None; }
         true
     }
-    fn bookmark_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn bookmark_receipt_current(&self, receipt: &Receipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.bookmark_presentation_current(receipt, window, cx)
             && match &receipt.omni { Some(projection) => self.search_catalog.providers.omni.child_is_current(&receipt.query, &receipt.action, multi_launcher::plugins::omni_search::OmniSource::Bookmark, projection, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()), None => self.search_catalog.providers.bookmark_row_is_current(&receipt.query, &receipt.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) }
     }
@@ -193,6 +198,10 @@ impl RootWindow {
 
     fn show_bookmark_review(&mut self, receipt: Receipt, entry: BookmarkEntry, alias_draft: Option<String>, review: Review, window: &mut Window, cx: &mut Context<Self>) {
         if !self.bookmark_authoring.begin_review(receipt.serial) { return; }
+        if matches!(review, Review::Add | Review::Alias) {
+            self.open_bookmark_form(receipt, entry, alias_draft, review, window, cx);
+            return;
+        }
         let authored_alias = alias_draft.unwrap_or_else(|| entry.alias.clone().unwrap_or_default());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(authored_alias.clone()));
         let url_input = cx.new(|cx| InputState::new(window, cx).default_value(entry.url.clone()));
@@ -248,7 +257,7 @@ impl RootWindow {
                                             selected.url = url_input.read(cx).value().to_string();
                                             if selected.url.trim().is_empty() { root.bookmark_authoring.feedback = Some("URL required.".into()); cx.notify(); return; }
                                         }
-                                        root.commit_bookmark_review(save_receipt.clone(), selected, review, alias, window, cx);
+                                        root.commit_bookmark_review(save_receipt.clone(), selected, review, alias, None, window, cx);
                                     } else {
                                         root.bookmark_authoring.feedback = Some("Bookmark selection changed. Cancel and reopen it from current Search results.".into()); cx.notify();
                                     }
@@ -256,22 +265,35 @@ impl RootWindow {
                             }))))
         });
     }
-    fn commit_bookmark_review(
+    pub(super) fn commit_bookmark_review(
         &mut self,
         receipt: Receipt,
         entry: BookmarkEntry,
         review: Review,
         alias: String,
+        form_ticket: Option<folder_bookmark_forms::FormTicket>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
+        if form_ticket.is_some_and(|ticket| ticket.serial != receipt.serial
+            || !self.floating_workspace.is_mounted(ticket.key, ticket.mount)
+            || !self.folder_bookmark_forms.is_ticket_current(ticket)) {
+            return;
+        }
         if !self.bookmark_authoring.claim_review(receipt.serial) {
             return;
         }
-        window.close_dialog(cx);
+        if let Some(ticket) = form_ticket {
+            if !self.folder_bookmark_forms.unmount_submitted(ticket, &mut self.floating_workspace) {
+                return;
+            }
+            if let Some(focus) = &receipt.focus { focus.focus(window, cx); }
+        } else {
+            window.close_dialog(cx);
+        }
         let lease = Arc::new(AtomicBool::new(true));
         self.bookmark_authoring.lease = Some(lease.clone());
         if receipt.omni.is_some() {
