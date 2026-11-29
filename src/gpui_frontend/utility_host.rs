@@ -110,12 +110,14 @@ trait HostedUtility: Render + Sized + 'static {
     fn recover_to_dock(_: &mut RootWindow, _: &mut Context<RootWindow>) {}
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>);
     fn observe(root: &mut RootWindow, id: WindowId, cx: &mut Context<RootWindow>);
+    fn retirement_confirmed(_: &mut RootWindow, _: WindowId, _: Option<NativeWindow>, _: &mut Context<RootWindow>) {}
     fn root(&self) -> WeakEntity<RootWindow>;
     fn open(&self) -> bool;
     fn rehosting(&self) -> bool;
     fn transfer_source_current(&self, _: &RootWindow, _: &Window, _: &App, _: bool) -> bool { true }
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
+    fn popout_error(&self) -> Option<String> { None }
     fn accept_dock_visibility_revision(&mut self, _: u64) {}
     fn begin_editor_transfer(&mut self, _: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { Ok(None) }
     fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { Ok(()) }
@@ -967,6 +969,133 @@ impl HostedUtility for super::timer_view::TimerView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::gesture_editor::GestureEditor {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MouseGestures;
+    const PANEL: Panel = Panel::MouseGesturesDialog;
+    const KEY: &'static str = gesture_editor::host::KEY;
+    const TITLE: &'static str = "Mouse Gestures";
+    const INITIAL: (f32, f32) = (gesture_editor::FLOATING_DEFAULT_SIZE.width, gesture_editor::FLOATING_DEFAULT_SIZE.height);
+    const MINIMUM: (f32, f32) = (gesture_editor::FLOATING_MIN_SIZE.width, gesture_editor::FLOATING_MIN_SIZE.height);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.gesture_editor.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.gesture_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.gesture_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.gesture_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) {
+        root.drain_gesture_geometry(cx, detach);
+    }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.reattach_host_geometry::<Self>(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = &root.gesture_editor {
+            view.update(cx, |view, cx| {
+                if message.is_some() { view.set_host_status(message); }
+                cx.notify();
+            });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout {
+            root.floating_workspace.unmount(gesture_editor::FLOATING_KEY);
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(gesture_editor::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let (Some(view), Some(window)) = (&root.gesture_editor, root.root_window) {
+            let view = view.read(cx);
+            if view.is_mounted_in(window.window_id(), false) {
+                let mount = view.floating_mount_identity();
+                root.attach_recovered_gesture_editor(mount, cx);
+            }
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        let Some(view) = root.gesture_editor.clone() else { return; };
+        if !view.read(cx).open {
+            root.gesture_editor = None;
+            root.floating_workspace.unmount(gesture_editor::FLOATING_KEY);
+        } else {
+            view.update(cx, |view, cx| {
+                if view.host_retired(cx) {
+                    view.wake_lost_recovery(cx);
+                }
+            });
+        }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn retirement_confirmed(root: &mut RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = &root.gesture_editor {
+            view.update(cx, |view, cx| view.native_retirement_confirmed(id, native, cx));
+        }
+    }
+
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        self.transition_source_current(root, window, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.popout_commit_current(root)
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn popout_error(&self) -> Option<String> { self.popout_error() }
+    fn accept_dock_visibility_revision(&mut self, revision: u64) { self.record_dock_ack(revision); }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, target_popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_transition(source, target_popout)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_transition(ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, target_popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_transition(ticket, source, destination, target_popout, native, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.restore_transition(ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.recover_failed_dock(ticket, source, restored, lost, source_native, native, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_transition(ticket, source);
+    }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.gesture_editor.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.is_mounted_in(id, true) && view.host_native == native
+                && root.gesture_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool { self.close_native(id, cx) }
+    fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke_enabled_operation(); }
+    fn outer_scroll_in(&self, window: WindowId) -> Option<ScrollHandle> { self.outer_scroll_for_window(window) }
+    fn popout(&self) -> bool { self.host_popout }
+    fn fenced(&self) -> bool { self.operation_active() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+        self.replace_mount(host, native, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.host_popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.host_rehosting(value, cx);
+    }
+    fn set_error(&mut self, value: Option<String>) { self.set_host_status(value); }
+    fn set_geometry_error(&mut self, value: Option<String>) {
+        if value.is_some() { self.set_host_status(value); }
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown_host(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 struct UtilityShell<T: HostedUtility> {
     workspace: Entity<T>,
     _activation: Subscription,
@@ -1286,6 +1415,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Snippets => &mut root.snippets_retiring,
         utility_mount::UtilityKind::QuickNotes => &mut root.quick_notes_retiring,
         utility_mount::UtilityKind::Timer => &mut root.timer_retiring,
+        utility_mount::UtilityKind::MouseGestures => &mut root.gesture_retiring,
         utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
     }
 }
@@ -1654,6 +1784,80 @@ impl RootWindow {
     pub(super) fn drain_quick_notes_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::quick_notes::QuickNotesView>(cx, detach);
     }
+    pub(super) fn drain_gesture_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::gesture_editor::GestureEditor>(cx, detach);
+    }
+
+    pub(super) fn start_gesture_rehost(
+        &mut self,
+        popout: bool,
+        gesture: hash_dock::Gesture,
+        source: utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_hosted_rehost::<super::gesture_editor::GestureEditor>(popout, Some(gesture), source, None, None, cx);
+    }
+
+    pub(super) fn attach_recovered_gesture_editor(
+        &mut self,
+        mount: floating_workspace::MountIdentity,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_workspace.mount_preserving_focus(gesture_editor::FLOATING_KEY, mount);
+        self.remember_host_presentation(gesture_editor::host::KEY, RememberedPresentation::Docked, cx);
+        cx.notify();
+    }
+
+    pub(super) fn raise_gesture_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (Some(view), Some(popup), Some(root_native)) =
+            (self.gesture_editor.clone(), &self.gesture_popup, self.native_window)
+        else { return; };
+        let Some(native) = popup.native else { return; };
+        let host = popup.window;
+        let root_window = window.window_handle().window_id();
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let source_current = move |root: &RootWindow| {
+            root.root_window.is_some_and(|window| window.window_id() == root_window)
+                && root.native_window == Some(root_native)
+                && json_utility::native_host_current(&root.root_visibility, revision, Some(root_native), false)
+                && current_foreground_identity() == Some(root_native.identity)
+        };
+        if !source_current(self) || checked_native_window(window).ok().flatten() != Some(root_native) {
+            return;
+        }
+        let receipt = view.read(cx).mount_receipt();
+        let root = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let target_current = |root: &RootWindow, cx: &App| {
+                let editor = view.read(cx);
+                !root.restart_admission.is_fenced()
+                    && root.gesture_editor.as_ref().is_some_and(|current| current.entity_id() == view.entity_id())
+                    && root.gesture_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host.window_id()
+                        && popup.native == Some(native))
+                    && receipt.is_current() && receipt.matches(&editor.mount_receipt())
+                    && editor.is_mounted_in(host.window_id(), true) && !editor.rehosting
+            };
+            let current = root.update(cx, |root, cx| source_current(root) && target_current(root, cx)).unwrap_or(false);
+            if !current || !native_window_is_valid(native)
+                || set_native_window_visible(native, true).is_err()
+                || !root.update(cx, |root, cx| source_current(root) && target_current(root, cx)).unwrap_or(false)
+                || activate_native_window(native).is_err()
+                || current_foreground_identity() != Some(native.identity)
+                || !root.update(cx, |root, cx| target_current(root, cx)).unwrap_or(false)
+            {
+                return;
+            }
+            let _ = update_kit_window_content(host, &view, cx, |editor, window, cx| {
+                if receipt.is_current() && receipt.matches(&editor.mount_receipt())
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && window.is_window_active() && !window.has_active_dialog(cx)
+                {
+                    editor.focus_host(window, cx);
+                }
+            });
+        }).detach();
+    }
+
     pub(super) fn drain_timer_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::timer_view::TimerView>(cx, detach);
     }
@@ -2095,7 +2299,11 @@ impl RootWindow {
                     gpui_kit::open_window(options, app, move |window, app| {
                         let weak = shell_workspace.downgrade();
                         let local_id = window.window_handle().window_id();
-                        window.on_window_should_close(app, move |_, app| {
+                        window.on_window_should_close(app, move |window, app| {
+                            let actual_gesture_host = if T::KIND == utility_mount::UtilityKind::MouseGestures {
+                                if window.has_active_dialog(app) { return false; }
+                                checked_native_window(window).ok().flatten()
+                            } else { None };
                             weak.update(app, |view, cx| {
                                 let tracked_source = view.root().upgrade().and_then(|root| {
                                     T::popup(root.read(cx)).map(|popup| popup.window.window_id())
@@ -2118,6 +2326,14 @@ impl RootWindow {
                                 }
                                 if !view.mounted(local_id, true) {
                                     return true;
+                                }
+                                if T::KIND == utility_mount::UtilityKind::MouseGestures
+                                    && (actual_gesture_host.is_none() || !view.root().upgrade().is_some_and(|root| {
+                                        T::popup(root.read(cx)).is_some_and(|popup| popup.window.window_id() == local_id
+                                            && popup.native == actual_gesture_host)
+                                    }))
+                                {
+                                    return false;
                                 }
                                 if view.rehosting() || !view.allow_native_close(local_id, cx) {
                                     return false;
@@ -2307,9 +2523,10 @@ impl RootWindow {
                                     let retirement_owner = cx.entity().downgrade();
                                     cx.spawn(async move |_, cx| {
                                         if wait_for_hash_window_retirement(cx, native).await {
-                                            let _ = retirement_owner.update(cx, |root, _| {
+                                            let _ = retirement_owner.update(cx, |root, cx| {
                                                 T::retiring(root)
-                                                    .retain(|item| item.window.window_id() != id)
+                                                    .retain(|item| item.window.window_id() != id);
+                                                T::retirement_confirmed(root, id, native, cx);
                                             });
                                         }
                                     })
@@ -2331,6 +2548,7 @@ impl RootWindow {
                     })
                     .unwrap_or(false);
                 let mut displayed = false;
+                let mut native_popup_error = None;
                 let inherited_ready = inherited.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
                     root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
                 let cold_ready = cold_lock.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
@@ -2342,6 +2560,9 @@ impl RootWindow {
                                 Ok(()) => true,
                                 Err(error) => {
                                     tracing::warn!(%error, utility = T::TITLE, "could not show utility window");
+                                    if T::KIND == utility_mount::UtilityKind::MouseGestures {
+                                        native_popup_error = Some(format!("Could not show {}: {error}.", T::TITLE));
+                                    }
                                     false
                                 }
                             };
@@ -2362,9 +2583,19 @@ impl RootWindow {
                             }) };
                             if displayed && authorized && mounted_receipt.is_current() && hosted_source_current(&root, &workspace, root_window, cx) {
                                 if inherited.is_some() || cold_lock.is_some() || requires_activation {
-                                    displayed = activate_native_window(native).is_ok() && current_foreground_identity() == Some(native.identity);
+                                    let activation = activate_native_window(native);
+                                    displayed = activation.is_ok() && current_foreground_identity() == Some(native.identity);
+                                    if !displayed && T::KIND == utility_mount::UtilityKind::MouseGestures {
+                                        let reason = activation.err().unwrap_or_else(|| "the destination did not become the foreground window".into());
+                                        native_popup_error = Some(format!("Could not activate {}: {reason}.", T::TITLE));
+                                    }
                                 } else { let _ = activate_native_window(native); }
-                            } else if inherited.is_some() || cold_lock.is_some() || requires_activation { displayed = false; }
+                            } else if inherited.is_some() || cold_lock.is_some() || requires_activation {
+                                if displayed && T::KIND == utility_mount::UtilityKind::MouseGestures {
+                                    native_popup_error = Some("The launcher no longer owns the Mouse Gestures Pop Out request.".into());
+                                }
+                                displayed = false;
+                            }
                             if displayed && mounted_receipt.is_current() && inherited.is_none() && cold_lock.is_none() {
                                 let _ = update_kit_window_content(
                                     window,
@@ -2401,6 +2632,9 @@ impl RootWindow {
                 }
                 if displayed {
                     displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
+                    if !displayed && T::KIND == utility_mount::UtilityKind::MouseGestures {
+                        native_popup_error = Some("The launcher or destination changed before Mouse Gestures could complete Pop Out.".into());
+                    }
                 }
                 if displayed && transfer_ticket.is_some() {
                     let committed = update_kit_window_content(window, &workspace, cx, |view, window, cx| {
@@ -2497,9 +2731,11 @@ impl RootWindow {
                                     T::set_error(view, Some(error));
                                 }
                                 view.set_rehosting(false, cx);
-                                if inherited.is_none() { view.set_error(Some(format!(
-                                    "Could not show {} window.", T::TITLE
-                                ))); }
+                                if inherited.is_none() {
+                                    let error = T::popout_error(view).or(native_popup_error)
+                                        .unwrap_or_else(|| format!("Could not show {} window.", T::TITLE));
+                                    view.set_error(Some(error));
+                                }
                                 if !requires_activation && gesture.is_some_and(|gesture| gesture.foreground_authorized)
                                     && root_native.is_some_and(|native| {
                                         current_foreground_identity() == Some(native.identity)

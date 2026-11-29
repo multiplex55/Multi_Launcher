@@ -2634,6 +2634,8 @@ struct RootWindow {
     dashboard_epoch: u64,
     dashboard_ui: dashboard::UiState,
     gesture_editor: Option<Entity<gesture_editor::GestureEditor>>,
+    gesture_popup: Option<utility_mount::UtilityPopup>,
+    gesture_retiring: Vec<RetiringHashWindow>,
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     timer_wake: Arc<HashWakeSignal>,
     timer_busy: Arc<AtomicBool>,
@@ -5290,7 +5292,7 @@ impl RootWindow {
         if let Some(view) = &self.dashboard_editor { view.update(cx, |view, _| view.revoke()); }
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         if let Some(view) = &self.gesture_editor {
-            view.update(cx, |view, _| view.revoke_enabled_operation());
+            view.update(cx, |view, _| { if !view.host_popout { view.revoke_enabled_operation(); } });
         }
         if let Some(view) = &self.timer_view {
             view.update(cx, |view, _| view.revoke_pause());
@@ -7369,6 +7371,9 @@ impl RootWindow {
         let gesture_reservation = multi_launcher::plugins::mouse_gestures::reserve_frontend_restart()
             .map_err(|error| format!("Mouse Gestures prevents restart: {error}. Disable gestures and stop click observation, or quit and reopen."))?;
         drop(gesture_reservation);
+        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) {
+            return Err("Finish the Mouse Gestures operation or window transition, or save or discard its draft before restarting.".into());
+        }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(folder_size::WAIT.into()); }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(file_lock::WAIT.into()); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
@@ -7461,6 +7466,7 @@ impl RootWindow {
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
+        self.drain_gesture_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
         self.drain_regex_native_geometry(cx, false);
@@ -7644,6 +7650,16 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Timer or Alarm window has no checked native handle.".to_owned()); }
+        }
+
+        self.gesture_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.gesture_retiring.is_empty() {
+            return Err("A previous Mouse Gestures window has not retired yet.".into());
+        }
+        if let Some(popup) = &self.gesture_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Mouse Gestures window has no checked native handle.".into()); }
         }
 
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
@@ -7960,6 +7976,7 @@ impl RootWindow {
         self.drain_settings_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
+        self.drain_gesture_geometry(cx, true);
 
         self.query
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -7991,6 +8008,7 @@ impl RootWindow {
         }
         self.root_visibility.deactivate();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+        if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         self.snippets_search.wake.close();
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
@@ -13138,6 +13156,7 @@ impl RootWindow {
         self.drain_hash_native_geometry(cx, true);
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
+        self.drain_gesture_geometry(cx, true);
         self.drain_xml_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -13152,9 +13171,14 @@ impl RootWindow {
         if let Some(popup) = self.quick_notes_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         let mut retiring_timer = std::mem::take(&mut self.timer_retiring);
         if let Some(popup) = self.timer_popup.take() { retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_timer.extend(std::mem::take(&mut self.gesture_retiring));
+        if let Some(popup) = self.gesture_popup.take() {
+            retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+        if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
@@ -13213,7 +13237,11 @@ impl RootWindow {
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
         { return Some(RootCloseBlocker::TimerRehost); }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::DashboardEditor); }
-        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) { return Some(RootCloseBlocker::GestureEditor); }
+        if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
+            || self.gesture_retiring.iter().any(|window| window.native_window.is_none())
+        {
+            return Some(RootCloseBlocker::GestureEditor);
+        }
         if self.clipboard_modify_startup.pending || self.clipboard_modify_startup.refresh_pending || self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close() || view.read(cx).rehosting) { return Some(RootCloseBlocker::ClipboardModifyBlocked); }
         if self.settings_host.transition_pending() || self.settings_host.recovery_pending() || !self.settings_host.retiring.is_empty() {
             return Some(RootCloseBlocker::SettingsRehost);
@@ -17060,6 +17088,9 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.dock_destination_current(receipt, window) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::MouseGestures => self.gesture_editor.as_ref().is_some_and(|view| {
+                view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::Timer => self.timer_view.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
             }),
@@ -17898,10 +17929,12 @@ pub(crate) fn run_foundation_window(
                     root.drain_snippets_geometry(cx, true);
                     root.drain_quick_notes_geometry(cx, true);
                     root.drain_timer_geometry(cx, true);
+                    root.drain_gesture_geometry(cx, true);
                     root.drain_settings_native_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
+                    if let Some(view) = &root.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -18201,6 +18234,8 @@ pub(crate) fn run_foundation_window(
                 dashboard_epoch: 0,
                 dashboard_ui: dashboard::UiState::default(),
                 gesture_editor: None,
+                gesture_popup: None,
+                gesture_retiring: Vec::new(),
                 gesture_owner: gesture_owner_for_run.clone(),
                 gesture_wake: gesture_wake_for_run.clone(),
                 gesture_status: None,
@@ -18863,6 +18898,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_settings_native_geometry(cx, true);
                         root.drain_quick_notes_geometry(cx, true);
                         root.drain_timer_geometry(cx, true);
+                        root.drain_gesture_geometry(cx, true);
                     });
                     hash_wake_signal_for_root_close.close();
                     hash_window_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
@@ -18884,6 +18920,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
+                        root.drain_gesture_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
@@ -19433,8 +19470,10 @@ pub(crate) fn run_foundation_window(
                                 let quick_notes_view = quick_notes_receipt.as_ref().and_then(|_| root.quick_notes_view.as_ref()).cloned();
                                 let timer_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Timer).map(|(mount, _)| mount.clone());
                                 let timer_view = timer_receipt.as_ref().and_then(|_| root.timer_view.as_ref()).cloned();
+                                let gesture_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestures).map(|(mount, _)| mount.clone());
+                                let gesture_view = gesture_receipt.as_ref().and_then(|_| root.gesture_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
+                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19486,6 +19525,21 @@ pub(crate) fn run_foundation_window(
                                                 && receipt.is_current()
                                                 && root.floating_workspace.is_mounted(key, mount)
                                                 && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (gesture_view, gesture_receipt) {
+                                    if root.utility_destination_current(utility_mount::UtilityKind::MouseGestures, &receipt, window.window_handle().window_id(), cx) {
+                                        let mount = view.read(cx).floating_mount_identity();
+                                        let key = gesture_editor::FLOATING_KEY;
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            utility_focus_delivered = view.update(cx, |tool, cx| {
+                                                tool.focus_dock_frame(window, cx)
+                                            }) && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key)
+                                                && root.utility_destination_current(utility_mount::UtilityKind::MouseGestures, &receipt, window.window_handle().window_id(), cx);
                                             cx.notify();
                                         }
                                     }
