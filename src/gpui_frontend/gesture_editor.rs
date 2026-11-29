@@ -193,6 +193,7 @@ pub(super) struct GestureEditor {
     selected: Option<usize>,
     selected_basis: Option<multi_launcher::mouse_gestures::db::GestureEntry>,
     selected_query: Option<usize>,
+    pending_bind_open: bool,
     initial_snapshot_pending: bool,
     initial_start_from_render: bool,
     renaming: bool,
@@ -236,7 +237,7 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, selected_query: None, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, selected_query: None, pending_bind_open: false, initial_snapshot_pending: true, initial_start_from_render: false, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
     }
 
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
@@ -582,6 +583,45 @@ impl GestureEditor {
         });
     }
 
+    pub(super) fn request_bind_open(&mut self, bind: bool, cx: &mut Context<Self>) {
+        self.pending_bind_open = bind;
+        cx.notify();
+    }
+
+    fn deliver_bind_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending_bind_open || self.busy || self.pending_projection.is_some()
+            || !self.current(window, cx) || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else { self.pending_bind_open = false; return; };
+        let index = self.selected.unwrap_or(0);
+        let Some(row) = snapshot.database.gestures.get(index).cloned() else {
+            self.pending_bind_open = false;
+            if snapshot.database.gestures.is_empty() && !self.dirty(cx) {
+                self.pending_bind_open = true;
+                self.run(Some(GestureEdit::Add), window, cx);
+                if !self.busy { self.pending_bind_open = false; }
+            }
+            return;
+        };
+        self.pending_bind_open = false;
+        if self.dirty(cx) {
+            self.status = Some("Save or discard the current draft before binding an action.".into());
+            cx.notify();
+            return;
+        }
+        if row.dir_mode != multi_launcher::mouse_gestures::engine::DirMode::Four {
+            self.status = Some("Choose a Four direction gesture to bind a query.".into());
+            cx.notify();
+            return;
+        }
+        if self.selected != Some(index) {
+            self.select(index, window, cx);
+        }
+        self.open_query_binding(index, row, window, cx);
+    }
+
     fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let owner = cx.weak_entity();
@@ -695,7 +735,7 @@ impl GestureEditor {
                                     view.selected = Some(index);
                                     view.selected_query = None;
                                     view.renaming = false;
-                                    add_rename = true;
+                                    add_rename = !view.pending_bind_open;
                                     Some(RowProjection::Selection)
                                 } else if directions {
                                     Some(RowProjection::Directions)
@@ -711,8 +751,14 @@ impl GestureEditor {
                             if row_enabled { view.status = Some("Gesture enabled setting saved.".into()); }
                             if renamed { view.renaming = false; view.rename_draft = None; }
                         }
-                        Ok((Ok(_), _)) => view.status = Some("Gesture list changed; reload it.".into()),
-                        Ok((Err(error), _)) | Err(error) => view.status = Some(error.to_string()),
+                        Ok((Ok(_), _)) => {
+                            view.pending_bind_open = false;
+                            view.status = Some("Gesture list changed; reload it.".into());
+                        }
+                        Ok((Err(error), _)) | Err(error) => {
+                            view.pending_bind_open = false;
+                            view.status = Some(error.to_string());
+                        }
                     }
                     cx.notify();
                     view.wake_lost_recovery(cx);
@@ -812,6 +858,17 @@ impl Render for GestureEditor {
             return panel;
         }
         self.observe_focus(window, cx);
+        if self.pending_bind_open && !self.busy && self.snapshot.is_some() {
+            let weak = cx.weak_entity();
+            let mount = self.mount.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) {
+                        view.deliver_bind_open(window, cx);
+                    }
+                });
+            });
+        }
         if self.initial_snapshot_pending && self.initial_start_from_render {
             let weak = cx.entity().downgrade();
             let mount = self.mount.clone();
@@ -1570,7 +1627,7 @@ fn floating_frame(
 }
 
 impl RootWindow {
-    pub(super) fn open_gesture_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_gesture_editor(&mut self, bind: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
         if let Some(view) = &self.gesture_editor {
             let state = view.read(cx);
@@ -1580,7 +1637,7 @@ impl RootWindow {
                 return;
             }
             if state.host_popout {
-                self.raise_gesture_popup(window, cx);
+                self.raise_gesture_popup(bind, window, cx);
                 return;
             }
         }
@@ -1623,7 +1680,10 @@ impl RootWindow {
         if let Some(initial_size) = view.update(cx, |view, _| view.apply_initial_size_once()) {
             self.floating_workspace.set_preferred_size(FLOATING_KEY, initial_size);
         }
-        view.update(cx, |view, cx| view.record_return_focus(focus_return, window, cx));
+        view.update(cx, |view, cx| {
+            view.request_bind_open(bind, cx);
+            view.record_return_focus(focus_return, window, cx);
+        });
         self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         if fresh {
             let prefers_popout = UtilityToolKey::parse(host::KEY).ok().is_some_and(|key| {
@@ -1756,6 +1816,7 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    use multi_launcher::plugin::Plugin;
     use super::{
         FLOATING_DEFAULT_SIZE, FLOATING_MAX_SIZE, FLOATING_MIN_SIZE, ForegroundIdentity,
         GestureHostReceipt, GestureOperationReceipt, NativeWindow, WindowId, collapsed_geometry,
@@ -1850,6 +1911,12 @@ mod tests {
         let row = Action { label: "Edit mouse gestures".into(), desc: "Mouse gestures".into(), action: "mg:dialog".into(), args: None };
         assert!(current_provider("mg edit", &row, None, None));
         assert!(!current_provider("mg", &row, None, None));
+        let binding = super::search_providers::MouseGestureEdit.search("mg add");
+        assert_eq!(binding.len(), 1);
+        assert_eq!(binding[0].action, "mg:dialog:binding");
+        assert!(current_provider("mg add", &binding[0], None, None));
+        assert!(!current_provider("mg edit", &binding[0], None, None));
+        assert!(!current_provider("mg add", &binding[0], Some(&Default::default()), None));
     }
 
     #[cfg(windows)]

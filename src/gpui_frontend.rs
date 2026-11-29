@@ -10394,7 +10394,7 @@ impl RootWindow {
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "mouse_gestures") {
             if gesture_editor::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_gesture_editor(window, cx);
+                self.open_gesture_editor(result.action.action == "mg:dialog:binding", window, cx);
             }
             return;
         }

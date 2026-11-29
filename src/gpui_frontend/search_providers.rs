@@ -44,13 +44,15 @@ impl multi_launcher::plugin::Plugin for MouseGestureEdit {
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["mg"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        if !query.trim().eq_ignore_ascii_case("mg edit") { return Vec::new(); }
+        let route = if query.trim().eq_ignore_ascii_case("mg edit") { "mg:dialog" }
+            else if query.trim().eq_ignore_ascii_case("mg add") { "mg:dialog:binding" }
+            else { return Vec::new(); };
         multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default(), query)
-            .into_iter().filter(|action| action.action == "mg:dialog" && action.args.is_none()).collect()
+            .into_iter().filter(|action| action.action == route && action.args.is_none()).collect()
     }
     fn commands(&self) -> Vec<Action> {
         multi_launcher::plugin::Plugin::commands(&multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default())
-            .into_iter().filter(|action| action.action == "mg:dialog" && action.args.is_none()).collect()
+            .into_iter().filter(|action| matches!(action.action.as_str(), "mg:dialog" | "mg:dialog:binding") && action.args.is_none()).collect()
     }
 }
 impl multi_launcher::plugin::Plugin for TimerBare {

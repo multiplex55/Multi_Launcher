@@ -1831,7 +1831,7 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn raise_gesture_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn raise_gesture_popup(&mut self, bind: bool, window: &Window, cx: &mut Context<Self>) {
         let (Some(view), Some(popup), Some(root_native)) =
             (self.gesture_editor.clone(), &self.gesture_popup, self.native_window)
         else { return; };
@@ -1873,9 +1873,11 @@ impl RootWindow {
             let _ = update_kit_window_content(host, &view, cx, |editor, window, cx| {
                 if receipt.is_current() && receipt.matches(&editor.mount_receipt())
                     && checked_native_window(window).ok().flatten() == Some(native)
-                    && window.is_window_active() && !window.has_active_dialog(cx)
+                    && current_foreground_identity() == Some(native.identity)
+                    && !window.has_active_dialog(cx)
                 {
                     editor.focus_host(window, cx);
+                    editor.request_bind_open(bind, cx);
                 }
             });
         }).detach();

@@ -2780,3 +2780,7 @@ The native replay on 6893c7a17 used a fresh disposable profile with both Paste S
 ### P0.18 multiple Set Query bindings
 
 The GPUI manager can append a Set Query binding without replacing its siblings and selects the new row after settlement. Each Set Query row can be selected and edited independently. Selection and save remain scoped to the current gesture and binding, and switching is gated while the editor has unsaved changes. The locked launcher build passed. PID 20636 added SECOND/NOTE alongside TEST/HASH and exited 0. The profile database contained both bindings in order. PID 18484 reopened the profile, switched between both rows, showed their respective values, and exited 0. The stock Search route and additional binding modes remain open.
+
+### P0.18 stock mg add Search entry
+
+The exact stock mg add result opens the checked Set Query binding dialog through the retained manager. An empty catalog seeds one default gesture without opening Rename. The focused Nextest route case passed, as did the locked launcher build. In the attached Windows replay, PID 4600 started with no gesture database, opened Bind action on Gesture 1 directly from Search, saved TEST/HASH, and exited 0. The database contained one gesture and one binding. Search delivery to an existing native popup and additional binding modes remain unverified.
