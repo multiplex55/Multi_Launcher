@@ -2230,6 +2230,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::TempfileCreate
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
+            | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
         };
         let mut panel = div()
@@ -3645,6 +3646,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::TempfileCreate
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
+            | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
         };
         if let Some(source) = quick_parent.as_ref() {

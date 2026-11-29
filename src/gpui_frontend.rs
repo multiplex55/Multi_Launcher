@@ -5646,6 +5646,10 @@ impl RootWindow {
                     .timer_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::MouseGestures => self
+                    .gesture_editor
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
                     .timer_finished
                     .is_current_mount(mount),
@@ -5939,6 +5943,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::MouseGestures => {
+                    if let Some(view) = &self.gesture_editor {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::TimerFinished => {}
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
@@ -5967,6 +5976,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::TempfileCreate
                 | floating_workspace::FloatingWindowKey::TempfileAlias
                 | floating_workspace::FloatingWindowKey::Timer
+                | floating_workspace::FloatingWindowKey::MouseGestures
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -6048,6 +6058,11 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::Timer => {
                 if let Some(view) = &self.timer_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::MouseGestures => {
+                if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
@@ -6251,6 +6266,14 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::MouseGestures => {
+                if let Some(view) = &self.gesture_editor {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.ensure_floating_focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.focus_resize_handle(window, cx),
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
@@ -6402,6 +6425,12 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, timer_view::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::MouseGestures => Some((
+                gesture_editor::FLOATING_MIN_SIZE,
+                gesture_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, gesture_editor::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
@@ -6474,6 +6503,10 @@ impl RootWindow {
                 .timer_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_focus_is_focused(window)),
+            floating_workspace::FloatingWindowKey::MouseGestures => self
+                .gesture_editor
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -6592,6 +6625,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::TempfileCreate
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
+            | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
@@ -6674,6 +6708,11 @@ impl RootWindow {
             }
             Some(floating_workspace::FloatingWindowKey::Timer) => {
                 if let Some(view) = &self.timer_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::MouseGestures) => {
+                if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
@@ -14873,6 +14912,8 @@ impl Render for RootWindow {
             timer_view::render_current_frame(self, window, cx, metrics, palette);
         let floating_timer_finished_frame =
             timer_finished::render_current_frame(self, window, cx, metrics, palette);
+        let floating_gesture_editor_frame =
+            gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -15331,9 +15372,6 @@ impl Render for RootWindow {
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.gesture_editor.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.dashboard_editor.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15353,6 +15391,7 @@ impl Render for RootWindow {
             || self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).open)
             || self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).open)
             || floating_timer.is_some()
+            || floating_gesture_editor_frame.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15437,6 +15476,7 @@ impl Render for RootWindow {
         let mut floating_tempfile_alias_frame = floating_tempfile_alias_frame;
         let mut floating_timer_frame = floating_timer_frame;
         let mut floating_timer_finished_frame = floating_timer_finished_frame;
+        let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15496,6 +15536,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == timer_finished::KEY
                 && let Some(frame) = floating_timer_finished_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == gesture_editor::FLOATING_KEY
+                && let Some(frame) = floating_gesture_editor_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {

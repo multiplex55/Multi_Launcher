@@ -4,6 +4,74 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
 
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::MouseGestures;
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 720.0,
+    height: 420.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 520.0,
+    height: 320.0,
+};
+pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 980.0,
+    height: 760.0,
+};
+
+const TITLE_HEIGHT: f32 = 36.0;
+
+fn collapsed_geometry(
+    mut fitted: floating_workspace::FittedFloatingRect,
+    available: AppliedWindowSize,
+    collapsed: bool,
+) -> floating_workspace::FittedFloatingRect {
+    if collapsed {
+        fitted.fitted = floating_workspace::fit_rect(
+            floating_workspace::FloatingRect {
+                x: fitted.requested.x,
+                y: fitted.requested.y,
+                width: fitted.requested.width,
+                height: TITLE_HEIGHT,
+            },
+            available,
+        );
+    }
+    fitted
+}
+
+fn title_drag_geometry(
+    mut fitted: floating_workspace::FittedFloatingRect,
+    collapsed: bool,
+) -> floating_workspace::FittedFloatingRect {
+    if collapsed {
+        fitted.requested.width = fitted.fitted.width;
+        fitted.requested.height = fitted.fitted.height;
+    }
+    fitted
+}
+
+#[derive(Clone)]
+pub(super) struct FocusReturn {
+    pub focus: FocusHandle,
+    pub owner: Option<(
+        floating_workspace::FloatingWindowKey,
+        floating_workspace::MountIdentity,
+    )>,
+    pub search: bool,
+    pub window: WindowId,
+    pub native: Option<NativeWindow>,
+    pub visibility_revision: u64,
+}
+
+pub(super) enum CloseAttempt {
+    Refused,
+    Closed {
+        owned_focus: bool,
+        focus_return: Option<FocusReturn>,
+    },
+}
+
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
         && !binding.label.contains(['\r', '\n'])
@@ -32,6 +100,15 @@ pub(super) struct GestureEditor {
     mount: utility_mount::MountReceipt,
     host: AnyWindowHandle,
     focus: FocusHandle,
+    title_focus: FocusHandle,
+    collapse_focus: FocusHandle,
+    close_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    body_scroll: ScrollHandle,
+    collapsed: bool,
+    initial_size: PreferredWindowSize,
+    initial_size_applied: bool,
+    return_focus: Option<FocusReturn>,
     row_enabled_focus: FocusHandle,
     name: Entity<InputState>,
     tokens: Entity<InputState>,
@@ -43,6 +120,7 @@ pub(super) struct GestureEditor {
     snapshot: Option<GestureEditorSnapshot>,
     selected: Option<usize>,
     selected_basis: Option<multi_launcher::mouse_gestures::db::GestureEntry>,
+    initial_snapshot_pending: bool,
     renaming: bool,
     rename_draft: Option<(usize, multi_launcher::mouse_gestures::db::GestureEntry, String)>,
     settings_baseline_valid: bool,
@@ -58,10 +136,20 @@ pub(super) struct GestureEditor {
 }
 
 impl GestureEditor {
-    fn new(root: WeakEntity<RootWindow>, owner: Arc<GpuiGestureOwner>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        owner: Arc<GpuiGestureOwner>,
+        initial_size: PreferredWindowSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
-        Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(), focus: cx.focus_handle(), row_enabled_focus: cx.focus_handle(),
+        Self { open: true, root, owner, mount_owner, mount, host: window.window_handle(), focus: cx.focus_handle(),
+            title_focus: cx.focus_handle(), collapse_focus: cx.focus_handle(),
+            close_focus: cx.focus_handle(), resize_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(), collapsed: false, initial_size,
+            initial_size_applied: false, return_focus: None, row_enabled_focus: cx.focus_handle(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Gesture name")),
             tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Directions: U D L R")),
             binding: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
@@ -69,7 +157,128 @@ impl GestureEditor {
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
             execute_target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            snapshot: None, selected: None, selected_basis: None, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: false, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+            snapshot: None, selected: None, selected_basis: None, initial_snapshot_pending: true, renaming: false, rename_draft: None, settings_baseline_valid: false, busy: true, enabled: true, practice: false, pending_apply: None, status: None, settings_error: None, enable_lease: None, enable_blur: None, enable_active: None }
+    }
+
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+
+    fn mount_receipt(&self) -> utility_mount::MountReceipt {
+        self.mount.clone()
+    }
+
+    pub(super) fn floating_mount_is_current(&self, mount: floating_workspace::MountIdentity) -> bool {
+        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+
+    fn apply_initial_size_once(&mut self) -> Option<PreferredWindowSize> {
+        if self.initial_size_applied {
+            return None;
+        }
+        self.initial_size_applied = true;
+        Some(self.initial_size)
+    }
+
+    fn attach_fresh_mount(&mut self) {
+        self.mount = self.mount_owner.attach();
+        self.open = true;
+        self.busy = true;
+        self.status = None;
+        self.initial_snapshot_pending = true;
+    }
+
+    fn start_initial_snapshot(&mut self, mount: utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.initial_snapshot_pending || !mount.is_current() || !mount.matches(&self.mount) || !self.open {
+            return;
+        }
+        self.initial_snapshot_pending = false;
+        self.busy = false;
+        if !self.current(window, cx) {
+            self.status = Some("Mouse Gestures could not be loaded because the launcher is no longer active.".into());
+            cx.notify();
+            return;
+        }
+        self.run(None, window, cx);
+    }
+
+    fn record_return_focus(&mut self, focus: Option<FocusReturn>, window: &Window, cx: &App) {
+        if !self.owns_floating_focus(window, cx) {
+            self.return_focus = focus;
+        }
+    }
+
+    pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.title_focus.is_focused(window)
+            || self.collapse_focus.is_focused(window)
+            || self.close_focus.is_focused(window)
+            || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_floating_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_focus.focus(window, cx);
+    }
+
+    pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+
+    fn close_for_workspace(
+        &mut self,
+        mount: floating_workspace::MountIdentity,
+        escape: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<CloseAttempt> {
+        if !self.floating_mount_is_current(mount) || self.busy {
+            return None;
+        }
+        if escape && self.renaming {
+            self.renaming = false;
+            cx.notify();
+            return Some(CloseAttempt::Refused);
+        }
+        if self.renaming {
+            return None;
+        }
+        if self.dirty(cx) {
+            self.status = Some("Save or discard the current draft before closing.".into());
+            self.collapsed = false;
+            self.body_scroll.scroll_to_bottom();
+            cx.notify();
+            return Some(CloseAttempt::Refused);
+        }
+        let owned_focus = self.owns_floating_focus(window, cx);
+        let focus_return = self.return_focus.take();
+        self.open = false;
+        self.mount_owner.retire();
+        self.status = None;
+        cx.notify();
+        Some(CloseAttempt::Closed { owned_focus, focus_return })
+    }
+
+    fn body_scroll_handle(&self) -> ScrollHandle {
+        self.body_scroll.clone()
+    }
+
+    fn collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    fn toggle_collapsed(&mut self, mount: floating_workspace::MountIdentity) {
+        if self.floating_mount_is_current(mount) {
+            self.collapsed = !self.collapsed;
+        }
     }
 
     fn current(&self, window: &Window, cx: &App) -> bool {
@@ -310,18 +519,14 @@ impl GestureEditor {
 
 impl Render for GestureEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let escape = self.mount.clone();
-        let mut panel = div().id("gesture-editor").track_focus(&self.focus)
-            .capture_action(cx.listener(move |view, _: &gpui_kit::base::input::Escape, window, cx| {
-                if !view.busy && escape.is_current() && view.current(window, cx) && !window.has_active_dialog(cx) && view.focus.contains_focused(window, cx) {
-                    if view.renaming { view.renaming = false; cx.notify(); }
-                    else if view.dirty(cx) { view.status = Some("Save or discard the current draft before closing.".into()); cx.notify(); }
-                    else { view.open = false; view.mount_owner.retire(); let _ = view.root.update(cx, |root, cx| root.query.focus_handle(cx).focus(window, cx)); cx.notify(); }
-                    cx.stop_propagation();
-                }
-            }))
-            .flex().flex_col().gap_2().p_3()
-            .child(Label::new("Mouse Gestures"));
+        let mut panel = div()
+            .id("gesture-editor")
+            .key_context("MouseGesturesPane")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_3();
         let busy = self.busy;
         let receipt = self.mount.clone();
         panel = panel.child(Button::new("gesture-enabled").label(format!("Enabled: {}", self.enabled)).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
@@ -448,48 +653,581 @@ impl Render for GestureEditor {
             }
         })));
         if let Some(error) = &self.settings_error { panel = panel.child(Label::new(error.clone()).id("gesture-settings-error")); }
-        if let Some(status) = &self.status { panel = panel.child(Label::new(status.clone()).id("gesture-editor-status")); }
-        panel.child(Button::new("gesture-close").label("Close").disabled(busy).on_click(cx.listener(|view, _, window, cx| {
-            if view.current(window, cx) && !view.busy {
-                if view.dirty(cx) { view.status = Some("Save or discard the current draft before closing.".into()); cx.notify(); return; }
-                let focused = view.focus.contains_focused(window, cx);
-                view.open = false; view.mount_owner.retire();
-                if focused { let _ = view.root.update(cx, |root, cx| root.query.focus_handle(cx).focus(window, cx)); }
-                cx.notify();
-            }
-        })))
+        if let Some(status) = &self.status {
+            panel = panel.child(Label::new(status.clone()).id("gesture-editor-status"));
+        }
+        panel
     }
+}
+
+fn capture_focus_return(root: &RootWindow, window: &Window, cx: &App) -> Option<FocusReturn> {
+    if !root.floating_workspace_host_is_current()
+        || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+    {
+        return None;
+    }
+    let focus = window.focused(cx)
+        .filter(|focus| root.external_owner_is_current(Some(focus), window, cx))?;
+    let search_focus = root.query.read(cx).focus_handle(cx);
+    let search = search_focus.contains(&focus, window);
+    let owner = (!search).then(|| root.floating_workspace.focused_window()).flatten().and_then(|key| {
+        let mount = root.floating_workspace.mounted_identity(key)?;
+        floating_owner_has_focus(root, key, mount, &focus, window, cx).then_some((key, mount))
+    });
+    Some(FocusReturn {
+        focus,
+        owner,
+        search,
+        window: window.window_handle().window_id(),
+        native: root.native_window,
+        visibility_revision: root.root_visibility.request_revision.load(Ordering::Acquire),
+    })
+}
+
+fn floating_owner_has_focus(
+    root: &RootWindow,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    focus: &FocusHandle,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    if !root.floating_workspace_mount_is_current(key, mount, cx) {
+        return false;
+    }
+    match key {
+        floating_workspace::FloatingWindowKey::QuickNotes(_) => root
+            .quick_notes_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).contains_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::NoteEditor(_) => root
+            .note_editors
+            .editor_by_window_key(key, cx)
+            .is_some_and(|editor| editor.read(cx).is_focused(window, cx)),
+        floating_workspace::FloatingWindowKey::CalculationPad => root
+            .calculation_pad_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::ClipboardModify(_) => root
+            .clipboard_modify_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).contains_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::Snippets(_) => root
+            .snippets_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).contains_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::MultiManager => root
+            .multi_manager_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::MultiManagerPaths => root
+            .multi_manager_paths
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::Settings => settings_editor::contains_focus(
+            &root.settings_owner_focus_handle,
+            &root.settings_close_focus_handle,
+            &root.settings_resize_focus_handle,
+            focus,
+            window,
+        ),
+        floating_workspace::FloatingWindowKey::AppEditor => {
+            root.app_editor.owns_floating_focus(window, cx)
+        }
+        floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+            root.app_editor.owns_form_focus(window, cx)
+        }
+        floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => root
+            .folder_bookmark_forms
+            .ticket_for(key, mount)
+            .is_some_and(|ticket| root.folder_bookmark_forms.owns_focus(ticket, window, cx)),
+        floating_workspace::FloatingWindowKey::TempfileCreate => root
+            .tempfile_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::TempfileAlias => root
+            .tempfile_alias
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::Timer => root
+            .timer_view
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::MouseGestures => root
+            .gesture_editor
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::TimerFinished => {
+            root.timer_finished.owns_focus(window, cx)
+        }
+        floating_workspace::FloatingWindowKey::HashGenerator => false,
+    }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.gesture_editor.as_ref()?.clone();
+    if !view.read(cx).open {
+        return None;
+    }
+    let mount = view.read(cx).floating_mount_identity();
+    if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
+        return None;
+    }
+    let available = root.root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let preferred = root.floating_workspace.preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE);
+    let fitted = root.floating_workspace.fitted_rect(FLOATING_KEY, preferred, available)?;
+    let collapsed = view.read(cx).collapsed();
+    let fitted = collapsed_geometry(fitted, available, collapsed);
+    let title_capture = root.floating_workspace.reserve_capture(
+        FLOATING_KEY,
+        mount,
+        floating_workspace::PointerKind::Move,
+    )?;
+    let resize_capture = root.floating_workspace.reserve_capture(
+        FLOATING_KEY,
+        mount,
+        floating_workspace::PointerKind::Resize,
+    )?;
+    let focus = view.read(cx).focus.clone();
+    let title_focus = view.read(cx).title_focus.clone();
+    let collapse_focus = view.read(cx).collapse_focus.clone();
+    let close_focus = view.read(cx).close_focus.clone();
+    let resize_focus = view.read(cx).resize_focus.clone();
+    let body_scroll = view.read(cx).body_scroll_handle();
+    let busy = view.read(cx).busy;
+    let focused = view.read(cx).owns_floating_focus(window, cx);
+    Some(floating_frame(
+        view,
+        mount,
+        fitted,
+        title_capture,
+        resize_capture,
+        focus,
+        title_focus,
+        collapse_focus,
+        close_focus,
+        resize_focus,
+        body_scroll,
+        collapsed,
+        busy,
+        focused,
+        palette,
+        metrics,
+        cx,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn floating_frame(
+    view: Entity<GestureEditor>,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    title_capture: floating_workspace::PointerCapturePayload,
+    resize_capture: floating_workspace::PointerCapturePayload,
+    pane_focus: FocusHandle,
+    title_focus: FocusHandle,
+    collapse_focus: FocusHandle,
+    close_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    body_scroll: ScrollHandle,
+    collapsed: bool,
+    busy: bool,
+    focused: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    cx: &mut Context<RootWindow>,
+) -> AnyElement {
+    let title_geometry = title_drag_geometry(fitted, collapsed);
+    let title_payload = FloatingWorkspacePointerPayload {
+        capture: title_capture,
+        resize: None,
+        geometry: title_geometry,
+    };
+    let title_mouse = title_payload.clone();
+    let title_drag = title_payload;
+    let resize_payload = FloatingWorkspacePointerPayload {
+        capture: resize_capture,
+        resize: None,
+        geometry: fitted,
+    };
+    let resize_mouse = resize_payload.clone();
+    let resize_drag = resize_payload;
+    let close = Button::new(("gesture-window-close", mount.generation))
+        .label("Close")
+        .disabled(busy)
+        .track_focus(&close_focus)
+        .tab_index(0)
+        .on_click(cx.listener(move |root, _, window, cx| {
+            root.close_gesture_floating_form(FLOATING_KEY, mount, false, window, cx);
+        }));
+    let collapse = Button::new(("gesture-window-collapse", mount.generation))
+        .label(if collapsed { "▢" } else { "—" })
+        .disabled(busy)
+        .track_focus(&collapse_focus)
+        .tab_index(0)
+        .on_click(cx.listener(move |root, _, _, cx| {
+            root.toggle_gesture_floating_collapse(FLOATING_KEY, mount, cx);
+        }));
+    let title_bar = div()
+        .id(("gesture-floating-titlebar", mount.generation))
+        .role(Role::Group)
+        .aria_label("Mouse Gestures title bar")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .w_full()
+        .h(px(TITLE_HEIGHT))
+        .px(px(metrics.panel_padding))
+        .gap_2()
+        .bg(appearance::to_hsla(palette.panel_surface))
+        .text_color(appearance::to_hsla(palette.primary_text))
+        .track_focus(&title_focus)
+        .child(
+            div()
+                .id(("gesture-floating-drag", mount.generation))
+                .role(Role::Group)
+                .aria_label("Mouse Gestures title bar drag region")
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(&title_mouse, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
+                .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                .child(Label::new("Mouse Gestures").text_size(px(metrics.heading_text_size))),
+        )
+        .child(collapse)
+        .child(close);
+    let resize = (!collapsed).then(|| {
+        div()
+            .id(("gesture-floating-resize", mount.generation))
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(26.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Mouse Gestures window")
+            .key_context("MouseGesturesWindow")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.accent))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(&resize_mouse, event.position, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(FLOATING_KEY, mount, event.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size)))
+    });
+    let content = div()
+        .id(("gesture-floating-content", mount.generation))
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .overflow_hidden();
+    let content = if collapsed {
+        content
+    } else {
+        content.child(
+            div()
+                .id(("gesture-floating-scroll", mount.generation))
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(&body_scroll)
+                .child(view.clone()),
+        )
+    };
+    let content = if let Some(resize) = resize { content.child(resize) } else { content };
+    floating_workspace::floating_frame(
+        SharedString::from("gesture-floating-frame"),
+        "Mouse Gestures floating window",
+        fitted,
+        appearance::to_hsla(palette.panel_surface),
+        appearance::to_hsla(if focused { palette.focus } else { palette.control_border }),
+        metrics.corner_radius,
+        title_bar,
+        content,
+    )
+    .capture_action(cx.listener(move |root, _: &gpui_kit::base::input::Escape, window, cx| {
+        if root.gesture_floating_form_owns_focus(FLOATING_KEY, mount, window, cx)
+            && !window.has_active_dialog(cx)
+            && quick_help_escape_capture_should_close(&window.context_stack(), true)
+        {
+            if !root.pane_escape_latched {
+                root.pane_escape_latched = true;
+                root.close_gesture_floating_form(FLOATING_KEY, mount, true, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }))
+    .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+        if event.keystroke.key != "escape"
+            || event.keystroke.modifiers != Modifiers::default()
+            || !root.gesture_floating_form_owns_focus(FLOATING_KEY, mount, window, cx)
+            || window.has_active_dialog(cx)
+            || !quick_help_escape_capture_should_close(&window.context_stack(), true)
+        {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        if !root.pane_escape_latched {
+            root.pane_escape_latched = true;
+            if !event.is_held {
+                root.close_gesture_floating_form(FLOATING_KEY, mount, true, window, cx);
+            }
+        }
+    }))
+    .track_focus(&pane_focus)
+    .key_context("MouseGesturesWindow")
+    .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+        root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+    }))
+    .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+        root.capture_root_pointer_down(cx);
+    }))
+    .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
+        root.raise_floating_utility_preserving_child_focus(FLOATING_KEY, mount, window, cx);
+    }))
+    .on_drag_move(cx.listener(move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+        let payload = event.drag(cx).clone();
+        root.update_floating_workspace_pointer_drag(FLOATING_KEY, &payload, event.event.position, cx);
+    }))
+    .into_any_element()
 }
 
 impl RootWindow {
     pub(super) fn open_gesture_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced() { return; }
         let Some(owner) = self.gesture_owner.clone() else { self.gesture_status = Some("Mouse Gestures is unavailable.".into()); cx.notify(); return; };
-        let view = if let Some(view) = self.gesture_editor.clone() {
-            view.update(cx, |view, _| { if !view.open { view.mount = view.mount_owner.attach(); view.open = true; } });
-            view
+        let focus_return = capture_focus_return(self, window, cx);
+        let (view, fresh) = if let Some(view) = self.gesture_editor.clone() {
+            let fresh = view.update(cx, |view, _| {
+                if !view.open {
+                    view.attach_fresh_mount();
+                    true
+                } else {
+                    false
+                }
+            });
+            (view, fresh)
         } else {
+            let initial_size = UtilityToolKey::parse("mouse-gestures")
+                .ok()
+                .map(|key| {
+                    self.utility_size_store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .preference(key)
+                })
+                .and_then(|preference| match preference {
+                    multi_launcher::settings::UtilitySizePreference::Preferred(size) => Some(size),
+                    multi_launcher::settings::UtilitySizePreference::Missing
+                    | multi_launcher::settings::UtilitySizePreference::Reset
+                    | multi_launcher::settings::UtilitySizePreference::Unsupported => None,
+                })
+                .unwrap_or(FLOATING_DEFAULT_SIZE);
             let root = cx.entity().downgrade();
-            let view = cx.new(|cx| GestureEditor::new(root, owner, window, cx));
+            let view = cx.new(|cx| GestureEditor::new(root, owner, initial_size, window, cx));
             self.gesture_editor = Some(view.clone());
-            view
+            (view, true)
         };
-        view.update(cx, |view, cx| view.focus.focus(window, cx));
-        let weak = view.downgrade();
-        window.defer(cx, move |window, cx| {
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |view, cx| { if !view.busy { view.run(None, window, cx); } });
-            }
+        let mount = view.read(cx).floating_mount_identity();
+        self.floating_workspace.mount(FLOATING_KEY, mount);
+        if let Some(initial_size) = view.update(cx, |view, _| view.apply_initial_size_once()) {
+            self.floating_workspace.set_preferred_size(FLOATING_KEY, initial_size);
+        }
+        view.update(cx, |view, cx| view.record_return_focus(focus_return, window, cx));
+        self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        if fresh {
+            let receipt = view.read(cx).mount_receipt();
+            let weak = view.downgrade();
+            window.defer(cx, move |window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |view, cx| view.start_initial_snapshot(receipt, window, cx));
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn gesture_floating_form_owns_focus(
+        &self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        key == FLOATING_KEY
+            && self.floating_workspace_mount_is_current(key, mount, cx)
+            && self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).owns_floating_focus(window, cx))
+    }
+
+    pub(super) fn close_gesture_floating_form(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        escape: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key != FLOATING_KEY
+            || !self.floating_workspace_mount_is_current(key, mount, cx)
+            || !self.floating_workspace_host_is_current()
+            || self.action_sheet.is_some()
+            || window.has_active_dialog(cx)
+            || (escape
+                && (!self.gesture_floating_form_owns_focus(key, mount, window, cx)
+                    || !quick_help_escape_capture_should_close(&window.context_stack(), true)))
+        {
+            return false;
+        }
+        let result = self.gesture_editor.as_ref().and_then(|view| {
+            view.update(cx, |view, cx| view.close_for_workspace(mount, escape, window, cx))
         });
-        self.root_scroll.scroll_to_bottom();
+        let Some(result) = result else { return false; };
+        if escape {
+            self.pane_escape_latched = true;
+        }
+        match result {
+            CloseAttempt::Refused => {
+                cx.notify();
+                true
+            }
+            CloseAttempt::Closed { owned_focus, focus_return } => {
+                self.floating_workspace.unmount(key);
+                if owned_focus
+                    && window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && self.floating_workspace_host_is_current()
+                {
+                    let contexts = window.context_stack();
+                    let no_competing_owner = self.action_sheet.is_none()
+                        && self.context_favorite_popup.is_none()
+                        && !self.file_menu_open
+                        && !self.settings_menu_open
+                        && !self.help_menu_open
+                        && !context_stack_has_primary(&contexts, "PopupMenu")
+                        && !context_stack_has_primary(&contexts, "AlertDialog")
+                        && !context_stack_has_primary(&contexts, "Dialog");
+                    let exact_return = no_competing_owner.then_some(focus_return).flatten().filter(|origin| {
+                        origin.window == window.window_handle().window_id()
+                            && self.root_window.is_some_and(|host| host.window_id() == origin.window)
+                            && origin.visibility_revision == self.root_visibility.request_revision.load(Ordering::Acquire)
+                            && origin.native.map(|native| native.identity) == self.native_window.map(|native| native.identity)
+                            && self.focus_handle.contains(&origin.focus, window)
+                            && origin.owner.is_none_or(|(owner, receipt)| self.floating_workspace_mount_is_current(owner, receipt, cx))
+                            && if origin.search {
+                                self.query.focus_handle(cx).contains(&origin.focus, window)
+                            } else if origin.owner.is_some() {
+                                true
+                            } else {
+                                self.focus_handle.contains(&origin.focus, window)
+                            }
+                    });
+                    if let Some(origin) = exact_return {
+                        if let Some((owner, _)) = origin.owner {
+                            self.floating_workspace.raise(owner);
+                        }
+                        origin.focus.focus(window, cx);
+                    } else if no_competing_owner && self.floating_workspace.focused_window().is_some() {
+                        self.focus_focused_floating_window(window, cx);
+                    } else if no_competing_owner {
+                        self.query.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    pub(super) fn toggle_gesture_floating_collapse(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        cx: &mut Context<Self>,
+    ) {
+        if key != FLOATING_KEY || !self.floating_workspace_mount_is_current(key, mount, cx) {
+            return;
+        }
+        if let Some(view) = &self.gesture_editor {
+            view.update(cx, |view, _| view.toggle_collapsed(mount));
+        }
         cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::current_provider;
+    use super::{
+        FLOATING_DEFAULT_SIZE, FLOATING_MAX_SIZE, FLOATING_MIN_SIZE, collapsed_geometry,
+        current_provider, title_drag_geometry,
+    };
     use multi_launcher::actions::Action;
+    use crate::gpui_frontend::{
+        AppliedWindowSize,
+        floating_workspace::{FloatingWindowKey, FloatingWorkspace, MountIdentity, PointerKind},
+    };
+
+    #[test]
+    fn floating_geometry_uses_stock_mouse_gesture_size_and_limits() {
+        assert_eq!(FLOATING_DEFAULT_SIZE.width, 720.0);
+        assert_eq!(FLOATING_DEFAULT_SIZE.height, 420.0);
+        assert_eq!(FLOATING_MIN_SIZE.width, 520.0);
+        assert_eq!(FLOATING_MIN_SIZE.height, 320.0);
+        assert_eq!(FLOATING_MAX_SIZE.width, 980.0);
+        assert_eq!(FLOATING_MAX_SIZE.height, 760.0);
+    }
+
+    #[test]
+    fn collapsed_mouse_gestures_drag_uses_visible_title_height() {
+        let key = FloatingWindowKey::MouseGestures;
+        let mount = MountIdentity { generation: 1, session_epoch: 17 };
+        let viewport = AppliedWindowSize { width: 1000.0, height: 500.0 };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(key, mount);
+        let expanded = workspace.fitted_rect(key, FLOATING_DEFAULT_SIZE, viewport).unwrap();
+        let collapsed = collapsed_geometry(expanded, viewport, true);
+        let capture = workspace.reserve_capture(key, mount, PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(
+            capture,
+            collapsed.fitted.x,
+            collapsed.fitted.y,
+            title_drag_geometry(collapsed, true),
+        ));
+        assert!(workspace.update_move(capture, collapsed.fitted.x, 490.0, viewport));
+        assert!(workspace.finish_capture(capture));
+
+        let after = workspace.fitted_rect(key, FLOATING_DEFAULT_SIZE, viewport).unwrap();
+        let collapsed_after = collapsed_geometry(after, viewport, true);
+        assert_eq!(collapsed_after.fitted.height, super::TITLE_HEIGHT);
+        assert_eq!(collapsed_after.fitted.y, viewport.height - super::TITLE_HEIGHT);
+        assert_eq!(after.requested.height, FLOATING_DEFAULT_SIZE.height);
+    }
+
     #[test]
     fn editor_route_accepts_only_exact_stock_search_row() {
         let row = Action { label: "Edit mouse gestures".into(), desc: "Mouse gestures".into(), action: "mg:dialog".into(), args: None };

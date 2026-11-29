@@ -31,6 +31,7 @@ pub(super) enum FloatingWindowKey {
     TempfileCreate,
     TempfileAlias,
     Timer,
+    MouseGestures,
     TimerFinished,
 }
 
@@ -1467,5 +1468,53 @@ mod tests {
         workspace.retire(CALCULATION_PAD_WINDOW);
         assert_eq!(workspace.mounted_order(), vec![HASH_GENERATOR_WINDOW, note]);
         assert_eq!(workspace.focused_window(), Some(note));
+    }
+
+    #[test]
+    fn mouse_gestures_reopen_retains_geometry_and_rejects_old_capture() {
+        let key = FloatingWindowKey::MouseGestures;
+        let first_mount = mount(73);
+        let second_mount = mount(74);
+        let viewport = AppliedWindowSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let size = PreferredWindowSize {
+            width: 760.0,
+            height: 460.0,
+        };
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount(key, first_mount);
+        assert!(workspace.set_preferred_size(key, size));
+
+        let initial = workspace.fitted_rect(key, size, viewport).unwrap();
+        let drag = workspace.reserve_capture(key, first_mount, PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(drag, initial.fitted.x, initial.fitted.y, initial));
+        assert!(workspace.update_move(
+            drag,
+            initial.fitted.x + 45.0,
+            initial.fitted.y + 35.0,
+            viewport,
+        ));
+        assert!(workspace.finish_capture(drag));
+        let stale = workspace.reserve_capture(key, first_mount, PointerKind::Resize).unwrap();
+        let before_close = workspace.fitted_rect(key, size, viewport).unwrap();
+
+        workspace.unmount(key);
+        assert!(!workspace.is_mounted(key, first_mount));
+        workspace.mount(key, second_mount);
+        let reopened = workspace.fitted_rect(key, size, viewport).unwrap();
+
+        assert_eq!(workspace.preferred_size(key, size), size);
+        assert_eq!(reopened.requested.width, size.width);
+        assert_eq!(reopened.requested.height, size.height);
+        assert_eq!((reopened.requested.x, reopened.requested.y), (before_close.requested.x, before_close.requested.y));
+        assert!(!workspace.begin_capture(
+            stale,
+            reopened.fitted.x,
+            reopened.fitted.y,
+            reopened,
+        ));
+        assert!(workspace.is_mounted(key, second_mount));
     }
 }
