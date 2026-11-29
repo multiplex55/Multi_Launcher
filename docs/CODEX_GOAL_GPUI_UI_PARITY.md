@@ -154,7 +154,7 @@ At first program initialization, create the dedicated branch from the latest saf
 
 All G00–G26 work stays on this one branch. Resume the existing checkout from its preserved state. Use the single branch throughout ordinary implementation. For an authorized upstream merge, integrate master into the feature branch at a clean checkpoint, record both parent revisions and the result, and reconcile evidence only for the affected scope. Retain the historical behavioral baseline.
 
-Use current configured planner/implementer/reviewer roles. Read their actual configuration; do not carry old model assignments forward. The parent coordinates source ownership, records, commits, and best-effort pushes. Parallelize bounded read-only investigation. Use one active source writer, one shared heavy build/test process, and one live-desktop controller. Do not allow read-only review to race an evolving diff.
+Follow the [balanced agent allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) and read the current configuration at resumption. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
 
 After each coherent commit, attempt one ordinary non-force push when possible. If it fails, preserve local commits, record the result, and continue. Publishing the migration into master or publishing a release requires separate authorization.
 

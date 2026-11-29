@@ -172,7 +172,7 @@ At the next coherent checkpoint:
 
 Use the existing shared engine, canonical data, typed commands, settings, and working plugin implementations. Keep any common hosting work focused on GPUI presentation and lifecycle responsibilities. Keep exactly one selected frontend active; a GPUI session must provide these interfaces through GPUI without an egui host or fallback window.
 
-Retain the current branch and overall migration goal. Continue following the existing checkpoint, commit, push, and execution policies. Preserve one active source writer, one shared heavy Cargo process, and one native desktop controller; use bounded read-only delegation where it helps.
+Retain the current branch and overall migration goal. Follow the existing checkpoint and Git policies and the [execution strategy](EXECUTION_STRATEGY.md#balanced-agent-allocation) for source ownership, build scheduling and the single native desktop controller.
 
 ## 7. Required acceptance scenarios
 

@@ -324,7 +324,7 @@ It is complete when its acceptance criteria and required scoped verification hav
 
 Write-heavy implementation milestones affecting the same repository state must execute sequentially.
 
-Only one implementation agent should own source modifications for a shared milestone at a time.
+Only one implementation agent should own source modifications for a shared milestone at a time. For GPUI parity, follow the [execution strategy](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) when assigning independent packages with disjoint source and component ownership.
 
 Do not run multiple agents concurrently that may:
 
