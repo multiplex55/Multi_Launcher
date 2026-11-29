@@ -5,6 +5,14 @@ use multi_launcher::common::persistence::LoadState;
 use multi_launcher::plugins::snippets::{self, SnippetEntry};
 mod host;
 pub(super) const SAVE_WAIT: &str = "Finish or cancel the Snippets review, or wait for its save.";
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 600.0,
+    height: 500.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 160.0,
+    height: 160.0,
+};
 
 #[derive(Default)]
 pub(super) struct SearchState {
@@ -33,12 +41,69 @@ pub(super) fn named_row_is_current(
 fn edit_is_current(edit: &EditDraft, generation: u64, rows: &Arc<Vec<SnippetEntry>>, instance: u64) -> bool {
     edit.instance == instance && edit.generation == generation && Arc::ptr_eq(&edit.snapshot, rows)
 }
-fn preview_return_is_current(issued: &utility_mount::MountReceipt, current: &utility_mount::MountReceipt,
-    active: bool, open: bool, issued_instance: u64, current_instance: Option<u64>, same_host: bool) -> bool {
-    issued.is_current() && issued.matches(current) && active && open && current_instance == Some(issued_instance) && same_host
+#[derive(Clone)]
+pub(super) struct PreviewLifecycleReceipt {
+    parent_mount: utility_mount::MountReceipt,
+    editor_instance: u64,
+    host: WindowId,
+    sequence: u64,
+}
+fn preview_lifecycle_is_current<H: Copy + Eq>(
+    expected_mount: &utility_mount::MountReceipt,
+    current_mount: &utility_mount::MountReceipt,
+    open: bool,
+    expected_instance: u64,
+    current_instance: Option<u64>,
+    expected_host: H,
+    current_host: H,
+    window_host: H,
+    expected_sequence: u64,
+    current_sequence: u64,
+) -> bool {
+    expected_mount.is_current()
+        && expected_mount.matches(current_mount)
+        && open
+        && current_instance == Some(expected_instance)
+        && expected_host == current_host
+        && expected_host == window_host
+        && expected_sequence == current_sequence
 }
 fn preview_child_is_current<T: PartialEq>(installed: Option<T>, returning: T) -> bool {
     installed == Some(returning)
+}
+pub(super) fn floating_key_for_receipt(
+    receipt: &utility_mount::MountReceipt,
+) -> floating_workspace::FloatingWindowKey {
+    floating_workspace::FloatingWindowKey::Snippets(floating_workspace::SnippetsWindowId(
+        receipt.owner_identity(),
+        receipt.generation(),
+    ))
+}
+fn floating_mount_identity(receipt: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
+    floating_workspace::MountIdentity {
+        generation: receipt.generation(),
+        session_epoch: receipt.owner_identity(),
+    }
+}
+fn floating_attachment_is_current(
+    expected: &utility_mount::MountReceipt,
+    mounted: &utility_mount::MountReceipt,
+    open: bool,
+    popout: bool,
+    rehosting: bool,
+    dock_staged: bool,
+    cold_popout: bool,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+) -> bool {
+    open
+        && !popout
+        && !cold_popout
+        && (!rehosting || dock_staged)
+        && expected.is_current()
+        && expected.matches(mounted)
+        && key == floating_key_for_receipt(expected)
+        && mount == floating_mount_identity(expected)
 }
 fn edited_alias(original: &str, initial_display: &str, current_display: &str) -> String {
     if initial_display == current_display { original.to_owned() } else { current_display.to_owned() }
@@ -180,6 +245,7 @@ pub(super) struct SnippetsView {
     pub(super) native: Option<NativeWindow>,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
+    floating_dock_staged: bool,
     pub(super) admission: Arc<RestartAdmission>,
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
@@ -213,8 +279,11 @@ pub(super) struct SnippetsView {
     preview_child: Option<Entity<super::snippet_fill::SnippetFill>>,
     preview_scroll_offset: Option<Point<Pixels>>,
     pub(super) outer_scroll: ScrollHandle,
+    floating_workspace_key: floating_workspace::FloatingWindowKey,
+    floating_resize_focus: FocusHandle,
     preview_focus_guard: Option<Subscription>,
     preview_activation_guard: Option<Subscription>,
+    preview_lifecycle: u64,
 }
 
 impl SnippetsView {
@@ -248,6 +317,72 @@ impl SnippetsView {
             && self.named_intent_current(root, cx)
     }
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    pub(super) fn floating_workspace_key(&self) -> floating_workspace::FloatingWindowKey {
+        self.floating_workspace_key
+    }
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_mount_identity(&self.mount)
+    }
+    pub(super) fn floating_resize_focus_handle(&self) -> FocusHandle {
+        self.floating_resize_focus.clone()
+    }
+    pub(super) fn floating_resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.floating_resize_focus.is_focused(window)
+    }
+    pub(super) fn focus_floating_resize_handle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_resize_focus.focus(window, cx);
+    }
+    pub(super) fn can_render_attached_floating(&self) -> bool {
+        self.open
+            && !self.popout
+            && !self.cold_popout
+            && (!self.rehosting || self.floating_dock_staged)
+    }
+    pub(super) fn attached_floating_mount_is_current(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        floating_attachment_is_current(
+            receipt,
+            &self.mount,
+            self.open,
+            self.popout,
+            self.rehosting,
+            self.floating_dock_staged,
+            self.cold_popout,
+            key,
+            mount,
+        )
+    }
+    pub(super) fn set_floating_workspace_key(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        key: floating_workspace::FloatingWindowKey,
+    ) -> bool {
+        if !receipt.is_current()
+            || !receipt.matches(&self.mount)
+            || key != floating_key_for_receipt(receipt)
+        {
+            return false;
+        }
+        self.floating_workspace_key = key;
+        true
+    }
+    pub(super) fn set_hosted_popout(&mut self, value: bool) {
+        if self.rehosting && self.popout && !value {
+            self.floating_dock_staged = true;
+            self.cold_popout = false;
+        } else if value {
+            self.floating_dock_staged = false;
+        }
+        self.popout = value;
+    }
     pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
         self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
     }
@@ -262,6 +397,7 @@ impl SnippetsView {
         self.selected = None;
         self.selected_tags.clear();
         self.preview_pending = false;
+        self.floating_dock_staged = false;
         self.preview_child = None;
         self.preview_scroll_offset = None;
         self.pending_named = None;
@@ -290,6 +426,12 @@ impl SnippetsView {
     pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         if !value && !self.popout { self.cold_origin = None; }
+        if !value {
+            self.floating_dock_staged = false;
+            if !self.popout {
+                self.cold_popout = false;
+            }
+        }
         if !value && !self.popout && self.pending_named.take().is_some() {
             self.feedback = Some("Could not open the snippet in its window. Try again.".into());
         }
@@ -317,7 +459,7 @@ impl SnippetsView {
         self.mount = self.owner.attach();
         self.host = host;
         self.native = native;
-        self.outer_scroll = ScrollHandle::new();
+        self.floating_resize_focus = cx.focus_handle();
         self.focus = cx.focus_handle();
         self.save_focus = cx.focus_handle();
         self.preview_focus = cx.focus_handle();
@@ -357,16 +499,20 @@ impl SnippetsView {
         let subscription = cx.subscribe(&filter, |_: &mut Self, _: Entity<InputState>, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
-        Self { open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, admission, cold_popout: false, pending_named: None, cold_origin: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
+        let floating_workspace_key = floating_key_for_receipt(&mount);
+        Self { open: false, root, owner, mount, host: window.window_handle(), native, popout: false, rehosting: false, floating_dock_staged: false, admission, cold_popout: false, pending_named: None, cold_origin: None, presentation_error: None, geometry_error: None, path, focus: cx.focus_handle(), save_focus: cx.focus_handle(), preview_focus: cx.focus_handle(), filter,
             _filter_sub: subscription, selected_tags: Vec::new(), rows: Arc::new(Vec::new()), generation: 0,
             loading: false, diagnostic: None, selected: None, edit: None, removal: None,
             removal_focus: cx.focus_handle(), removal_cancel_focus: cx.focus_handle(), removal_confirm_focus: cx.focus_handle(), instance: 0, pending: false,
-            authority: Arc::new(AtomicU64::new(0)), activation: Arc::new(AtomicU64::new(0)), activation_source_lease: None, feedback: None, preview_pending: false, preview_child: None, preview_scroll_offset: None, outer_scroll: ScrollHandle::new(), preview_focus_guard: None, preview_activation_guard: None }
+            authority: Arc::new(AtomicU64::new(0)), activation: Arc::new(AtomicU64::new(0)), activation_source_lease: None, feedback: None, preview_pending: false, preview_child: None, preview_scroll_offset: None, outer_scroll: ScrollHandle::new(), floating_workspace_key, floating_resize_focus: cx.focus_handle(), preview_focus_guard: None, preview_activation_guard: None, preview_lifecycle: 0 }
     }
     fn open(&mut self, native: Option<NativeWindow>, focus_on_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview_pending || self.preview_child.is_some() { return; }
         if !self.open {
-            if !self.mount.is_current() { self.mount = self.owner.attach(); }
+            if !self.mount.is_current() {
+                self.mount = self.owner.attach();
+                self.floating_workspace_key = floating_key_for_receipt(&self.mount);
+            }
             self.open = true;
             self.host = window.window_handle();
             self.popout = false;
@@ -401,11 +547,28 @@ impl SnippetsView {
                     Ok(rows) => { view.rows = Arc::new(rows); view.generation = view.generation.wrapping_add(1); view.selected = None; view.diagnostic = None; }
                     Err(message) => view.diagnostic = Some(message.into()),
                 }
-                if std::mem::take(&mut view.cold_popout) {
+                if view.cold_popout {
                     let host = view.host;
+                    let receipt = view.mount.clone();
                     let weak = cx.entity().downgrade();
                     cx.spawn(async move |_, cx| {
-                        let _ = host.update(cx, |_, window, app| { let _ = weak.update(app, |view, cx| view.request_rehost(true, window, cx)); });
+                        let _ = host.update(cx, |_, window, app| {
+                            let _ = weak.update(app, |view, cx| {
+                                if !receipt.is_current()
+                                    || !receipt.matches(&view.mount)
+                                    || !view.open
+                                    || !view.cold_popout
+                                {
+                                    return;
+                                }
+                                view.cold_popout = false;
+                                view.request_rehost(true, window, cx);
+                                if !view.rehosting {
+                                    view.feedback = Some("Could not open Snippets in its window. Try again.".into());
+                                    cx.notify();
+                                }
+                            });
+                        });
                     }).detach();
                 }
                 cx.notify();
@@ -419,6 +582,7 @@ impl SnippetsView {
         let owns_focus = self.focus.is_focused(window) || self.focus.contains_focused(window, cx);
         let popout = self.popout;
         if popout { let _ = self.root.update(cx, |root, cx| root.drain_snippets_geometry(cx, true)); }
+        let workspace_key = self.floating_workspace_key;
         self.open = false;
         self.owner.retire();
         self.loading = false;
@@ -429,6 +593,7 @@ impl SnippetsView {
         self.filter.update(cx, |input, cx| input.set_value("", window, cx));
         if popout { window.remove_window(); }
         let _ = self.root.update(cx, |root, cx| {
+            root.retire_snippets_workspace_key(workspace_key, cx);
             if owns_focus && window.is_window_active() && !window.has_active_dialog(cx)
                 && root.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) {
                 root.query.focus_handle(cx).focus(window, cx);
@@ -615,28 +780,58 @@ impl SnippetsView {
         }
     }
 
-    pub(super) fn return_from_preview(&mut self, issued: &utility_mount::MountReceipt, instance: u64, host: WindowId, child: EntityId,
+    pub(super) fn return_from_preview(&mut self, receipt: &PreviewLifecycleReceipt, child: EntityId,
         focus: Option<FocusHandle>, owns: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !preview_return_is_current(issued, &self.mount, self.preview_child.is_some(), self.open, instance,
-            self.edit.as_ref().map(|edit| edit.instance), self.host.window_id() == host && window.window_handle().window_id() == host)
+        if !preview_lifecycle_is_current(
+            &receipt.parent_mount,
+            &self.mount,
+            self.preview_child.is_some() && !self.preview_pending,
+            receipt.editor_instance,
+            self.edit.as_ref().map(|edit| edit.instance),
+            receipt.host,
+            self.host.window_id(),
+            window.window_handle().window_id(),
+            receipt.sequence,
+            self.preview_lifecycle,
+        )
             || !preview_child_is_current(self.preview_child.as_ref().map(|current| current.entity_id()), child) { return; }
         self.preview_child = None;
         self.set_editor_readonly(false, cx);
         if owns && window.is_window_active() && !window.has_active_dialog(cx)
             && host::HostAuthority::capture(self, window, cx).is_some() {
             let _ = focus;
-            self.preview_focus.focus(window, cx);
-            if let Some(offset) = self.preview_scroll_offset.take() {
+            let preview_focus = self.preview_focus.clone();
+            preview_focus.focus(window, cx);
+            if let Some(offset) = self.preview_scroll_offset.clone() {
                 let weak = cx.entity().downgrade();
-                let mount = self.mount.clone();
+                let receipt = receipt.clone();
                 window.defer(cx, move |window, app| {
                     let _ = weak.update(app, |view, cx| {
-                        if mount.is_current() && mount.matches(&view.mount) && view.preview_child.is_none()
-                            && window.is_window_active() && view.preview_focus.is_focused(window)
-                            && host::HostAuthority::capture(view, window, cx).is_some() {
-                            if view.popout { view.outer_scroll.set_offset(offset); }
-                            else { let _ = view.root.update(cx, |root, _| root.root_scroll.set_offset(offset)); }
+                        if !preview_lifecycle_is_current(
+                            &receipt.parent_mount,
+                            &view.mount,
+                            view.open,
+                            receipt.editor_instance,
+                            view.edit.as_ref().map(|edit| edit.instance),
+                            receipt.host,
+                            view.host.window_id(),
+                            window.window_handle().window_id(),
+                            receipt.sequence,
+                            view.preview_lifecycle,
+                        ) {
+                            return;
                         }
+                        let can_restore = view.preview_child.is_none()
+                            && !view.preview_pending
+                            && window.is_window_active()
+                            && !window.has_active_dialog(cx)
+                            && preview_focus.is_focused(window)
+                            && host::HostAuthority::capture(view, window, cx).is_some();
+                        if can_restore {
+                            view.outer_scroll.set_offset(offset);
+                            cx.notify();
+                        }
+                        view.preview_scroll_offset = None;
                     });
                 });
             }
@@ -677,6 +872,14 @@ impl SnippetsView {
         let timestamp = chrono::Local::now().fixed_offset();
         let receipt = self.mount.clone();
         let worker_receipt = receipt.clone();
+        self.preview_scroll_offset = None;
+        self.preview_lifecycle = self.preview_lifecycle.wrapping_add(1).max(1);
+        let preview_receipt = PreviewLifecycleReceipt {
+            parent_mount: receipt.clone(),
+            editor_instance: instance,
+            host: host.window_id(),
+            sequence: self.preview_lifecycle,
+        };
         let Some(origin_focus) = focus.as_ref() else { return; };
         let lease = Arc::new(AtomicBool::new(true));
         let focus_lease = lease.clone();
@@ -706,10 +909,23 @@ impl SnippetsView {
             let session = task.await;
             let view_entity = parent.upgrade()?;
             let fallback_receipt = receipt.clone();
+            let fallback_preview_receipt = preview_receipt.clone();
             let ack_lease = lease.clone();
             let result = update_kit_window_content(host, &view_entity, cx, |view, window, cx| {
-                if !view.preview_pending || !receipt.is_current() || !receipt.matches(&view.mount)
-                    || !view.open || !view.edit.as_ref().is_some_and(|edit| edit.instance == instance) { return; }
+                if !view.preview_pending
+                    || !preview_lifecycle_is_current(
+                        &preview_receipt.parent_mount,
+                        &view.mount,
+                        view.open,
+                        preview_receipt.editor_instance,
+                        view.edit.as_ref().map(|edit| edit.instance),
+                        preview_receipt.host,
+                        view.host.window_id(),
+                        window.window_handle().window_id(),
+                        preview_receipt.sequence,
+                        view.preview_lifecycle,
+                    )
+                { return; }
                 view.preview_pending = false;
                 view.preview_focus_guard = None;
                 view.preview_activation_guard = None;
@@ -729,27 +945,35 @@ impl SnippetsView {
                 }
                 let parent = cx.entity().downgrade();
                 let root_weak = view.root.clone();
-                view.preview_scroll_offset = Some(if view.popout { view.outer_scroll.offset() } else { root.read(cx).root_scroll.offset() });
-                let child = cx.new(|cx| super::snippet_fill::SnippetFill::preview(session, parent, receipt.clone(), instance,
-                    host.window_id(), root_weak, focus, window, cx));
+                if view.preview_scroll_offset.is_none() {
+                    view.preview_scroll_offset = Some(view.outer_scroll.offset());
+                }
+                let child = cx.new(|cx| super::snippet_fill::SnippetFill::preview(session, parent, preview_receipt.clone(),
+                    root_weak, focus, window, cx));
                 child.update(cx, |child, cx| child.focus_initial(window, cx));
                 view.preview_child = Some(child);
-                if view.popout { view.outer_scroll.set_offset(point(px(0.0), px(0.0))); }
-                else {
-                    root.update(cx, |root, cx| {
-                        let id = window.window_handle().window_id();
-                        let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-                        let modify = root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-                        root.root_scroll.scroll_to_top_of_item(root.clipboard_scroll_item(id, cx) + usize::from(history) + usize::from(modify));
-                    });
-                }
+                view.outer_scroll.set_offset(point(px(0.0), px(0.0)));
                 view.clear_wait(cx);
                 cx.notify();
             });
             if result.is_err() {
                 let _ = view_entity.update(cx, |view, cx| {
-                    if view.preview_pending && fallback_receipt.is_current() && fallback_receipt.matches(&view.mount)
-                        && view.edit.as_ref().is_some_and(|edit| edit.instance == instance) {
+                    if view.preview_pending
+                        && fallback_receipt.is_current()
+                        && fallback_receipt.matches(&view.mount)
+                        && preview_lifecycle_is_current(
+                            &fallback_preview_receipt.parent_mount,
+                            &view.mount,
+                            view.open,
+                            fallback_preview_receipt.editor_instance,
+                            view.edit.as_ref().map(|edit| edit.instance),
+                            fallback_preview_receipt.host,
+                            view.host.window_id(),
+                            fallback_preview_receipt.host,
+                            fallback_preview_receipt.sequence,
+                            view.preview_lifecycle,
+                        )
+                    {
                         view.preview_pending = false;
                         view.preview_focus_guard = None;
                         view.preview_activation_guard = None;
@@ -1319,9 +1543,13 @@ impl RootWindow {
                         root.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
                     let opened = view.update(cx, |view, cx| {
                         if view.loading || view.pending || view.edit.is_some() || view.removal.is_some() { return false; }
-                        if !view.mount.is_current() { view.mount = view.owner.attach(); }
+                        if !view.mount.is_current() {
+                            view.mount = view.owner.attach();
+                            view.floating_workspace_key = floating_key_for_receipt(&view.mount);
+                        }
                         view.open = true; view.host = window.window_handle(); view.native = Some(native); view.popout = false;
                         if prefers_popout {
+                            view.cold_popout = true;
                             view.pending_named = Some(NamedOpen { rows, index, snapshot: snapshot.clone(), owner: owner.clone(), query: query.clone(), generation, epoch, focus, lease: source_lease, _focus_guard: focus_guard });
                             return true;
                         }
@@ -1333,20 +1561,21 @@ impl RootWindow {
                     });
                     if opened {
                         root.snippets_view = Some(view.clone());
+                        let receipt = view.read(cx).mount_receipt();
                         if prefers_popout {
                             let weak = view.downgrade();
                             window.defer(cx, move |window, app| { let _ = weak.update(app, |view, cx| {
+                                if !receipt.is_current() || !receipt.matches(&view.mount) || !view.open || !view.cold_popout { return; }
+                                view.cold_popout = false;
                                 view.request_rehost(true, window, cx);
                                 if !view.rehosting && view.pending_named.take().is_some() {
                                     view.feedback = Some("Could not open the snippet in its window. Try again.".into());
                                     cx.notify();
                                 }
                             }); });
+                        } else if let Some((key, mount)) = root.sync_snippets_workspace_mount(&receipt, cx) {
+                            root.raise_floating_workspace_window(key, mount, window, cx);
                         }
-                        let id = window.window_handle().window_id();
-                        let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-                        let modify = root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-                        root.root_scroll.scroll_to_top_of_item(root.clipboard_scroll_item(id, cx) + usize::from(history) + usize::from(modify));
                         cx.notify();
                     }
                 });
@@ -1366,8 +1595,12 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let view = self.snippets_view.as_ref().filter(|view| view.read(cx).open).cloned().unwrap_or_else(|| cx.new(|cx| SnippetsView::new(window, cx, root, native, admission, path)));
         let was_open = view.read(cx).open;
+        let previous_key = view.read(cx).floating_workspace_key();
         let prefers_popout = !was_open && multi_launcher::settings::UtilityToolKey::parse("snippets").ok().is_some_and(|key|
             self.utility_presentations.preference(key) == Some(multi_launcher::settings::RememberedPresentation::Popout));
+        if !was_open {
+            self.floating_workspace.retire(previous_key);
+        }
         view.update(cx, |view, cx| view.open(native, !prefers_popout, window, cx));
         self.snippets_view = Some(view);
         if !was_open {
@@ -1383,10 +1616,15 @@ impl RootWindow {
                 }
             }
         }
-        let host = window.window_handle().window_id();
-        let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-        let modify = self.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-        self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(host, cx) + usize::from(history) + usize::from(modify));
+        let snippets_view = self.snippets_view.clone();
+        if let Some(view) = snippets_view {
+            let receipt = view.read(cx).mount_receipt();
+            if view.read(cx).can_render_attached_floating()
+                && let Some((key, mount)) = self.sync_snippets_workspace_mount(&receipt, cx)
+            {
+                self.raise_floating_workspace_window(key, mount, window, cx);
+            }
+        }
         cx.notify();
     }
 }
@@ -1409,17 +1647,137 @@ mod tests {
     fn preview_return_rejects_replaced_parent_and_editor() {
         let owner = super::utility_mount::MountOwner::default();
         let first = owner.attach();
-        assert!(super::preview_return_is_current(&first, &first, true, true, 7, Some(7), true));
-        assert!(!super::preview_return_is_current(&first, &first, true, true, 7, Some(8), true));
-        assert!(!super::preview_return_is_current(&first, &first, true, true, 7, Some(7), false));
+        let current = |current_mount: &super::utility_mount::MountReceipt,
+                       current_instance,
+                       current_host,
+                       current_sequence| {
+            super::preview_lifecycle_is_current(
+                &first,
+                current_mount,
+                true,
+                7,
+                current_instance,
+                11_u64,
+                current_host,
+                11,
+                3,
+                current_sequence,
+            )
+        };
+        assert!(current(&first, Some(7), 11, 3));
+        assert!(!current(&first, Some(8), 11, 3));
+        assert!(!current(&first, Some(7), 12, 3));
+        assert!(!current(&first, Some(7), 11, 4));
         let replacement = owner.attach();
-        assert!(!super::preview_return_is_current(&first, &replacement, true, true, 7, Some(7), true));
+        assert!(!current(&replacement, Some(7), 11, 3));
+        assert!(!super::preview_lifecycle_is_current(
+            &first,
+            &first,
+            false,
+            7,
+            Some(7),
+            11_u64,
+            11,
+            11,
+            3,
+            3,
+        ));
+    }
+
+    #[test]
+    fn fresh_snippet_owners_cannot_reuse_a_retired_floating_frame_receipt() {
+        let old_owner = super::utility_mount::MountOwner::default();
+        let old_receipt = old_owner.attach();
+        let old_key = super::floating_key_for_receipt(&old_receipt);
+        let old_mount = super::floating_mount_identity(&old_receipt);
+        let mut workspace = super::floating_workspace::FloatingWorkspace::default();
+        let available = super::AppliedWindowSize { width: 900.0, height: 700.0 };
+        workspace.mount(old_key, old_mount);
+        let rect = workspace
+            .fitted_rect(old_key, super::FLOATING_DEFAULT_SIZE, available)
+            .unwrap();
+        let painted_capture = workspace
+            .reserve_capture(old_key, old_mount, super::floating_workspace::PointerKind::Move)
+            .unwrap();
+        assert!(workspace.begin_capture(
+            painted_capture,
+            rect.fitted.x,
+            rect.fitted.y,
+            rect,
+        ));
+        old_owner.retire();
+
+        let replacement_owner = super::utility_mount::MountOwner::default();
+        let replacement_receipt = replacement_owner.attach();
+        assert_eq!(old_receipt.generation(), replacement_receipt.generation());
+        let replacement_key = super::floating_key_for_receipt(&replacement_receipt);
+        let replacement_mount = super::floating_mount_identity(&replacement_receipt);
+        assert_ne!(old_key, replacement_key);
+        assert_ne!(old_mount, replacement_mount);
+        assert!(!super::floating_attachment_is_current(
+            &old_receipt,
+            &replacement_receipt,
+            true,
+            false,
+            false,
+            false,
+            false,
+            old_key,
+            old_mount,
+        ));
+
+        workspace.rekey_mount(old_key, replacement_key, replacement_mount);
+        assert!(!workspace.capture_is_current(painted_capture));
+        assert!(!workspace.is_mounted(old_key, old_mount));
+        assert!(workspace.is_mounted(replacement_key, replacement_mount));
     }
     #[test]
     fn preview_return_requires_the_installed_child_identity() {
         assert!(super::preview_child_is_current(Some(3), 3));
         assert!(!super::preview_child_is_current(Some(4), 3));
         assert!(!super::preview_child_is_current(None, 3));
+    }
+    #[test]
+    fn attached_floating_mount_requires_exact_receipt_and_staged_dock() {
+        let owner = super::utility_mount::MountOwner::default();
+        let receipt = owner.attach();
+        let key = super::floating_key_for_receipt(&receipt);
+        let mount = super::floating_mount_identity(&receipt);
+        let current = |receipt: &super::utility_mount::MountReceipt,
+                       open,
+                       popout,
+                       rehosting,
+                       staged,
+                       cold_popout| {
+            super::floating_attachment_is_current(
+                receipt,
+                receipt,
+                open,
+                popout,
+                rehosting,
+                staged,
+                cold_popout,
+                key,
+                mount,
+            )
+        };
+        assert!(current(&receipt, true, false, false, false, false));
+        assert!(current(&receipt, true, false, true, true, false));
+        assert!(!current(&receipt, true, false, true, false, false));
+        assert!(!current(&receipt, true, false, false, false, true));
+
+        let replacement = owner.attach();
+        assert!(!super::floating_attachment_is_current(
+            &receipt,
+            &replacement,
+            true,
+            false,
+            false,
+            false,
+            false,
+            key,
+            mount,
+        ));
     }
     #[test]
     fn unchanged_single_line_projection_preserves_legacy_alias() {

@@ -36,6 +36,25 @@ fn redacted_read_error(
     .into()
 }
 pub(super) const BLOCK_WAIT: &str = "Wait for Clipboard Modify to finish or cancel its review.";
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 900.0,
+    height: 640.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 520.0,
+    height: 360.0,
+};
+
+pub(super) fn floating_key_for_receipt(
+    receipt: &utility_mount::MountReceipt,
+) -> floating_workspace::FloatingWindowKey {
+    floating_workspace::FloatingWindowKey::ClipboardModify(
+        floating_workspace::ClipboardModifyWindowId(
+            receipt.owner_identity(),
+            receipt.generation(),
+        ),
+    )
+}
 fn refresh_catalog_search(view: &ClipboardModifyView, cx: &mut Context<ClipboardModifyView>) {
     let _ = view.root.update(cx, |root, cx| {
         let query = root.query.read(cx).value().to_string();
@@ -95,6 +114,60 @@ fn dock_reveal_is_current(
     popout: bool,
 ) -> bool {
     !popout && expected.is_current() && expected.matches(mounted)
+}
+fn floating_content_reveal_is_current(
+    expected: &utility_mount::MountReceipt,
+    mounted: &utility_mount::MountReceipt,
+    popout: bool,
+    frame_raised: bool,
+) -> bool {
+    frame_raised && dock_reveal_is_current(expected, mounted, popout)
+}
+fn review_content_reveal_is_current(
+    expected: &utility_mount::MountReceipt,
+    mounted: &utility_mount::MountReceipt,
+    popout: bool,
+    rehosting: bool,
+    expected_review_id: u64,
+    current_review_id: Option<u64>,
+    expected_visibility_revision: u64,
+    current_visibility_revision: u64,
+    expected_cancel_focus_is_focused: bool,
+    current_cancel_focus_is_focused: bool,
+    frame_raised: bool,
+) -> bool {
+    frame_raised
+        && review_reveal_authority_is_current(
+            expected,
+            mounted,
+            popout,
+            rehosting,
+            expected_review_id,
+            current_review_id,
+            expected_visibility_revision,
+            current_visibility_revision,
+            expected_cancel_focus_is_focused,
+            current_cancel_focus_is_focused,
+        )
+}
+fn review_reveal_authority_is_current(
+    expected: &utility_mount::MountReceipt,
+    mounted: &utility_mount::MountReceipt,
+    popout: bool,
+    rehosting: bool,
+    expected_review_id: u64,
+    current_review_id: Option<u64>,
+    expected_visibility_revision: u64,
+    current_visibility_revision: u64,
+    expected_cancel_focus_is_focused: bool,
+    current_cancel_focus_is_focused: bool,
+) -> bool {
+    dock_reveal_is_current(expected, mounted, popout)
+        && !rehosting
+        && current_review_id == Some(expected_review_id)
+        && current_visibility_revision == expected_visibility_revision
+        && expected_cancel_focus_is_focused
+        && current_cancel_focus_is_focused
 }
 fn pump_is_current(
     epoch: u64,
@@ -232,8 +305,10 @@ pub(super) struct ClipboardModifyView {
     pub open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
+    floating_dock_staged: bool,
     rehost_readonly: bool,
     pending_dock_reveal: Option<utility_mount::MountReceipt>,
+    dock_reveal_scheduled: Option<utility_mount::MountReceipt>,
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
     pub(super) host: AnyWindowHandle,
@@ -243,6 +318,9 @@ pub(super) struct ClipboardModifyView {
     pub(super) admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
+    floating_workspace_key: floating_workspace::FloatingWindowKey,
+    floating_body_scroll: ScrollHandle,
+    floating_resize_focus: FocusHandle,
     focus: FocusHandle,
     review_focus: FocusHandle,
     review_cancel_focus: FocusHandle,
@@ -302,6 +380,77 @@ impl ClipboardModifyView {
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
         self.mount.clone()
     }
+    pub(super) fn floating_workspace_key(&self) -> floating_workspace::FloatingWindowKey {
+        self.floating_workspace_key
+    }
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+    pub(super) fn floating_body_scroll_handle(&self) -> ScrollHandle {
+        self.floating_body_scroll.clone()
+    }
+    pub(super) fn floating_resize_focus_handle(&self) -> FocusHandle {
+        self.floating_resize_focus.clone()
+    }
+    pub(super) fn floating_resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.floating_resize_focus.is_focused(window)
+    }
+    pub(super) fn focus_floating_resize_handle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_resize_focus.focus(window, cx);
+    }
+    pub(super) fn attached_floating_mount_is_current(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open
+            && !self.popout
+            && (!self.rehosting || self.floating_dock_staged)
+            && receipt.is_current()
+            && receipt.matches(&self.mount)
+            && self.floating_workspace_key == key
+            && key == floating_key_for_receipt(receipt)
+            && mount == self.floating_mount_identity()
+    }
+    pub(super) fn set_floating_workspace_key(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        key: floating_workspace::FloatingWindowKey,
+    ) -> bool {
+        if !receipt.is_current()
+            || !receipt.matches(&self.mount)
+            || key != floating_key_for_receipt(receipt)
+        {
+            return false;
+        }
+        self.floating_workspace_key = key;
+        true
+    }
+    pub(super) fn can_render_attached_floating(&self) -> bool {
+        self.open && !self.popout && (!self.rehosting || self.floating_dock_staged)
+    }
+    pub(super) fn set_hosted_popout(&mut self, value: bool) {
+        if self.rehosting && self.popout && !value {
+            self.floating_dock_staged = true;
+        } else if value {
+            self.floating_dock_staged = false;
+        }
+        self.popout = value;
+    }
+    pub(super) fn set_hosted_rehosting(&mut self, value: bool) {
+        self.rehosting = value;
+        if !value {
+            self.floating_dock_staged = false;
+        }
+    }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_editor_readonly(cx);
         if self.pipelines.review.is_some() {
@@ -326,7 +475,10 @@ impl ClipboardModifyView {
                 Section::ManageTemplates | Section::ManagePipelines => self.focus.is_focused(window),
             }
         };
-        selected || self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
+        selected
+            || self.focus.is_focused(window)
+            || self.focus.contains_focused(window, cx)
+            || self.floating_resize_focus.is_focused(window)
     }
     pub(super) fn after_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() || host::HostAuthority::capture(self, window, cx).is_none() {
@@ -334,6 +486,9 @@ impl ClipboardModifyView {
         }
         self.focus_host(window, cx);
         self.wake_pending_read(window, cx);
+        if !self.rehosting {
+            self.floating_dock_staged = false;
+        }
     }
     pub(super) fn wake_pending_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.wake_dock_reveal(window, cx);
@@ -368,24 +523,126 @@ impl ClipboardModifyView {
             self.pending_dock_reveal = None;
             return;
         }
-        if self.reveal_current_dock(window, cx) {
-            self.pending_dock_reveal = None;
-        }
-    }
-    fn reveal_current_dock(&self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if self.popout || !window.is_window_active()
+        if !window.is_window_active()
             || host::HostAuthority::capture(self, window, cx).is_none()
+            || self
+                .dock_reveal_scheduled
+                .as_ref()
+                .is_some_and(|scheduled| scheduled.matches(receipt))
         {
-            return false;
+            return;
+        }
+        let receipt = receipt.clone();
+        let id = window.window_handle().window_id();
+        let root = self.root.clone();
+        let weak = cx.entity().downgrade();
+        self.dock_reveal_scheduled = Some(receipt.clone());
+        window.defer(cx, move |window, app| {
+            let raised = root
+                .update(app, |root, cx| {
+                    root.raise_clipboard_modify_workspace_for_receipt(&receipt, id, window, cx)
+                })
+                .unwrap_or(false);
+            let _ = weak.update(app, |view, cx| {
+                if !receipt.is_current() || !receipt.matches(&view.mount) {
+                    return;
+                }
+                if view
+                    .dock_reveal_scheduled
+                    .as_ref()
+                    .is_some_and(|scheduled| scheduled.matches(&receipt))
+                {
+                    view.dock_reveal_scheduled = None;
+                }
+                if floating_content_reveal_is_current(&receipt, &view.mount, view.popout, raised) {
+                    view.floating_body_scroll.scroll_to_top_of_item(0);
+                    view.pending_dock_reveal = None;
+                    cx.notify();
+                }
+            });
+        });
+    }
+    fn schedule_review_workspace_reveal(
+        &self,
+        review_id: u64,
+        visibility_revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popout
+            || self.rehosting
+            || !self.review.as_ref().is_some_and(|review| review.id == review_id)
+            || !window.is_window_active()
+            || !host::HostAuthority::capture(self, window, cx)
+                .is_some_and(|authority| authority.visibility_revision() == visibility_revision)
+            || !self.review_cancel_focus.is_focused(window)
+        {
+            return;
+        }
+        let receipt = self.mount.clone();
+        let expected_cancel_focus = self.review_cancel_focus.clone();
+        let Some(root_entity) = self.root.upgrade() else {
+            return;
+        };
+        let visibility = root_entity.read(cx).root_visibility.clone();
+        if visibility.request_revision.load(Ordering::Acquire) != visibility_revision {
+            return;
         }
         let id = window.window_handle().window_id();
-        self.root.update(cx, |root, cx| {
-            let history = root.clipboard_history.as_ref()
-                .is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-            let item = root.clipboard_scroll_item(id, cx) + usize::from(history);
-            root.root_scroll.scroll_to_top_of_item(item);
-            cx.notify();
-        }).is_ok()
+        let root = self.root.clone();
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, app| {
+            let eligible = weak
+                .update(app, |view, _| {
+                    review_reveal_authority_is_current(
+                        &receipt,
+                        &view.mount,
+                        view.popout,
+                        view.rehosting,
+                        review_id,
+                        view.review.as_ref().map(|review| review.id),
+                        visibility_revision,
+                        visibility.request_revision.load(Ordering::Acquire),
+                        expected_cancel_focus.is_focused(window),
+                        view.review_cancel_focus.is_focused(window),
+                    )
+                })
+                .unwrap_or(false);
+            if !eligible {
+                return;
+            }
+            let raised = root
+                .update(app, |root, cx| {
+                    root.raise_clipboard_modify_workspace_for_review(
+                        &receipt,
+                        visibility_revision,
+                        id,
+                        cx,
+                    )
+                })
+                .unwrap_or(false);
+            if raised {
+                let _ = weak.update(app, |view, cx| {
+                    if review_content_reveal_is_current(
+                        &receipt,
+                        &view.mount,
+                        view.popout,
+                        view.rehosting,
+                        review_id,
+                        view.review.as_ref().map(|review| review.id),
+                        visibility_revision,
+                        visibility.request_revision.load(Ordering::Acquire),
+                        expected_cancel_focus.is_focused(window),
+                        view.review_cancel_focus.is_focused(window),
+                        raised,
+                    )
+                    {
+                        view.floating_body_scroll.scroll_to_top_of_item(0);
+                        cx.notify();
+                    }
+                });
+            }
+        });
     }
     fn request_rehost(&mut self, popout: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !rehost_idle(self.open, self.rehosting, self.reading, self.effect_pending.is_some(), self.management.pending.is_some(), self.popout == popout) || window.has_active_dialog(cx)
@@ -396,7 +653,9 @@ impl ClipboardModifyView {
         let gesture = Some(hash_dock::Gesture { source: native, foreground_authorized: true, visibility_revision });
         let receipt = self.mount.clone();
         self.rehosting = true;
+        self.floating_dock_staged = false;
         self.pending_dock_reveal = None;
+        self.dock_reveal_scheduled = None;
         self.rehost_readonly = true;
         self.sync_editor_readonly(cx);
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
@@ -409,6 +668,7 @@ impl ClipboardModifyView {
     pub(super) fn shutdown_host(&mut self) {
         self.open = false;
         self.pending_dock_reveal = None;
+        self.dock_reveal_scheduled = None;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.owner.retire();
         self.read_revision = self.read_revision.wrapping_add(1);
@@ -440,8 +700,10 @@ impl ClipboardModifyView {
         self.pump_epoch = self.pump_epoch.wrapping_add(1);
         self.pumping = false;
         self.mount = self.owner.attach();
+        self.dock_reveal_scheduled = None;
         self.host = host;
         self.native = native;
+        self.floating_resize_focus = cx.focus_handle();
         self.focus = cx.focus_handle();
         self.review_focus = cx.focus_handle();
         self.review_cancel_focus = cx.focus_handle();
@@ -675,6 +937,7 @@ impl ClipboardModifyView {
     fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>, native: Option<NativeWindow>, admission: Arc<RestartAdmission>) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
+        let floating_workspace_key = floating_key_for_receipt(&mount);
         let source = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 14)
@@ -685,8 +948,10 @@ impl ClipboardModifyView {
             open: false,
             popout: false,
             rehosting: false,
+            floating_dock_staged: false,
             rehost_readonly: false,
             pending_dock_reveal: None,
+            dock_reveal_scheduled: None,
             presentation_error: None,
             geometry_error: None,
             host: window.window_handle(),
@@ -696,6 +961,9 @@ impl ClipboardModifyView {
             admission,
             owner,
             mount,
+            floating_workspace_key,
+            floating_body_scroll: ScrollHandle::new(),
+            floating_resize_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
             review_focus: cx.focus_handle(),
             review_cancel_focus: cx.focus_handle(),
@@ -754,6 +1022,7 @@ impl ClipboardModifyView {
         }
         if !self.mount.is_current() {
             self.mount = self.owner.attach();
+            self.floating_workspace_key = floating_key_for_receipt(&self.mount);
             let source = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(6, 14)
@@ -768,6 +1037,7 @@ impl ClipboardModifyView {
             self.apply_focus = cx.focus_handle();
             self.apply_close_focus = cx.focus_handle();
             self.copy_focus = cx.focus_handle();
+            self.floating_resize_focus = cx.focus_handle();
         }
         self.open = true;
         self.sync_editor_readonly(cx);
@@ -1385,11 +1655,6 @@ impl ClipboardModifyView {
                             receipt: expected,
                             review: Arc::new(review),
                         });
-                        if owns_focus {
-                            let _ = view
-                                .root
-                                .update(cx, |root, _| root.root_scroll.scroll_to_bottom());
-                        }
                         if owns_focus
                             && window.is_window_active()
                             && current_foreground_identity() == Some(native.identity)
@@ -1414,6 +1679,16 @@ impl ClipboardModifyView {
                 {
                     if view.review.is_some() {
                         view.review_cancel_focus.focus(window, cx);
+                        if !view.popout
+                            && let Some(review_id) = view.review.as_ref().map(|review| review.id)
+                        {
+                            view.schedule_review_workspace_reveal(
+                                review_id,
+                                ack_host.visibility_revision(),
+                                window,
+                                cx,
+                            );
+                        }
                     } else {
                         view.focus_section(window, cx);
                     }
@@ -1457,10 +1732,13 @@ impl ClipboardModifyView {
             return;
         }
         let popout = self.popout;
+        let workspace_key = self.floating_workspace_key;
+        let root = self.root.clone();
         self.pending_dock_reveal = None;
+        self.dock_reveal_scheduled = None;
         if popout { let _ = self.root.update(cx, |root, cx| root.drain_clipboard_modify_geometry(cx, true)); }
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
-        let owns_focus = self.focus.is_focused(window) || self.focus.contains_focused(window, cx);
+        let owns_focus = self.contains_focus(window, cx);
         self.open = false;
         self.initial_read_started = false;
         self.owner.retire();
@@ -1481,19 +1759,23 @@ impl ClipboardModifyView {
         self.preview.cancel_and_invalidate();
         self.pump_epoch = self.pump_epoch.wrapping_add(1);
         self.pumping = false;
-        if popout { window.remove_window(); cx.notify(); return; }
-        let _ = self.root.update(cx, |root, cx| {
-            if owns_focus
-                && window.is_window_active()
-                && !window.has_active_dialog(cx)
-                && root
-                    .native_window
-                    .is_some_and(|native| current_foreground_identity() == Some(native.identity))
-            {
-                root.query.focus_handle(cx).focus(window, cx);
-            }
-            cx.notify();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                root.retire_clipboard_modify_workspace_key(workspace_key, cx);
+                if !popout
+                    && owns_focus
+                    && window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && root
+                        .native_window
+                        .is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                {
+                    root.query.focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+            });
         });
+        if popout { window.remove_window(); cx.notify(); return; }
         cx.notify();
     }
     fn select_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
@@ -2430,6 +2712,10 @@ impl RootWindow {
             .clone()
             .unwrap_or_else(|| cx.new(|cx| ClipboardModifyView::new(window, cx, root, native, admission)));
         let was_open = view.read(cx).open;
+        if !was_open {
+            self.floating_workspace
+                .retire(view.read(cx).floating_workspace_key());
+        }
         let ready = self.clipboard_modify_startup.runtime.clone();
         let diagnostic = self.clipboard_modify_startup.diagnostic.clone();
         let waiting = self.clipboard_modify_startup.pending;
@@ -2493,13 +2779,10 @@ impl RootWindow {
                 });
             });
         }
-        let host = window.window_handle().window_id();
-        let history = self
-            .clipboard_history
-            .as_ref()
-            .is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-        self.root_scroll
-            .scroll_to_top_of_item(self.clipboard_scroll_item(host, cx) + usize::from(history));
+        let receipt = view.read(cx).mount_receipt();
+        if let Some((key, mount)) = self.sync_clipboard_modify_workspace_mount(&receipt, cx) {
+            self.raise_floating_workspace_window(key, mount, window, cx);
+        }
         cx.notify();
     }
 }
@@ -2550,6 +2833,156 @@ mod tests {
         assert!(super::dock_reveal_is_current(&replacement, &replacement, false));
         owner.retire();
         assert!(!super::dock_reveal_is_current(&replacement, &replacement, false));
+    }
+    #[test]
+    fn clipboard_mount_identity_and_content_reveal_follow_exact_current_receipt() {
+        let owner = MountOwner::default();
+        let first = owner.attach();
+        let first_key = super::floating_key_for_receipt(&first);
+        let first_mount = super::floating_workspace::MountIdentity {
+            generation: first.generation(),
+            session_epoch: first.owner_identity(),
+        };
+        assert_eq!(
+            first_key,
+            super::floating_workspace::FloatingWindowKey::ClipboardModify(
+                super::floating_workspace::ClipboardModifyWindowId(
+                    first.owner_identity(),
+                    first.generation(),
+                ),
+            )
+        );
+        assert!(super::floating_content_reveal_is_current(&first, &first, false, true));
+        assert!(!super::floating_content_reveal_is_current(&first, &first, false, false));
+
+        let replacement = owner.attach();
+        let replacement_mount = super::floating_workspace::MountIdentity {
+            generation: replacement.generation(),
+            session_epoch: replacement.owner_identity(),
+        };
+        assert_ne!(first_key, super::floating_key_for_receipt(&replacement));
+        assert_ne!(first_mount, replacement_mount);
+        assert!(!super::floating_content_reveal_is_current(&first, &replacement, false, true));
+        assert!(!super::floating_content_reveal_is_current(&replacement, &replacement, true, true));
+    }
+    #[test]
+    fn independent_clipboard_views_cannot_alias_owner_identity_at_same_generation() {
+        let first = MountOwner::default().attach();
+        let replacement = MountOwner::default().attach();
+        assert_eq!(first.generation(), replacement.generation());
+        assert_ne!(
+            super::floating_key_for_receipt(&first),
+            super::floating_key_for_receipt(&replacement),
+        );
+        assert_ne!(
+            super::floating_workspace::MountIdentity {
+                generation: first.generation(),
+                session_epoch: first.owner_identity(),
+            },
+            super::floating_workspace::MountIdentity {
+                generation: replacement.generation(),
+                session_epoch: replacement.owner_identity(),
+            },
+        );
+    }
+    #[test]
+    fn deferred_review_reveal_requires_exact_review_visibility_and_cancel_focus() {
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let valid = || {
+            super::review_content_reveal_is_current(
+                &receipt,
+                &receipt,
+                false,
+                false,
+                7,
+                Some(7),
+                11,
+                11,
+                true,
+                true,
+                true,
+            )
+        };
+        assert!(valid());
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            None,
+            11,
+            11,
+            true,
+            true,
+            true,
+        ));
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            Some(8),
+            11,
+            11,
+            true,
+            true,
+            true,
+        ));
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            Some(7),
+            11,
+            12,
+            true,
+            true,
+            true,
+        ));
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            Some(7),
+            11,
+            11,
+            false,
+            true,
+            true,
+        ));
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            Some(7),
+            11,
+            11,
+            true,
+            false,
+            true,
+        ));
+        assert!(!super::review_content_reveal_is_current(
+            &receipt,
+            &receipt,
+            false,
+            false,
+            7,
+            Some(7),
+            11,
+            11,
+            true,
+            true,
+            false,
+        ));
     }
     #[test]
     fn effect_receipts_and_held_confirm_are_exact() {

@@ -5688,7 +5688,163 @@ impl RootWindow {
                     .calculation_pad_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::ClipboardModify(_) => self
+                    .clipboard_modify_view
+                    .as_ref()
+                    .is_some_and(|view| {
+                        let view = view.read(cx);
+                        self.root_window.is_some_and(|root| {
+                            view.is_mounted_in(root.window_id(), false)
+                                && view.attached_floating_mount_is_current(
+                            &view.mount_receipt(),
+                            key,
+                            mount,
+                                )
+                        })
+                    }),
+                floating_workspace::FloatingWindowKey::Snippets(_) => self
+                    .snippets_view
+                    .as_ref()
+                    .is_some_and(|view| {
+                        let view = view.read(cx);
+                        self.root_window.is_some_and(|root| {
+                            view.is_mounted_in(root.window_id(), false)
+                                && view.attached_floating_mount_is_current(
+                                    &view.mount_receipt(),
+                                    key,
+                                    mount,
+                                )
+                        })
+                    }),
             }
+    }
+
+    fn sync_clipboard_modify_workspace_mount(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) -> Option<(floating_workspace::FloatingWindowKey, floating_workspace::MountIdentity)> {
+        let root_id = self.root_window?.window_id();
+        let view = self.clipboard_modify_view.as_ref()?.clone();
+        let (previous, current, mount) = {
+            let view = view.read(cx);
+            if !view.can_render_attached_floating()
+                || !view.is_mounted_in(root_id, false)
+                || !receipt.is_current()
+                || !receipt.matches(&view.mount_receipt())
+            {
+                return None;
+            }
+            (
+                view.floating_workspace_key(),
+                clipboard_modify_view::floating_key_for_receipt(receipt),
+                view.floating_mount_identity(),
+            )
+        };
+        self.floating_workspace.rekey_mount(previous, current, mount);
+        if !view.update(cx, |view, _| view.set_floating_workspace_key(receipt, current)) {
+            self.floating_workspace.unmount(current);
+            return None;
+        }
+        Some((current, mount))
+    }
+
+    fn raise_clipboard_modify_workspace_for_receipt(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        window_id: WindowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.root_window.map(|root| root.window_id()) != Some(window_id)
+            || !self.floating_workspace_host_is_current()
+        {
+            return false;
+        }
+        let Some((key, mount)) = self.sync_clipboard_modify_workspace_mount(receipt, cx) else {
+            return false;
+        };
+        self.raise_floating_workspace_window(key, mount, window, cx);
+        self.floating_workspace.focused_window() == Some(key)
+            && self
+                .clipboard_modify_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).contains_focus(window, cx))
+    }
+
+    fn raise_clipboard_modify_workspace_for_review(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        visibility_revision: u64,
+        window_id: WindowId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.root_window.map(|root| root.window_id()) != Some(window_id)
+            || self.root_visibility.request_revision.load(Ordering::Acquire)
+                != visibility_revision
+            || !self.floating_workspace_host_is_current()
+        {
+            return false;
+        }
+        let Some((key, mount)) = self.sync_clipboard_modify_workspace_mount(receipt, cx) else {
+            return false;
+        };
+        if !self.floating_workspace_mount_is_current(key, mount, cx)
+            || !self.floating_workspace.raise(key)
+        {
+            return false;
+        }
+        cx.notify();
+        self.floating_workspace.is_mounted(key, mount)
+            && self.floating_workspace.focused_window() == Some(key)
+    }
+
+    pub(super) fn retire_clipboard_modify_workspace_key(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_workspace.retire(key);
+        cx.notify();
+    }
+
+    fn sync_snippets_workspace_mount(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) -> Option<(floating_workspace::FloatingWindowKey, floating_workspace::MountIdentity)> {
+        let root_id = self.root_window?.window_id();
+        let view = self.snippets_view.as_ref()?.clone();
+        let (previous, current, mount) = {
+            let view = view.read(cx);
+            if !view.can_render_attached_floating()
+                || !view.is_mounted_in(root_id, false)
+                || !receipt.is_current()
+                || !receipt.matches(&view.mount_receipt())
+            {
+                return None;
+            }
+            (
+                view.floating_workspace_key(),
+                snippets::floating_key_for_receipt(receipt),
+                view.floating_mount_identity(),
+            )
+        };
+        self.floating_workspace.rekey_mount(previous, current, mount);
+        if !view.update(cx, |view, _| view.set_floating_workspace_key(receipt, current)) {
+            self.floating_workspace.unmount(current);
+            return None;
+        }
+        Some((current, mount))
+    }
+
+    pub(super) fn retire_snippets_workspace_key(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.floating_workspace.retire(key);
+        cx.notify();
     }
 
     fn floating_workspace_capture_is_current(
@@ -5738,10 +5894,62 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::ClipboardModify(_) => {
+                    if let Some(view) = &self.clipboard_modify_view {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
+                floating_workspace::FloatingWindowKey::Snippets(_) => {
+                    if let Some(view) = &self.snippets_view {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
         }
+    }
+
+    fn raise_floating_utility_preserving_child_focus(
+        &mut self,
+        key: floating_workspace::FloatingWindowKey,
+        mount: floating_workspace::MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            key,
+            floating_workspace::FloatingWindowKey::ClipboardModify(_)
+                | floating_workspace::FloatingWindowKey::Snippets(_)
+        )
+            || !self.floating_workspace_mount_is_current(key, mount, cx)
+            || !self.floating_workspace_host_is_current()
+            || !self.floating_workspace.raise(key)
+        {
+            return;
+        }
+        match key {
+            floating_workspace::FloatingWindowKey::ClipboardModify(_) => {
+                if let Some(view) = &self.clipboard_modify_view {
+                    view.update(cx, |view, cx| {
+                        if !view.contains_focus(window, cx) {
+                            view.focus_host(window, cx);
+                        }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::Snippets(_) => {
+                if let Some(view) = &self.snippets_view {
+                    view.update(cx, |view, cx| {
+                        if !view.contains_focus(window, cx) {
+                            view.focus_host(window, cx);
+                        }
+                    });
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
     }
 
     fn begin_floating_workspace_pointer_capture(
@@ -5782,6 +5990,34 @@ impl RootWindow {
                         floating_workspace::PointerKind::Move => view.focus_content(window, cx),
                         floating_workspace::PointerKind::Resize => {
                             view.focus_resize_handle(window, cx)
+                        }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::ClipboardModify(_) => {
+                if let Some(view) = &self.clipboard_modify_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            if !view.contains_focus(window, cx) {
+                                view.focus_host(window, cx);
+                            }
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            view.focus_floating_resize_handle(window, cx)
+                        }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::Snippets(_) => {
+                if let Some(view) = &self.snippets_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            if !view.contains_focus(window, cx) {
+                                view.focus_host(window, cx);
+                            }
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            view.focus_floating_resize_handle(window, cx)
                         }
                     });
                 }
@@ -5856,6 +6092,20 @@ impl RootWindow {
                     .as_ref()
                     .map(|view| view.read(cx).preferred_size())?,
             )),
+            floating_workspace::FloatingWindowKey::ClipboardModify(_) => Some((
+                clipboard_modify_view::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(
+                    key,
+                    clipboard_modify_view::FLOATING_DEFAULT_SIZE,
+                ),
+            )),
+            floating_workspace::FloatingWindowKey::Snippets(_) => Some((
+                snippets::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, snippets::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -5882,6 +6132,14 @@ impl RootWindow {
                 .calculation_pad_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::ClipboardModify(_) => self
+                .clipboard_modify_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).floating_resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::Snippets(_) => self
+                .snippets_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).floating_resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -5986,7 +6244,9 @@ impl RootWindow {
                 self.finish_floating_hash_pointer_capture(event, cx)
             }
             floating_workspace::FloatingWindowKey::NoteEditor(_)
-            | floating_workspace::FloatingWindowKey::CalculationPad => {
+            | floating_workspace::FloatingWindowKey::CalculationPad
+            | floating_workspace::FloatingWindowKey::ClipboardModify(_)
+            | floating_workspace::FloatingWindowKey::Snippets(_) => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6007,6 +6267,16 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::CalculationPad) => {
                 if let Some(view) = &self.calculation_pad_view {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::ClipboardModify(_)) => {
+                if let Some(view) = &self.clipboard_modify_view {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::Snippets(_)) => {
+                if let Some(view) = &self.snippets_view {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             None => {
@@ -12381,6 +12651,54 @@ impl Render for RootWindow {
             self.floating_workspace
                 .unmount(floating_workspace::CALCULATION_PAD_WINDOW);
         }
+        let floating_clipboard_modify = self.clipboard_modify_view.clone().and_then(|view| {
+            let (open, popout, rehosting, receipt, current_key) = {
+                let view_state = view.read(cx);
+                (
+                    view_state.open,
+                    view_state.popout,
+                    view_state.rehosting,
+                    view_state.mount_receipt(),
+                    view_state.floating_workspace_key(),
+                )
+            };
+            if open && !popout && (!rehosting || view.read(cx).can_render_attached_floating()) {
+                self.sync_clipboard_modify_workspace_mount(&receipt, cx)
+                    .map(|(key, mount)| (view, key, mount))
+            } else {
+                if open {
+                    self.floating_workspace.unmount(current_key);
+                } else {
+                    self.floating_workspace.retire(current_key);
+                }
+                None
+            }
+        });
+        let floating_snippets = self.snippets_view.clone().and_then(|view| {
+            let (open, current_key, receipt, attached) = {
+                let view_state = view.read(cx);
+                (
+                    view_state.open,
+                    view_state.floating_workspace_key(),
+                    view_state.mount_receipt(),
+                    view_state.can_render_attached_floating(),
+                )
+            };
+            if attached {
+                let synchronized = self.sync_snippets_workspace_mount(&receipt, cx);
+                if synchronized.is_none() {
+                    self.floating_workspace.unmount(current_key);
+                }
+                synchronized.map(|(key, mount)| (view, key, mount))
+            } else {
+                if open {
+                    self.floating_workspace.unmount(current_key);
+                } else {
+                    self.floating_workspace.retire(current_key);
+                }
+                None
+            }
+        });
         let root_controls_width = launcher_column_width(
             window.viewport_size().width.as_f32(),
             metrics.window_padding,
@@ -12921,6 +13239,374 @@ impl Render for RootWindow {
                 ))
                 .into_any_element();
                 Some(frame)
+            });
+        let floating_clipboard_modify_frame = floating_clipboard_modify
+            .as_ref()
+            .and_then(|(view, key, mount)| {
+                if !self.floating_workspace_mount_is_current(*key, *mount, cx) {
+                    return None;
+                }
+                let window_key = *key;
+                let mount_identity = *mount;
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let fitted = self.floating_workspace.fitted_rect(
+                    *key,
+                    self.floating_workspace.preferred_size(
+                        *key,
+                        clipboard_modify_view::FLOATING_DEFAULT_SIZE,
+                    ),
+                    available,
+                )?;
+                let resize_focus = view.read(cx).floating_resize_focus_handle();
+                let body_scroll = view.read(cx).floating_body_scroll_handle();
+                let Some(title_capture) = self.floating_workspace.reserve_capture(
+                    window_key,
+                    mount_identity,
+                    floating_workspace::PointerKind::Move,
+                ) else {
+                    return None;
+                };
+                let title_payload = FloatingWorkspacePointerPayload {
+                    capture: title_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let title_mouse_down = title_payload.clone();
+                let title_drag = title_payload;
+                let Some(resize_capture) = self.floating_workspace.reserve_capture(
+                    window_key,
+                    mount_identity,
+                    floating_workspace::PointerKind::Resize,
+                ) else {
+                    return None;
+                };
+                let resize_payload = FloatingWorkspacePointerPayload {
+                    capture: resize_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let resize_mouse_down = resize_payload.clone();
+                let resize_drag = resize_payload;
+                let title_bar = div()
+                    .id("clipboard-modify-floating-titlebar")
+                    .role(Role::Group)
+                    .aria_label("Clipboard Modify title bar")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(36.0))
+                    .px(px(metrics.panel_padding))
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.primary_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &title_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .child(Label::new("Clipboard Modify").text_size(px(metrics.heading_text_size)));
+                let resize_handle = div()
+                    .id("clipboard-modify-floating-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(26.0))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .role(Role::Button)
+                    .aria_label("Resize Clipboard Modify window")
+                    .key_context("ClipboardModifyWindow")
+                    .track_focus(&resize_focus)
+                    .tab_index(0)
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &resize_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers == Modifiers::default()
+                            && root.resize_floating_workspace_by_key(
+                                window_key,
+                                mount_identity,
+                                event.keystroke.key.as_str(),
+                                window,
+                                cx,
+                            )
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+                let focused = view.read(cx).contains_focus(window, cx)
+                    || resize_focus.is_focused(window);
+                Some(
+                    floating_workspace::floating_frame(
+                        SharedString::from("clipboard-modify-floating-frame"),
+                        "Clipboard Modify floating window",
+                        fitted,
+                        appearance::to_hsla(palette.panel_surface),
+                        appearance::to_hsla(if focused {
+                            palette.focus
+                        } else {
+                            palette.control_border
+                        }),
+                        metrics.corner_radius,
+                        title_bar,
+                        div()
+                            .id("clipboard-modify-floating-content")
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("clipboard-modify-floating-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .min_w(px(0.0))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&body_scroll)
+                                    .child(view.clone()),
+                            )
+                            .child(resize_handle),
+                    )
+                    .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+                        root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+                    }))
+                    .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                        root.capture_root_pointer_down(cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, _, window, cx| {
+                            root.raise_floating_utility_preserving_child_focus(
+                                window_key,
+                                mount_identity,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_drag_move(cx.listener(
+                        move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                            let payload = event.drag(cx).clone();
+                            root.update_floating_workspace_pointer_drag(
+                                window_key,
+                                &payload,
+                                event.event.position,
+                                cx,
+                            );
+                        },
+                    ))
+                    .into_any_element(),
+                )
+            });
+        let floating_snippets_frame = floating_snippets
+            .as_ref()
+            .and_then(|(view, key, mount)| {
+                if !self.floating_workspace_mount_is_current(*key, *mount, cx) {
+                    return None;
+                }
+                let window_key = *key;
+                let mount_identity = *mount;
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let fitted = self.floating_workspace.fitted_rect(
+                    *key,
+                    self.floating_workspace.preferred_size(
+                        *key,
+                        snippets::FLOATING_DEFAULT_SIZE,
+                    ),
+                    available,
+                )?;
+                let resize_focus = view.read(cx).floating_resize_focus_handle();
+                let body_scroll = view.read(cx).outer_scroll.clone();
+                let Some(title_capture) = self.floating_workspace.reserve_capture(
+                    window_key,
+                    mount_identity,
+                    floating_workspace::PointerKind::Move,
+                ) else {
+                    return None;
+                };
+                let title_payload = FloatingWorkspacePointerPayload {
+                    capture: title_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let title_mouse_down = title_payload.clone();
+                let title_drag = title_payload;
+                let Some(resize_capture) = self.floating_workspace.reserve_capture(
+                    window_key,
+                    mount_identity,
+                    floating_workspace::PointerKind::Resize,
+                ) else {
+                    return None;
+                };
+                let resize_payload = FloatingWorkspacePointerPayload {
+                    capture: resize_capture,
+                    resize: None,
+                    geometry: fitted,
+                };
+                let resize_mouse_down = resize_payload.clone();
+                let resize_drag = resize_payload;
+                let title_bar = div()
+                    .id("snippets-floating-titlebar")
+                    .role(Role::Group)
+                    .aria_label("Snippets title bar")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(36.0))
+                    .px(px(metrics.panel_padding))
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.primary_text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &title_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .child(Label::new("Snippets").text_size(px(metrics.heading_text_size)));
+                let resize_handle = div()
+                    .id("snippets-floating-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(26.0))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .role(Role::Button)
+                    .aria_label("Resize Snippets window")
+                    .key_context("SnippetsWindow")
+                    .track_focus(&resize_focus)
+                    .tab_index(0)
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .text_color(appearance::to_hsla(palette.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                            root.begin_floating_workspace_pointer_capture(
+                                &resize_mouse_down,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+                    .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.modifiers == Modifiers::default()
+                            && root.resize_floating_workspace_by_key(
+                                window_key,
+                                mount_identity,
+                                event.keystroke.key.as_str(),
+                                window,
+                                cx,
+                            )
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+                let focused = view.read(cx).contains_focus(window, cx)
+                    || resize_focus.is_focused(window);
+                Some(
+                    floating_workspace::floating_frame(
+                        SharedString::from("snippets-floating-frame"),
+                        "Snippets floating window",
+                        fitted,
+                        appearance::to_hsla(palette.panel_surface),
+                        appearance::to_hsla(if focused {
+                            palette.focus
+                        } else {
+                            palette.control_border
+                        }),
+                        metrics.corner_radius,
+                        title_bar,
+                        div()
+                            .id("snippets-floating-content")
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("snippets-floating-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .min_w(px(0.0))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&body_scroll)
+                                    .child(view.clone()),
+                            )
+                            .child(resize_handle),
+                    )
+                    .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+                        root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+                    }))
+                    .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                        root.capture_root_pointer_down(cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |root, _, window, cx| {
+                            root.raise_floating_utility_preserving_child_focus(
+                                window_key,
+                                mount_identity,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_drag_move(cx.listener(
+                        move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                            let payload = event.drag(cx).clone();
+                            root.update_floating_workspace_pointer_drag(
+                                window_key,
+                                &payload,
+                                event.event.position,
+                                cx,
+                            );
+                        },
+                    ))
+                    .into_any_element(),
+                )
             });
         let floating_hash_frame = docked_hash.as_ref().and_then(|(view, mount_generation)| {
             let mount = floating_hash_mount?;
@@ -13724,12 +14410,6 @@ impl Render for RootWindow {
         if let Some(view) = self.clipboard_history.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.clipboard_modify_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
-        if let Some(view) = self.snippets_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -13778,6 +14458,8 @@ impl Render for RootWindow {
             || self.app_editor.open
             || !floating_note_views.is_empty()
             || floating_calculation_pad_view.is_some()
+            || floating_clipboard_modify.is_some()
+            || floating_snippets.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -13849,6 +14531,8 @@ impl Render for RootWindow {
         workspace = workspace.child(root_scroll);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
+        let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
+        let mut floating_snippets_frame = floating_snippets_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -13856,6 +14540,14 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == floating_workspace::CALCULATION_PAD_WINDOW
                 && let Some(frame) = floating_calculation_pad_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if matches!(key, floating_workspace::FloatingWindowKey::ClipboardModify(_))
+                && let Some(frame) = floating_clipboard_modify_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if matches!(key, floating_workspace::FloatingWindowKey::Snippets(_))
+                && let Some(frame) = floating_snippets_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -17633,15 +18325,27 @@ pub(crate) fn run_foundation_window(
                                 let xml_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Xml).and_then(|_| root.xml_view.as_ref()).cloned();
                                 let regex_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Regex).and_then(|_| root.regex_view.as_ref()).cloned();
                                 let clipboard_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardHistory).and_then(|_| root.clipboard_history.as_ref()).cloned();
-                                let clipboard_modify_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardModify).and_then(|_| root.clipboard_modify_view.as_ref()).cloned();
-                                let snippets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Snippets).and_then(|_| root.snippets_view.as_ref()).cloned();
+                                let clipboard_modify_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardModify).map(|(mount, _)| mount.clone());
+                                let clipboard_modify_view = clipboard_modify_receipt.as_ref().and_then(|_| root.clipboard_modify_view.as_ref()).cloned();
+                                let snippets_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Snippets).map(|(mount, _)| mount.clone());
+                                let snippets_view = snippets_receipt.as_ref().and_then(|_| root.snippets_view.as_ref()).cloned();
                                 search_focus_selected = snippets_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !note_requested;
-                                if let Some(view) = snippets_view {
-                                    let host = window.window_handle().window_id();
-                                    let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-                                    let modify = root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-                                    root.root_scroll.scroll_to_top_of_item(root.clipboard_scroll_item(host, cx) + usize::from(history) + usize::from(modify));
-                                    utility_focus_delivered = view.update(cx, |view, cx| { view.focus_host(window, cx); view.contains_focus(window, cx) });
+                                if let (Some(view), Some(receipt)) = (snippets_view, snippets_receipt) {
+                                    if let Some((key, mount)) = root.sync_snippets_workspace_mount(&receipt, cx) {
+                                        if root.floating_workspace_mount_is_current(key, mount, cx)
+                                            && root.floating_workspace.raise(key)
+                                        {
+                                            let focused = view.update(cx, |view, cx| {
+                                                view.focus_host(window, cx);
+                                                view.contains_focus(window, cx)
+                                            });
+                                            utility_focus_delivered = focused
+                                                && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
                                 } else if let Some(view) = file_lock_view {
                                     root.reveal_file_lock(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
@@ -17651,11 +18355,21 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = file_search_view {
                                     root.root_scroll.scroll_to_top_of_item(root.file_search_scroll_item());
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.host_focus_is_exact(window, cx) });
-                                } else if let Some(view) = clipboard_modify_view {
-                                    let host = window.window_handle().window_id();
-                                    let history = root.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(host, false));
-                                    root.root_scroll.scroll_to_top_of_item(root.clipboard_scroll_item(host, cx) + usize::from(history));
-                                    utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.contains_focus(window, cx) });
+                                } else if let (Some(view), Some(receipt)) = (clipboard_modify_view, clipboard_modify_receipt) {
+                                    if let Some((key, mount)) = root.sync_clipboard_modify_workspace_mount(&receipt, cx) {
+                                        if root.floating_workspace.is_mounted(key, mount)
+                                            && root.floating_workspace.raise(key)
+                                        {
+                                            let focused = view.update(cx, |tool, cx| {
+                                                tool.focus_host(window, cx);
+                                                tool.contains_focus(window, cx)
+                                            });
+                                            utility_focus_delivered = focused
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
                                 } else if let Some(view) = clipboard_view {
                                     root.scroll_to_clipboard(window.window_handle().window_id(), cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_editor(window, cx); tool.contains_focus(window, cx) });

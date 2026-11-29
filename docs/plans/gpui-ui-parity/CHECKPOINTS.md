@@ -2556,3 +2556,13 @@ Hidden-launcher Dock waits for an exact positive reveal. Native activation runs 
 The locked `fast-dev` launcher check passed. The corrected focused Nextest link took 32.12 s. Run `64712946-a97e-4c06-a390-ee94cff2d520` passed all 39 selected cases in 9.416 s. They cover exact source and destination receipts, staged positive Dock, pending or lost host work, late document loans, current Find and format authority, dirty Close and shared workspace behavior. The existing GPUI Kit transfer evidence covers the editor engine shared with Note and Hash.
 
 Matched Windows replay remains open at 1516 × 937 with equal display scale. Open two notes, Hash and Pad together and exercise overlapping movement, resizing, query changes, source navigation, dirty Pad handoffs and native close recovery while the other tools remain live. Continue with floating attachment for Clipboard Modify and Snippets.
+
+### P0.07 and P0.08 Floating Clipboard Modify and Snippets
+
+Clipboard Modify and Snippets now occupy separate attached frames beneath the anchored Search header. Each frame uses its own content scroll, a fixed resize grip, checked focus and shared pointer capture. Fresh owners have distinct frame identities even when their mount generations match. Accepted rehosts keep the applicable workspace geometry, and retired captures cannot resize a replacement. The same checked Explorer drop handler remains available over the frames.
+
+Clipboard Modify raises the exact frame and reveals its review inside the tool after checking the current review, launcher visibility revision and Cancel focus. Snippets captures its own scroll when Preview opens and restores it only after the exact child, parent mount, editor instance, host and Preview lifecycle validate. Both tools keep their existing native host and stage the attached destination before the positive Dock acknowledgement.
+
+The scoped locked `fast-dev` launcher checks passed. The combined focused test link took 47.37 s. Nextest run `6331dc4b-d27a-46c1-bace-0fc7f3e3922a` passed all 24 selected cases in 7.373 s. They cover separate frame geometry, retired captures, positive Dock staging, checked review reveal and exact Snippets Preview return. The same binary passed all three utility mount ownership cases in 0.573 s in run `036f307b-a9a9-49f5-ae73-a3fd63948f35`. The desktop and system clipboard remained idle.
+
+Continue checked native editor-state transfer for both tools. Their current native remounts initialize fresh controls from retained text. Verify the live windows and clipboard workflows at 1516 × 937 and matched scaling when desktop replay resumes. Checked typed Snippet Add and Edit remains a separate queued increment.

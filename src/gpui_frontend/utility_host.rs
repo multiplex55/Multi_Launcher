@@ -450,7 +450,13 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
         if let Some(view) = root.clipboard_modify_view.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
     }
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) { root.remember_host_presentation(Self::KEY, mode, cx); }
-    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) { if let Some(view) = root.clipboard_modify_view.clone() { view.update(cx, |view, _| view.shutdown_host()); } }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.clipboard_modify_view.clone() {
+            let key = view.read(cx).floating_workspace_key();
+            root.retire_clipboard_modify_workspace_key(key, cx);
+            view.update(cx, |view, _| view.shutdown_host());
+        }
+    }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
     fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.wake_pending_read(window, cx); }
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
@@ -462,8 +468,8 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
-    fn set_popout(&mut self, value: bool) { self.popout = value; }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_popout(&mut self, value: bool) { self.set_hosted_popout(value); }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.set_hosted_rehosting(value); }
     fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.after_host(window, cx); }
@@ -490,7 +496,13 @@ impl HostedUtility for super::snippets::SnippetsView {
         if let Some(view) = root.snippets_view.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
     }
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) { root.remember_host_presentation(Self::KEY, mode, cx); }
-    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) { if let Some(view) = root.snippets_view.clone() { view.update(cx, |view, cx| view.shutdown_host(cx)); } }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.snippets_view.clone() {
+            let key = view.read(cx).floating_workspace_key();
+            root.retire_snippets_workspace_key(key, cx);
+            view.update(cx, |view, cx| view.shutdown_host(cx));
+        }
+    }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
     fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) { if self.has_pending_named() { self.after_host(window, cx); } }
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
@@ -506,7 +518,7 @@ impl HostedUtility for super::snippets::SnippetsView {
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
-    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_popout(&mut self, value: bool) { self.set_hosted_popout(value); }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.set_rehosting(value, cx); }
     fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }

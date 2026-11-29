@@ -2108,7 +2108,9 @@ impl Render for NoteEditor {
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
-            | floating_workspace::FloatingWindowKey::CalculationPad => 0,
+            | floating_workspace::FloatingWindowKey::CalculationPad
+            | floating_workspace::FloatingWindowKey::ClipboardModify(_)
+            | floating_workspace::FloatingWindowKey::Snippets(_) => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -3334,7 +3336,9 @@ impl RootWindow {
                 (host.window, host.native, host.receipt)
             }),
             floating_workspace::FloatingWindowKey::HashGenerator
-            | floating_workspace::FloatingWindowKey::CalculationPad => None,
+            | floating_workspace::FloatingWindowKey::CalculationPad
+            | floating_workspace::FloatingWindowKey::ClipboardModify(_)
+            | floating_workspace::FloatingWindowKey::Snippets(_) => None,
         };
         view.update(cx, |view, cx| {
             if canonical_source_conflicts(

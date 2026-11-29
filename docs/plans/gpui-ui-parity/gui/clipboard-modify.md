@@ -14,7 +14,7 @@ Select `initial_source_read_runs_off_thread_and_repeated_open_is_first_open_only
 
 ## GPUI Dock, protected source and preview
 
-The exact stock `cm` and `cm modify` search actions open the retained docked Modify pane. The pane uses the shared runtime and protected clipboard service for first Load and explicit Reload, with one active read across a pane close and reopen. Initial Load establishes the Reset baseline. Editing, stage changes and successful Reload can request preview. Failed or stale reads preserve the current source and preview. Root Close, Quit and restart wait for canonical runtime initialization to settle.
+The exact stock `cm` and `cm modify` Search actions open the retained Modify pane. Its attached frame floats independently with its own content scroll and checked review reveal. [Attachment checkpoint](../CHECKPOINTS.md#p007-and-p008-floating-clipboard-modify-and-snippets) The pane uses the shared runtime and protected clipboard service for first Load and explicit Reload, with one active read across a pane close and reopen. Initial Load establishes the Reset baseline. Editing, stage changes and successful Reload can request preview. Failed or stale reads preserve the current source and preview. Root Close, Quit and restart wait for canonical runtime initialization to settle.
 
 Stages use the shared catalog and typed arguments, including the distinction between an unset separator and an explicit empty one. Preview uses the shared coordinator, with wrap control, bounded Unicode-safe display, counts and exact full output. The displayed preview operation owns Cancel. Large input approval belongs to the exact source revision.
 
@@ -56,4 +56,4 @@ All six sections move through the shared retained utility host. The current sour
 
 Clipboard Modify uses the canonical `clipboard-modify` presentation and native geometry key. A remembered Pop Out waits for the exact active host before starting its first protected Load. A docked fallback reveals the current pane when the launcher regains foreground. Repeated Search opens target the existing popup. Dock waits for the root focus acknowledgment before retiring the popup.
 
-Matched Windows replay, Settings parent behavior, pins, docked sizing and full scoped Jump remain open. [Retained host checkpoint](../CHECKPOINTS.md#g13-clipboard-modify-remembered-dock-and-pop-out)
+Matched Windows replay, native editor-state continuity, Settings parent behavior, pins and full scoped Jump remain open. [Retained host checkpoint](../CHECKPOINTS.md#g13-clipboard-modify-remembered-dock-and-pop-out)

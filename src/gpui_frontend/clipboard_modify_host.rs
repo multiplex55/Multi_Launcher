@@ -13,6 +13,10 @@ pub(super) struct HostAuthority {
 }
 
 impl HostAuthority {
+    pub(super) fn visibility_revision(&self) -> u64 {
+        self.visibility_revision
+    }
+
     pub(super) fn capture(
         view: &ClipboardModifyView,
         window: &Window,

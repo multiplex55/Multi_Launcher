@@ -55,7 +55,7 @@ pub(super) struct SnippetFill {
     pub(super) pending: bool,
     pub(super) session: Option<PromptSession>,
     pub(super) request: Option<external_launch::Request>,
-    preview_parent: Option<(WeakEntity<snippets::SnippetsView>, utility_mount::MountReceipt, u64, WindowId)>,
+    preview_parent: Option<(WeakEntity<snippets::SnippetsView>, snippets::PreviewLifecycleReceipt)>,
     pub(super) owner: utility_mount::MountOwner,
     pub(super) mount: utility_mount::MountReceipt,
     root: WeakEntity<RootWindow>,
@@ -111,8 +111,8 @@ impl SnippetFill {
         view
     }
 
-    pub(super) fn preview(session: PromptSession, parent: WeakEntity<snippets::SnippetsView>, parent_mount: utility_mount::MountReceipt,
-        instance: u64, host: WindowId, root: WeakEntity<RootWindow>, return_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn preview(session: PromptSession, parent: WeakEntity<snippets::SnippetsView>, preview_receipt: snippets::PreviewLifecycleReceipt,
+        root: WeakEntity<RootWindow>, return_focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let mut subscriptions = Vec::new();
@@ -141,7 +141,7 @@ impl SnippetFill {
             Field { key: definition.name.clone(), label: definition.display_label().into_owned(), required: definition.required, input, initial_value, initial_display }
         }).collect();
         let mut view = Self { open: true, pending: false, session: Some(session), request: None,
-            preview_parent: Some((parent, parent_mount, instance, host)), owner, mount, root, return_focus,
+            preview_parent: Some((parent, preview_receipt)), owner, mount, root, return_focus,
             focus: cx.focus_handle(), copy_focus: cx.focus_handle(), cancel_focus: cx.focus_handle(), scroll: ScrollHandle::new(), fields,
             subscriptions, preview: String::new(), preview_issues: Vec::new(), feedback: None };
         view.refresh_preview(cx);
@@ -260,9 +260,9 @@ impl SnippetFill {
         let return_focus = self.return_focus.take();
         let preview_parent = self.preview_parent.take();
         self.retire(cx);
-        if let Some((parent, receipt, instance, host)) = preview_parent {
+        if let Some((parent, receipt)) = preview_parent {
             let child = cx.entity_id();
-            let _ = parent.update(cx, |parent, cx| parent.return_from_preview(&receipt, instance, host, child, return_focus, owns, window, cx));
+            let _ = parent.update(cx, |parent, cx| parent.return_from_preview(&receipt, child, return_focus, owns, window, cx));
             return;
         }
         let _ = self.root.update(cx, |root, cx| {

@@ -19,12 +19,20 @@ pub(super) enum FloatingWindowKey {
     HashGenerator,
     NoteEditor(NoteEditorWindowId),
     CalculationPad,
+    ClipboardModify(ClipboardModifyWindowId),
+    Snippets(SnippetsWindowId),
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct NoteEditorWindowId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct ClipboardModifyWindowId(pub u64, pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct SnippetsWindowId(pub u64, pub u64);
 
 pub(super) const HASH_GENERATOR_WINDOW: FloatingWindowKey = FloatingWindowKey::HashGenerator;
 
@@ -116,6 +124,38 @@ impl FloatingWorkspace {
             self.windows[index].mount = Some(mount);
             self.raise(key);
         }
+    }
+
+    /// Rebind a retained window after its toolkit mount changes while keeping
+    /// its attached geometry and raising the current mount.
+    pub fn rekey_mount(
+        &mut self,
+        previous: FloatingWindowKey,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+    ) {
+        if previous == key {
+            self.mount(key, mount);
+            return;
+        }
+
+        self.clear_capture_for(previous);
+        let Some(previous_index) = self.window_index(previous) else {
+            self.mount(key, mount);
+            return;
+        };
+
+        let mut state = self.windows.remove(previous_index);
+        if let Some(existing_index) = self.window_index(key) {
+            self.windows.remove(existing_index);
+        }
+        state.key = key;
+        state.mount = Some(mount);
+        self.windows.insert(previous_index.min(self.windows.len()), state);
+        if self.focused == Some(previous) {
+            self.focused = Some(key);
+        }
+        self.raise(key);
     }
 
     /// Retire only the presentation mount. Keep the requested position for a
@@ -525,7 +565,7 @@ pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) ->
 mod tests {
     use super::{
         CALCULATION_PAD_WINDOW, FloatingRect, FloatingWindowKey, FloatingWorkspace,
-        HASH_GENERATOR_WINDOW, MountIdentity,
+        HASH_GENERATOR_WINDOW, MountIdentity, ClipboardModifyWindowId, SnippetsWindowId,
         NoteEditorWindowId, PointerKind, fit_rect,
     };
     use crate::gpui_frontend::{AppliedWindowSize, PreferredWindowSize};
@@ -826,6 +866,105 @@ mod tests {
         );
         assert!(workspace.is_focused(HASH_GENERATOR_WINDOW));
         assert!(!workspace.raise(super::FloatingWindowKey::NoteEditor(super::NoteEditorWindowId(2))));
+    }
+
+    #[test]
+    fn clipboard_modify_rehost_rekeys_mount_without_losing_geometry_or_focus_order() {
+        let mut workspace = FloatingWorkspace::default();
+        let old_key = FloatingWindowKey::ClipboardModify(ClipboardModifyWindowId(7, 4));
+        let new_key = FloatingWindowKey::ClipboardModify(ClipboardModifyWindowId(7, 5));
+        let note_key = FloatingWindowKey::NoteEditor(NoteEditorWindowId(3));
+        let available = AppliedWindowSize {
+            width: 1200.0,
+            height: 800.0,
+        };
+        let preferred = PreferredWindowSize {
+            width: 900.0,
+            height: 640.0,
+        };
+        workspace.mount(note_key, mount(3));
+        workspace.mount(old_key, mount(4));
+        let geometry = workspace.fitted_rect(old_key, preferred, available).unwrap();
+        let capture = workspace
+            .reserve_capture(old_key, mount(4), PointerKind::Move)
+            .unwrap();
+        assert!(workspace.begin_capture(capture, 100.0, 100.0, geometry));
+        assert!(workspace.update_move(capture, 150.0, 160.0, available));
+        assert!(workspace.finish_capture(capture));
+        let resized = PreferredWindowSize {
+            width: 880.0,
+            height: 620.0,
+        };
+        workspace.set_preferred_size(old_key, resized);
+        let requested = workspace.fitted_rect(old_key, preferred, available).unwrap().requested;
+
+        let stale_capture = workspace
+            .reserve_capture(old_key, mount(4), PointerKind::Resize)
+            .unwrap();
+        let resize_geometry = workspace.fitted_rect(old_key, preferred, available).unwrap();
+        assert!(workspace.begin_capture(stale_capture, 200.0, 200.0, resize_geometry));
+        workspace.unmount(old_key);
+        workspace.rekey_mount(old_key, new_key, mount(5));
+
+        assert!(!workspace.capture_is_current(stale_capture));
+        assert!(workspace.is_mounted(new_key, mount(5)));
+        assert_eq!(workspace.mounted_order(), vec![note_key, new_key]);
+        assert!(workspace.is_focused(new_key));
+        assert_eq!(workspace.preferred_size(new_key, preferred), resized);
+        let rebound = workspace.fitted_rect(new_key, preferred, available).unwrap().requested;
+        assert_eq!((rebound.x, rebound.y), (requested.x, requested.y));
+        workspace.retire(new_key);
+        assert_eq!(workspace.mounted_order(), vec![note_key]);
+        assert!(workspace.fitted_rect(new_key, preferred, available).is_none());
+    }
+
+    #[test]
+    fn snippets_rehost_rekeys_mount_and_keeps_other_floating_windows() {
+        let mut workspace = FloatingWorkspace::default();
+        let old_key = FloatingWindowKey::Snippets(SnippetsWindowId(8, 4));
+        let new_key = FloatingWindowKey::Snippets(SnippetsWindowId(8, 5));
+        let note_key = FloatingWindowKey::NoteEditor(NoteEditorWindowId(3));
+        let available = AppliedWindowSize {
+            width: 1200.0,
+            height: 800.0,
+        };
+        workspace.mount(note_key, mount(3));
+        workspace.mount(old_key, mount(4));
+        let preferred = PreferredWindowSize {
+            width: 600.0,
+            height: 500.0,
+        };
+        let rect = workspace.fitted_rect(old_key, preferred, available).unwrap();
+        let capture = workspace
+            .reserve_capture(old_key, mount(4), PointerKind::Move)
+            .unwrap();
+        assert!(workspace.begin_capture(capture, 40.0, 40.0, rect));
+        assert!(workspace.update_move(
+            capture,
+            45.0,
+            52.0,
+            available,
+        ));
+        assert!(workspace.finish_capture(capture));
+        let geometry = workspace.fitted_rect(old_key, preferred, available).unwrap();
+        assert_ne!((geometry.requested.x, geometry.requested.y), (rect.requested.x, rect.requested.y));
+        workspace.set_preferred_size(
+            old_key,
+            PreferredWindowSize {
+                width: 620.0,
+                height: 510.0,
+            },
+        );
+
+        workspace.rekey_mount(old_key, new_key, mount(5));
+
+        assert!(workspace.is_mounted(new_key, mount(5)));
+        assert_eq!(workspace.mounted_order(), vec![note_key, new_key]);
+        assert!(workspace.is_focused(new_key));
+        assert_eq!(workspace.preferred_size(new_key, preferred).width, 620.0);
+        let rebound = workspace.fitted_rect(new_key, preferred, available).unwrap();
+        assert_eq!((rebound.requested.x, rebound.requested.y), (geometry.requested.x, geometry.requested.y));
+        assert!(workspace.fitted_rect(note_key, preferred, available).is_some());
     }
 
     #[test]
