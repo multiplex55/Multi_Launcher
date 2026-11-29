@@ -445,6 +445,24 @@ impl GestureEditor {
         }
     }
 
+    fn adjust_binding_selection_after_removal(&mut self, removed: usize) -> Option<RowProjection> {
+        let shift = |selected: usize| match selected.cmp(&removed) {
+            std::cmp::Ordering::Less => Some(selected),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(selected - 1),
+        };
+        let projection = if self.selected_query == Some(removed) {
+            Some(RowProjection::Query)
+        } else if self.selected_execute == Some(removed) {
+            Some(RowProjection::Execute)
+        } else {
+            None
+        };
+        self.selected_query = self.selected_query.and_then(shift);
+        self.selected_execute = self.selected_execute.and_then(shift);
+        projection
+    }
+
     fn project_pending_row_in_current_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_projection.is_some()
             && self.open
@@ -624,7 +642,7 @@ impl GestureEditor {
         self.open_query_binding(index, row, window, cx);
     }
 
-    fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, binding: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.dirty(cx) || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
@@ -632,8 +650,12 @@ impl GestureEditor {
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
-            alert.title(Label::new("Delete gesture?"))
-                .description(Label::new(format!("Delete {} and its bindings?", expected.label)))
+            let (title, description) = match binding.and_then(|index| expected.bindings.get(index)) {
+                Some(entry) => ("Remove binding?", format!("Remove {} from {}?", entry.label, expected.label)),
+                None => ("Delete gesture?", format!("Delete {} and its bindings?", expected.label)),
+            };
+            alert.title(Label::new(title))
+                .description(Label::new(description))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
                     let owner = owner.clone();
@@ -645,7 +667,11 @@ impl GestureEditor {
                                 && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
                                 && !view.dirty(cx)
                             {
-                                view.run(Some(GestureEdit::Delete { index, expected }), window, cx);
+                                let edit = match binding {
+                                    Some(binding) => GestureEdit::DeleteBinding { index, expected, binding },
+                                    None => GestureEdit::Delete { index, expected },
+                                };
+                                view.run(Some(edit), window, cx);
                             }
                         });
                     });
@@ -669,6 +695,10 @@ impl GestureEditor {
         let snapshot = self.snapshot.clone();
         let added = matches!(edit, Some(GestureEdit::Add));
         let deleted = matches!(edit, Some(GestureEdit::Delete { .. }));
+        let removed_binding = match &edit {
+            Some(GestureEdit::DeleteBinding { binding, .. }) => Some(*binding),
+            _ => None,
+        };
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
@@ -742,6 +772,8 @@ impl GestureEditor {
                                     view.renaming = false;
                                     add_rename = !view.pending_bind_open;
                                     Some(RowProjection::Selection)
+                                } else if let Some(removed) = removed_binding {
+                                    view.adjust_binding_selection_after_removal(removed)
                                 } else if directions {
                                     Some(RowProjection::Directions)
                                 } else if new_query {
@@ -773,7 +805,7 @@ impl GestureEditor {
                     Some(add_rename)
                 });
                 let Some(add_rename) = add_rename else { return; };
-                if !added && !directions && !execute && !new_query { return; }
+                if !added && !directions && !execute && !new_query && removed_binding.is_none() { return; }
                 let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                     if !view.open || view.operation_generation != receipt.generation
                         || view.host.window_id() != receipt.host.window
@@ -1050,7 +1082,7 @@ impl GestureEditor {
             if mount.is_current() && mount.matches(&view.mount)
                 && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
             {
-                view.confirm_delete(index, expected.clone(), window, cx);
+                view.confirm_delete(index, expected.clone(), None, window, cx);
             }
         })));
         if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
@@ -1159,7 +1191,7 @@ impl GestureEditor {
                 })));
         }
         let Some(binding_index) = binding else { return panel; };
-        panel = self.render_binding_enabled(panel, index, row, binding_index, busy, cx);
+        panel = self.render_binding_actions(panel, index, row, binding_index, busy, cx);
         let query_mount = self.mount.clone();
         let query_row = row.clone();
         panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
@@ -1174,7 +1206,7 @@ impl GestureEditor {
     }
 
     #[inline(never)]
-    fn render_binding_enabled(
+    fn render_binding_actions(
         &self,
         panel: Stateful<Div>,
         index: usize,
@@ -1189,9 +1221,12 @@ impl GestureEditor {
         let expected = row.clone();
         let mount = self.mount.clone();
         let weak = cx.weak_entity();
-        panel.child(Checkbox::new(("gesture-binding-enabled", binding))
+        let remove_target = expected.clone();
+        let remove_mount = mount.clone();
+        let disabled = busy || self.dirty(cx);
+        let checkbox = Checkbox::new(("gesture-binding-enabled", binding))
             .checked(enabled)
-            .disabled(busy || self.dirty(cx))
+            .disabled(disabled)
             .accessibility_label("Binding enabled")
             .child(div().flex().items_center().gap_2()
                 .child(CheckboxIndicator::new().checked(enabled).size(px(18.0)).rounded(px(3.0)).border_1()
@@ -1212,7 +1247,18 @@ impl GestureEditor {
                         view.run(Some(GestureEdit::BindingEnabled { index, expected: expected.clone(), binding, enabled: next }), window, cx);
                     }
                 });
-            }))
+            });
+        panel.child(div().flex().items_center().gap_2().child(checkbox).child(
+            Button::new(("gesture-binding-remove", binding)).label("Remove binding").disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if remove_mount.is_current() && remove_mount.matches(&view.mount)
+                        && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&remove_target)
+                        && (view.selected_query == Some(binding) || view.selected_execute == Some(binding))
+                    {
+                        view.confirm_delete(index, remove_target.clone(), Some(binding), window, cx);
+                    }
+                })),
+        ))
     }
 
     #[inline(never)]
@@ -1262,7 +1308,7 @@ impl GestureEditor {
         let executable = self.selected_execute;
         panel = self.render_executable_choices(panel, index, &row, busy, cx);
         if let Some(binding) = executable {
-            panel = self.render_binding_enabled(panel, index, &row, binding, busy, cx);
+            panel = self.render_binding_actions(panel, index, &row, binding, busy, cx);
         }
         panel = panel.child(Input::new(&self.execute_label).readonly(busy).aria_label("Executable binding name"));
         panel = panel.child(Input::new(&self.execute_target).readonly(busy).aria_label("Executable path"));

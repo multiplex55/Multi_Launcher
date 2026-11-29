@@ -2794,3 +2794,9 @@ The GPUI manager now toggles the exact selected Set Query binding or supported e
 ### P0.18 multiple Execute bindings
 
 The GPUI manager lists each supported Execute binding independently and offers a blank Add Execute binding choice. The retained editor projects the selected binding, checks that selection before saving or toggling enablement, and selects newly appended bindings after commit. The locked launcher build passed. In the disposable Windows profile, PID 21692 selected NOTEPAD, showed its path, and disabled it while preserving the enabled CALC sibling. Add Execute binding presented blank fields. Neither action was launched, and the process exited 0. Saving a third native Execute entry, additional binding modes, and the recorder remain open.
+
+### P0.18 checked binding removal
+
+The selected Set Query or supported Execute binding has a Remove binding action. Confirmation checks the retained mount and exact gesture before the checked database transaction. Settlement clears the removed binding's editor and shifts any selected sibling index while retaining its input state. The locked launcher check passed. Focused Nextest run 2a0a2df1-a42a-4c50-9b45-111d5b2def0e passed the stale-row and sibling-preservation regression. The Windows confirmation flow and removal of other binding kinds remain open.
+
+Continue P0.18 with the recorder canvas using the [matched manager captures](evidence/visual/mouse-gestures/README.md) and [execution strategy](EXECUTION_STRATEGY.md). Share recognition and stroke encoding with egui, keep GPUI draft and capture authority in the retained editor, and persist a recognized release through the existing checked transaction. Cancellation and focus loss must preserve the saved recording.

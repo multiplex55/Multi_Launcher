@@ -20,6 +20,7 @@ pub struct GestureEditorSnapshot {
 pub enum GestureEdit {
     Add,
     Delete { index: usize, expected: GestureEntry },
+    DeleteBinding { index: usize, expected: GestureEntry, binding: usize },
     Rename { index: usize, expected: GestureEntry, label: String },
     Tokens { index: usize, expected: GestureEntry, tokens: String },
     SetQuery { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, query: String },
@@ -50,12 +51,17 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
     match edit {
         GestureEdit::Delete { .. } => { db.gestures.remove(index); }
+        GestureEdit::DeleteBinding { binding, .. } => {
+            let bindings = &mut db.gestures[index].bindings;
+            anyhow::ensure!(binding < bindings.len(), "Binding changed; reload before saving");
+            bindings.remove(binding);
+        }
         GestureEdit::Rename { label, .. } => {
             anyhow::ensure!(!label.trim().is_empty(), "Gesture name cannot be empty");
             db.gestures[index].label = label;
@@ -201,6 +207,30 @@ mod tests {
         assert!(apply_edit(&mut db, edit).is_err());
         assert_eq!(db.gestures[0].bindings[0], binding);
         assert_eq!(db.gestures[0].bindings[1], BindingEntry { enabled: false, ..expected.bindings[1].clone() });
+    }
+
+    #[test]
+    fn checked_binding_removal_preserves_the_gesture_and_other_bindings() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let binding = BindingEntry {
+            label: "Find".into(),
+            kind: BindingKind::SetQuery,
+            action: "hash".into(),
+            args: None,
+            enabled: true,
+        };
+        db.gestures[0].bindings = vec![
+            binding.clone(),
+            BindingEntry { label: "Other".into(), enabled: false, ..binding },
+        ];
+        let before = db.gestures[0].clone();
+        let edit = GestureEdit::DeleteBinding { index: 0, expected: before.clone(), binding: 0 };
+        apply_edit(&mut db, edit.clone()).unwrap();
+        assert!(apply_edit(&mut db, edit).is_err());
+        let mut after = before;
+        after.bindings.remove(0);
+        assert_eq!(db.gestures, vec![after]);
     }
 
     #[test]
