@@ -354,6 +354,26 @@ impl Drop for Source {
     }
 }
 
+#[derive(IntoElement)]
+struct DashboardBody {
+    root: WeakEntity<RootWindow>,
+    width: f32,
+    spacing: f32,
+}
+
+impl RenderOnce for DashboardBody {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                root.dashboard_body_owned(cx)
+                    .then(|| root.build_dashboard_body(self.width, self.spacing, window, cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| gpui::Empty.into_any_element())
+    }
+}
+
 impl RootWindow {
     pub(super) fn dashboard_body_owned(&self, cx: &App) -> bool {
         body_visible(
@@ -430,38 +450,47 @@ impl RootWindow {
     }
 
     pub(super) fn render_dashboard(
+        &self,
+        width: f32,
+        spacing: f32,
+        _: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        // GPUI lays out the child after the launcher render method has returned.
+        self.dashboard_body_owned(cx).then(|| {
+            DashboardBody {
+                root: cx.weak_entity(),
+                width,
+                spacing,
+            }
+            .into_any_element()
+        })
+    }
+
+    fn build_dashboard_body(
         &mut self,
         width: f32,
         spacing: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !body_visible(
-            self.dashboard_source.settings.enabled,
-            self.dashboard_source.settings.show_when_query_empty,
-            self.query.read(cx).value().as_str(),
-        ) {
-            return None;
-        }
+    ) -> AnyElement {
         let Some(snapshot) = self.dashboard_source.snapshot() else {
-            return Some(
-                div()
-                    .id("dashboard-body")
-                    .role(Role::Group)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.dashboard_ui.outer)
-                    .child(
-                        div()
-                            .id("dashboard-loading")
-                            .role(Role::Status)
-                            .child(Label::new("Loading Dashboard…")),
-                    )
-                    .into_any_element(),
-            );
+            return div()
+                .id("dashboard-body")
+                .role(Role::Group)
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.dashboard_ui.outer)
+                .child(
+                    div()
+                        .id("dashboard-loading")
+                        .role(Role::Status)
+                        .child(Label::new("Loading Dashboard…")),
+                )
+                .into_any_element();
         };
         let has_timers = snapshot
             .slots
@@ -763,7 +792,7 @@ impl RootWindow {
         self.dashboard_ui
             .focuses
             .retain(|key, _| live_focuses.contains(key));
-        Some(body.into_any_element())
+        body.into_any_element()
     }
 
     pub(super) fn start_dashboard_wake(
