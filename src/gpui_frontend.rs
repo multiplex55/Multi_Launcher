@@ -5617,6 +5617,9 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::Settings => {
                     self.settings_editor.is_current(mount)
                 }
+                floating_workspace::FloatingWindowKey::AppEditor => {
+                    self.app_editor.is_current_mount(mount)
+                }
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5879,6 +5882,9 @@ impl RootWindow {
                         self.settings_search_focus_handle.focus(window, cx);
                     }
                 }
+                floating_workspace::FloatingWindowKey::AppEditor => {
+                    self.app_editor.ensure_floating_focus(window, cx);
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5900,6 +5906,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MultiManager
                 | floating_workspace::FloatingWindowKey::MultiManagerPaths
                 | floating_workspace::FloatingWindowKey::Settings
+                | floating_workspace::FloatingWindowKey::AppEditor
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5955,6 +5962,9 @@ impl RootWindow {
                 ) {
                     self.settings_search_focus_handle.focus(window, cx);
                 }
+            }
+            floating_workspace::FloatingWindowKey::AppEditor => {
+                self.app_editor.ensure_floating_focus(window, cx);
             }
             _ => return,
         }
@@ -6089,6 +6099,14 @@ impl RootWindow {
                     self.settings_resize_focus_handle.focus(window, cx)
                 }
             },
+            floating_workspace::FloatingWindowKey::AppEditor => match payload.capture.kind {
+                floating_workspace::PointerKind::Move => {
+                    self.app_editor.ensure_floating_focus(window, cx)
+                }
+                floating_workspace::PointerKind::Resize => {
+                    self.app_editor.focus_resize_handle(window, cx)
+                }
+            },
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
         cx.notify();
@@ -6202,6 +6220,12 @@ impl RootWindow {
                         .preferred_size(key, settings_editor::default_size(available)),
                 ))
             }
+            floating_workspace::FloatingWindowKey::AppEditor => Some((
+                add_action::FLOATING_MIN_SIZE,
+                add_action::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, add_action::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6250,6 +6274,9 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::Settings => {
                 self.settings_resize_focus_handle.is_focused(window)
+            }
+            floating_workspace::FloatingWindowKey::AppEditor => {
+                self.app_editor.resize_handle_is_focused(window)
             }
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -6361,7 +6388,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Snippets(_)
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
-            | floating_workspace::FloatingWindowKey::Settings => {
+            | floating_workspace::FloatingWindowKey::Settings
+            | floating_workspace::FloatingWindowKey::AppEditor => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6419,6 +6447,9 @@ impl RootWindow {
                 ) {
                     self.settings_search_focus_handle.focus(window, cx);
                 }
+            }
+            Some(floating_workspace::FloatingWindowKey::AppEditor) => {
+                self.app_editor.ensure_floating_focus(window, cx);
             }
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
@@ -9795,7 +9826,6 @@ impl RootWindow {
         self.quick_help_scroll_item()
             + usize::from(self.quick_help.open)
             + usize::from(self.result_favorites.is_open())
-            + usize::from(self.app_editor.open)
     }
 
     fn activate_launcher_result(
@@ -14561,6 +14591,7 @@ impl Render for RootWindow {
                 cx,
             ))
         });
+        let floating_app_editor_frame = self.render_app_editor_frame(window, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -14603,16 +14634,6 @@ impl Render for RootWindow {
             owner_focus_handle: self.quick_help_owner_focus_handle.clone(),
             close_focus_handle: self.quick_help_close_focus_handle.clone(),
             scroll: self.quick_help_scroll.clone(),
-        });
-        let app_editor_panel = self.app_editor.open.then(|| {
-            add_action::AppEditorPanel::new(
-                cx.entity().downgrade(),
-                &self.app_editor,
-                root_controls_width,
-                self.root_scroll.bounds().size.height.as_f32(),
-                metrics,
-                palette,
-            )
         });
         let header = div()
             .flex().flex_col().flex_shrink_0().w_full()
@@ -14965,9 +14986,6 @@ impl Render for RootWindow {
             self.favorites_panel(root_controls_width, metrics, palette, cx)
                 .map(|panel| div().flex_shrink_0().child(panel)),
         );
-        if let Some(panel) = app_editor_panel {
-            root_scroll = root_scroll.child(div().flex_shrink_0().child(panel));
-        }
         if let Some(view) = self.file_search.as_ref() {
             let state = view.read(cx);
             if state.open && !state.popout {
@@ -15128,6 +15146,7 @@ impl Render for RootWindow {
         let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
         let mut floating_snippets_frame = floating_snippets_frame;
         let mut floating_settings_frame = floating_settings_frame;
+        let mut floating_app_editor_frame = floating_app_editor_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15159,6 +15178,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == settings_editor::FLOATING_KEY
                 && let Some(frame) = floating_settings_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == add_action::FLOATING_KEY
+                && let Some(frame) = floating_app_editor_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {

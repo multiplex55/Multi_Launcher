@@ -25,6 +25,7 @@ pub(super) enum FloatingWindowKey {
     MultiManager,
     MultiManagerPaths,
     Settings,
+    AppEditor,
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
