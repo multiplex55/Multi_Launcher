@@ -2762,3 +2762,7 @@ GPUI defers initial placement for hidden Windows windows. The checked utility ho
 ### P0.18 native popup resize limit
 
 The checked native utility geometry subclass now applies the stock 980 × 760 logical client limit for interactive Mouse Gestures resizing. The locked fast-dev launcher check and build passed. PID 14540 began at 722 × 452 visible pixels. Windows System Menu Size was driven past both limits and stopped at 982 × 792 visible pixels, including chrome. Dock returned the floating manager to the launcher and the process exited 0. This replay covers interactive sizing on the test display. Post-Dock keyboard delivery and the remaining authoring workflows stay open.
+
+### P0.18 keyboard delivery after Dock
+
+PID 11356 replayed the dirty attached-to-native-to-attached round trip on the candidate built for 912ac1a4a. The disposable profile had both Paste Sequence shortcuts unset. The Directions draft was U before Pop Out. The next ordinary key produced UR in the native editor. After Dock retired that popup, the first ordinary key, without a focus click, produced URD in Directions while Search stayed MG EDIT. Three Backspaces cleared the draft from the same field, and the app exited 0. Ctrl+Z and Ctrl+Y did not visibly change the restored draft in this replay. Ordinary typing and deletion are verified. Shortcut and history delivery still require investigation. Continue with the Bind action authoring and remaining readiness gates.
