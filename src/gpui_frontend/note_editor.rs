@@ -2220,7 +2220,8 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
-            | floating_workspace::FloatingWindowKey::Snippets(_) => 0,
+            | floating_workspace::FloatingWindowKey::Snippets(_)
+            | floating_workspace::FloatingWindowKey::MultiManager => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -3625,7 +3626,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
-            | floating_workspace::FloatingWindowKey::Snippets(_) => None,
+            | floating_workspace::FloatingWindowKey::Snippets(_)
+            | floating_workspace::FloatingWindowKey::MultiManager => None,
         };
         if let Some(source) = quick_parent.as_ref() {
             let existing = view.read(cx);

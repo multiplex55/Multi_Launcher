@@ -2608,3 +2608,13 @@ An exact native Quick Notes row opens the checked canonical Note Editor directly
 Locked `fast-dev` launcher checks passed for the native host and parent-Open increments in 12.87 s and 12.44 s. The corrected focused test link took 33.21 s. Nextest run `ad3faf4b-185f-411c-8cf9-07f9a2cf5681` passed all 57 selected cases in 13.539 s. They cover exact host and editor receipts, isolated scroll, lost-host settlement, stale callbacks, parent generations, same-note identity and provisional-child cleanup.
 
 Matched native Windows replay stays open at 1516 × 937 and equal display scaling. It includes remembered Pop Out, hidden-launcher Dock, real caret and Undo/Redo with long drafts, popup loss around Save, and exact native-parent Open into fresh, attached and already-native Note Editors. Desktop and system clipboard stayed idle. Continue P0.10 MultiManager floating attachment.
+
+### P0.10 Attached floating MultiManager
+
+The retained MultiManager workspace opens in an independent movable and resizable frame beneath fixed Search. The GPUI starting size is 760 × 560 logical pixels with a 420 × 300 minimum. Stock egui uses intrinsic sizing. The shared frame keeps requested geometry for same-session close and reopen, and its local scroll carries workspace cards, edit controls and review feedback.
+
+Reopening raises the existing view. Exact mount identity guards pointer capture and title Close. The complete frame owns focus for Capture and checked writes, so its resize grip does not revoke an operation. Focus leaving the frame still retires the applicable lease. Dirty Close uses the existing discard review, and successful Close returns Search focus only when the retiring frame owned it. The remaining inline Paths view keeps its reveal index and Todo offset. Restore Bindings opens and focuses MultiManager before validating its checked request.
+
+The locked `fast-dev` launcher check passed in 9.15 s. The focused Nextest build took 25.48 s. Run `ed5da990-8486-435a-a038-1914a727d52a` passed all 31 selected cases in 7.669 s. The batch includes retained frame geometry through same-session reopen, stale capture, exact Restore and Reconnect routes, capture overlays, binding snapshots, and checked retirement.
+
+Matched Windows replay stays open at 1516 × 937 and equal display scaling for frame sizing, compact scrolling, focus, capture and placement with owned windows, and the supported saved geometry settings. Continue with the separate retained MultiManager Paths form.

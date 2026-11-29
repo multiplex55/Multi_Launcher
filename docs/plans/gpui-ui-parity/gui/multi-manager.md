@@ -1,6 +1,6 @@
 # MultiManager
 
-G24 owns `multi-manager`. Bare `mm` opens the root MultiManager utility. Workspace and binding stores own saved data. The app worker owns native capture, reconnect and window operations.
+G24 owns `multi-manager`. Bare `mm` opens the retained MultiManager workspace in an independent attached frame beneath Search. [MultiManager attachment checkpoint](../CHECKPOINTS.md#p010-attached-floating-multimanager) Workspace and binding stores own saved data. The app worker owns native capture, reconnect and window operations.
 
 | Criterion | Source-backed behavior |
 | --- | --- |

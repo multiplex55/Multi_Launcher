@@ -5683,6 +5683,10 @@ impl RootWindow {
         self.floating_workspace.is_mounted(key, mount)
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
+                floating_workspace::FloatingWindowKey::MultiManager => self
+                    .multi_manager_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                     .quick_notes_view
                     .as_ref()
@@ -5924,6 +5928,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::MultiManager => {
+                    if let Some(view) = &self.multi_manager_view {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
             cx.notify();
@@ -5942,6 +5951,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::ClipboardModify(_)
                 | floating_workspace::FloatingWindowKey::Snippets(_)
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
+                | floating_workspace::FloatingWindowKey::MultiManager
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -5975,6 +5985,11 @@ impl RootWindow {
                             view.focus_host(window, cx);
                         }
                     });
+                }
+            }
+            floating_workspace::FloatingWindowKey::MultiManager => {
+                if let Some(view) = &self.multi_manager_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
             _ => return,
@@ -6062,6 +6077,20 @@ impl RootWindow {
                         }
                         floating_workspace::PointerKind::Resize => {
                             view.focus_floating_resize_handle(window, cx)
+                        }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::MultiManager => {
+                if let Some(view) = &self.multi_manager_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => {
+                            if !view.owns_floating_focus(window, cx) {
+                                view.focus_content(window, cx);
+                            }
+                        }
+                        floating_workspace::PointerKind::Resize => {
+                            view.focus_resize_handle(window, cx)
                         }
                     });
                 }
@@ -6156,6 +6185,12 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, snippets::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::MultiManager => Some((
+                multi_manager::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace
+                    .preferred_size(key, multi_manager::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -6194,6 +6229,10 @@ impl RootWindow {
                 .snippets_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).floating_resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::MultiManager => self
+                .multi_manager_view
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
         if !resize_focused {
@@ -6301,7 +6340,8 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
-            | floating_workspace::FloatingWindowKey::Snippets(_) => {
+            | floating_workspace::FloatingWindowKey::Snippets(_)
+            | floating_workspace::FloatingWindowKey::MultiManager => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
         }
@@ -6337,6 +6377,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::Snippets(_)) => {
                 if let Some(view) = &self.snippets_view {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::MultiManager) => {
+                if let Some(view) = &self.multi_manager_view {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
             None => {
@@ -12733,6 +12778,25 @@ impl Render for RootWindow {
                 None
             }
         });
+        let floating_multi_manager = self.multi_manager_view.clone().and_then(|view| {
+            let (open, mount) = {
+                let state = view.read(cx);
+                (state.open, state.floating_mount_identity())
+            };
+            if open && view.read(cx).floating_mount_is_current(mount) {
+                self.floating_workspace
+                    .mount(floating_workspace::FloatingWindowKey::MultiManager, mount);
+                Some((view, mount))
+            } else if open {
+                self.floating_workspace
+                    .unmount(floating_workspace::FloatingWindowKey::MultiManager);
+                None
+            } else {
+                self.floating_workspace
+                    .unmount(floating_workspace::FloatingWindowKey::MultiManager);
+                None
+            }
+        });
         let floating_calculation_pad_view = self
             .calculation_pad_view
             .as_ref()
@@ -13531,6 +13595,45 @@ impl Render for RootWindow {
                     ))
                     .into_any_element(),
                 )
+            });
+        let floating_multi_manager_frame = floating_multi_manager
+            .as_ref()
+            .and_then(|(view, mount)| {
+                let key = floating_workspace::FloatingWindowKey::MultiManager;
+                if !self.floating_workspace_mount_is_current(key, *mount, cx) {
+                    return None;
+                }
+                let available = self
+                    .root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+                let fitted = self.floating_workspace.fitted_rect(
+                    key,
+                    self.floating_workspace
+                        .preferred_size(key, multi_manager::FLOATING_DEFAULT_SIZE),
+                    available,
+                )?;
+                let title_capture = self.floating_workspace.reserve_capture(
+                    key,
+                    *mount,
+                    floating_workspace::PointerKind::Move,
+                )?;
+                let resize_capture = self.floating_workspace.reserve_capture(
+                    key,
+                    *mount,
+                    floating_workspace::PointerKind::Resize,
+                )?;
+                Some(multi_manager::floating_frame(
+                    view.clone(),
+                    key,
+                    *mount,
+                    fitted,
+                    title_capture,
+                    resize_capture,
+                    palette,
+                    metrics,
+                    window,
+                    cx,
+                ))
             });
         let floating_quick_notes_frame = floating_quick_notes
             .as_ref()
@@ -14571,9 +14674,6 @@ impl Render for RootWindow {
         if let Some(view) = self.duplicate_finder_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.multi_manager_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.multi_manager_paths.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -14601,6 +14701,7 @@ impl Render for RootWindow {
             || self.app_editor.open
             || !floating_note_views.is_empty()
             || floating_quick_notes.is_some()
+            || floating_multi_manager.is_some()
             || floating_calculation_pad_view.is_some()
             || floating_clipboard_modify.is_some()
             || floating_snippets.is_some()
@@ -14675,6 +14776,7 @@ impl Render for RootWindow {
         workspace = workspace.child(root_scroll);
         let mut floating_hash_frame = floating_hash_frame;
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
+        let mut floating_multi_manager_frame = floating_multi_manager_frame;
         let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
         let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
         let mut floating_snippets_frame = floating_snippets_frame;
@@ -14685,6 +14787,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if matches!(key, floating_workspace::FloatingWindowKey::QuickNotes(_))
                 && let Some(frame) = floating_quick_notes_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == floating_workspace::FloatingWindowKey::MultiManager
+                && let Some(frame) = floating_multi_manager_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == floating_workspace::CALCULATION_PAD_WINDOW

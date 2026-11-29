@@ -22,6 +22,7 @@ pub(super) enum FloatingWindowKey {
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
     Snippets(SnippetsWindowId),
+    MultiManager,
 }
 
 pub(super) const CALCULATION_PAD_WINDOW: FloatingWindowKey = FloatingWindowKey::CalculationPad;
@@ -691,6 +692,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!((rect.requested.x, rect.requested.y), (40.0, 50.0));
+    }
+
+    #[test]
+    fn multi_manager_attached_mount_coexists_and_replacement_revokes_its_drag() {
+        let mut workspace = FloatingWorkspace::default();
+        let multi_manager = FloatingWindowKey::MultiManager;
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(71));
+        workspace.mount(multi_manager, mount(1));
+        workspace.mount(note, mount(2));
+        assert_eq!(workspace.mounted_order(), [multi_manager, note]);
+
+        let payload = workspace
+            .reserve_capture(multi_manager, mount(1), PointerKind::Move)
+            .unwrap();
+        workspace.mount(multi_manager, mount(3));
+
+        assert!(!workspace.capture_is_current(payload));
+        let stale_geometry = workspace
+            .fitted_rect(
+                multi_manager,
+                PreferredWindowSize {
+                    width: 720.0,
+                    height: 560.0,
+                },
+                AppliedWindowSize {
+                    width: 1200.0,
+                    height: 900.0,
+                },
+            )
+            .unwrap();
+        assert!(!workspace.begin_capture(payload, 12.0, 12.0, stale_geometry));
+        assert_eq!(workspace.mounted_order(), [note, multi_manager]);
+
+        let current = workspace
+            .reserve_capture(multi_manager, mount(3), PointerKind::Move)
+            .unwrap();
+        let viewport = AppliedWindowSize {
+            width: 1200.0,
+            height: 900.0,
+        };
+        let geometry = workspace
+            .fitted_rect(
+                multi_manager,
+                PreferredWindowSize {
+                    width: 720.0,
+                    height: 560.0,
+                },
+                viewport,
+            )
+            .unwrap();
+        assert!(workspace.begin_capture(current, 20.0, 20.0, geometry));
+        assert!(workspace.update_move(current, 80.0, 90.0, viewport));
+        let moved = workspace
+            .fitted_rect(
+                multi_manager,
+                PreferredWindowSize {
+                    width: 720.0,
+                    height: 560.0,
+                },
+                viewport,
+            )
+            .unwrap()
+            .requested;
+
+        workspace.unmount(multi_manager);
+        assert!(!workspace.capture_is_current(current));
+        assert!(!workspace.finish_capture(current));
+        workspace.mount(multi_manager, mount(4));
+        let reopened = workspace
+            .fitted_rect(
+                multi_manager,
+                PreferredWindowSize {
+                    width: 720.0,
+                    height: 560.0,
+                },
+                viewport,
+            )
+            .unwrap();
+        assert_eq!((reopened.requested.x, reopened.requested.y), (moved.x, moved.y));
+        assert_eq!(workspace.focused_window(), Some(multi_manager));
     }
 
     #[test]

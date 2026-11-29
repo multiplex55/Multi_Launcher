@@ -443,7 +443,7 @@ impl RootWindow {
                     .is_some_and(|v| v.read(cx).open),
             )
             + usize::from(
-                self.multi_manager_view
+                self.multi_manager_paths
                     .as_ref()
                     .is_some_and(|v| v.read(cx).open),
             )
