@@ -2784,3 +2784,5 @@ The GPUI manager can append a Set Query binding without replacing its siblings a
 ### P0.18 stock mg add Search entry
 
 The exact stock mg add result opens the checked Set Query binding dialog through the retained manager. An empty catalog seeds one default gesture without opening Rename. The focused Nextest route case passed, as did the locked launcher build. In the attached Windows replay, PID 4600 started with no gesture database, opened Bind action on Gesture 1 directly from Search, saved TEST/HASH, and exited 0. The database contained one gesture and one binding. Search delivery to an existing native popup and additional binding modes remain unverified.
+
+On 7667ed02d, PID 2492 kept the native Mouse Gestures popup open while the launcher regained foreground. Activating mg add raised that same popup and opened Bind action there. Cancel retained TEST/HASH and left one binding in the database. Dock restored the attached manager and the process exited 0.
