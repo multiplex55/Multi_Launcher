@@ -10512,7 +10512,7 @@ impl RootWindow {
                 if result.action.action == "mm:settings" {
                     self.open_multi_manager_paths(window, cx);
                 } else if multi_manager::workspace_operation(&result.action).is_some() {
-                    self.restore_multi_manager(query, result.action.clone(), generation, index, window, cx);
+                    self.dispatch_multi_manager_operation(query, result.action.clone(), generation, index, window, cx);
                 } else {
                     self.open_multi_manager(window, cx);
                 }

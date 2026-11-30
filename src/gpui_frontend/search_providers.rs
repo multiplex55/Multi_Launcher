@@ -91,9 +91,18 @@ impl multi_launcher::plugin::Plugin for MultiManagerBare {
     fn capabilities(&self) -> &[&str] { &["workspace_manager", "window_manager", "hotkeys"] }
     fn query_prefixes(&self) -> &[&str] { &["mm"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        if !["mm", "mm settings", "mm reconnect", "mm restore bindings"].iter().any(|candidate| query.trim().eq_ignore_ascii_case(candidate)) { return Vec::new(); }
-        multi_launcher::multi_manager::commands::search_mm_commands(query).into_iter()
-            .filter(|action| (matches!(action.action.as_str(), "mm:open" | "mm:restore-bindings") || (action.action == "mm:settings" && query.trim().eq_ignore_ascii_case("mm settings")) || (action.action == "mm:reconnect" && query.trim().eq_ignore_ascii_case("mm reconnect"))) && action.args.is_none()).collect()
+        let actions: &[&str] = match query.trim().to_ascii_lowercase().as_str() {
+            "mm" => &["mm:open", "mm:restore-bindings"],
+            "mm settings" => &["mm:settings"],
+            "mm reconnect" => &["mm:reconnect"],
+            "mm restore bindings" => &["mm:restore-bindings"],
+            "mm recapture all" => &["mm:recapture-all"],
+            _ => return Vec::new(),
+        };
+        multi_launcher::multi_manager::commands::search_mm_commands(query)
+            .into_iter()
+            .filter(|action| action.args.is_none() && actions.contains(&action.action.as_str()))
+            .collect()
     }
     fn commands(&self) -> Vec<Action> {
         multi_launcher::multi_manager::commands::all_mm_commands().into_iter()

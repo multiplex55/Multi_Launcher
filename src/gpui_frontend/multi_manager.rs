@@ -189,6 +189,7 @@ pub(super) fn current_provider(
                     | multi_launcher::commands::MultiManagerCommand::RestoreBindings
                     | multi_launcher::commands::MultiManagerCommand::Settings
                     | multi_launcher::commands::MultiManagerCommand::Reconnect
+                    | multi_launcher::commands::MultiManagerCommand::RecaptureAll
             ))
         )
         && super::search_providers::search_routed(
@@ -225,13 +226,14 @@ fn discard_draft(rows: &mut Vec<MmWorkspace>, snapshot: Option<&CheckedWorkspace
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkspaceOperationKind { RestoreBindings, CatalogReconnect }
+pub(super) enum WorkspaceOperationKind { RestoreBindings, CatalogReconnect, RecaptureAll }
 
 pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationKind> {
     if action.args.is_some() { return None; }
     match parse_action(action).ok()? {
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::RestoreBindings) => Some(WorkspaceOperationKind::RestoreBindings),
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Reconnect) => Some(WorkspaceOperationKind::CatalogReconnect),
+        Command::MultiManager(multi_launcher::commands::MultiManagerCommand::RecaptureAll) => Some(WorkspaceOperationKind::RecaptureAll),
         _ => None,
     }
 }
@@ -1319,7 +1321,7 @@ impl MultiManagerView {
             || self.editing()
             || self.review.is_some()
             || self.capture_slot.is_some()
-            || self.dirty()
+            || (kind != WorkspaceOperationKind::RecaptureAll && self.dirty())
             || restore_busy(self.pending, self.loading, self.restore_lease.is_some())
         {
             return false;
@@ -1327,7 +1329,9 @@ impl MultiManagerView {
         let Some(permit) = self.admission.admit() else {
             return false;
         };
-        self.retire_auto_reconnect();
+        if kind != WorkspaceOperationKind::RecaptureAll {
+            self.retire_auto_reconnect();
+        }
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone();
         self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
@@ -1404,13 +1408,22 @@ impl MultiManagerView {
         if self.pending
             || self.editing()
             || self.review.is_some()
-            || self.dirty()
+            || (intent.kind != WorkspaceOperationKind::RecaptureAll && self.dirty())
             || !self.restore_origin_current(&intent, window, cx)
         {
             self.focus_guard = None;
             self.activation_guard = None;
             self.operation_lease = None;
             self.restore_lease = None;
+            return;
+        }
+        if intent.kind == WorkspaceOperationKind::RecaptureAll {
+            self.focus_guard = None;
+            self.activation_guard = None;
+            self.operation_lease = None;
+            self.restore_lease = None;
+            self.adopt_auto_reconnect(cx);
+            self.start_recapture_queue(window, cx);
             return;
         }
         let Some(snapshot) = self.snapshot.clone() else {
@@ -3042,7 +3055,7 @@ impl RootWindow {
             }
         }).detach();
     }
-    pub(super) fn restore_multi_manager(
+    pub(super) fn dispatch_multi_manager_operation(
         &mut self,
         query: String,
         action: Action,

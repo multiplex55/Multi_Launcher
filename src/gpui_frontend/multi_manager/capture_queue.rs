@@ -35,7 +35,7 @@ impl MultiManagerView {
             }))
     }
 
-    fn start_recapture_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_recapture_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.recapture_queue.is_some() || !self.current(window, cx) {
             return;
         }

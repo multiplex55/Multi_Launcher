@@ -116,3 +116,7 @@ The locked Windows artifact built from `e7c428c6f` with Enabled authoring applie
 The locked Windows build from `44f96d224` with interval authoring applied had SHA-256 `E97D88BD9F91C0B07061B9478698CAD779840EFB6462FFD7403E05B7324AEE69`. The attached Settings form rejected 9 ms with the stock 10–5000 ms range, then saved 75 ms without changing runtime enablement, startup reconnect, or capture exclusion. Saving 50 ms restored the disposable profile's original interval. The validation message pushed Save below the initial viewport, where scrolling exposed it. Runtime timing at the new interval was not measured.
 
 The locked build from `0a782d2e6` with the fixed footer had SHA-256 `F6EAC66BCB95D650A35E6C6FA8ED5BAE48EC55C74B368A8EA8AC0EAC2D4B2CC8`. At 360 × 360, the validation message and both actions remained visible together. The form body scrolled independently to the interval field. After correction, the same visible Save position persisted 75 ms, and a subsequent save restored 50 ms.
+
+## Recapture All from Search
+
+The locked build from `d31544e43` with the Search route applied had SHA-256 `944D5855BCD450F61A6EFD412FA313DF69E8EEEDC39FD6D1442042AC09EB2374`. Selecting the exact stock `mm recapture all` result from a fresh launcher opened the retained workspace and armed the same queue used by the toolbar. The prompt identified the first of three synthetic members. Escape cancelled the queue and the workspace remained Saved.
