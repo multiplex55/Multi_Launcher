@@ -1146,3 +1146,7 @@ The locked fast-dev launcher built in 36.31 seconds. SHA-256 `8C3B312EA1F10DA1C3
 The locked Windows executable from the Quick Notes row fix opened the Unicode note created by Quick Notes. In Edit, Ctrl+End and Ctrl+Shift+Home selected the whole Markdown body. Ctrl+C published the same multiline Unicode content to the Windows clipboard. Ctrl+V pasted a second copy into the draft. Discard kept the saved file at one copy, and the original clipboard text was restored.
 
 This replay, the paired layouts, canonical creation and saving, independent dirty decisions and checked rehosting establish ordinary Stage 3 Notes and Quick Notes behavior. Specialized Notes workflows and the shared workspace acceptance remain open.
+
+## P0.10 Windows MultiManager hotkey polling setting
+
+On the locked Windows launcher from the Quick Notes fix, `mm settings` opened the attached editor and read the seeded 50 ms interval. Saving 9 ms showed its range validation and preserved the settings file byte-for-byte. Saving 75 ms updated the canonical MultiManager interval and preserved every other setting in that group. Closing and reopening the form in the same process read back 75 ms. This replay covered validation and persistence of the preference.
