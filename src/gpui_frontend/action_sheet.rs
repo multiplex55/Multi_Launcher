@@ -456,6 +456,7 @@ impl RootWindow {
                 action: candidate,
             }) => candidate == action && context.can_add_favorite,
             operation if pin_operation(operation, action, &query).is_some() => true,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => true,
             UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) }) => saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved),
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) =>
                 super::tempfile_alias::admitted(&result, &query, path, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -769,6 +770,9 @@ impl RootWindow {
                     return;
                 }
                 match selected.operation {
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) => {
+                        root.recompute_result_pins(window, cx);
+                    }
                     operation if let Some(remove) = pin_operation(&operation, &sheet.result.action, &sheet.query) => {
                         root.write_result_pin(sheet.result.action, sheet.query, sheet.pin, remove, cx);
                     }
@@ -863,6 +867,42 @@ impl RootWindow {
                     root.launcher_search_error = Some(format!("Could not update pin: {error}"));
                     cx.notify();
                 }
+            });
+        }).detach();
+    }
+
+    pub(super) fn recompute_result_pins(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let saved = self.search_catalog.actions.clone();
+        let commands = self.search_catalog.commands.clone();
+        let task = cx.background_executor().spawn(async move {
+            let sources = multi_launcher::dashboard::data_cache::DashboardDataSnapshot::load_pin_sources()?;
+            let result = history::recompute_pins(history::HISTORY_PINS_FILE, |pin| {
+                sources.resolve_pin_action(
+                    pin,
+                    || saved.iter().find(|action| pin.matches_action(action)).cloned(),
+                    || commands.iter().find(|action| pin.matches_action(action)).cloned(),
+                )
+            });
+            drop(permit);
+            result
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            use gpui_kit::component::notification::{Notification, NotificationDelivery};
+            let notification = match task.await {
+                Ok(report) if report.missing > 0 => Notification::warning(format!(
+                    "Updated {} pinned results. {} could not be resolved.",
+                    report.updated, report.missing
+                )),
+                Ok(report) if report.updated > 0 => Notification::success(format!(
+                    "Updated {} pinned results.", report.updated
+                )),
+                Ok(_) => Notification::success("Pinned results are up to date."),
+                Err(error) => Notification::error(format!("Could not recompute pins: {error}")),
+            };
+            let _ = host.update(cx, |_, window, app| {
+                window.push_notification(notification.delivery(NotificationDelivery::InApp), app);
             });
         }).detach();
     }

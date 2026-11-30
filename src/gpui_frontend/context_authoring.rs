@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Choice {
     Favorite(Action),
     Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
+    RecomputePins,
     FolderAlias,
     FolderRemove,
     FolderRepair,

@@ -9936,6 +9936,8 @@ impl RootWindow {
                 UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action: candidate }) if candidate == action => context_authoring::Choice::Favorite(candidate.clone()),
                 operation if let Some(remove) = action_sheet::pin_operation(operation, action, &receipt.invocation.history_query) =>
                     context_authoring::Choice::Pin { expected: pin.clone(), remove },
+                UniversalActionOperation::UiIntent(UniversalUiIntent::RecomputePins) =>
+                    context_authoring::Choice::RecomputePins,
                 operation => context_authoring::authoring_choice(operation, action, folder, bookmark)?,
             };
             Some((presentation.label, choice))
@@ -10018,6 +10020,7 @@ impl RootWindow {
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
                                     match choice {
+                                        context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
                                         context_authoring::Choice::Pin { expected, remove } => {
                                             root.write_result_pin(action.clone(), query.clone(), expected, remove, cx);
                                         }

@@ -1,6 +1,6 @@
 # Universal Action Sheet
 
-Persistent results expose Pin, Replace and Unpin through the canonical History pin store from both the action sheet and the result context menu. Each captures the matching pin and the transaction refuses intervening changes. Recompute remains open. [Pin checkpoint](../CHECKPOINTS.md#g05-checked-action-sheet-pin-authoring)
+Persistent results expose Pin, Replace, Unpin and Recompute through the canonical History pin store from both the action sheet and the result context menu. Individual edits capture the matching pin and refuse intervening changes. Recompute shares the stock resolver, reads provider data on a worker and preserves unresolved pins. [Pin checkpoint](../CHECKPOINTS.md#g05-checked-action-sheet-pin-authoring) [Paired Recompute replay](../CHECKPOINTS.md#g05-shared-pin-recompute)
 
 The Folder Repair action checks the exact selected Folder result again after dismissing the sheet, then opens the attached repair form. The live Windows replay covered Ctrl+Enter on a missing direct Folder result and Search focus restoration. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
 

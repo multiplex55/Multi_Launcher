@@ -66,6 +66,180 @@ pub struct DashboardDataSnapshot {
     pub recycle_bin: Option<RecycleBinSnapshot>,
 }
 
+impl DashboardDataSnapshot {
+    pub fn resolve_pin_action(
+        &self,
+        pin: &crate::history::HistoryPin,
+        saved_action: impl FnOnce() -> Option<Action>,
+        command_action: impl FnOnce() -> Option<Action>,
+    ) -> Option<Action> {
+        if pin.action_id.starts_with("snippet:run:") {
+            return crate::plugins::snippets::resolve_snippet_run_action_from_entries(
+                &pin.action_id,
+                pin.args.as_deref(),
+                &self.snippets,
+            );
+        }
+
+        if let Some(action) = saved_action() {
+            return Some(action);
+        }
+
+        if let Some(action) = command_action() {
+            return Some(action);
+        }
+
+        if let Some(action) = self.processes.iter().find(|action| {
+            action.action == pin.action_id && action.args.as_deref() == pin.args.as_deref()
+        }) {
+            return Some(action.clone());
+        }
+
+        if let Some(fav) = self
+            .favorites
+            .iter()
+            .find(|fav| fav.action == pin.action_id && fav.args.as_deref() == pin.args.as_deref())
+        {
+            return Some(Action {
+                label: fav.label.clone(),
+                desc: "Fav".into(),
+                action: fav.action.clone(),
+                args: fav.args.clone(),
+            });
+        }
+
+        if let Some(slug) = pin.action_id.strip_prefix("note:open:")
+            && let Some(note) = self.notes.iter().find(|note| note.slug == slug)
+        {
+            return Some(Action {
+                label: note.alias.as_ref().unwrap_or(&note.title).clone(),
+                desc: "Note".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(idx) = pin
+            .action_id
+            .strip_prefix("clipboard:copy:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(entry) = self.clipboard_history.get(idx)
+        {
+            return Some(Action {
+                label: entry.clone(),
+                desc: "Clipboard".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(idx) = pin
+            .action_id
+            .strip_prefix("todo:done:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(todo) = self.todos.get(idx)
+        {
+            return Some(Action {
+                label: format!("{} {}", if todo.done { "[x]" } else { "[ ]" }, todo.text),
+                desc: "Todo".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(idx) = pin
+            .action_id
+            .strip_prefix("todo:edit:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(todo) = self.todos.get(idx)
+        {
+            return Some(Action {
+                label: format!("{} {}", if todo.done { "[x]" } else { "[ ]" }, todo.text),
+                desc: "Todo".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(idx) = pin
+            .action_id
+            .strip_prefix("todo:remove:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(todo) = self.todos.get(idx)
+        {
+            return Some(Action {
+                label: format!("Remove todo {}", todo.text),
+                desc: "Todo".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(alias) = pin.action_id.strip_prefix("snippet:edit:")
+            && self.snippets.iter().any(|s| s.alias == alias)
+        {
+            return Some(Action {
+                label: format!("Edit snippet {alias}"),
+                desc: "Snippet".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        if let Some(alias) = pin.action_id.strip_prefix("snippet:remove:")
+            && self.snippets.iter().any(|s| s.alias == alias)
+        {
+            return Some(Action {
+                label: format!("Remove snippet {alias}"),
+                desc: "Snippet".into(),
+                action: pin.action_id.clone(),
+                args: None,
+            });
+        }
+
+        // Pre-alias snippet favorites/pins stored literal clipboard commands.
+        // Keep their exact saved action and presentation; indexed history copies
+        // still require a current matching clipboard entry above.
+        if pin.action_id.starts_with("clipboard:") && !pin.action_id.starts_with("clipboard:copy:")
+        {
+            return Some(Action {
+                label: pin.label.clone(),
+                desc: pin.desc.clone(),
+                action: pin.action_id.clone(),
+                args: pin.args.clone(),
+            });
+        }
+
+        None
+    }
+
+    pub fn load_pin_sources() -> anyhow::Result<Self> {
+        let clipboard_history = load_history(CLIPBOARD_FILE)?.into_iter().collect();
+        let snippets = crate::plugins::snippets::load_snippets(SNIPPETS_FILE)?;
+        let notes = load_notes()?;
+        let todos = crate::plugins::todo::load_todos(TODO_FILE)?;
+        let favorites = crate::plugins::fav::load_favs(FAV_FILE)?;
+
+        let mut system = System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let processes = system.processes().values().map(|process| {
+            crate::plugins::system_data::ProcessSnapshot {
+                name: process.name().to_string_lossy().into_owned(),
+                pid: process.pid().as_u32(),
+            }
+        }).collect::<Vec<_>>();
+        Ok(Self {
+            clipboard_history: Arc::new(clipboard_history),
+            snippets: Arc::new(snippets),
+            notes: Arc::new(notes),
+            todos: Arc::new(todos),
+            processes: Arc::new(crate::plugins::processes::actions_from_snapshot("ps", &processes)),
+            favorites: Arc::new(favorites),
+            ..Self::default()
+        })
+    }
+}
+
 impl Default for DashboardDataSnapshot {
     fn default() -> Self {
         Self {

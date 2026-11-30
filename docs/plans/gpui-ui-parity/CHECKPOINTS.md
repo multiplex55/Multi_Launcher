@@ -2986,3 +2986,9 @@ The locked launcher built in 42.28 seconds with executable SHA-256 `F789FC159B53
 ## G05 checked result context-menu pin authoring
 
 The row menu shares typed pin admission and the canonical background transaction with Ctrl+Enter. It uses its existing deferred dismissal and exact Search-row receipt. The locked build passed in 47.11 seconds on SHA-256 `BFDAAE5FD4D8187AD723AE4BEFD606D6A44F3B6EB660AFE414DB94BBA14A9199`. Windows right-click replay pinned the exact disposable Folder result, replaced its query while retaining one record, and removed the record. Search held focus with the second query. Recompute and Grid-specific pin replay remain open.
+
+## G05 shared pin recompute
+
+Both frontends use the same pin resolver and canonical transaction. GPUI exposes Recompute from the action sheet and the row menu. Its worker loads the provider sources before writing and reports errors or unresolved pins. The locked candidate built in 54.08 seconds, SHA-256 `3D2ACB965F23FE278A60E14D32DF2939201576B9E80035EE0A93A3A292FFE7EB`.
+
+Paired Windows replay used the exact same two seeded pins in separate profiles. Both frontends updated only the saved URL pin's label and description, preserved its identity, query and timestamp, and kept the unresolved row unchanged. The canonical pins files matched byte for byte. GPUI right-click Recompute then reported zero updates and one unresolved pin and preserved those bytes.
