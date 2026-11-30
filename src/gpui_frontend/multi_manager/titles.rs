@@ -17,20 +17,7 @@ impl MultiManagerView {
         member: usize,
     ) -> Option<WindowNativeIdentity> {
         if let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) {
-            let native = match &overlay.source {
-                OverlaySource::Reconnect(plan) => plan.identities.get(&member).map(|id| id.native),
-                OverlaySource::Catalog(plan) | OverlaySource::Startup(plan, _) => plan
-                    .rows()
-                    .iter()
-                    .find(|row| row.index == index)
-                    .and_then(|row| row.identities.get(&member))
-                    .map(|id| id.native),
-                OverlaySource::Restore(plan) => plan
-                    .rows()
-                    .iter()
-                    .find(|row| row.index() == index)
-                    .and_then(|row| row.member_native_identity(member)),
-            };
+            let native = overlay.member_native(member);
             if native.is_some() {
                 return native;
             }

@@ -75,12 +75,25 @@ impl MultiManagerView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut actions = div().flex().flex_wrap().gap_1();
-        let available =
-            !self.pending && !self.dirty() && self.member_native(index, &row, member).is_some();
+        let overlay = select_overlay(&self.overlays, index, &row, self.revision);
+        let entry = &row.windows[member];
+        let available = !self.pending
+            && !self.dirty()
+            && !row.disabled
+            && row.valid
+            && !entry.disabled
+            && overlay
+                .and_then(|overlay| overlay.member_native(member))
+                .is_some();
         for (label, destination) in [
             ("Move Home", checked::Destination::Home),
             ("Move Target", checked::Destination::Target),
         ] {
+            let rect = match destination {
+                checked::Destination::Home => entry.home_rect,
+                checked::Destination::Target => entry.target_rect,
+            };
+            let ready = available && rect.is_some_and(|rect| rect.w > 0 && rect.h > 0);
             let expected = row.clone();
             let mount = self.mount.clone();
             let revision = self.revision;
@@ -89,8 +102,13 @@ impl MultiManagerView {
                     "mm-place-member-{index}-{member}-{label}"
                 )))
                 .label(label)
+                .accessibility_label(format!(
+                    "{label} for window {}: {}",
+                    member + 1,
+                    entry.display_label()
+                ))
                 .small()
-                .disabled(!available || row.windows[member].disabled)
+                .disabled(!ready)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if mount.is_current()
                         && mount.matches(&view.mount)
@@ -124,6 +142,9 @@ impl MultiManagerView {
         let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) else {
             return;
         };
+        if overlay.member_native(member).is_none() {
+            return;
+        }
         let mut startup_owner = None;
         let mut restored_row = None;
         let receipt = match &overlay.source {

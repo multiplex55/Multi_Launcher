@@ -904,7 +904,12 @@ pub fn place_member_checked(
     }) || receipt.identities.iter().any(|(index, other)| *index != member && other.native.hwnd == identity.native.hwnd) {
         return fail("Workspace member receipt is stale or duplicated");
     }
-    let workspace = MmWorkspace { windows: vec![window.clone()], ..receipt.workspace };
+    let workspace = MmWorkspace {
+        windows: vec![window.clone()],
+        home_rect: None,
+        target_rect: None,
+        ..receipt.workspace
+    };
     let checked: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         if !current() { return false; }
         let Ok(_workspace_permit) = crate::common::repair_watch::require_path_read(receipt.source.path()) else { return false; };

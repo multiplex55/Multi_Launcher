@@ -41,6 +41,23 @@ enum OverlaySource {
     Restore(Arc<checked::RestorePlan>),
 }
 impl PlacementOverlay {
+    fn member_native(&self, member: usize) -> Option<multi_launcher::window_catalog::WindowNativeIdentity> {
+        match &self.source {
+                OverlaySource::Reconnect(plan) => plan.identities.get(&member).map(|id| id.native),
+                OverlaySource::Catalog(plan) | OverlaySource::Startup(plan, _) => plan
+                    .rows()
+                    .iter()
+                    .find(|row| row.index == self.index)
+                    .and_then(|row| row.identities.get(&member))
+                    .map(|id| id.native),
+                OverlaySource::Restore(plan) => plan
+                    .rows()
+                    .iter()
+                    .find(|row| row.index() == self.index)
+                    .and_then(|row| row.member_native_identity(member)),
+        }
+    }
+
     fn bound_count(&self) -> usize {
         match &self.source {
             OverlaySource::Reconnect(value) => value.identities.len(),

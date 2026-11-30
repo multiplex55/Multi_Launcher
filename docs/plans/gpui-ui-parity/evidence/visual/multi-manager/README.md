@@ -83,3 +83,5 @@ The focused Nextest run for positional MultiManager capture exclusion and startu
 ## Per-member Move Home and Move Target
 
 The locked Windows build from `ef43266a3` with per-member placement had SHA-256 `5E78703CB0FFCD10C10A36E75C52162693A6C567748B06BA24A4507900298277`. Reconnect matched the disposable Alpha and Beta windows on the current virtual desktop. Alpha's Move Home set its native rectangle to 780,450 at 420 × 240. Move Target set it to 900,510 at the same size. Beta stayed at 1070,600 throughout. Both operations used the canonical saved member rectangles.
+
+A second locked Windows build from `c0db8bc7a` with the exact-member control correction had SHA-256 `9F1A8CA7EBC07E0762E4D4528F2DB29A14219959B7EB349D00E8BBDD15768765`. With Alpha and Beta reconnected, Alpha exposed both actions, the unbound member exposed neither, and Beta exposed only Move Target. Beta lacked a member Home rectangle while its workspace had one. Both controls exposed the member number and name in accessibility. The fixture was restored after closing the launcher.
