@@ -300,6 +300,12 @@ enum Review {
     Close,
 }
 
+enum WorkspaceSave<'a> {
+    Manual(&'a mut Window),
+    Automatic,
+    Quit,
+}
+
 pub(super) struct MultiManagerView {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -1919,7 +1925,7 @@ impl MultiManagerView {
         cx.notify();
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_workspace(Some(window), cx);
+        self.save_workspace(WorkspaceSave::Manual(window), cx);
     }
 
     fn workspace_edited(&mut self, cx: &mut Context<Self>) {
@@ -1941,7 +1947,7 @@ impl MultiManagerView {
                     if view.pending || view.editing() || view.review.is_some() {
                         return true;
                     }
-                    view.save_workspace(None, cx);
+                    view.save_workspace(WorkspaceSave::Automatic, cx);
                     false
                 }).unwrap_or(false);
                 if !retry {
@@ -1951,7 +1957,7 @@ impl MultiManagerView {
         }).detach();
     }
 
-    fn save_workspace(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
+    fn save_workspace(&mut self, reason: WorkspaceSave<'_>, cx: &mut Context<Self>) -> bool {
         if self.pending
             || self.editing()
             || self.review.is_some()
@@ -1959,27 +1965,32 @@ impl MultiManagerView {
             || !self.open
             || !self.mount.is_current()
         {
-            return;
+            return false;
         }
-        let manual = window.is_some();
-        if let Some(window) = window.as_deref_mut() {
-            if !self.current(window, cx) {
-                return;
+        let quit = matches!(reason, WorkspaceSave::Quit);
+        let window = match reason {
+            WorkspaceSave::Manual(window) => {
+                if !self.current(window, cx) {
+                    return false;
+                }
+                Some(window)
             }
-        }
+            WorkspaceSave::Automatic | WorkspaceSave::Quit => None,
+        };
+        let manual = window.is_some();
         let Some(snapshot) = self.snapshot.clone() else {
-            return;
+            return false;
         };
         let Some(permit) = self.admission.admit() else {
-            return;
+            return false;
         };
         self.overlays.clear();
         self.pending = true;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
         let lease = Arc::new(AtomicBool::new(true));
-        self.operation_lease = Some(lease.clone());
         if let Some(window) = window {
+            self.operation_lease = Some(lease.clone());
             self.focus.focus(window, cx);
             let blur = lease.clone();
             self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
@@ -2000,6 +2011,7 @@ impl MultiManagerView {
         let host_revision = visibility.request_revision.load(Ordering::Acquire);
         let admission = self.admission.clone();
         let rows = self.rows.clone();
+        let root = self.root.clone();
         let task = cx.background_executor().spawn(async move {
             let result = store::save_checked_workspaces(&snapshot, &rows, || {
                 worker_receipt.is_current()
@@ -2015,33 +2027,47 @@ impl MultiManagerView {
         });
         cx.spawn(async move |weak, cx| {
             let (permit, result) = task.await;
-            let _ = weak.update(cx, |view, cx| {
+            let outcome = weak.update(cx, |view, cx| {
                 if !attempt_current(&receipt, &view.mount, attempt, view.attempt)
                     || view.revision != revision
                 {
-                    return;
+                    return None;
                 }
                 view.pending = false;
                 view.operation_lease = None;
                 view.focus_guard = None;
                 view.activation_guard = None;
-                match result {
+                let outcome = match result {
                     Ok(snapshot) => {
                         view.rows = snapshot.workspaces().to_vec();
                         view.snapshot = Some(snapshot);
                         view.message = Some("Workspaces saved.".into());
+                        Ok(())
                     }
                     Err(error) => {
-                        view.message = Some(format!("Could not save workspaces: {error:#}"))
+                        let message = format!("Could not save workspaces: {error:#}");
+                        view.message = Some(message.clone());
+                        Err(message)
                     }
-                }
+                };
                 view.settle_wait(cx);
                 cx.notify();
+                Some(outcome)
             });
             drop(permit);
+            if quit && let Ok(Some(outcome)) = outcome {
+                let _ = root.update(cx, |root, cx| match outcome {
+                    Ok(()) => root.request_quit(cx),
+                    Err(message) => {
+                        root.restart_status = Some(message);
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
+        true
     }
     fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owns = self.owns_floating_focus(window, cx);
@@ -3133,6 +3159,20 @@ impl RenderOnce for WorkspaceCards {
 }
 
 impl RootWindow {
+    pub(super) fn start_multi_manager_exit_save(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.search_catalog.multi_manager_settings.save_on_exit {
+            return false;
+        }
+        let started = self.multi_manager_view.as_ref().is_some_and(|view| {
+            view.update(cx, |view, cx| view.save_workspace(WorkspaceSave::Quit, cx))
+        });
+        if started {
+            self.restart_status = Some("Saving MultiManager workspaces before closing…".into());
+            cx.notify();
+        }
+        started
+    }
+
     pub(super) fn start_auto_multi_manager(&mut self, cx: &mut Context<Self>) {
         self.configure_multi_manager_hotkeys();
         self.multi_manager_hotkeys.start(self.restart_admission.clone());

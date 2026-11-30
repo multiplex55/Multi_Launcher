@@ -13163,7 +13163,12 @@ impl RootWindow {
             Some(RootCloseBlocker::QuickNotes) => { self.restart_status = Some(quick_notes::WAIT.to_owned()); }
             Some(RootCloseBlocker::NoteEditor) => { self.restart_status = Some(note_editor::WAIT.to_owned()); }
             Some(RootCloseBlocker::NoteEditorRetiring) => { self.restart_status = Some("Wait for the Note Editor native window to finish closing before quitting Multi Launcher.".to_owned()); }
-            Some(RootCloseBlocker::MultiManager) => { self.restart_status = Some(multi_manager::WAIT.to_owned()); }
+            Some(RootCloseBlocker::MultiManager) => {
+                if self.start_multi_manager_exit_save(cx) {
+                    return;
+                }
+                self.restart_status = Some(multi_manager::WAIT.to_owned());
+            }
             Some(RootCloseBlocker::CalculationPad) => { self.restart_status = Some(calculation_pad::WAIT.to_owned()); }
             Some(RootCloseBlocker::TempfileAlias) => { self.restart_status = Some(tempfile_alias::WAIT.to_owned()); }
             Some(RootCloseBlocker::TempfileSave) => { self.restart_status = Some(tempfile_view::WAIT.to_owned()); }
@@ -18029,7 +18034,15 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::QuickNotes) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(quick_notes::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::NoteEditor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(note_editor::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::NoteEditorRetiring) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Note Editor native window to finish closing before closing Multi Launcher.".to_owned()); cx.notify(); }); false }
-                    Some(RootCloseBlocker::MultiManager) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(multi_manager::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::MultiManager) => {
+                        let _ = root_for_window_close.update(app, |root, cx| {
+                            if !root.start_multi_manager_exit_save(cx) {
+                                root.restart_status = Some(multi_manager::WAIT.to_owned());
+                                cx.notify();
+                            }
+                        });
+                        false
+                    }
                     Some(RootCloseBlocker::CalculationPad) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(calculation_pad::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TempfileAlias) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(tempfile_alias::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::TempfileSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(tempfile_view::WAIT.to_owned()); cx.notify(); }); false }
