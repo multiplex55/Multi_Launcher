@@ -1078,3 +1078,7 @@ On the same locked Windows executable, the attached Modify pane loaded `Review s
 ## P0.07 Windows Clipboard Modify Copy Result
 
 On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, the attached pane loaded two mixed-case lines from the Windows clipboard. After an Uppercase stage, Copy Result published both complete transformed lines with their original CRLF separator. The pane remained open with the mixed-case Source and uppercase Preview intact. The disposable launcher exited and the original Windows clipboard text was restored.
+
+## P0.07 Windows Clipboard Modify selection and history through rehosting
+
+On the same locked Windows executable, a keyboard edit seeded the attached source with `x` and selected it. Pop Out focused the native source. Typing `y` directly replaced the selection. Ctrl+Z restored `x`, and Ctrl+Y restored `y`. After Dock, the same shortcuts restored those exact values without clicking Source. End and `z` then produced `yz` in the attached editor. The first accessibility snapshot after Dock still reported Search focus, so this replay establishes subsequent keyboard delivery and retained history rather than immediate focus timing. The fixture exited without applying or copying the draft.
