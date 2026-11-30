@@ -1058,3 +1058,7 @@ The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86
 ## P0.06 Windows Omni mixed indexed execution
 
 The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the saved app, indexed executable, folder and bookmark together under `o OmniMixReplay`. Clicking the indexed result produced the local fixture's launch marker. History recorded one click with the unchanged query and exact verbatim Windows path. Usage recorded one count for that same path. All three source catalogs and the indexed executable retained their original SHA-256 hashes.
+
+## P0.06 Windows Omni Folder and Bookmark visibility
+
+On the same locked Windows artifact and mixed fixture, Save Omni Search in the native Settings window persisted Folder off and removed only the Folder row under the unchanged `o OmniMixReplay` query. Restoring Folder and turning Bookmark off restored the Folder and omitted only the Bookmark. Restoring Bookmark returned all four rows. The saved and indexed app rows remained present throughout. The final on-disk visibility settings matched the initial values, all three source catalogs retained their SHA-256 hashes, and the replay process exited.
