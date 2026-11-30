@@ -2,6 +2,7 @@
 use super::*;
 mod desktops;
 mod member_edit;
+mod titles;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
     model::{MmWorkspace, new_workspace_id},
@@ -282,6 +283,7 @@ pub(super) struct MultiManagerView {
     expansion_overrides: HashSet<usize>,
     all_expanded: bool,
     desktops: desktops::Catalog,
+    titles: titles::LiveTitles,
     message: Option<String>,
     focus_guard: Option<Subscription>,
     activation_guard: Option<Subscription>,
@@ -897,6 +899,7 @@ impl MultiManagerView {
             expansion_overrides: HashSet::new(),
             all_expanded: false,
             desktops: desktops::Catalog::default(),
+            titles: titles::LiveTitles::default(),
             message: None,
             focus_guard: None,
             activation_guard: None,
@@ -2211,6 +2214,7 @@ impl MultiManagerView {
     #[inline(never)]
     fn render_workspaces(&self, mut panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let toolbar = self.render_operation_buttons(cx);
+        let toolbar = self.render_window_buttons(toolbar, cx);
         panel = panel.child(
             toolbar
                 .child(self.render_expand_button(cx))
@@ -2259,10 +2263,6 @@ impl MultiManagerView {
         let issued_attempt = self.attempt;
         let issued_overlay_revision = self.overlay_revision;
         let snapshot_available = self.snapshot_available();
-        let all_home_available = self.workspace_ready && !self.pending && !self.dirty()
-            && !self.editing() && self.review.is_none() && self.capture_slot.is_none()
-            && self.snapshot.is_some() && self.rows.iter().enumerate().any(|(index, row)|
-                select_overlay(&self.overlays, index, row, self.revision).is_some());
         let mount = self.mount.clone();
         div()
             .flex()
@@ -2364,6 +2364,19 @@ impl MultiManagerView {
                         })
                     }),
             )
+    }
+
+    #[inline(never)]
+    fn render_window_buttons(&self, toolbar: Div, cx: &mut Context<Self>) -> Div {
+        let issued_revision = self.revision;
+        let issued_attempt = self.attempt;
+        let issued_overlay_revision = self.overlay_revision;
+        let all_home_available = self.workspace_ready && !self.pending && !self.dirty()
+            && !self.editing() && self.review.is_none() && self.capture_slot.is_none()
+            && self.snapshot.is_some() && self.rows.iter().enumerate().any(|(index, row)|
+                select_overlay(&self.overlays, index, row, self.revision).is_some());
+        let mount = self.mount.clone();
+        toolbar
             .child(self.render_restore_button(cx))
             .child(
                 Button::new("mm-reconnect-windows")
@@ -2379,6 +2392,7 @@ impl MultiManagerView {
                         })
                     }),
             )
+            .child(self.render_refresh_titles(cx))
             .child(self.render_refresh_desktops(cx))
             .child(
                 Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
@@ -2567,7 +2581,7 @@ impl MultiManagerView {
                     card = card.child(Label::new(format!(
                         "{}: {} · {} · home {:?} · target {:?}",
                         window_index + 1,
-                        entry.display_label(),
+                        self.member_title(index, row, window_index, entry),
                         entry.executable,
                         entry.home_rect,
                         entry.target_rect

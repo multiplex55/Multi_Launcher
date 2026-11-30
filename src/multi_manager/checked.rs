@@ -33,6 +33,9 @@ impl RestoredWorkspace {
     #[cfg(test)]
     fn workspace(&self) -> &MmWorkspace { &self.overlay.workspace }
     pub fn bound_count(&self) -> usize { self.overlay.identities.len() }
+    pub fn member_native_identity(&self, member: usize) -> Option<WindowNativeIdentity> {
+        self.overlay.identities.get(&member).map(|identity| identity.native)
+    }
     pub fn has_identity(&self, identity: WindowNativeIdentity) -> bool {
         self.overlay.identities.values().any(|item| item.native == identity)
     }
