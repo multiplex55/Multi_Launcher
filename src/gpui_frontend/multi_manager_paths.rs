@@ -14,7 +14,7 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 };
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 360.0,
-    height: 360.0,
+    height: 420.0,
 };
 
 fn can_retire_for_workspace(
@@ -747,6 +747,20 @@ impl PathsView {
             .child(self.save_preference("mm-save-on-exit", "Save on launcher exit", self.save_on_exit,
                 |view, checked| view.save_on_exit = checked, cx))
             .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Hotkey poll interval"))
+                    .child(div().w(px(76.0)).child(
+                        Input::new(&self.hotkey_poll)
+                            .aria_label("Hotkey poll interval in milliseconds")
+                            .readonly(self.pending || self.uncertain || self.baseline.is_none()),
+                    ))
+                    .child(Label::new("ms")),
+            )
+            .child(
                 Checkbox::new(SharedString::from(format!("mm-auto-reconnect-{:?}-{revision}", cx.entity_id())))
                     .checked(checked)
                     .disabled(self.pending || self.uncertain || self.baseline.is_none())
@@ -774,10 +788,6 @@ impl PathsView {
                 |view, checked| view.hide_launcher_before_toggle = checked,
                 cx,
             ))
-            .child(Label::new("Hotkey poll interval (ms)"))
-            .child(Input::new(&self.hotkey_poll)
-                .aria_label("Hotkey poll interval in milliseconds")
-                .readonly(self.pending || self.uncertain || self.baseline.is_none()))
     }
 
     #[inline(never)]
@@ -790,7 +800,7 @@ impl PathsView {
             .gap_2()
             .child(
                 Button::new(SharedString::from(format!("mm-paths-save-{:?}-{revision}", cx.entity_id())))
-                    .label("Save")
+                    .label("Save MultiManager Settings")
                     .track_focus(&self.save_focus)
                     .tab_stop(true)
                     .disabled(self.pending || self.uncertain || self.baseline.is_none())

@@ -2966,3 +2966,7 @@ Paired replay on the same executable confirmed the exact Folder, Favorite, Histo
 One shared layout restores the stock field captions, clear guidance and Save/Cancel order in three attached forms. The compact Folder Alias replay exposed a wheel event consumed before the body scrolled. Giving the body its own GPUI scroll container restored access to Alias and guidance under the fixed footer at 320 × 210. Windows verified exact Folder Save and Add Bookmark Tab and HTTPS normalization. A focused keyboard correction restored checked Enter-to-save from Bookmark Alias and the replay confirmed the exact URL record and Search focus return. The final locked build passed in 35.06 seconds.
 
 P0.03 and P0.04 reach Stage 3 for ordinary use. Explorer drop remains its own P0.05 workflow. [Folder Alias](evidence/visual/alias-editor/README.md) [Bookmark Alias](evidence/visual/bookmark-alias-editor/README.md) [Add Bookmark](evidence/visual/add-bookmark/README.md)
+
+## P0.10 MultiManager Settings layout
+
+The paired stock and GPUI replay established the 420 px attached form height and placed the poll interval and units on one line at the stock point in the settings sequence. The locked Windows build passed in 27.37 seconds. Compact replay retained independent scroll and checked Save and Cancel. A 75 ms interval persisted without changes to unrelated Settings and a later 90 ms draft was discarded. The remaining MultiManager runtime criteria retain their existing scope. [Paired MultiManager Settings evidence](evidence/visual/multi-manager-settings/README.md)

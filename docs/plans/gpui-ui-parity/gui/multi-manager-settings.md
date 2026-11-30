@@ -1,5 +1,7 @@
 # MultiManager Settings
 
+Paired Windows evidence verifies the compact stock-aligned settings order, inline poll interval and fixed checked Save/Cancel footer. The compact replay persisted only a targeted interval change and preserved unrelated settings on Save and Cancel. [Paired Settings evidence](../evidence/visual/multi-manager-settings/README.md)
+
 G24 owns `multi-manager-settings`. Exact `mm settings` opens the dedicated retained Paths form in an independent attached frame. [MultiManager Paths attachment checkpoint](../CHECKPOINTS.md#p010-attached-floating-multimanager-paths)
 
 | Criterion | Source-backed behavior |
