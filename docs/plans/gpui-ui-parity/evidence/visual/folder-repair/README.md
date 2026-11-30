@@ -22,3 +22,9 @@ The same candidate from `805495b4d` ran both frontends against separate copies o
 The App Repair layout change in b4e66aa9c was replayed through Folder Repair on November 30, 2026. The same dark 1516 × 937 launcher and disposable folder were used with both Paste Sequence shortcuts disabled. Locked executable SHA-256 DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175. The 380 × 420 default frame showed its input, picker and footer together. At the 320 × 300 minimum, scrolling exposed the replacement path and Choose folder while Confirm repair and Cancel remained visible. Confirming the existing disposable replacement at minimum size preserved the folder alias and returned focus to the original Search query.
 
 - [Minimum Folder Repair with replacement controls visible](gpui/minimum-folder-repair.jpg)
+
+## Protected reference refusals
+
+November 30, 2026, Windows GPUI on the locked b4e66aa9c candidate, SHA-256 DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175. Separate disposable profiles used the same missing Folder row and an existing replacement. Both Paste Sequence shortcuts were disabled. One profile stored an exact Folder reference in the Radial center action. The other stored a disabled authorization-bound Hot Folder rule targeting the exact Folder.
+
+The ordinary Folder Repair form refused both requests with the specific owner diagnostic and retained the attempted replacement in the draft. Cancel closed the form. The Folder store and each owner file stayed byte-identical, and neither fixture acquired a repair journal.
