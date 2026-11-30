@@ -2781,7 +2781,7 @@ PID 11356 replayed the dirty attached-to-native-to-attached round trip on the ca
 
 ### P0.18 confirmed Delete action
 
-The GPUI catalog now offers Delete alongside Rename for the selected gesture. Cancel leaves the draft and database untouched. Confirmation rechecks the retained mount and selected row before the existing checked transaction validates the published revision and exact database bytes. Unsaved drafts must be resolved before deletion. A successful delete clears selection so a shifted row cannot inherit the deleted gesture's draft. The locked fast-dev launcher check passed. Focused Nextest run 8796610c-839e-4f41-a97b-01513e3bdb58 passed the stale-row and sibling-preservation regression. Live confirmation and cancel replay remain open.
+The GPUI catalog now offers Delete alongside Rename for the selected gesture. Cancel leaves the draft and database untouched. Confirmation rechecks the retained mount and selected row before the existing checked transaction validates the published revision and exact database bytes. Unsaved drafts must be resolved before deletion. A successful delete clears selection so a shifted row cannot inherit the deleted gesture's draft. The locked fast-dev launcher check passed. Focused Nextest run 8796610c-839e-4f41-a97b-01513e3bdb58 passed the stale-row and sibling-preservation regression. The Windows attached-manager replay from mg edit verified the exact review label, byte-exact Cancel, and confirmed deletion of only the selected synthetic gesture. The sibling retained its label, empty stroke, four-direction mode, enabled state and empty bindings. The locked artifact SHA-256 was 9259E6651D325EB93B26EC06A5CE3F3814EB8FDAA67CE3B6DA447D5485622271.
 
 ### P0.18 Bind Set Query dialog
 
