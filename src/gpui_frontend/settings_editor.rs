@@ -802,7 +802,66 @@ impl RenderOnce for SettingsEditorPanel {
     }
 }
 
-pub(super) fn floating_frame(
+pub(super) fn render_attached_frame(
+    root: &mut RootWindow,
+    mount: floating_workspace::MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    cx: &mut Context<RootWindow>,
+) -> Option<AnyElement> {
+    if !root.settings_attached_frame_mode(mount)
+        || !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+    {
+        return None;
+    }
+    let available = root.root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace = &mut root.floating_workspace;
+    let preferred = workspace.preferred_size(FLOATING_KEY, default_size(available));
+    let fitted = workspace.fitted_rect(FLOATING_KEY, preferred, available)?;
+    let title_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Move)?;
+    let resize_capture = workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Resize)?;
+    Some(AttachedFrame { root: cx.weak_entity(), mount, fitted, title_capture, resize_capture, metrics, palette }
+        .into_any_element())
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    title_capture: floating_workspace::PointerCapturePayload,
+    resize_capture: floating_workspace::PointerCapturePayload,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.update(app, |root, cx| {
+            if !root.settings_attached_frame_mode(self.mount)
+                || !root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
+            {
+                return None;
+            }
+            let panel = root.settings_editor_panel(self.mount, self.metrics, self.palette, cx)?;
+            let busy = root.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
+                || root.settings_host.transition_pending()
+                || root.settings_host.recovery_pending();
+            Some(floating_frame(
+                FLOATING_KEY, self.mount, self.fitted, self.title_capture, self.resize_capture,
+                root.settings_owner_focus_handle.clone(), root.settings_close_focus_handle.clone(),
+                root.settings_resize_focus_handle.clone(), busy, panel, self.palette, self.metrics, window, cx,
+            ))
+        }).ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn floating_frame(
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,

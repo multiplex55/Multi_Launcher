@@ -2896,3 +2896,9 @@ The shared utility host now transfers the retained Dashboard Editor through chec
 ### P1.02 Dashboard Editor remembered opening mode
 
 Fresh editor sessions use the stock dashboard-editor presentation preference. A remembered Pop Out uses the checked host transition before starting the initial read, which then targets the retained editor. Docked opens use the attached host and configured preferred size where present. The locked Windows build passed in 36.25 seconds. A fresh process with Pop Out seeded in its disposable profile opened the saved 4 × 3 layout natively. Dock returned it to the launcher and recorded docked. A second process then opened the same layout attached with no native editor window. Both processes closed cleanly. Native Settings inheritance and host-loss replay remain open.
+
+### P1.02 Dashboard Editor inherits native Settings
+
+Customize Dashboard now uses the exact current Settings shell as the native activation source. It opens a separate retained Dashboard Editor and removes the previous launcher reveal request. The inherited opening leaves the Dashboard Editor preference alone. The first replay exposed an attached Settings stack overflow and a failed native foreground handoff. Moving attached frame construction to child layout and activating the checked candidate on the UI thread corrected both in the explicit Pop Out replay.
+
+The final locked build passed in 34.40 seconds. Windows PID 9400 opened attached Settings, explicitly popped it out, then opened Customize Dashboard from that native window. Dashboard Editor became foreground with its saved 4 × 3 layout while the exact Settings window stayed open. Closing the editor left Settings open. Clean shutdown retained Settings Pop Out and Dashboard Editor Docked preferences. Remembered Settings opening, hidden-launcher replay, native Settings geometry and unexpected Dashboard Editor host loss remain open. The Settings window measured 1906 × 1052 in this replay.

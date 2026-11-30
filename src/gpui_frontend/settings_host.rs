@@ -149,13 +149,6 @@ impl DeferredSettingsMenuEntry {
     }
 }
 
-pub(super) struct DashboardReveal {
-    pub receipt: settings_editor::SettingsShellReceipt,
-    pub gesture: hash_dock::Gesture,
-    pub attempt: u64,
-    pub acknowledgement: hash_dock::UtilityAcknowledgement,
-}
-
 #[derive(Clone)]
 pub(super) struct ColdPopoutIntent {
     pub receipt: settings_editor::SettingsShellReceipt,
@@ -885,37 +878,25 @@ impl RootWindow {
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
     }
 
-    pub(super) fn settings_dashboard_reveal_current(
+    pub(super) fn dashboard_settings_source_window(
         &self,
-        reveal: &DashboardReveal,
+        receipt: &settings_editor::SettingsShellReceipt,
+    ) -> Option<AnyWindowHandle> {
+        let host = self.settings_host.native.as_ref()?;
+        host.receipt.matches_exact(receipt).then_some(host.window)
+    }
+
+    pub(super) fn dashboard_settings_origin_current(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        window: &Window,
         cx: &App,
     ) -> bool {
-        let receipt = &reveal.receipt;
-        let root_window = self.root_window.map(|window| window.window_id());
-        let root_native = self.native_window;
+        let id = window.window_handle().window_id();
         receipt.presentation == settings_editor::SettingsPresentation::Popout
-            && receipt.mount().is_current()
-            && self.settings_editor.open
-            && self.settings_editor.mount_identity().is_some_and(|mount| {
-                mount.generation == receipt.mount().generation()
-                    && mount.session_epoch == receipt.mount().owner_identity()
-            })
-            && self.settings_dashboard_attempt == reveal.attempt
-            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
-            && self.settings_host.native_host_current(receipt, receipt.window)
-            && self.settings_host.native.as_ref().is_some_and(|host| {
-                host.window.window_id() == receipt.window
-                    && host.native == receipt.native
-                    && host.receipt.matches_exact(receipt)
-            })
-            && root_window.is_some()
-            && root_native.is_some_and(native_window_is_valid)
-            && self.root_visibility.active.load(Ordering::Acquire)
-            && !self.restart_admission.is_fenced()
-            && !self.settings_host.transition_pending()
-            && !self.settings_host.recovery_pending()
-            && !self.settings_operations_busy(cx)
-            && native_window_is_valid(receipt.native)
+            && self.settings_shell_host_current(receipt, id, cx)
+            && !self.settings_transition_busy(cx)
+            && current_foreground_identity() == Some(receipt.native.identity)
     }
 
     #[cfg(windows)]
@@ -925,92 +906,15 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(receipt) = self.settings_editor.shell_receipt() else { return; };
-        let popup_id = popup_window.window_handle().window_id();
-        let (Some(root_window), Some(root_native)) = (self.root_window, self.native_window) else { return; };
-        if receipt.presentation != settings_editor::SettingsPresentation::Popout
-            || receipt.window != popup_id
-            || !self.settings_shell_host_current(&receipt, popup_id, cx)
-            || !popup_window.is_window_active()
+        if !popup_window.is_window_active()
             || popup_window.has_active_dialog(cx)
-            || current_foreground_identity() != Some(receipt.native.identity)
-            || self.settings_transition_busy(cx)
+            || !self.dashboard_settings_origin_current(&receipt, popup_window, cx)
         {
             self.settings_editor.status = Some("Finish the current Settings operation before customizing the Dashboard.".into());
             cx.notify();
             return;
         }
-        let Some(permit) = self.restart_admission.admit() else { return; };
-        self.settings_dashboard_attempt = self.settings_dashboard_attempt.wrapping_add(1).max(1);
-        let attempt = self.settings_dashboard_attempt;
-        let gesture = hash_dock::Gesture {
-            source: receipt.native,
-            foreground_authorized: true,
-            visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
-        };
-        let Some((acknowledgement, accepted_revision)) = self.root_visibility.request_settings_dashboard_visible(
-            receipt.clone(),
-            gesture,
-            attempt,
-        ) else {
-            self.settings_editor.status = Some("The launcher could not accept the Dashboard reveal request.".into());
-            cx.notify();
-            return;
-        };
-        let root = cx.entity().downgrade();
-        let root_view = cx.entity().clone();
-        cx.spawn(async move |_, cx| {
-            let _permit = permit;
-            let _ = acknowledgement.wait().await;
-            let revision = accepted_revision.load(Ordering::Acquire);
-            if revision == 0 {
-                return;
-            }
-            let can_open = root.update(cx, |root, _| {
-                root.settings_dashboard_attempt == attempt
-                    && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
-                    && root.settings_host.native_host_current(&receipt, popup_id)
-                    && root.settings_host.native.as_ref().is_some_and(|host| {
-                        host.window.window_id() == popup_id && host.native == receipt.native
-                    })
-                    && root.root_window.is_some_and(|window| window.window_id() == root_window.window_id())
-                    && root.native_window == Some(root_native)
-                    && root.root_visibility.is_current_visible_revision(revision, root_native)
-                    && current_foreground_identity() == Some(root_native.identity)
-                    && !root.restart_admission.is_fenced()
-            }).unwrap_or(false);
-            if !can_open {
-                return;
-            }
-            let opened = update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
-                if window.window_handle().window_id() != root_window.window_id()
-                    || !window.is_window_active()
-                    || window.has_active_dialog(cx)
-                    || current_foreground_identity() != Some(root_native.identity)
-                    || !root.root_visibility.is_current_visible_revision(revision, root_native)
-                    || root.settings_dashboard_attempt != attempt
-                    || root.settings_editor.shell_receipt().is_none_or(|current| !current.matches_exact(&receipt))
-                    || !root.settings_host.native_host_current(&receipt, popup_id)
-                    || root.settings_host.transition_pending()
-                    || root.settings_host.recovery_pending()
-                    || root.restart_admission.is_fenced()
-                {
-                    return false;
-                }
-                root.open_dashboard_editor(window, cx);
-                root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).open)
-            }).unwrap_or(false);
-            if !opened {
-                let _ = root.update(cx, |root, cx| {
-                    if root.settings_dashboard_attempt == attempt
-                        && root.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
-                    {
-                        root.settings_editor.status = Some("The Dashboard editor could not open in the launcher window.".into());
-                        cx.notify();
-                    }
-                });
-            }
-        }).detach();
-        cx.notify();
+        self.open_dashboard_editor_from_native_settings(receipt, cx);
     }
 
     fn settings_popup_source_current(
@@ -1610,10 +1514,7 @@ impl RootWindow {
             }).unwrap_or(false)
                 && native_window_is_valid(native)
                 && set_native_window_visible(native, true).is_ok();
-            let activation_receipt = receipt.clone();
             let source_native = receipt.source.native;
-            let restart_activation = restart_admission.clone();
-            let activation_visibility = visibility.clone();
             let source_still_current = root.update(cx, |root, cx| {
                 root.settings_transition_source_current(&receipt, source_window, cx)
                     && root.root_visibility.request_revision.load(Ordering::Acquire)
@@ -1621,22 +1522,22 @@ impl RootWindow {
                     && current_foreground_identity() == Some(source_native.identity)
                     && !root.restart_admission.is_fenced()
             }).unwrap_or(false);
-            let activated = shown && source_still_current && cx.background_executor().spawn(async move {
-                if !activation_receipt.is_live()
-                    || restart_activation.is_fenced()
-                    || activation_visibility.request_revision.load(Ordering::Acquire)
-                        != activation_receipt.source_visibility_revision
-                    || !native_window_is_valid(source_native)
-                    || current_foreground_identity() != Some(source_native.identity)
-                {
-                    return false;
-                }
-                if activate_native_window(native).is_err() { return false; }
-                native_window_is_valid(native)
-                    && native_window_is_visible(native).unwrap_or(false)
-                    && current_foreground_identity() == Some(native.identity)
-            }).await;
+            let activated = shown && source_still_current && receipt.is_live()
+                && !restart_admission.is_fenced()
+                && visibility.request_revision.load(Ordering::Acquire) == receipt.source_visibility_revision
+                && native_window_is_valid(source_native)
+                && current_foreground_identity() == Some(source_native.identity)
+                && match activate_native_window(native) {
+                    Ok(()) => native_window_is_valid(native)
+                        && native_window_is_visible(native).unwrap_or(false)
+                        && current_foreground_identity() == Some(native.identity),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not activate the prepared Settings window");
+                        false
+                    }
+                };
             if !activated {
+                tracing::debug!(shown, source_still_current, "prepared Settings window did not acquire foreground");
                 let _ = root.update(cx, |root, cx| {
                     root.abort_settings_transition(
                         &receipt,
@@ -2200,7 +2101,6 @@ impl RootWindow {
             self.settings_host.clear_cold_popout();
             self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
             self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
-            self.settings_dashboard_attempt = self.settings_dashboard_attempt.wrapping_add(1).max(1);
             if self.settings_editor.open {
                 let attached = self.root_window.zip(self.native_window).and_then(|(root, native)| {
                     self.settings_editor.replace_host(

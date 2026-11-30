@@ -137,6 +137,9 @@ trait HostedUtility: Render + Sized + 'static {
     fn root(&self) -> WeakEntity<RootWindow>;
     fn open(&self) -> bool;
     fn rehosting(&self) -> bool;
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        Some((root.root_window?, false))
+    }
     fn transfer_source_current(&self, _: &RootWindow, _: &Window, _: &App, _: bool) -> bool { true }
     fn transfer_commit_current(&self, _: &RootWindow, _: &App) -> bool { true }
     fn transfer_requires_activation(&self) -> bool { false }
@@ -1140,7 +1143,11 @@ impl HostedUtility for dashboard_editor::Editor {
     }
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
         if mode == RememberedPresentation::Popout { root.floating_workspace.unmount(dashboard_editor::FLOATING_KEY); }
-        root.remember_host_presentation(Self::KEY, mode, cx);
+        if mode != RememberedPresentation::Popout
+            || !root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).settings_origin.is_some())
+        {
+            root.remember_host_presentation(Self::KEY, mode, cx);
+        }
     }
     fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         root.floating_workspace.unmount(dashboard_editor::FLOATING_KEY);
@@ -1169,9 +1176,22 @@ impl HostedUtility for dashboard_editor::Editor {
     fn fenced(&self) -> bool { self.busy }
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
-    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
-        !modal && !root.restart_admission.is_fenced()
-            && self.rehosting && self.transfer_source.as_ref().is_some_and(|source| source.authorizes_popout(root, window))
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        if let Some(receipt) = &self.settings_origin {
+            Some((root.dashboard_settings_source_window(receipt)?, true))
+        } else {
+            Some((root.root_window?, false))
+        }
+    }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        if modal || root.restart_admission.is_fenced() || !self.rehosting {
+            return false;
+        }
+        if let Some(receipt) = &self.settings_origin {
+            root.dashboard_settings_origin_current(receipt, window, cx)
+        } else {
+            self.transfer_source.as_ref().is_some_and(|source| source.authorizes_popout(root, window))
+        }
     }
     fn transfer_requires_activation(&self) -> bool { true }
     fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
@@ -2502,6 +2522,18 @@ impl RootWindow {
             } else { workspace.update(cx, |view, cx| view.set_rehosting(false, cx)); }
             return;
         };
+        let (activation_source, activation_source_popout) = if popout {
+            let Some(source_window) = workspace.read(cx).popout_activation_source(self) else {
+                workspace.update(cx, |view, cx| {
+                    T::cancel_editor_transfer(view, transfer_ticket, &source);
+                    T::set_rehosting(view, false, cx);
+                });
+                return;
+            };
+            source_window
+        } else {
+            (root_window, false)
+        };
         let root = cx.entity().downgrade();
         let visibility = self.root_visibility.clone();
         let key = UtilityToolKey::parse(T::KEY).ok();
@@ -2815,7 +2847,7 @@ impl RootWindow {
                     root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
                 let cold_ready = cold_lock.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
                     root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false));
-                if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, root_window, cx) {
+                if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, activation_source, cx) {
                     if let Some(native) = native {
                         if mounted_receipt.is_current() && native_window_is_valid(native) {
                             displayed = match set_native_window_visible(native, true) {
@@ -2838,12 +2870,12 @@ impl RootWindow {
                                         &visibility,
                                         gesture.visibility_revision,
                                         Some(gesture.source),
-                                        false,
+                                        activation_source_popout,
                                     )
                                     && current_foreground_identity()
                                         == Some(gesture.source.identity)
                             }) };
-                            if displayed && authorized && mounted_receipt.is_current() && hosted_source_current(&root, &workspace, root_window, cx) {
+                            if displayed && authorized && mounted_receipt.is_current() && hosted_source_current(&root, &workspace, activation_source, cx) {
                                 if inherited.is_some() || cold_lock.is_some() || requires_activation {
                                     let activation = activate_native_window(native);
                                     displayed = activation.is_ok() && current_foreground_identity() == Some(native.identity);

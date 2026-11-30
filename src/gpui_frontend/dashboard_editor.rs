@@ -117,6 +117,7 @@ pub(super) struct Editor {
     pub(super) popout: bool,
     pub(super) rehosting: bool,
     load_after_rehost: bool,
+    pub(super) settings_origin: Option<settings_editor::SettingsShellReceipt>,
     pub(super) transfer_source: Option<HostAuthority>,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -142,7 +143,12 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    fn new(root: WeakEntity<RootWindow>, window: &Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        host: AnyWindowHandle,
+        host_native: Option<NativeWindow>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         Self {
@@ -150,11 +156,12 @@ impl Editor {
             root,
             owner,
             mount,
-            host: window.window_handle(),
-            host_native: checked_native_window(window).ok().flatten(),
+            host,
+            host_native,
             popout: false,
             rehosting: false,
             load_after_rehost: false,
+            settings_origin: None,
             transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -317,6 +324,7 @@ impl Editor {
         self.rehosting = value;
         if !value {
             self.transfer_source = None;
+            self.settings_origin = None;
             if std::mem::take(&mut self.load_after_rehost) {
                 let mount = self.mount.clone();
                 cx.spawn(async move |weak, cx| {
@@ -1631,6 +1639,64 @@ impl RootWindow {
         }
     }
 
+    pub(super) fn open_dashboard_editor_from_native_settings(
+        &mut self,
+        receipt: settings_editor::SettingsShellReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(host), Some(native)) = (self.root_window, self.native_window) else {
+            return;
+        };
+        if let Some(view) = &self.dashboard_editor
+            && view.read(cx).open
+            && view.read(cx).popout
+        {
+            if let Some(popup) = &self.dashboard_editor_popup
+                && view.read(cx).mounted(popup.window.window_id(), true)
+                && let Some(native) = popup.native
+                && checked_hash_popup_visible(native)
+            {
+                let _ = activate_native_window(native);
+            }
+            return;
+        }
+        let view = if let Some(view) = self
+            .dashboard_editor
+            .clone()
+            .filter(|view| view.read(cx).open)
+        {
+            view
+        } else {
+            let root = cx.weak_entity();
+            let view = cx.new(|cx| Editor::new(root, host, Some(native), cx));
+            self.floating_workspace
+                .mount(FLOATING_KEY, view.read(cx).floating_mount_identity());
+            self.dashboard_editor = Some(view.clone());
+            view
+        };
+        let gesture = hash_dock::Gesture {
+            source: receipt.native,
+            foreground_authorized: true,
+            visibility_revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        };
+        let source = view.update(cx, |view, cx| {
+            if view.busy || view.rehosting || !view.mounted(host.window_id(), false) {
+                return None;
+            }
+            view.load_after_rehost = view.draft.is_none();
+            view.settings_origin = Some(receipt);
+            view.rehosting = true;
+            cx.notify();
+            Some(view.mount_receipt())
+        });
+        if let Some(source) = source {
+            self.start_dashboard_editor_rehost(true, gesture, source, cx);
+        }
+    }
+
     pub(super) fn open_dashboard_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -1659,7 +1725,7 @@ impl RootWindow {
             return;
         }
         let root = cx.entity().downgrade();
-        let view = cx.new(|cx| Editor::new(root, window, cx));
+        let view = cx.new(|cx| Editor::new(root, window.window_handle(), self.native_window, cx));
         self.dashboard_editor = Some(view.clone());
         let mount = view.read(cx).floating_mount_identity();
         self.floating_workspace.mount(FLOATING_KEY, mount);

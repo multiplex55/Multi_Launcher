@@ -2486,7 +2486,6 @@ struct RootWindow {
     settings_dashboard_handoff: Option<settings_editor::DashboardHandoff>,
     settings_focus_intent_epoch: u64,
     settings_entry_epoch: u64,
-    settings_dashboard_attempt: u64,
     search_command_epoch: u64,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
     settings_navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
@@ -14999,58 +14998,8 @@ impl Render for RootWindow {
             json_pin_focus_handle: self.json_pin_focus_handle.clone(),
             xml_pin_focus_handle: self.xml_pin_focus_handle.clone(),
         };
-        let settings_editor_busy = self.settings_search.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.settings_host.transition_pending()
-            || self.settings_host.recovery_pending();
-        let settings_editor_panel = floating_settings_mount
-            .filter(|mount| {
-                self.settings_editor.open
-                    && self.settings_attached_frame_mode(*mount)
-            })
-            .and_then(|mount| self.settings_editor_panel(mount, metrics, palette, cx));
-        let floating_settings_frame = settings_editor_panel.and_then(|panel| {
-            let mount = floating_settings_mount?;
-            let key = settings_editor::FLOATING_KEY;
-            if !self.floating_workspace_mount_is_current(key, mount, cx) {
-                return None;
-            }
-            let available = self
-                .root_body_viewport
-                .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
-            let preferred = self.floating_workspace.preferred_size(
-                key,
-                settings_editor::default_size(available),
-            );
-            let fitted = self.floating_workspace.fitted_rect(key, preferred, available)?;
-            let title_capture = self.floating_workspace.reserve_capture(
-                key,
-                mount,
-                floating_workspace::PointerKind::Move,
-            )?;
-            let resize_capture = self.floating_workspace.reserve_capture(
-                key,
-                mount,
-                floating_workspace::PointerKind::Resize,
-            )?;
-            Some(settings_editor::floating_frame(
-                key,
-                mount,
-                fitted,
-                title_capture,
-                resize_capture,
-                self.settings_owner_focus_handle.clone(),
-                self.settings_close_focus_handle.clone(),
-                self.settings_resize_focus_handle.clone(),
-                settings_editor_busy,
-                panel,
-                palette,
-                metrics,
-                window,
-                cx,
-            ))
+        let floating_settings_frame = floating_settings_mount.and_then(|mount| {
+            settings_editor::render_attached_frame(self, mount, metrics, palette, cx)
         });
         let floating_app_editor_frame = self.render_app_editor_frame(window, cx, metrics, palette);
         let floating_app_editor_form_frame =
@@ -16800,7 +16749,6 @@ enum RootVisibilityRequest {
     DockNote(note_editor_host::DockReveal),
     DockCalculationPad(calculation_pad_host::DockReveal),
     FocusNote(note_editor_host::FocusReveal),
-    SettingsDashboard(settings_host::DashboardReveal),
     HideAfterExternalLaunch(u64),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
@@ -17286,11 +17234,6 @@ impl RootVisibilityRequest {
                 reveal.visibility_revision,
                 revision,
             ) && !newer_pending,
-            Self::SettingsDashboard(reveal) => {
-                reveal.gesture.visibility_revision == revision
-                    && reveal.receipt.mount().is_current()
-                    && !newer_pending
-            }
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
                 | Self::HideAfterClipboardUndo(expected, _, _, _, _, _, _) => {
@@ -17300,7 +17243,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::FocusNote(_) | Self::SettingsDashboard(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::GestureQuery(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -17433,12 +17376,12 @@ impl RootVisibility {
             let Ok(mut pending) = self.requested_visible.lock() else {
                 return false;
             };
-            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::SettingsDashboard(_)))
+            let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_)))
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _)))
-                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::SettingsDashboard(_));
+                && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
                 matches!(pending.as_ref(), Some(RootVisibilityRequest::GestureQuery(_))),
                 matches!(&request, RootVisibilityRequest::GestureQuery(_)),
@@ -17542,27 +17485,6 @@ impl RootVisibility {
         let request = RootVisibilityRequest::DockUtility(kind, reveal);
         self.queue_visible(request).then_some((receiver, accepted))
     }
-    #[cfg(windows)]
-    fn request_settings_dashboard_visible(
-        &self,
-        receipt: settings_editor::SettingsShellReceipt,
-        gesture: hash_dock::Gesture,
-        attempt: u64,
-    ) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
-        let signal = Arc::new(HashWakeSignal::default());
-        let accepted_revision = Arc::new(AtomicU64::new(0));
-        let reveal = settings_host::DashboardReveal {
-            receipt,
-            gesture,
-            attempt,
-            acknowledgement: hash_dock::UtilityAcknowledgement {
-                signal: signal.clone(),
-                accepted_revision: accepted_revision.clone(),
-            },
-        };
-        self.queue_visible(RootVisibilityRequest::SettingsDashboard(reveal))
-            .then_some((signal, accepted_revision))
-    }
     fn request_xml_visible(&self, gesture: hash_dock::Gesture, mount: utility_mount::MountReceipt) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
         self.request_utility_visible(utility_mount::UtilityKind::Xml, gesture, mount)
     }
@@ -17597,7 +17519,6 @@ impl RootVisibility {
             RootVisibilityRequest::DockNote(_) => true,
             RootVisibilityRequest::DockCalculationPad(_) => true,
             RootVisibilityRequest::FocusNote(_) => true,
-            RootVisibilityRequest::SettingsDashboard(_) => true,
             RootVisibilityRequest::HideAfterExternalLaunch(_) => false,
             RootVisibilityRequest::HideAfterWindowClose(_, _, _, _) => false,
             RootVisibilityRequest::HideAfterClipboardUndo(_, root, _, _, lease, _, _) => {
@@ -18224,7 +18145,6 @@ pub(crate) fn run_foundation_window(
                 settings_dashboard_handoff: None,
                 settings_focus_intent_epoch: 0,
                 settings_entry_epoch: 0,
-                settings_dashboard_attempt: 0,
                 search_command_epoch: 0,
                 settings_search: None,
                 settings_navigation: None,
@@ -19343,10 +19263,6 @@ pub(crate) fn run_foundation_window(
                         RootVisibilityRequest::FocusNote(reveal) => Some(reveal.target),
                         _ => None,
                     });
-                    let mut settings_dashboard_reveal = requested_visible.as_ref().and_then(|request| match request {
-                        RootVisibilityRequest::SettingsDashboard(reveal) => Some(reveal),
-                        _ => None,
-                    });
                     let utility_destination_current = dock_reveal.as_ref().and_then(|(_, _, utility)| utility.as_ref()).is_none_or(|(receipt, kind)| {
                         update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
                             root.native_window == Some(native_window)
@@ -19385,18 +19301,7 @@ pub(crate) fn run_foundation_window(
                                 && root.utility_dock_focus_available(window, app)
                         }).unwrap_or(false)
                     });
-                    let settings_dashboard_current = settings_dashboard_reveal.as_ref().is_none_or(|reveal| {
-                        reveal.gesture.foreground_authorized
-                            && reveal.gesture.source.identity != native_window.identity
-                            && current_foreground_identity() == Some(reveal.gesture.source.identity)
-                            && native_window_is_valid(reveal.gesture.source)
-                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
-                                window.window_handle().window_id() == root_window.window_id()
-                                    && root.native_window == Some(native_window)
-                                    && root.settings_dashboard_reveal_current(reveal, app)
-                            }).unwrap_or(false)
-                    });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current || !settings_dashboard_current {
+                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current {
                         None
                     } else {
                         requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
@@ -19405,7 +19310,6 @@ pub(crate) fn run_foundation_window(
                     dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
                     dock_calculation_pad_reveal = accepted_visible.is_some().then_some(dock_calculation_pad_reveal).flatten();
                     focus_note_reveal = accepted_visible.is_some().then_some(focus_note_reveal).flatten();
-                    settings_dashboard_reveal = accepted_visible.is_some().then_some(settings_dashboard_reveal).flatten();
                     let gesture_request = accepted_visible.is_some().then_some(gesture_request).flatten();
                     let switch_hide = accepted_visible.is_some().then_some(switch_hide).flatten();
                     let close_hide = if accepted_visible.is_some() {
@@ -19441,8 +19345,6 @@ pub(crate) fn run_foundation_window(
                             note_editor_host::FocusSource::Popup(source) => Some(source.native.identity),
                             note_editor_host::FocusSource::ClosedHost { expected_foreground, .. } => expected_foreground,
                         }, None)
-                    } else if let Some(reveal) = &settings_dashboard_reveal {
-                        (Some(reveal.gesture.source.identity), None)
                     } else if let Some((gesture, _, _)) = &dock_reveal {
                         (gesture.foreground_authorized.then_some(gesture.source.identity), None)
                     } else if desired_visible {
@@ -19585,7 +19487,6 @@ pub(crate) fn run_foundation_window(
                             }
                             let utility_requested = dock_reveal.as_ref().is_some_and(|(_, _, utility)| utility.is_some());
                             let note_requested = dock_note_reveal.is_some() || dock_calculation_pad_reveal.is_some() || focus_note_reveal.is_some();
-                            let settings_dashboard_requested = settings_dashboard_reveal.is_some();
                             let utility_focus_available = !utility_requested || root.utility_dock_focus_available(window, cx);
                             if desired_visible && gesture_request.is_none() && root.action_sheet.is_none() && utility_focus_available
                                 && visibility.is_current(revision, true)
@@ -19630,7 +19531,7 @@ pub(crate) fn run_foundation_window(
                                 let gesture_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestureSettings).map(|(mount, _)| mount.clone());
                                 let gesture_settings_view = gesture_settings_receipt.as_ref().and_then(|_| root.gesture_settings.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -20201,55 +20102,6 @@ pub(crate) fn run_foundation_window(
                                 request.acknowledgement.accept(revision);
                             }
                             drop(request.acknowledgement);
-                        }
-                    } else if let Some(reveal) = settings_dashboard_reveal {
-                        let source = reveal.gesture.source;
-                        let request_current = visibility.is_current(revision, true)
-                            && !turn.pending()
-                            && !visibility.has_current_established_request()
-                            && !restart_admission_for_hotkey.is_fenced()
-                            && native_window_is_valid(source)
-                            && current_foreground_identity() == Some(source.identity)
-                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
-                                root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                                    && root.native_window == Some(native_window)
-                                    && root.settings_dashboard_reveal_current(reveal, app)
-                            }).unwrap_or(false);
-                        if request_current {
-                            let visibility_for_activation = visibility.clone();
-                            let activation_turn = turn.clone();
-                            root_activation_accepted = cx.background_executor().spawn(async move {
-                                activate_for_root_request(
-                                    &visibility_for_activation,
-                                    revision,
-                                    true,
-                                    native_window,
-                                    Some(source.identity),
-                                    &activation_turn,
-                                    false,
-                                )
-                            }).await;
-                        }
-                        let destination_current = root_activation_accepted
-                            && current_foreground_identity() == Some(native_window.identity)
-                            && visibility.is_current_visible_revision(revision, native_window)
-                            && !turn.pending()
-                            && !visibility.has_current_established_request()
-                            && !restart_admission_for_hotkey.is_fenced()
-                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, app| {
-                                root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                                    && root.native_window == Some(native_window)
-                                    && root.settings_dashboard_reveal_current(reveal, app)
-                            }).unwrap_or(false);
-                        let accepted_attempt = reveal.attempt;
-                        let accepted_receipt = reveal.receipt.clone();
-                        if let Some(RootVisibilityRequest::SettingsDashboard(request)) = requested_visible.take() {
-                            if destination_current
-                                && request.attempt == accepted_attempt
-                                && request.receipt.matches_exact(&accepted_receipt)
-                            {
-                                request.acknowledgement.accept(revision);
-                            }
                         }
                     } else if let Some(target) = target {
                         let expected_foreground = foreground_after_transition;
