@@ -98,6 +98,7 @@ pub(super) struct Editor {
         Vec<PaintedSlot>,
     )>,
     selected: Option<SlotToken>,
+    add_expanded: bool,
     swap: Option<SlotToken>,
     dirty: bool,
     busy: bool,
@@ -126,6 +127,7 @@ impl Editor {
             draft: None,
             painted: None,
             selected: None,
+            add_expanded: false,
             swap: None,
             dirty: false,
             busy: false,
@@ -836,6 +838,30 @@ impl Editor {
         panel
     }
 
+    fn add_toggle(&self, disabled: bool, cx: &mut Context<Self>) -> Button {
+        let receipt = self.mount.clone();
+        Button::new("dashboard-editor-add-toggle")
+            .label(if self.add_expanded {
+                "Hide widgets"
+            } else {
+                "Add slot…"
+            })
+            .small()
+            .selected(self.add_expanded)
+            .disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&receipt)
+                    && !view.busy
+                    && !view.unverified
+                    && view.current(window, cx)
+                    && !window.has_active_dialog(cx)
+                {
+                    view.add_expanded = !view.add_expanded;
+                    cx.notify();
+                }
+            }))
+    }
+
     #[inline(never)]
     fn add_list(&self, disabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut add = div()
@@ -845,7 +871,8 @@ impl Editor {
             .gap_2()
             .max_h(px(150.0))
             .overflow_y_scroll()
-            .child(Label::new("Add widget"));
+            .role(Role::Group)
+            .aria_label("Available Dashboard widgets");
         for name in WidgetRegistry::with_defaults().names() {
             let label = name.clone();
             let receipt = self.mount.clone();
@@ -932,11 +959,14 @@ impl Render for Editor {
                     grid.rows, grid.cols
                 )))
                 .child(self.grid_controls(disabled, cx))
-                .child(self.slot_list(&slots, disabled, cx));
+                .child(div().flex().child(self.add_toggle(disabled, cx)));
+            if self.add_expanded {
+                panel = panel.child(self.add_list(disabled, cx));
+            }
+            panel = panel.child(self.slot_list(&slots, disabled, cx));
             if let Some(item) = slots.iter().find(|slot| Some(slot.token) == self.selected) {
                 panel = panel.child(self.slot_controls(item, disabled, cx));
             }
-            panel = panel.child(self.add_list(disabled, cx));
         }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("dashboard-editor-status"));

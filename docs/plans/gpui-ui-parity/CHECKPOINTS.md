@@ -2864,3 +2864,7 @@ Dashboard reads and issued writes now settle against the retained editor and exa
 ### P1.02 Dashboard editor host authority
 
 Dashboard edits, saves and confirmation callbacks now use the same host authority, which binds the editor mount, GPUI window, native foreground identity and launcher visibility revision. Confirmations also check the current draft revision and restart fence. The locked Windows launcher build passed in 42.56 seconds. An attached replay changed a saved 4 × 3 layout to an unsaved 5 × 3 draft, confirmed Reload, and recovered the exact 4 × 3 layout with Save disabled. The disposable file still held 4 × 3 after close. The authority currently covers the attached host. Native transfer and host-loss verification remain open.
+
+### P1.02 Compact Dashboard Editor Add slot
+
+The widget catalog now opens on demand from Add slot above the slot list. Closing the catalog frees room for the configured slots and leaves the draft intact. The locked launcher build passed in 32.94 seconds. The 1516 × 937 Windows replay opened with the catalog collapsed, expanded it, added browser_tabs to the disposable draft, saved, collapsed the catalog and closed cleanly. The canonical file confirmed the new entry at row 2, column 2. This verifies editor insertion and does not exercise widget rendering.
