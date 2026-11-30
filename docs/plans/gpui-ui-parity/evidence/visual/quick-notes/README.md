@@ -12,3 +12,7 @@ Stock groups browse actions before Search and uses a compact row with title, slu
 The grouped browse candidate built over `1eaedb3b2` used SHA-256 `2F86ED522A409E317045A1490CA3C5E8431E554A37944FB222FCAE76DCB500F5`. Add Note sits above Search. The note title and Open share a row, followed by the slug and bounded preview. At the same default dimensions, filtering by the synthetic body word `needle` retained the exact note. Activating Open then reproduced a main-thread stack overflow in the downstream Note Editor route. That route and native Quick Notes transitions remain open.
 
 - [Grouped GPUI Quick Notes browse](gpui/browse-grouped.jpg)
+
+Windows GPUI executable SHA-256 `38C09DB23A042CB35CF72B156FF4FDB82422162A05019C9905400ABF526E11A8` opened a two-line unsaved Quick Notes draft. Pop Out moved it to a native Quick Notes window. Dock returned both lines to the attached frame and retired the native window. A subsequent keystroke reached the docked draft without clicking its text area. Cancel returned to Browse and the synthetic note directory still contained only the original fixture. Exact caret and edit history were outside this replay.
+
+- [Dirty Quick Notes draft in the native window](gpui/dirty-draft-popout.jpg)
