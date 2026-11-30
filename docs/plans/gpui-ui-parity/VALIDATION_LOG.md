@@ -1164,3 +1164,7 @@ GPUI Settings also enabled Auto-reconnect from the disabled baseline and persist
 The attached GPUI Settings form now exposes the stock Hide launcher before toggle checkbox and saves it through the existing checked transaction. Source inspection found the stock preference in the saved model and egui form, with no runtime reader for workspace toggles.
 
 Locked fast-dev launcher build passed in 3 min 42 s. Windows executable SHA-256 `2018C086BDAECA2481E8931273CD6F709542F80A38A0056D7D026082527BCE47` saved the checkbox in both disposable settings formats. After expanding the compact frame and clicking the visible control, Save changed only the named Boolean in the object fixture and only slot 9 in the legacy positional fixture. Both sessions exited.
+
+## P0.11 Windows Calculation Pad keyboard history
+
+The locked Windows candidate from the MultiManager preference change opened an unsaved pad with a selected source value of `1`. Typing `2` immediately after Pop Out replaced that selection. Ctrl+Z and Ctrl+Y restored `1` and `2` in the native host and again after Dock without refocusing Source. The settled result showed `2`. Discard closed the unsaved pad, and the launcher exited.
