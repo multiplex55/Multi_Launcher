@@ -1196,3 +1196,7 @@ The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp 
 The previous locked executable started a typed eight-second timer and overflowed the main-thread stack at completion. Timer authoring and Timer Finished now defer frame construction in the existing floating stack order. Completion still synchronizes alert capability, focus origin and the alert mount before stacking.
 
 Locked fast-dev launcher build passed in 40.96 seconds. Windows executable SHA-256 `3C277A9378F3155EBE0CC5D8224FCEF6F3E808862C92E45B2F8904340A372126` rendered the attached Timer form. The typed four-second timer then produced Timer Finished with the exact label. OK retired the alert, Search remained available, and the launcher exited without a panic.
+
+## P0.17 Windows alarm restart and Cancel
+
+On the locked Timer Finished fix, `alarm 1d 12:00 Alarm Replay 153` wrote one exact future entry to the disposable alarms file. After restarting GPUI, the attached Timer form displayed that label and its remaining time. Clicking the restored row's Cancel removed the entry from the canonical file. Before Cancel, expanding the frame to reach Pop Out and clicking it reported Could not show Timer window. The alarm remained available in the attached form and the launcher exited normally after Cancel.
