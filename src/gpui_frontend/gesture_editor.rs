@@ -9,6 +9,19 @@ use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
 
+fn binding_enabled_content(
+    label: &'static str,
+    enabled: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> impl IntoElement {
+    div().flex().items_center().gap_2()
+        .child(CheckboxIndicator::new().checked(enabled).size(px(18.0)).rounded(px(3.0)).border_1()
+            .border_color(appearance::to_hsla(palette.control_border))
+            .when(enabled, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
+            .items_center().justify_center().child(if enabled { "✓" } else { "" }))
+        .child(Label::new(label))
+}
+
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::MouseGestures;
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -568,6 +581,7 @@ impl GestureEditor {
         let label = cx.new(|cx| InputState::new(window, cx).placeholder("Binding name"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search query"));
         let kind = cx.new(|_| BindingKind::SetQuery);
+        let enabled = cx.new(|_| true);
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         window.open_alert_dialog(cx, move |alert, _, app| {
@@ -575,6 +589,8 @@ impl GestureEditor {
             let query = query.clone();
             let kind = kind.clone();
             let type_control = kind.clone();
+            let enabled = enabled.clone();
+            let enabled_control = enabled.clone();
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
@@ -584,6 +600,8 @@ impl GestureEditor {
                 (BindingKind::ToggleLauncher, "Toggle launcher"),
             ];
             let selected = *kind.read(app);
+            let draft_enabled = *enabled.read(app);
+            let palette = appearance::current(app).palette;
             let selector = RadioGroup::horizontal("gesture-binding-type")
                 .children(types.iter().map(|(_, label)| *label))
                 .selected_index(types.iter().position(|(kind, _)| *kind == selected))
@@ -602,7 +620,17 @@ impl GestureEditor {
                     .child(selector)
                     .when(selected != BindingKind::ToggleLauncher, |form| {
                         form.child(Input::new(&query).aria_label("Search query"))
-                    }))
+                    })
+                    .child(Checkbox::new("gesture-binding-draft-enabled")
+                        .checked(draft_enabled)
+                        .accessibility_label("Enabled")
+                        .child(binding_enabled_content("Enabled", draft_enabled, palette))
+                        .on_change(move |state, _, _, app| {
+                            enabled_control.update(app, |enabled, cx| {
+                                *enabled = state == CheckboxState::Checked;
+                                cx.notify();
+                            });
+                        })))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
                     let label = label.read(app).value().to_string();
@@ -610,20 +638,21 @@ impl GestureEditor {
                         return false;
                     }
                     let selected = *kind.read(app);
+                    let enabled = *enabled.read(app);
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let expected = expected.clone();
                     let edit = if selected == BindingKind::ToggleLauncher {
-                        GestureEdit::AddToggleLauncher { index, expected: expected.clone(), label }
+                        GestureEdit::AddToggleLauncher { index, expected: expected.clone(), label, enabled }
                     } else {
                         let query = query.read(app).value().to_string();
                         if query.trim().is_empty() || query.contains(['\r', '\n']) {
                             return false;
                         }
                         let target = if selected == BindingKind::SetQueryAndShow {
-                            QueryBindingTarget::CreateAndShow
+                            QueryBindingTarget::CreateAndShow { enabled }
                         } else {
-                            QueryBindingTarget::Create
+                            QueryBindingTarget::Create { enabled }
                         };
                         GestureEdit::SetQuery { index, expected: expected.clone(), target, label, query }
                     };
@@ -744,7 +773,10 @@ impl GestureEditor {
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
-        let new_query = matches!(edit, Some(GestureEdit::SetQuery { target: QueryBindingTarget::Create | QueryBindingTarget::CreateAndShow, .. }));
+        let new_query = matches!(edit, Some(GestureEdit::SetQuery {
+            target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. },
+            ..
+        }));
         let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
         let edited = edit.is_some();
         if added && self.dirty(cx) { self.status = Some("Save or discard the current draft before adding a gesture.".into()); cx.notify(); return; }
@@ -1290,12 +1322,7 @@ impl GestureEditor {
             .checked(enabled)
             .disabled(disabled)
             .accessibility_label("Binding enabled")
-            .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(enabled).size(px(18.0)).rounded(px(3.0)).border_1()
-                    .border_color(appearance::to_hsla(palette.control_border))
-                    .when(enabled, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
-                    .items_center().justify_center().child(if enabled { "✓" } else { "" }))
-                .child(Label::new("Binding enabled")))
+            .child(binding_enabled_content("Binding enabled", enabled, palette))
             .on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| {
                     let next = state == CheckboxState::Checked;

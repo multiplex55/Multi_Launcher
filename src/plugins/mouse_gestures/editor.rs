@@ -18,8 +18,8 @@ pub struct GestureEditorSnapshot {
 
 #[derive(Clone, Copy, Debug)]
 pub enum QueryBindingTarget {
-    Create,
-    CreateAndShow,
+    Create { enabled: bool },
+    CreateAndShow { enabled: bool },
     Edit(usize),
 }
 
@@ -33,7 +33,7 @@ pub enum GestureEdit {
     Recording { index: usize, expected: GestureEntry, tokens: String, stroke: Vec<[i16; 2]> },
     ClearStroke { index: usize, expected: GestureEntry },
     SetQuery { index: usize, expected: GestureEntry, target: QueryBindingTarget, label: String, query: String },
-    AddToggleLauncher { index: usize, expected: GestureEntry, label: String },
+    AddToggleLauncher { index: usize, expected: GestureEntry, label: String, enabled: bool },
     Execute { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, target: String, args: Option<String> },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
     BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
@@ -106,20 +106,19 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
             let row = &mut db.gestures[index];
-            if let QueryBindingTarget::Edit(binding) = target {
-                anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| matches!(entry.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)), "Binding changed or is not an editable query binding");
-                row.bindings[binding].label = label;
-                row.bindings[binding].action = query;
-            } else {
-                let kind = if matches!(target, QueryBindingTarget::CreateAndShow) {
-                    BindingKind::SetQueryAndShow
-                } else {
-                    BindingKind::SetQuery
-                };
-                row.bindings.push(BindingEntry { label, kind, action: query, args: None, enabled: true });
-            }
+            let (kind, enabled) = match target {
+                QueryBindingTarget::Create { enabled } => (BindingKind::SetQuery, enabled),
+                QueryBindingTarget::CreateAndShow { enabled } => (BindingKind::SetQueryAndShow, enabled),
+                QueryBindingTarget::Edit(binding) => {
+                    anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| matches!(entry.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)), "Binding changed or is not an editable query binding");
+                    row.bindings[binding].label = label;
+                    row.bindings[binding].action = query;
+                    return Ok(());
+                }
+            };
+            row.bindings.push(BindingEntry { label, kind, action: query, args: None, enabled });
         }
-        GestureEdit::AddToggleLauncher { label, .. } => {
+        GestureEdit::AddToggleLauncher { label, enabled, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             db.gestures[index].bindings.push(BindingEntry {
@@ -127,7 +126,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
                 kind: BindingKind::ToggleLauncher,
                 action: String::new(),
                 args: None,
-                enabled: true,
+                enabled,
             });
         }
         GestureEdit::Execute { binding, label, target, args, .. } => {
@@ -386,14 +385,15 @@ mod tests {
         db.gestures[0].bindings.push(BindingEntry { label: "other".into(), kind: BindingKind::Execute, action: "x".into(), args: None, enabled: true });
         let expected = db.gestures[0].clone();
         assert!(apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: expected.clone(), target: QueryBindingTarget::Edit(0), label: "x".into(), query: "q".into() }).is_err());
-        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected, target: QueryBindingTarget::Create, label: "query".into(), query: "hello".into() }).unwrap();
+        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected, target: QueryBindingTarget::Create { enabled: false }, label: "query".into(), query: "hello".into() }).unwrap();
         assert_eq!(db.gestures[0].bindings[0].kind, BindingKind::Execute);
         assert_eq!(db.gestures[0].bindings[1].kind, BindingKind::SetQuery);
+        assert!(!db.gestures[0].bindings[1].enabled);
         let expected = db.gestures[0].clone();
         apply_edit(&mut db, GestureEdit::SetQuery {
             index: 0,
             expected,
-            target: QueryBindingTarget::CreateAndShow,
+            target: QueryBindingTarget::CreateAndShow { enabled: true },
             label: "Show query".into(),
             query: "  show me  ".into(),
         }).unwrap();
@@ -406,11 +406,12 @@ mod tests {
             index: 0,
             expected: expected.clone(),
             label: "Toggle launcher".into(),
+            enabled: false,
         }).unwrap();
         assert_eq!(&db.gestures[0].bindings[..3], &expected.bindings);
         let toggle = &db.gestures[0].bindings[3];
         assert_eq!(toggle.kind, BindingKind::ToggleLauncher);
-        assert!(toggle.enabled && toggle.action.is_empty() && toggle.args.is_none());
+        assert!(!toggle.enabled && toggle.action.is_empty() && toggle.args.is_none());
     }
 
     #[test]
