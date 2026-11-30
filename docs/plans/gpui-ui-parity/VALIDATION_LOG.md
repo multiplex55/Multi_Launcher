@@ -1126,3 +1126,7 @@ The remembered native Snippets editor opened from `cs` and Edit Snippets. Add Sn
 ## P0.09 Windows Note Editor history through rehosting
 
 On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, both Edit and Split transferred an unsaved selected `x` into the native Note Editor. Direct typing replaced it with `y`. Ctrl+Z and Ctrl+Y restored the exact values before and after Dock without clicking Markdown. Edit also accepted direct typing after Dock. Discard closed the dirty editor and the canonical Markdown file retained its SHA-256. The earlier Split-mode history failure did not reproduce on this executable.
+
+## P0.09 Windows concurrent Note Editor ownership
+
+On the locked Windows executable, two different Notes opened in separate native hosts. Dock returned only Neighbor to the launcher while Target stayed native. Each editor received a different unsaved draft. Closing Target opened its own dirty review. Keep Editing retained both drafts. Discard retired only Target, and Neighbor kept its attached draft until a separate dirty review discarded it. Both Markdown files retained their original SHA-256 hashes and the launcher exited.
