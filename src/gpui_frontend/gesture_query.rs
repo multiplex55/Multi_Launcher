@@ -105,6 +105,16 @@ fn query_outcome(action: Action) -> Option<CommandOutcome> {
     }
 }
 
+fn is_launcher_toggle(action: &Action) -> bool {
+    parse_command(action.clone(), None, ActivationSource::Gesture).is_ok_and(|invocation| {
+        matches!(invocation.command, Command::Launcher(multi_launcher::commands::LauncherCommand::Toggle))
+    })
+}
+
+pub(super) const fn toggle_destination(visible: bool) -> bool {
+    !visible
+}
+
 #[derive(Clone)]
 pub(super) struct Request {
     pub owner: Arc<GpuiGestureOwner>,
@@ -147,8 +157,8 @@ mod tests {
     use super::super::ForegroundIdentity;
     use super::super::query_set_outcome_text;
     use super::{
-        committed_return_target, owns_native_show, query_outcome, receipt_current,
-        supersedes_pending_gesture,
+        committed_return_target, is_launcher_toggle, owns_native_show, query_outcome,
+        receipt_current, supersedes_pending_gesture, toggle_destination,
     };
     use multi_launcher::actions::Action;
     use multi_launcher::commands::{QueryPolicy, VisibilityPolicy};
@@ -188,7 +198,8 @@ mod tests {
             action: "launcher:toggle".into(),
             args: None,
         };
-        assert!(query_outcome(other).is_none());
+        assert!(query_outcome(other.clone()).is_none());
+        assert!(is_launcher_toggle(&other));
         let multiline = Action {
             label: "gesture".into(),
             desc: "Mouse gesture".into(),
@@ -196,6 +207,11 @@ mod tests {
             args: None,
         };
         assert!(query_set_outcome_text(&query_outcome(multiline).unwrap()).is_none());
+    }
+    #[test]
+    fn gesture_toggle_uses_the_opposite_visibility_edge() {
+        assert!(toggle_destination(false));
+        assert!(!toggle_destination(true));
     }
     #[test]
     fn established_visibility_requests_take_priority_over_gestures() {
@@ -282,7 +298,9 @@ impl RootWindow {
                             ) && native_window_is_valid(NativeWindow {
                                 identity: request.source(),
                             }) {
-                                if request.outcome().is_some() {
+                                if is_launcher_toggle(&request.release.action) {
+                                    root.root_visibility.queue_visible(RootVisibilityRequest::GestureToggle(request));
+                                } else if request.outcome().is_some() {
                                     root.root_visibility.queue_visible(RootVisibilityRequest::GestureQuery(request));
                                 } else {
                                     root.start_gesture_external(request, cx);

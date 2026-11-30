@@ -15971,6 +15971,7 @@ struct RootVisibility {
 
 enum RootVisibilityRequest {
     GestureQuery(gesture_query::Request),
+    GestureToggle(gesture_query::Request),
     DockHash(hash_dock::Reveal),
     DockUtility(utility_mount::UtilityKind, hash_dock::UtilityReveal),
     DockNote(note_editor_host::DockReveal),
@@ -16450,9 +16451,16 @@ impl RootWindow {
 }
 
 impl RootVisibilityRequest {
+    fn gesture(&self) -> Option<&gesture_query::Request> {
+        match self {
+            Self::GestureQuery(request) | Self::GestureToggle(request) => Some(request),
+            _ => None,
+        }
+    }
+
     fn is_current(&self, revision: u64, visible: bool, newer_pending: bool) -> bool {
         match self {
-            Self::GestureQuery(request) => request.revision == revision && request.owner.is_current(&request.release) && !newer_pending,
+            Self::GestureQuery(request) | Self::GestureToggle(request) => request.revision == revision && request.owner.is_current(&request.release) && !newer_pending,
             Self::DockHash(reveal) => reveal.gesture.visibility_revision == revision && !newer_pending,
             Self::DockUtility(_, reveal) => reveal.gesture.visibility_revision == revision && reveal.mount.is_current() && !newer_pending,
             Self::DockNote(reveal) => reveal.target.gesture.visibility_revision == revision && !newer_pending,
@@ -16470,7 +16478,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -16491,7 +16499,7 @@ impl RootVisibility {
     #[cfg(windows)]
     fn has_current_established_request(&self) -> bool {
         let Ok(pending) = self.requested_visible.lock() else { return true; };
-        pending.as_ref().is_some_and(|request| !matches!(request, RootVisibilityRequest::GestureQuery(_))
+        pending.as_ref().is_some_and(|request| request.gesture().is_none()
             && request.is_current(self.request_revision.load(Ordering::Acquire), self.visible.load(Ordering::Acquire), false))
     }
     fn new() -> Self {
@@ -16610,9 +16618,10 @@ impl RootVisibility {
             let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _)))
                 && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
-                matches!(pending.as_ref(), Some(RootVisibilityRequest::GestureQuery(_))),
-                matches!(&request, RootVisibilityRequest::GestureQuery(_)),
-                pending.as_ref().is_some_and(|pending| match pending { RootVisibilityRequest::GestureQuery(request) => request.owner.is_current(&request.release), _ => false }));
+                pending.as_ref().and_then(RootVisibilityRequest::gesture).is_some(),
+                request.gesture().is_some(),
+                pending.as_ref().and_then(RootVisibilityRequest::gesture)
+                    .is_some_and(|request| request.owner.is_current(&request.release)));
             if !request.is_current(
                 self.request_revision.load(Ordering::Acquire),
                 self.visible.load(Ordering::Acquire),
@@ -16741,6 +16750,10 @@ impl RootVisibility {
                 if !request.current(request.root, current_foreground_identity(), self.request_revision.load(Ordering::Acquire), false) { return None; }
                 true
             }
+            RootVisibilityRequest::GestureToggle(request) => {
+                if !request.current(request.root, current_foreground_identity(), self.request_revision.load(Ordering::Acquire), false) { return None; }
+                gesture_query::toggle_destination(self.visible.load(Ordering::Acquire))
+            }
             RootVisibilityRequest::DockHash(_) => true,
             RootVisibilityRequest::DockUtility(_, _) => true,
             RootVisibilityRequest::DockNote(_) => true,
@@ -16864,9 +16877,10 @@ fn submit_root_activation_request(
     expected_foreground: Option<ForegroundIdentity>,
     turn: &invocation::Turn,
     guard_pending: bool,
+    request_current: impl Fn() -> bool,
 ) -> bool {
     let current = || turn.current() && reveal_edge_is_current(visibility.is_current(revision, desired_visible),
-        guard_pending && turn.pending());
+        guard_pending && turn.pending()) && request_current();
     if !current() || !native_window_is_valid(target) {
         return false;
     }
@@ -18436,22 +18450,22 @@ pub(crate) fn run_foundation_window(
                         );
                     }
 
-                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_))) {
+                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_) | RootVisibilityRequest::GestureToggle(_))) {
                         visibility.current_visible_revision(native_window).is_some()
                     } else { visibility.visible.load(Ordering::Acquire) };
                     let hotkey_for_conditional = requested_visible.as_ref()
                         .is_some_and(|request| request.superseded_by_hotkey(|| turn.take()));
-                    let gesture_request = requested_visible.as_ref().and_then(|request| match request {
-                        RootVisibilityRequest::GestureQuery(request) => Some(request.clone()), _ => None,
-                    });
+                    let gesture_toggle = matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::GestureToggle(_)));
+                    let gesture_request = requested_visible.as_ref().and_then(RootVisibilityRequest::gesture).cloned();
                     let gesture_outcome = gesture_request.as_ref().and_then(|request| request.outcome()).filter(|outcome| query_set_outcome_text(outcome).is_some());
                     let gesture_prior_state = gesture_request.as_ref().and_then(|_| gesture_query::prior_window_state(native_window));
                     let gesture_destination_available = gesture_request.as_ref().is_none_or(|request| {
                         (request.source().process_id != std::process::id() || request.source() == native_window.identity)
-                            && gesture_outcome.is_some() && gesture_prior_state.is_some()
-                            && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
-                                root.native_window == Some(native_window) && root.gesture_query_destination_available(window, cx)
-                            }).unwrap_or(false)
+                            && gesture_prior_state.is_some()
+                            && (gesture_toggle || gesture_outcome.is_some()
+                                && update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                                    root.native_window == Some(native_window) && root.gesture_query_destination_available(window, cx)
+                                }).unwrap_or(false))
                     });
                     let gesture_current = gesture_request.as_ref().is_none_or(|request| request.current(
                         native_window, current_foreground_identity(), visibility.request_revision.load(Ordering::Acquire),
@@ -18574,7 +18588,8 @@ pub(crate) fn run_foundation_window(
                             continue;
                         };
                     let (foreground, snippet_origin) = if let Some(request) = &gesture_request {
-                        (Some(request.source()), None)
+                        let source = Some(request.source());
+                        (source, (gesture_toggle && desired_visible).then(|| capture_snippet_origin(source)).flatten())
                     } else if let Some(reveal) = &dock_note_reveal {
                         (reveal.gesture.foreground_authorized.then_some(reveal.gesture.source.identity), None)
                     } else if let Some(reveal) = &dock_calculation_pad_reveal {
@@ -18598,16 +18613,24 @@ pub(crate) fn run_foundation_window(
                         continue;
                     }
                     let checked_hotkey_reveal = hotkey_toggle && desired_visible && !was_visible;
-                    let checked_gesture_reveal = gesture_request.is_some();
+                    let checked_gesture_reveal = desired_visible && gesture_request.is_some();
+                    let checked_gesture_query = checked_gesture_reveal && !gesture_toggle;
                     let gesture_still_current = || turn.current() && gesture_request.as_ref().is_none_or(|request| {
-                        visibility.is_current(revision, true) && request.owner.is_current(&request.release) && request.root == native_window
+                        visibility.is_current(revision, desired_visible) && request.owner.is_current(&request.release) && request.root == native_window
                             && native_window_is_valid(native_window)
                             && current_foreground_identity() == Some(request.source())
                             && native_window_is_valid(NativeWindow { identity: request.source() })
                             && !restart_admission_for_hotkey.is_fenced() && !turn.pending() && !visibility.has_current_established_request()
                     });
-                    if checked_gesture_reveal && !gesture_still_current() {
-                        let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                    let rollback_gesture = || {
+                        if checked_gesture_reveal {
+                            let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible);
+                        } else {
+                            visibility.revert_if_current(revision, desired_visible);
+                        }
+                    };
+                    if gesture_request.is_some() && !gesture_still_current() {
+                        rollback_gesture();
                         continue;
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
@@ -18651,7 +18674,7 @@ pub(crate) fn run_foundation_window(
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
                     if checked_gesture_reveal && !gesture_still_current() { let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue; }
-                    if checked_gesture_reveal && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
+                    if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
                     if root_placement::should_place_reveal(was_visible, desired_visible, visibility.is_current(revision, desired_visible)) {
@@ -18676,10 +18699,10 @@ pub(crate) fn run_foundation_window(
                                 && native_window_is_valid(NativeWindow { identity: expected }))
                     ));
                     if !reveal_current() {
-                        if checked_gesture_reveal { let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
                         continue;
                     }
-                    if checked_gesture_reveal && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
+                    if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
                     let switch_hide_accepted = switch_hide.is_some();
@@ -18962,7 +18985,7 @@ pub(crate) fn run_foundation_window(
                         }
                     };
                     if !reveal_current() {
-                        if checked_gesture_reveal { let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
                         continue;
                     }
                     if !visibility.is_current(revision, desired_visible) {
@@ -19014,10 +19037,10 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if !reveal_current() {
-                        if checked_gesture_reveal { let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
                         continue;
                     }
-                    if checked_gesture_reveal && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
+                    if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
@@ -19084,25 +19107,35 @@ pub(crate) fn run_foundation_window(
                         show_request_is_current.then_some(native_window)
                     } else if should_restore
                         && foreground_after_transition == Some(native_window.identity)
+                        && gesture_request.as_ref().is_none_or(|request| {
+                            request.owner.is_current(&request.release)
+                                && !restart_admission_for_hotkey.is_fenced()
+                                && !visibility.has_current_established_request()
+                        })
                     {
                         return_target.map(|identity| NativeWindow { identity })
                     } else {
                         None
                     };
                     let mut root_activation_accepted = false;
-                    if let Some(request) = &gesture_request {
+                    if let Some(request) = gesture_request.as_ref().filter(|_| desired_visible) {
                         let mut committed = false;
-                        let destination_available = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false);
+                        let destination_available = gesture_toggle || update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false);
                         if destination_available && gesture_still_current() && visibility.is_current(revision, true) {
                             root_activation_accepted = if request.source() == native_window.identity {
                                 current_foreground_identity() == Some(native_window.identity)
                             } else {
-                                activate_native_window(native_window).is_ok() && current_foreground_identity() == Some(native_window.identity)
+                                // USER32 can accept an activation before foreground readback changes.
+                                // A query still needs exact foreground before editing Search.
+                                activate_native_window(native_window).is_ok()
+                                    && (gesture_toggle || current_foreground_identity() == Some(native_window.identity))
                             };
                         }
                         if root_activation_accepted && visibility.is_current(revision, true) && request.owner.is_current(&request.release)
                             && !turn.pending() && !restart_admission_for_hotkey.is_fenced() {
-                            committed = update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
+                            committed = if gesture_toggle {
+                                turn.current() && native_window_is_valid(native_window) && !visibility.has_current_established_request()
+                            } else { update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| {
                                 if root.native_window != Some(native_window) || current_foreground_identity() != Some(native_window.identity)
                                     || !visibility.is_current(revision, true) || !request.owner.is_current(&request.release)
                                     || root.restart_admission.is_fenced() || turn.pending() || visibility.has_current_established_request()
@@ -19112,7 +19145,7 @@ pub(crate) fn run_foundation_window(
                                 if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) { root.launcher_search_error = Some(error); return false; }
                                 cx.notify();
                                 true
-                            }).unwrap_or(false);
+                            }).unwrap_or(false) };
                         }
                         if committed {
                             return_target = gesture_query::committed_return_target(return_target, request.source(), native_window.identity);
@@ -19345,6 +19378,9 @@ pub(crate) fn run_foundation_window(
                         let expected_foreground = foreground_after_transition;
                         let visibility = visibility.clone();
                         let activation_turn = turn.clone();
+                        let guard_activation_pending = checked_hotkey_reveal || (gesture_toggle && gesture_request.is_some());
+                        let gesture_return = gesture_request.as_ref().filter(|_| gesture_toggle && !desired_visible).cloned();
+                        let restart_admission = restart_admission_for_hotkey.clone();
                         root_activation_accepted = cx.background_executor()
                             .spawn(async move {
                                 submit_root_activation_request(
@@ -19354,7 +19390,14 @@ pub(crate) fn run_foundation_window(
                                     target,
                                     expected_foreground,
                                     &activation_turn,
-                                    checked_hotkey_reveal,
+                                    guard_activation_pending,
+                                    || gesture_return.as_ref().is_none_or(|request| {
+                                        request.owner.is_current(&request.release)
+                                            && !restart_admission.is_fenced()
+                                            && !visibility.has_current_established_request()
+                                            && native_window_is_valid(request.root)
+                                            && native_window_is_valid(NativeWindow { identity: request.source() })
+                                    }),
                                 )
                             })
                             .await;
