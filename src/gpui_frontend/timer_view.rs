@@ -191,7 +191,7 @@ impl TimerView {
         cx: &mut Context<Self>,
         values: [&str; 5],
     ) -> timer_host::Inputs {
-        let duration = cx.new(|cx| InputState::new(window, cx).default_value(values[0]).placeholder("Duration (for example 5m)"));
+        let duration = cx.new(|cx| InputState::new(window, cx).default_value(values[0]));
         let label = cx.new(|cx| InputState::new(window, cx).default_value(values[1]).placeholder("Label (optional)"));
         let hours = cx.new(|cx| InputState::new(window, cx).default_value(values[2]).placeholder("Hours"));
         let minutes = cx.new(|cx| InputState::new(window, cx).default_value(values[3]).placeholder("Minutes"));
@@ -1607,10 +1607,11 @@ impl Render for TimerView {
             let picker_disabled = busy || self.rehosting || (self.alarm && !current_text.trim().is_empty()
                 && multi_launcher::plugins::timer::parse_alarm_spec(&current_text).is_err());
             panel = panel
-                .children(
-                    self.alarm
-                        .then(|| Label::new("Time: HH:MM, 1d HH:MM, or YYYY-MM-DD HH:MM")),
-                )
+                .child(Label::new(if self.alarm {
+                    "Time: HH:MM, 1d HH:MM, or YYYY-MM-DD HH:MM"
+                } else {
+                    "Duration (for example 5m)"
+                }))
                 .child(
                     Input::new(&inputs.duration)
                         .readonly(busy || self.rehosting)
