@@ -2642,6 +2642,47 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn render_member_order(
+        &self,
+        index: usize,
+        expected: Arc<MmWorkspace>,
+        member: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let revision = self.revision;
+        let mut actions = div().flex().gap_1();
+        for (direction, destination) in [
+            ("up", member.checked_sub(1)),
+            ("down", (member + 1 < expected.windows.len()).then_some(member + 1)),
+        ] {
+            let mount = self.mount.clone();
+            let expected = expected.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("mm-member-{index}-{member}-{direction}")))
+                    .label(format!("Move window {} {direction}", member + 1))
+                    .small()
+                    .disabled(self.pending || self.capture_slot.is_some() || destination.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let Some(destination) = destination else { return; };
+                        if view.pending || view.capture_slot.is_some() || view.review.is_some()
+                            || view.editing() || !mount.is_current() || !mount.matches(&view.mount)
+                            || !view.current(window, cx)
+                            || !row_current(&view.rows, index, &expected, revision, view.revision)
+                        {
+                            return;
+                        }
+                        view.retire_auto_reconnect();
+                        view.overlays.clear();
+                        view.rows[index].windows.swap(member, destination);
+                        view.revision = view.revision.wrapping_add(1);
+                        cx.notify();
+                    })),
+            );
+        }
+        actions
+    }
+
+    #[inline(never)]
     fn render_delete_member(
         &self,
         index: usize,
@@ -2814,7 +2855,9 @@ impl MultiManagerView {
                         entry.home_rect,
                         entry.target_rect
                     )));
-                    card = card.child(member);
+                    card = card.child(member.child(
+                        self.render_member_order(index, shared_row.clone(), window_index, cx),
+                    ));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
                     for binding in bindings.iter().filter(|binding| {

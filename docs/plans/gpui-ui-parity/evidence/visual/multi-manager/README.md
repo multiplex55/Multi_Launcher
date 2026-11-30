@@ -61,3 +61,7 @@ The November 30 locked Windows build from `b70caa38d` with member deletion appli
 ## Workspace hotkey authoring
 
 The locked Windows artifact built from `dd2dd5e93` with the workspace hotkey editor had SHA-256 `40E53B72286C4EDF8276302D341C0B262CA0DB69C2E22E8DD58B0FADF8A88D9B`. In the disposable workspace, Set remained disabled when the key field contained Ctrl+F10. Selecting the Ctrl modifier and entering F10 produced the valid Ctrl+F10 draft. Save persisted the typed hotkey. Reset and Save cleared it again. The workspace runtime was disabled for this authoring replay.
+
+## Member ordering
+
+The locked Windows artifact built from `1f14eecf0` with member ordering applied had SHA-256 `FACDCD3DF8CA1A42D65C1210F1786F075954428DE91284FAE32CD37FE005291F`. The three-member workspace exposed Move Up and Move Down with the outer boundaries disabled. Moving the first member down exchanged the first and second members in the draft. Save persisted the new order and preserved the third member.
