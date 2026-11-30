@@ -164,7 +164,7 @@ const TITLE_HEIGHT: f32 = 36.0;
 
 pub(super) const WAIT: &str = "Save or discard the MultiManager workspace or paths draft before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 352.0,
+    width: 430.0,
     height: 420.0,
 };
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
