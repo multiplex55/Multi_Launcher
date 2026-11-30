@@ -2491,6 +2491,8 @@ Locked `fast-dev` library and integrated library/launcher checks passed in 1m 05
 
 Stage 2. Paired 1516 × 937 Windows replay remains open with matching scale and both Paste Sequences shortcuts disabled. Use the owned History and Notes profiles. Verify that Save affects the next request without restart, Cancel preserves the selected owned data, the unchecked setting chooses the guarded direct path, and egui reads back both saved values.
 
+The History portion passed on the locked `b4e66aa9c` Windows artifact, SHA-256 `DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175`. The 1516 × 937 disposable profiles disabled both Paste Sequence shortcuts and held one synthetic History entry. GPUI `hi clear` requested Cancel-first confirmation and Cancel preserved the bytes. Saving confirmation off in compact native Actions and Feedback allowed the next request in the same process to clear the synthetic entry, leaving only its `history:clear` audit. Stock egui opened separate copies with each saved setting, asked for confirmation with it enabled and preserved the bytes on Cancel, then cleared directly with it disabled and retained its audit. The paired Note Remove scenario remains open.
+
 Continue P0.16 checked stock `tmp clear` through the canonical Temporary Files store.
 
 ### P0.16 checked Temporary Files Clear
