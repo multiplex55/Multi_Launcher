@@ -1216,3 +1216,7 @@ Locked fast-dev launcher build passed in 33.09 seconds. Windows replay transferr
 ## P0.18 Windows Mouse Gestures native authoring and delete
 
 The locked Windows candidate opened the attached manager from `mg edit`. Add and Rename created a disposable row. An unsaved direction sequence survived Pop Out, where the editor rejected whitespace-separated tokens and accepted contiguous `LUR`. The exact row then appeared as saved. Canceling Delete kept it. Dock retired the native window and preserved the saved row and selection. Confirming Delete on that row removed it from the docked catalog and canonical gesture file.
+
+## P0 Windows three-tool floating workspace
+
+The Windows launcher at 1516 × 937 opened Hash Generator, an exact Markdown Note and Timer in succession through Search. The accessibility tree exposed all three attached frames in the same root. Popping out Timer created a separate native window while the Hash and Note frames stayed mounted. Dock retired the native Timer and returned the third attached frame. The launcher exited after the replay. Concurrent movement, geometry and focus arbitration were outside this replay.
