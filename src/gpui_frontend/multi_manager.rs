@@ -3238,10 +3238,12 @@ impl RootWindow {
             return;
         }
         if !self.retire_clean_multi_manager_paths(cx) { return; }
+        let auto_save = self.search_catalog.multi_manager_settings.auto_save;
         let view = if let Some(view) = &self.multi_manager_view {
             let view = view.clone();
             view.update(cx, |view, cx| {
                 if !view.open {
+                    view.auto_save = auto_save;
                     view.open = true;
                     view.mount = view.owner.attach();
                     view.reload(cx);

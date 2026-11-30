@@ -50,6 +50,7 @@ pub(super) struct PathsView {
     auto_reconnect_on_load: bool,
     ignore_launcher_capture: bool,
     runtime_enabled: bool,
+    auto_save: bool,
     revision: u64,
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
@@ -109,6 +110,7 @@ impl PathsView {
             auto_reconnect_on_load: true,
             ignore_launcher_capture: true,
             runtime_enabled: true,
+            auto_save: true,
             revision: 0,
             workspace,
             bindings,
@@ -134,6 +136,7 @@ impl PathsView {
                 || baseline.auto_reconnect_on_load != self.auto_reconnect_on_load
                 || baseline.ignore_launcher_capture != self.ignore_launcher_capture
                 || baseline.runtime_enabled != self.runtime_enabled
+                || baseline.auto_save != self.auto_save
                 || self.hotkey_poll_value(cx) != Some(baseline.hotkey_poll_ms)
         })
     }
@@ -326,6 +329,7 @@ impl PathsView {
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                         view.runtime_enabled = snapshot.runtime_enabled;
+                        view.auto_save = snapshot.auto_save;
                         view.hotkey_poll.update(cx, |input, cx| {
                             input.set_value(snapshot.hotkey_poll_ms.to_string(), window, cx);
                         });
@@ -470,6 +474,7 @@ impl PathsView {
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let ignore_launcher_capture = self.ignore_launcher_capture;
         let runtime_enabled = self.runtime_enabled;
+        let auto_save = self.auto_save;
         let Some(hotkey_poll_ms) = self.hotkey_poll_value(cx)
             .filter(|value| *value == baseline.hotkey_poll_ms || (10..=5000).contains(value))
         else {
@@ -529,11 +534,11 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.auto_save == auto_save && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
-            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
+            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, auto_save, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
             let task = cx.background_executor().spawn(async move { receiver.recv() });
             cx.spawn(async move |weak, cx| { let _permit = permit; let result = task.await; workers.acknowledge_boolean_preference_save(token.id()); let Some(entity) = weak.upgrade() else { return; };
                 let fallback = mount.clone();
@@ -541,7 +546,7 @@ impl PathsView {
                     if !mount.is_current() || !mount.matches(&view.mount) || !view.pending || view.attempt != attempt { return; }
                     view.pending = false; view.lease = None; view.blur = None; view.active = None;
                     match result {
-                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms => {
+                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms && ack.snapshot.auto_save == auto_save => {
                             let adopted = root.update(cx, |root, cx| {
                                 if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
                                 if paths_changed {
@@ -556,6 +561,7 @@ impl PathsView {
                                     workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
                                 }
                                 root.search_catalog.multi_manager_settings.enabled = runtime_enabled;
+                                root.search_catalog.multi_manager_settings.auto_save = auto_save;
                                 root.search_catalog.multi_manager_settings.hotkey_poll_ms = hotkey_poll_ms;
                                 root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
@@ -662,6 +668,33 @@ impl Render for PathsView {
 }
 
 impl PathsView {
+    fn auto_save_preference(&self, cx: &mut Context<Self>) -> Checkbox {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let weak = cx.weak_entity();
+        let checked = self.auto_save;
+        Checkbox::new("mm-auto-save")
+            .checked(checked)
+            .disabled(self.pending || self.uncertain || self.baseline.is_none())
+            .accessibility_label("Auto-save")
+            .on_change(move |state, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount)
+                        || view.revision != revision || view.pending || view.uncertain
+                        || view.baseline.is_none() || !view.current(window, cx)
+                    {
+                        return;
+                    }
+                    view.auto_save = state == CheckboxState::Checked;
+                    view.revision = view.revision.wrapping_add(1);
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(preference_indicator(checked, false, appearance::current(cx).palette))
+                .child(Label::new("Auto-save")))
+    }
+
     #[inline(never)]
     fn render_fields(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let checkbox_mount = self.mount.clone();
@@ -691,6 +724,7 @@ impl PathsView {
                     .aria_label("Bindings path")
                     .readonly(self.pending || self.uncertain || self.baseline.is_none()),
             )
+            .child(self.auto_save_preference(cx))
             .child(
                 Checkbox::new(SharedString::from(format!("mm-auto-reconnect-{:?}-{revision}", cx.entity_id())))
                     .checked(checked)
