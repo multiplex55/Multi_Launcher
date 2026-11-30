@@ -1110,3 +1110,7 @@ On the same locked Windows executable, `cs edit replay-literal` opened the saved
 ## P0.08 Windows Snippets automatic clipboard context
 
 On the locked Windows executable, `cs replay-auto` expanded the saved automatic clipboard placeholder into `Captured [Fixture Ω 97]` and published that exact Unicode text. History and Usage recorded one activation by alias without the captured text. The catalog SHA-256 remained unchanged and the original clipboard text was restored.
+
+## P0.08 Windows foreground title probe
+
+The scoped Ctrl+Alt+F11 chord hid the locked GPUI launcher. The desktop controller did not reveal it when sending the chord from the owned Notepad document, including after focusing that document. No Snippet Run was dispatched, so this probe gives no evidence about title substitution. Reuse the previously verified measured-duration invocation when replaying the title path. The disposable processes were retired and the clipboard text was restored.
