@@ -73,3 +73,9 @@ The locked Windows artifact built from `e72d1d018` with the capture exclusion ch
 A second Windows replay on the same artifact verified the capture behavior in both modes. With exclusion enabled, synthetic Enter on the foreground launcher added no member. After changing the setting and saving in the same process, synthetic Enter on that same foreground launcher added exactly one draft member. Discard restored the original three-member workspace, and the exclusion preference was saved back to enabled.
 
 The same locked artifact also saved the option in a disposable profile with a legacy positional MultiManager settings array. The attached form acknowledged the save, and a comparison of all eleven slots showed that only slot 10 changed. The original disposable settings file was restored byte-for-byte after exit.
+
+## Capture Home and Target
+
+The locked Windows artifact built from `c9db6d1d1` with member geometry capture had SHA-256 `E89403A4FF76B98D2A35140B9695E5689BD7069F86E0066982B895CEF39B8087`. Reconnect found the owned Alpha window. Capture Home read its native rectangle at 780,450. After moving the fixture, Capture Target read 900,510 in the same draft. One Save persisted both 420 × 240 rectangles on the exact member. The unrelated members remained unbound.
+
+The focused Nextest run for positional MultiManager capture exclusion and startup reconnect passed both tests.

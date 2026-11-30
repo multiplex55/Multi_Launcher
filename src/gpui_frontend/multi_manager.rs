@@ -4,6 +4,7 @@ mod capture_queue;
 mod desktops;
 mod hotkey_edit;
 mod member_edit;
+mod member_geometry;
 mod titles;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
@@ -281,6 +282,7 @@ pub(super) struct MultiManagerView {
     restore_intent: Option<RestoreIntent>,
     restore_lease: Option<Arc<AtomicBool>>,
     rename: Option<(usize, MmWorkspace, u64)>,
+    geometry_binding: Option<member_geometry::GeometryBinding>,
     hotkey_edit: Option<hotkey_edit::Draft>,
     hotkey_edit_epoch: u64,
     member_edit: Option<member_edit::MemberDraft>,
@@ -1034,6 +1036,7 @@ impl MultiManagerView {
             restore_intent: None,
             restore_lease: None,
             rename: None,
+            geometry_binding: None,
             hotkey_edit: None,
             hotkey_edit_epoch: 0,
             member_edit: None,
@@ -2857,6 +2860,8 @@ impl MultiManagerView {
                     )));
                     card = card.child(member.child(
                         self.render_member_order(index, shared_row.clone(), window_index, cx),
+                    ).child(
+                        self.render_member_geometry(index, shared_row.clone(), window_index, cx),
                     ));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
