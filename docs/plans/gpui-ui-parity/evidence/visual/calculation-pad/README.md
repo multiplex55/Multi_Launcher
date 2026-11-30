@@ -23,3 +23,7 @@ The Config disclosure candidate built over `2c4e38950` used SHA-256 `9BEE1636C4B
 - [GPUI compact view with wrapped result actions](gpui/two-line-config-compact.jpg)
 
 The saved-document candidate built over `964c9bde4` used SHA-256 `653768D8743ED907383D48644DE7CCD3B77DB1C992FEA2AAD7B35B2DF285DD9B`. Save As persisted the synthetic Pad and immediately added its Open row to Saved Pads. New returned to an empty document. Opening the newly listed Pad without Refresh restored both source lines and recomputed 12 and 36.
+
+On the saved-document candidate, switching from Automatic to Manual and editing `r1 * 3` to `r1 * 4` kept the prior 12 and 36 results visible as stale. Copy All and both per-row copy actions were disabled. Calculate returned 12 and 48 and restored current result actions. Switching back to Automatic and entering `r1 * 5` computed 60 without pressing Calculate. The synthetic draft was discarded.
+
+- [GPUI manual stale results](gpui/manual-stale-results.jpg)
