@@ -12,3 +12,7 @@ The corrected GPUI candidate built over `16e572387` used SHA-256 `6A447FDE7F17AA
 
 - [GPUI source before scrolling](gpui/two-line-source.jpg)
 - [GPUI results after scrolling](gpui/two-line-results.jpg)
+
+The side-by-side candidate built over `4c4e555eb` used SHA-256 `A4077D58CD09A938D9C2E497D26E544E242EC172ACADE021EE6585B97F2D0FD1`. At the same default attached size, Source and Results showed both inputs and both values without scrolling. Dirty Pop Out retained the two-line calculation and its results. Dock retired the native window and restored both values in the attached Pad. Compact resizing and stock Config Menu grouping remain open.
+
+- [GPUI side-by-side two-line calculation](gpui/two-line-side-by-side.jpg)

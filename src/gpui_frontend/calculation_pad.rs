@@ -2601,6 +2601,7 @@ impl CalculationPadView {
                             id.get()
                         )))
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                             let modifiers = event.keystroke.modifiers;
@@ -2804,19 +2805,39 @@ impl Render for CalculationPadView {
                 })),
         );
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
-        panel = panel.child(Textarea::new(&self.editor).readonly(controls_pending).aria_label("Calculation Pad source"))
+        let source = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(Label::new("Source"))
+            .child(
+                Textarea::new(&self.editor)
+                    .readonly(controls_pending)
+                    .aria_label("Calculation Pad source"),
+            );
+        let mut results = div()
+            .id("calculation-pad-results-pane")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(Label::new("Results"))
             .child(Label::new(format!("Calculation: {status}")));
+        if stale {
+            results = results.child(Label::new("Results are out of date."));
+        }
+        let results = self.render_results(results, displayed, pending.is_some(), current_evaluation, stale, cx);
+        panel = panel.child(div().flex().gap_3().w_full().child(source).child(results));
         panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
         panel = panel.child(self.render_controls(basis, policy, controls_pending, current_evaluation, pending, document_revision, cx));
         panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
-        if stale {
-            panel = panel.child(Label::new("Results are out of date."));
-        }
-        self.render_results(panel, displayed, pending.is_some(), current_evaluation, stale, cx)
-            .into_any_element()
+        panel.into_any_element()
     }
 }
 
