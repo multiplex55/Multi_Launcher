@@ -1150,3 +1150,5 @@ This replay, the paired layouts, canonical creation and saving, independent dirt
 ## P0.10 Windows MultiManager hotkey polling setting
 
 On the locked Windows launcher from the Quick Notes fix, `mm settings` opened the attached editor and read the seeded 50 ms interval. Saving 9 ms showed its range validation and preserved the settings file byte-for-byte. Saving 75 ms updated the canonical MultiManager interval and preserved every other setting in that group. Closing and reopening the form in the same process read back 75 ms. This replay covered validation and persistence of the preference.
+
+The same candidate refused a stale Save after another process changed the interval from 75 to 90 ms. The form retained its unsaved 125 ms draft, requested reload, and preserved the external file byte-for-byte. Cancel and reopen adopted 90 ms in the same launcher process.
