@@ -39,3 +39,7 @@ Reconnect Windows matched one window. Save HWND Snapshot wrote exactly the fixtu
 ## Live window title refresh
 
 The November 30 locked Windows artifact built from `bc26e4373` with Refresh Titles applied had SHA-256 `12E9D32892DE70D6F7B410CCFF4A6C33ECB5582C8FE5A2BCFD5F809AB690656B`. Reconnect matched the disposable Windows Forms window. After changing its native caption, Refresh Titles reported one live title and the expanded member showed the new caption. The toolbar stayed Saved and the workspace file hash was unchanged.
+
+## Per-member recapture
+
+The November 30 locked Windows artifact built from `35ccb7be7` with the per-member recapture change had SHA-256 `9D4703D6BB034C9DE89C6C8AEDC5E9FB0755D70F81564B49872387D3E3E1732C`. In the compact attached frame, Recapture window 1 armed the checked hook. Synthetic Enter was sent only after confirming the owned replacement window was foreground. The draft still contained exactly one member and the store retained the original title until Save. Save persisted the replacement title and preserved the original alias and Home and Target rectangles. Recapture All and queue skip and cancellation remain open.

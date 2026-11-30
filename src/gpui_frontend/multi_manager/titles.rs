@@ -10,7 +10,7 @@ pub(super) struct LiveTitles {
 }
 
 impl MultiManagerView {
-    fn member_native(
+    pub(super) fn member_native(
         &self,
         index: usize,
         row: &MmWorkspace,

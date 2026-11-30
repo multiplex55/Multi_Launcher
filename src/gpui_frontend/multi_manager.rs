@@ -5,7 +5,7 @@ mod member_edit;
 mod titles;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
-    model::{MmWorkspace, new_workspace_id},
+    model::{MmWorkspace, PendingCaptureAction, new_workspace_id},
     state,
     store::{self, CheckedWorkspaceSnapshot},
 };
@@ -336,6 +336,7 @@ impl MultiManagerView {
         index: usize,
         expected: &MmWorkspace,
         revision: u64,
+        member: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -345,6 +346,7 @@ impl MultiManagerView {
             || !row_current(&self.rows, index, expected, revision, self.revision)
             || expected.id.is_empty()
             || expected.disabled
+            || member.is_some_and(|member| expected.windows.get(member).is_none())
             || !expected.valid
             || self.rows.iter().filter(|row| row.id == expected.id).count() != 1
         {
@@ -505,18 +507,43 @@ impl MultiManagerView {
                     Ok((captured, identity)) if multi_launcher::window_catalog::native_window_identity(captured.hwnd).as_ref() == Some(&identity) => {
                         let mut shadow = view.rows.clone();
                         for row in &mut shadow { for window in &mut row.windows { window.hwnd = 0; window.binding_verified = false; } }
-                        let duplicate = view.capture_identities.iter().any(|item| view.rows.iter().any(|row| row.windows.iter().any(|window| window.hwnd == item.hwnd)) && *item == identity && multi_launcher::window_catalog::native_window_identity(item.hwnd).as_ref() == Some(item))
-                            || overlay_has_live_identity(&view.overlays, &view.rows, view.revision, identity, |native| multi_launcher::window_catalog::native_window_identity(native.hwnd) == Some(native));
-                        let action = multi_launcher::multi_manager::model::PendingCaptureAction::CaptureOneWindow { workspace_id: expected.id.clone() };
-                        if !duplicate && multi_launcher::multi_manager::apply_capture::apply_capture_to_workspaces(&mut shadow, &action, captured) == multi_launcher::multi_manager::apply_capture::ApplyCaptureResult::Applied {
-                            if let Some(window) = shadow[index].windows.pop() {
+                        let duplicate = view.rows.iter().enumerate().any(|(row_index, row)| {
+                            row.windows.iter().enumerate().any(|(member_index, _)| {
+                                (row_index != index || member != Some(member_index))
+                                    && view.member_native(row_index, row, member_index) == Some(identity)
+                            })
+                        }) || (member.is_none()
+                            && overlay_has_live_identity(&view.overlays, &view.rows, view.revision, identity, |native| {
+                                multi_launcher::window_catalog::native_window_identity(native.hwnd) == Some(native)
+                            }));
+                        let workspace_id = expected.id.clone();
+                        let action = match member {
+                            Some(window_index) => PendingCaptureAction::RecaptureWindow { workspace_id, window_index },
+                            None => PendingCaptureAction::CaptureOneWindow { workspace_id },
+                        };
+                        if !duplicate
+                            && multi_launcher::multi_manager::apply_capture::apply_capture_to_workspaces(
+                                &mut shadow, &action, captured,
+                            ) == multi_launcher::multi_manager::apply_capture::ApplyCaptureResult::Applied
+                        {
+                            let windows = &mut shadow[index].windows;
+                            if let Some(member) = member {
+                                view.rows[index].windows[member] = std::mem::take(&mut windows[member]);
+                            } else if let Some(window) = windows.pop() {
                                 view.rows[index].windows.push(window);
-                                view.capture_identities.push(identity);
-                                view.overlays.clear();
-                                view.revision = view.revision.wrapping_add(1);
-                                view.message = Some("Window captured. Save to keep the workspace change.".into());
                             }
-                        } else { view.message = Some("That window is already captured.".into()); }
+                            view.capture_identities.retain(|old| old.hwnd != identity.hwnd);
+                            view.capture_identities.push(identity);
+                            view.overlays.clear();
+                            view.revision = view.revision.wrapping_add(1);
+                            view.message = Some(if member.is_some() {
+                                "Window recaptured. Save to keep the workspace change."
+                            } else {
+                                "Window captured. Save to keep the workspace change."
+                            }.into());
+                        } else {
+                            view.message = Some("That window is already captured.".into());
+                        }
                     }
                     Ok(_) => view.message = Some("The captured window changed before it could be added.".into()),
                     Err(error) => view.message = Some(error),
@@ -1931,7 +1958,7 @@ impl MultiManagerView {
                 }
             }
             RowAction::Reconnect => self.reconnect(index, expected, revision, window, cx),
-            RowAction::Capture => self.capture_window(index, expected, revision, window, cx),
+            RowAction::Capture => self.capture_window(index, expected, revision, None, window, cx),
             RowAction::Home => self.move_windows(
                 index,
                 expected,
@@ -2455,6 +2482,28 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn render_recapture_member(
+        &self,
+        index: usize,
+        row: &MmWorkspace,
+        member: usize,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        let expected = row.clone();
+        let revision = self.revision;
+        Button::new(SharedString::from(format!("mm-member-recapture-{index}-{member}")))
+            .label(format!("Recapture window {}", member + 1))
+            .small()
+            .disabled(self.pending || row.disabled || !row.valid || !self.capture_available(cx))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount) {
+                    view.capture_window(index, &expected, revision, Some(member), window, cx);
+                }
+            }))
+    }
+
+    #[inline(never)]
     fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let issued_revision = self.revision;
         let mount = self.mount.clone();
@@ -2578,6 +2627,7 @@ impl MultiManagerView {
                             view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
                             view.member_edit = Some(draft); view.message = None; cx.notify();
                         })));
+                    card = card.child(self.render_recapture_member(index, row, window_index, cx));
                     card = card.child(Label::new(format!(
                         "{}: {} · {} · home {:?} · target {:?}",
                         window_index + 1,
