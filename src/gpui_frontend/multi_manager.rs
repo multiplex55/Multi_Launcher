@@ -333,6 +333,7 @@ pub(super) struct MultiManagerView {
     workspace_ready: bool,
     rows: Vec<MmWorkspace>,
     binding_source: Option<checked::CheckedBindingSource>,
+    reconnected_bindings: std::collections::BTreeMap<usize, checked::BindingRowReceipt>,
     binding_error: Option<String>,
     revision: u64,
     attempt: u64,
@@ -1000,7 +1001,8 @@ impl MultiManagerView {
                     match result {
                         Ok(reconnect) => {
                             let count = reconnect.identities.len();
-                            let binding = if view.auto_save && count > 0 {
+                            view.reconnected_bindings.remove(&index);
+                            let binding = if count > 0 {
                                 checked::BindingRowReceipt::from_reconnected(&snapshot, index, &reconnect)
                             } else {
                                 None
@@ -1017,7 +1019,10 @@ impl MultiManagerView {
                             });
                             view.message = Some(format!("Reconnected {count} window(s)."));
                             if let Some(binding) = binding {
-                                view.save_reconnected_bindings(vec![binding], cx);
+                                view.reconnected_bindings.insert(index, binding);
+                                if view.auto_save {
+                                    view.save_reconnected_bindings(false, cx);
+                                }
                             }
                         }
                         Err(error) => {
@@ -1102,6 +1107,7 @@ impl MultiManagerView {
             workspace_ready: false,
             rows: Vec::new(),
             binding_source: None,
+            reconnected_bindings: Default::default(),
             binding_error: None,
             revision: 0,
             attempt: 0,
@@ -1183,9 +1189,9 @@ impl MultiManagerView {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.open
+        self.pending || (self.open
             && self.mount.is_current()
-            && (self.pending || self.dirty() || self.editing() || self.review.is_some())
+            && (self.dirty() || self.editing() || self.review.is_some()))
     }
     pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity {
@@ -1666,21 +1672,23 @@ impl MultiManagerView {
                 if current { match result {
                     Ok(plan) if view.snapshot.as_ref().is_some_and(|snapshot| plan.matches_snapshot(snapshot)) => {
                         let plan = Arc::new(plan);
-                        let bindings = if view.auto_save {
-                            plan.rows().iter()
-                                .filter(|row| !row.identities.is_empty())
-                                .filter_map(|row| checked::BindingRowReceipt::from_catalog(&plan, row.index))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                        for row in plan.rows() {
+                            view.reconnected_bindings.remove(&row.index);
+                            if !row.identities.is_empty()
+                                && let Some(binding) = checked::BindingRowReceipt::from_catalog(&plan, row.index)
+                            {
+                                view.reconnected_bindings.insert(row.index, binding);
+                            }
+                        }
                         let rows = plan.rows().iter().filter_map(|row| view.rows.get(row.index).cloned().map(|expected| PlacementOverlay {
                             index: row.index, revision, expected, source: OverlaySource::Catalog(plan.clone()),
                         })).collect::<Vec<_>>();
                         replace_restore_entries(&mut view.overlays, rows, |old| matches!(&old.source, OverlaySource::Reconnect(_) | OverlaySource::Catalog(_)));
                         let state = match plan.outcome { checked::ReconnectCatalogOutcome::Complete => "Reconnect complete", checked::ReconnectCatalogOutcome::Partial => "Reconnect partially complete", checked::ReconnectCatalogOutcome::NoMatch => "No windows matched" };
                         view.message = Some(format!("{state}: {} matched, {} missing, {} ambiguous, {} metadata mismatch, {} workspaces skipped.", plan.summary.reconnected + plan.summary.already_valid, plan.summary.missing, plan.summary.ambiguous, plan.summary.metadata_mismatch, plan.skipped));
-                        view.save_reconnected_bindings(bindings, cx);
+                        if view.auto_save {
+                            view.save_reconnected_bindings(false, cx);
+                        }
                     }
                     Ok(_) => view.message = Some("Workspaces changed; reload before reconnecting.".into()),
                     Err(error) => view.message = Some(format!("Could not reconnect: {error:#}")),
@@ -1744,6 +1752,7 @@ impl MultiManagerView {
                     view.workspace_ready = loaded;
                     match workspace {
                         Ok(snapshot) => {
+                            view.reconnected_bindings.clear();
                             view.rows = snapshot.workspaces().to_vec();
                             view.snapshot = Some(snapshot);
                             view.revision = view.revision.wrapping_add(1);
@@ -1834,6 +1843,7 @@ impl MultiManagerView {
         self.activation_guard = None;
         match result {
             Ok(checked::BindingSaveResult::Published(saved)) => {
+                self.reconnected_bindings.clear();
                 self.binding_error = None;
                 self.overlays.retain(|overlay| match &overlay.source {
                     OverlaySource::Restore(plan) => plan.matches_binding_source(&saved.source),
@@ -1855,18 +1865,20 @@ impl MultiManagerView {
 
     fn save_reconnected_bindings(
         &mut self,
-        rows: Vec<checked::BindingRowReceipt>,
+        quit: bool,
         cx: &mut Context<Self>,
-    ) {
-        if rows.is_empty() || self.pending || !self.open || !self.mount.is_current() {
-            return;
+    ) -> bool {
+        if self.reconnected_bindings.is_empty() || self.pending
+            || (!quit && (!self.open || !self.mount.is_current()))
+        {
+            return false;
         }
         let (Some(snapshot), Some(binding_source)) =
             (self.snapshot.clone(), self.binding_source.clone())
         else {
-            return;
+            return false;
         };
-        let Some(permit) = self.admission.admit() else { return; };
+        let Some(permit) = self.admission.admit() else { return false; };
         self.pending = true;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
@@ -1875,8 +1887,11 @@ impl MultiManagerView {
         let admission = self.admission.clone();
         let settings_path = self.settings_path.clone();
         let settings_paths = self.settings_paths.clone();
+        let root = self.root.clone();
+        let rows = self.reconnected_bindings.values().cloned().collect::<Vec<_>>();
+        let retired = !self.open;
         let task = cx.background_executor().spawn(async move {
-            let current = || worker_mount.is_current() && !admission.is_fenced();
+            let current = || (retired || worker_mount.is_current()) && !admission.is_fenced();
             let gate = super::external_launch::EffectGate::default();
             let result = checked::update_binding_snapshot_checked(
                 &settings_path, &settings_paths, &snapshot, &binding_source, &rows,
@@ -1885,14 +1900,30 @@ impl MultiManagerView {
             (permit, result)
         });
         cx.spawn(async move |weak, cx| {
-            let (_permit, result) = task.await;
-            let _ = weak.update(cx, |view, cx| {
-                if attempt_current(&mount, &view.mount, attempt, view.attempt) && view.pending {
+            let (permit, result) = task.await;
+            let published = matches!(result, Ok(checked::BindingSaveResult::Published(_)));
+            let outcome = weak.update(cx, |view, cx| {
+                if mount.matches(&view.mount) && attempt == view.attempt && view.pending {
                     view.settle_binding_snapshot(result, cx);
+                    Some(view.binding_error.clone().or_else(|| view.message.clone()))
+                } else {
+                    None
                 }
             });
+            drop(permit);
+            if quit && let Ok(Some(message)) = outcome {
+                let _ = root.update(cx, |root, cx| {
+                    if published {
+                        root.request_quit(cx);
+                    } else {
+                        root.restart_status = message;
+                        cx.notify();
+                    }
+                });
+            }
         }).detach();
         cx.notify();
+        true
     }
 
     fn save_binding_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2098,6 +2129,7 @@ impl MultiManagerView {
                 view.activation_guard = None;
                 let outcome = match result {
                     Ok(snapshot) => {
+                        view.reconnected_bindings.clear();
                         view.rows = snapshot.workspaces().to_vec();
                         view.snapshot = Some(snapshot);
                         view.message = Some("Workspaces saved.".into());
@@ -3218,6 +3250,17 @@ impl RenderOnce for WorkspaceCards {
 }
 
 impl RootWindow {
+    pub(super) fn start_multi_manager_exit_binding_save(&mut self, cx: &mut Context<Self>) -> bool {
+        let started = self.multi_manager_view.as_ref().is_some_and(|view| {
+            view.update(cx, |view, cx| view.save_reconnected_bindings(true, cx))
+        });
+        if started {
+            self.restart_status = Some("Saving MultiManager bindings before closing…".into());
+            cx.notify();
+        }
+        started
+    }
+
     pub(super) fn start_multi_manager_exit_save(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.search_catalog.multi_manager_settings.save_on_exit {
             return false;
@@ -3326,6 +3369,12 @@ impl RootWindow {
     }
 
     pub(super) fn open_multi_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.multi_manager_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            !view.open && view.pending
+        }) {
+            return;
+        }
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || !window.is_window_active()

@@ -13214,7 +13214,9 @@ impl RootWindow {
             cx.notify();
             return;
         }
-        self.quit_after_xml_drain(cx);
+        if !self.start_multi_manager_exit_binding_save(cx) {
+            self.quit_after_xml_drain(cx);
+        }
     }
 
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
@@ -17907,6 +17909,9 @@ pub(crate) fn run_foundation_window(
                 match blocker {
                     None => {
                         let deferred = root_for_window_close.update(app, |root, cx| {
+                            if root.start_multi_manager_exit_binding_save(cx) {
+                                return true;
+                            }
                             if root.gesture_owner.is_some() || root.timer_session.is_some() || root.timer_popup.is_some() || !root.timer_retiring.is_empty() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
                         }).unwrap_or(true);
                         if deferred { return false; }

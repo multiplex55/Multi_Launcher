@@ -152,3 +152,7 @@ The locked Windows artifact from `cc93b2705` with workspace exit saving applied 
 ## Reconnect binding Auto-save
 
 The locked Windows artifact from `a65a7f1f0` with checked Reconnect Auto-save applied had SHA-256 `9E641026CEC66D2D16E602EB4A89841B627561A7F38C231F87B2DF84ED7B2F1A`. With Auto-save enabled, exact `mm reconnect` matched one owned Alpha window and saved its exact HWND. A second workspace had no live match and its existing saved binding record was unchanged. After an external append to the bindings file, Reconnect reported that the file had changed and left the external hash intact. The disposable profile was restored after exit. The shared writer regression remains pending for grouped Nextest verification.
+
+## Reconnect binding flush on exit
+
+The locked Windows artifact from `e189a5fdf` with the exit flush applied had SHA-256 `6742DEE2C2AF837735C481F7DC6A4995E597471578336653A7B18AA2B491E30D`. With both Auto-save and workspace Save on launcher exit disabled, exact `mm reconnect` matched one owned Alpha window. Closing the MultiManager pane left the binding file empty. Alt+F4 then wrote the exact owned HWND before the launcher exited. On a second replay, an external append after closing the pane produced a binding conflict, retained the launcher, and preserved the external hash. Reopening the workspace adopted the external source and allowed normal exit. The disposable profile was restored.
