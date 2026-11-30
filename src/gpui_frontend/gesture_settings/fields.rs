@@ -96,6 +96,7 @@ const PARSERS: [Parser; 6] = [
     |value| parse_range(value, -200.0..=200.0).map(Edit::HintY),
 ];
 
+#[derive(Clone)]
 pub(super) struct Fields {
     color: Entity<InputState>,
     width: Entity<InputState>,
@@ -246,8 +247,29 @@ impl Fields {
         disabled: bool,
         text_disabled: bool,
         on_edit: EditHandler,
-        cx: &App,
+        open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        _: &App,
     ) -> impl IntoElement {
+        DeferredFields {
+            fields: self.clone(),
+            settings: Box::new(settings.clone()),
+            disabled,
+            text_disabled,
+            on_edit,
+            open_picker: Rc::new(open_picker),
+        }
+    }
+
+    #[inline(never)]
+    fn build(
+        &self,
+        settings: &MouseGestureSettings,
+        disabled: bool,
+        text_disabled: bool,
+        on_edit: EditHandler,
+        open_picker: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
         let color = u32::from_be_bytes(settings.trail_color);
         let palette = appearance::current(cx).palette;
         let border = appearance::to_hsla(palette.control_border);
@@ -387,6 +409,16 @@ impl Fields {
             )
             .child(rule(border))
             .child(self.render_ignored(settings, disabled, text_disabled, on_edit))
+            .child(
+                div().child(
+                    Button::new("gesture-settings-select-window")
+                        .label("Select window...")
+                        .with_size(Size::Small)
+                        .disabled(disabled || !cfg!(windows))
+                        .on_click(open_picker),
+                ),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -396,7 +428,7 @@ impl Fields {
         disabled: bool,
         text_disabled: bool,
         on_edit: EditHandler,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let add_input = self.ignore.clone();
         let on_add = on_edit.clone();
         div()
@@ -410,32 +442,13 @@ impl Fields {
             .when(settings.ignore_window_titles.is_empty(), |view| {
                 view.child(Label::new("No ignored windows."))
             })
-            .children(settings.ignore_window_titles.iter().cloned().map(|title| {
-                let on_remove = on_edit.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Label::new(title.clone()).id(SharedString::from(format!(
-                                "gesture-settings-ignore-title:{title}"
-                            )))),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "gesture-settings-ignore-remove-{title}"
-                        )))
-                        .label("Remove")
-                        .with_size(Size::Small)
-                        .disabled(disabled)
-                        .on_click(move |_, window, cx| {
-                            on_remove(Edit::RemoveTitle(title.clone()), window, cx)
-                        }),
-                    )
-            }))
+            .children(
+                settings
+                    .ignore_window_titles
+                    .iter()
+                    .cloned()
+                    .map(|title| ignored_title_row(title, disabled, on_edit.clone())),
+            )
             .child(
                 div()
                     .flex()
@@ -465,7 +478,57 @@ impl Fields {
                             }),
                     ),
             )
+            .into_any_element()
     }
+}
+
+#[derive(IntoElement)]
+struct DeferredFields {
+    fields: Fields,
+    settings: Box<MouseGestureSettings>,
+    disabled: bool,
+    text_disabled: bool,
+    on_edit: EditHandler,
+    open_picker: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+impl RenderOnce for DeferredFields {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.fields.build(
+            &self.settings,
+            self.disabled,
+            self.text_disabled,
+            self.on_edit,
+            move |event, window, app| (self.open_picker)(event, window, app),
+            cx,
+        )
+    }
+}
+
+#[inline(never)]
+fn ignored_title_row(title: String, disabled: bool, on_remove: EditHandler) -> AnyElement {
+    let label_id = SharedString::from(format!("gesture-settings-ignore-title:{title}"));
+    let remove_id = SharedString::from(format!("gesture-settings-ignore-remove-{title}"));
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(Label::new(title.clone()).id(label_id)),
+        )
+        .child(
+            Button::new(remove_id)
+                .label("Remove")
+                .with_size(Size::Small)
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    on_remove(Edit::RemoveTitle(title.clone()), window, cx)
+                }),
+        )
+        .into_any_element()
 }
 
 fn field_values(settings: &MouseGestureSettings) -> [String; 7] {
@@ -600,7 +663,7 @@ fn choice<T: Copy + Eq + 'static, const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{parse_color, parse_range};
 
     #[test]
     fn gesture_settings_field_parsing_keeps_alpha_and_rejects_invalid_drafts() {

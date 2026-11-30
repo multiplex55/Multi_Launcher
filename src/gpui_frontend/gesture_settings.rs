@@ -10,6 +10,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 mod fields;
 pub(super) mod host;
+mod picker;
 mod session;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -109,6 +110,8 @@ pub(super) struct GestureSettingsEditor {
     sync_fields: bool,
     message: Option<String>,
     error: Option<String>,
+    picker: Option<picker::Picker>,
+    picker_epoch: u64,
 }
 
 impl GestureSettingsEditor {
@@ -149,6 +152,8 @@ impl GestureSettingsEditor {
             sync_fields: false,
             message: None,
             error: None,
+            picker: None,
+            picker_epoch: 0,
         }
     }
 
@@ -207,6 +212,7 @@ impl GestureSettingsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.picker = None;
         self.mount = mount;
         self.host = host;
         self.native = native;
@@ -217,6 +223,7 @@ impl GestureSettingsEditor {
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -310,7 +317,7 @@ impl GestureSettingsEditor {
     }
 
     fn edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current_window(window) {
+        if self.picker.is_some() || !self.current_window(window) {
             return;
         }
         if self.busy {
@@ -351,10 +358,21 @@ impl GestureSettingsEditor {
     }
 
     fn run(&mut self, work: Work, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.run_with_picker(work, None, window, cx)
+    }
+
+    fn run_with_picker(
+        &mut self,
+        work: Work,
+        picker_epoch: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.busy
             || !self.current_window(window)
             || !window.is_window_active()
-            || window.has_active_dialog(cx)
+            || self.picker.as_ref().map(|picker| picker.epoch) != picker_epoch
+            || window.has_active_dialog(cx) != picker_epoch.is_some()
         {
             return false;
         }
@@ -453,6 +471,9 @@ impl GestureSettingsEditor {
             Ok(Outcome::Edited(edit, live, capture, submitted_title)) => {
                 if let Some(session) = &mut self.session {
                     session.finish_live_edit(*edit, live);
+                    if let Some(picker) = &mut self.picker {
+                        picker.ignore_basis = session.shown().ignore_window_titles.clone();
+                    }
                 }
                 if let GpuiGestureCapture::Failed(error) = capture {
                     self.error = Some(format!("Settings applied, but capture failed: {error}"));
@@ -497,6 +518,9 @@ impl Render for GestureSettingsEditor {
         let handle = cx.weak_entity();
         let on_edit: EditHandler = Rc::new(move |edit, window, app| {
             let _ = handle.update(app, |view, cx| view.edit(edit, window, cx));
+        });
+        let open_picker = cx.listener(|view, _: &ClickEvent, window, cx| {
+            view.open_window_picker(window, cx);
         });
         let palette = appearance::current(cx).palette;
         let border = appearance::to_hsla(palette.control_border);
@@ -574,6 +598,7 @@ impl Render for GestureSettingsEditor {
                             disabled,
                             disabled && !self.applying_live,
                             on_edit,
+                            open_picker,
                             cx,
                         ))
                     }),

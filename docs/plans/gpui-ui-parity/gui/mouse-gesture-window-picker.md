@@ -9,4 +9,4 @@ G21 owns `mouse-gesture-window-picker`, the dedicated Settings child for Ignore 
 
 Select `hosted_picker_checks_session_epoch_and_current_ignore_basis`, `hosted_picker_adds_current_title_once_without_replacing_other_settings`, `native_gesture_window_picker_inherits_and_adds_accepted_title` and `add_ignore_window_title_avoids_case_insensitive_duplicates`. Native and GPUI remain pending.
 
-The [stock attached capture](../evidence/visual/mouse-gesture-window-picker/README.md) shows the adjacent picker, compact Add rows, and dimmed Settings form.
+The [stock and GPUI captures](../evidence/visual/mouse-gesture-window-picker/README.md) show the compact Add rows. The GPUI modal follows the exact attached or native Settings parent. Windows replay verified checked Add in both presentations and persistence through Settings Save. Independent picker Pop Out remains open.
