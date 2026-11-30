@@ -1,5 +1,7 @@
 //! Typed sparse edits shared by the Settings frontends.
 use super::*;
+use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
+use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
 use crate::settings::ClipboardModifyPluginSettings;
 use std::collections::HashSet;
 
@@ -29,6 +31,19 @@ pub enum ScopedSetting {
     StaticSize,
     MouseGesturesEnabled,
     MouseGesturesPracticeMode,
+    MouseGesturesDebugLogging,
+    MouseGesturesShowTrail,
+    MouseGesturesTrailColor,
+    MouseGesturesTrailWidth,
+    MouseGesturesTrailStartMove,
+    MouseGesturesTrailInterval,
+    MouseGesturesRecognitionInterval,
+    MouseGesturesShowHint,
+    MouseGesturesHintOffset,
+    MouseGesturesCancelBehavior,
+    MouseGesturesNoMatchBehavior,
+    MouseGesturesWheelCycleGate,
+    MouseGesturesIgnoreTitles,
     ClipboardModifyHideAfterApply,
 }
 
@@ -39,6 +54,59 @@ pub enum ScopedSettingValue {
     Count(usize),
     Strings(Vec<String>),
     OptionalPair(Option<(i32, i32)>),
+    Color([u8; 4]),
+    Milliseconds(u64),
+    FloatPair((f32, f32)),
+    CancelBehavior(CancelBehavior),
+    NoMatchBehavior(NoMatchBehavior),
+    WheelCycleGate(WheelCycleGate),
+}
+
+// Keep the durable and live setting field lists in sync.
+macro_rules! define_mouse_gesture_fields {
+    ($($field:ident, $member:ident, $value:ident;)*) => {
+        const MOUSE_GESTURE_FIELDS: &[ScopedSetting] = &[$(ScopedSetting::$field),*];
+
+        impl ScopedSetting {
+            fn mouse_key(self) -> Option<&'static str> {
+                match self {
+                    $(Self::$field => Some(stringify!($member)),)*
+                    _ => None,
+                }
+            }
+
+            fn mouse_value(self, settings: &MouseGestureSettings) -> ScopedSettingValue {
+                match self {
+                    $(Self::$field => ScopedSettingValue::$value(settings.$member.clone()),)*
+                    _ => unreachable!("Expected a Mouse Gestures field"),
+                }
+            }
+
+            fn copy_mouse_value(self, from: &MouseGestureSettings, to: &mut MouseGestureSettings) {
+                match self {
+                    $(Self::$field => to.$member = from.$member.clone(),)*
+                    _ => unreachable!("Expected a Mouse Gestures field"),
+                }
+            }
+        }
+    };
+}
+define_mouse_gesture_fields! {
+    MouseGesturesEnabled, enabled, Bool;
+    MouseGesturesPracticeMode, practice_mode, Bool;
+    MouseGesturesDebugLogging, debug_logging, Bool;
+    MouseGesturesShowTrail, show_trail, Bool;
+    MouseGesturesTrailColor, trail_color, Color;
+    MouseGesturesTrailWidth, trail_width, Float;
+    MouseGesturesTrailStartMove, trail_start_move_px, Float;
+    MouseGesturesTrailInterval, trail_interval_ms, Milliseconds;
+    MouseGesturesRecognitionInterval, recognition_interval_ms, Milliseconds;
+    MouseGesturesShowHint, show_hint, Bool;
+    MouseGesturesHintOffset, hint_offset, FloatPair;
+    MouseGesturesCancelBehavior, cancel_behavior, CancelBehavior;
+    MouseGesturesNoMatchBehavior, no_match_behavior, NoMatchBehavior;
+    MouseGesturesWheelCycleGate, wheel_cycle_gate, WheelCycleGate;
+    MouseGesturesIgnoreTitles, ignore_window_titles, Strings;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,9 +170,8 @@ impl ScopedSetting {
             Self::StaticLocationEnabled => ("static_location_enabled", None),
             Self::StaticPosition => ("static_pos", None),
             Self::StaticSize => ("static_size", None),
-            Self::MouseGesturesEnabled => ("plugin_settings", Some("enabled")),
-            Self::MouseGesturesPracticeMode => ("plugin_settings", Some("practice_mode")),
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
+            mouse => ("plugin_settings", mouse.mouse_key()),
         }
     }
     pub fn value(self, settings: &Settings) -> ScopedSettingValue {
@@ -137,6 +204,7 @@ impl ScopedSetting {
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
+            mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
         }
     }
     fn valid(self, value: &ScopedSettingValue) -> bool {
@@ -165,9 +233,23 @@ impl ScopedSetting {
                 | Self::GridRespectCapability,
                 Bool(_),
             ) => true,
-            (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::ClipboardModifyHideAfterApply,
+            (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
                 Bool(_),
             ) => true,
+            (Self::MouseGesturesTrailColor, Color(_))
+            | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
+            | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
+            | (Self::MouseGesturesWheelCycleGate, WheelCycleGate(_)) => true,
+            (Self::MouseGesturesTrailWidth, Float(v)) => (1.0..=20.0).contains(v),
+            (Self::MouseGesturesTrailStartMove, Float(v)) => v.is_finite() && *v >= 0.0,
+            (Self::MouseGesturesTrailInterval, Milliseconds(v)) => (4..=250).contains(v),
+            (Self::MouseGesturesRecognitionInterval, Milliseconds(v)) => (4..=500).contains(v),
+            (Self::MouseGesturesHintOffset, FloatPair((x, y))) => {
+                (-200.0..=200.0).contains(x) && (-200.0..=200.0).contains(y)
+            }
+            (Self::MouseGesturesIgnoreTitles, Strings(titles)) => {
+                !normalize_ignore_window_titles(&mut titles.clone())
+            }
             _ => false,
         }
     }
@@ -181,6 +263,12 @@ impl ScopedSettingValue {
             Self::Count(value) => serde_json::to_string(value),
             Self::Strings(value) => serde_json::to_string(value),
             Self::OptionalPair(value) => serde_json::to_string(value),
+            Self::Color(value) => serde_json::to_string(value),
+            Self::Milliseconds(value) => serde_json::to_string(value),
+            Self::FloatPair(value) => serde_json::to_string(value),
+            Self::CancelBehavior(value) => serde_json::to_string(value),
+            Self::NoMatchBehavior(value) => serde_json::to_string(value),
+            Self::WheelCycleGate(value) => serde_json::to_string(value),
         }
         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         serde_json::value::RawValue::from_string(text)
@@ -188,14 +276,66 @@ impl ScopedSettingValue {
     }
 }
 
+fn effective_mouse_gesture_settings(settings: &Settings) -> Result<MouseGestureSettings, ScopedSettingsError> {
+    settings
+        .plugin_settings
+        .get("mouse_gestures")
+        .map(|value| serde_json::from_value(value.clone())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Mouse Gestures settings: {error}"))))
+        .unwrap_or_else(|| Ok(MouseGestureSettings::default()))
+}
+
+fn mouse_gesture_changes(
+    baseline: &MouseGestureSettings,
+    desired: &MouseGestureSettings,
+) -> Vec<ScopedSettingChange> {
+    MOUSE_GESTURE_FIELDS.iter().copied().filter_map(|field| {
+        let baseline = field.mouse_value(baseline);
+        let desired = field.mouse_value(desired);
+        (baseline != desired).then_some(ScopedSettingChange { field, baseline, desired })
+    }).collect()
+}
+
+fn unique_mouse_settings_root(bytes: &[u8]) -> Result<RawSettingsObject, ScopedSettingsError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+    super::omni_preferences::unique_object(text)
+        .map_err(|error| ScopedSettingsError::Store(error.to_string()))
+}
+
+fn is_positional_settings(bytes: &[u8]) -> bool {
+    bytes.iter().copied().find(|byte| !byte.is_ascii_whitespace()) == Some(b'[')
+}
+
+fn positional_settings_object(
+    slots: &[Box<serde_json::value::RawValue>],
+    fields: &[(String, Box<serde_json::value::RawValue>)],
+) -> RawSettingsObject {
+    fields.iter().zip(slots)
+        .map(|((name, _), value)| (name.clone(), value.clone()))
+        .collect()
+}
+
 fn mouse_gestures_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
-    let plugins: RawSettingsObject = match root.get("plugin_settings") {
-        None => RawSettingsObject::new(),
-        Some(value) => serde_json::from_str(value.get()).map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?,
+    mouse_gestures_objects_inner(root, false)
+}
+
+fn mouse_gestures_objects_inner(root: &RawSettingsObject, strict: bool) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let decode = |value: &serde_json::value::RawValue, label: &str| {
+        if strict {
+            super::omni_preferences::unique_object(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid {label}: {error}")))
+        } else {
+            serde_json::from_str(value.get())
+                .map_err(|error| ScopedSettingsError::Store(format!("Invalid {label}: {error}")))
+        }
     };
-    let mouse: RawSettingsObject = match plugins.get("mouse_gestures") {
+    let plugins = match root.get("plugin_settings") {
         None => RawSettingsObject::new(),
-        Some(value) => serde_json::from_str(value.get()).map_err(|error| ScopedSettingsError::Store(format!("Invalid Mouse Gestures settings: {error}")))?,
+        Some(value) => decode(value, "plugin_settings")?,
+    };
+    let mouse = match plugins.get("mouse_gestures") {
+        None => RawSettingsObject::new(),
+        Some(value) => decode(value, "Mouse Gestures settings")?,
     };
     for key in ["enabled", "practice_mode"] {
         if let Some(value) = mouse.get(key) {
@@ -223,6 +363,57 @@ fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, Raw
 }
 
 impl Settings {
+    pub fn read_mouse_gesture_settings(
+        path: impl AsRef<Path>,
+    ) -> Result<MouseGestureSettings, ScopedSettingsError> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = read_exact_bytes(path)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        let settings = parse_effective_settings(path, &bytes)
+            .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+        if !bytes.iter().all(u8::is_ascii_whitespace) {
+            let raw = if is_positional_settings(&bytes) {
+                let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(&bytes)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                let fields = super::omni_preferences::ordered_fields(&settings)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+                positional_settings_object(&slots, &fields)
+            } else {
+                unique_mouse_settings_root(&bytes)?
+            };
+            mouse_gestures_objects_inner(&raw, true)?;
+        }
+        effective_mouse_gesture_settings(&settings)
+    }
+
+    pub fn save_mouse_gesture_settings_checked(
+        path: impl AsRef<Path>,
+        baseline: &MouseGestureSettings,
+        desired: &MouseGestureSettings,
+    ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
+        Self::save_scoped_preferences_inner(path.as_ref(), &mouse_gesture_changes(baseline, desired), None, true)
+    }
+
+    pub(crate) fn merge_mouse_gesture_settings(
+        current: &MouseGestureSettings,
+        baseline: &MouseGestureSettings,
+        desired: &MouseGestureSettings,
+    ) -> Result<MouseGestureSettings, ScopedSettingsError> {
+        let mut merged = current.clone();
+        for change in mouse_gesture_changes(baseline, desired) {
+            if !change.field.valid(&change.desired) {
+                return Err(ScopedSettingsError::Invalid(change.field));
+            }
+            let actual = change.field.mouse_value(current);
+            if actual != change.baseline && actual != change.desired {
+                return Err(ScopedSettingsError::Conflict(change.field));
+            }
+            change.field.copy_mouse_value(desired, &mut merged);
+        }
+        Ok(merged)
+    }
+
     pub fn read_mouse_gesture_preferences(path: impl AsRef<Path>) -> Result<(bool, bool), String> {
         let path = path.as_ref();
         let _transaction = transaction_guard();
@@ -262,7 +453,7 @@ impl Settings {
         path: impl AsRef<Path>,
         changes: &[ScopedSettingChange],
     ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
-        Self::save_scoped_preferences_inner(path.as_ref(), changes, None)
+        Self::save_scoped_preferences_inner(path.as_ref(), changes, None, false)
     }
     pub(crate) fn save_scoped_preferences_cancellable(
         path: &Path,
@@ -272,12 +463,13 @@ impl Settings {
         if !token.mark_waiting_for_settings() {
             return Err(ScopedSettingsError::Cancelled);
         }
-        Self::save_scoped_preferences_inner(path, changes, Some(token))
+        Self::save_scoped_preferences_inner(path, changes, Some(token), false)
     }
     fn save_scoped_preferences_inner(
         path: &Path,
         changes: &[ScopedSettingChange],
         token: Option<&SettingsBooleanSaveToken>,
+        dedicated_mouse: bool,
     ) -> Result<ScopedSettingsAcknowledgement, ScopedSettingsError> {
         let mut seen = HashSet::new();
         for change in changes {
@@ -292,17 +484,21 @@ impl Settings {
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
-        let strict_group = clipboard_group
+        let strict_group = dedicated_mouse || clipboard_group
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
-        let strict_conflict_field = if clipboard_group {
+        let strict_conflict_field = if dedicated_mouse {
+            changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
+        } else if clipboard_group {
             ScopedSetting::ClipboardModifyHideAfterApply
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
             ScopedSetting::PreserveCommand
         } else {
             ScopedSetting::RequireConfirmDestructive
         };
-        let mouse_group = seen.contains(&ScopedSetting::MouseGesturesEnabled) || seen.contains(&ScopedSetting::MouseGesturesPracticeMode);
+        let mouse_group = dedicated_mouse || seen.iter().any(|field| field.mouse_key().is_some());
+        let typed_mouse_group = dedicated_mouse || seen.iter().any(|field| field.mouse_key().is_some()
+            && !matches!(field, ScopedSetting::MouseGesturesEnabled | ScopedSetting::MouseGesturesPracticeMode));
         if grouped && !placement.iter().all(|field| seen.contains(field)) {
             return Err(ScopedSettingsError::Invalid(ScopedSetting::FollowMouse));
         }
@@ -320,18 +516,15 @@ impl Settings {
         let bytes = original.clone().unwrap_or_default();
         let settings = parse_effective_settings(path, &bytes)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
-        let positional = if strict_group && bytes.iter().copied().find(|byte| !byte.is_ascii_whitespace()) == Some(b'[') {
+        let positional = if strict_group && is_positional_settings(&bytes) {
             Some(serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(&bytes)
                 .map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
         } else { None };
         let fields = if positional.is_some() {
             Some(super::omni_preferences::ordered_fields(&settings).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
         } else { None };
-        let positional_root = if let (Some(values), Some(fields)) = (&positional, &fields) {
-            let mut root = RawSettingsObject::new();
-            for ((name, _), value) in fields.iter().zip(values) { root.insert(name.clone(), value.clone()); }
-            Some(root)
-        } else { None };
+        let positional_root = positional.as_ref().zip(fields.as_ref())
+            .map(|(values, fields)| positional_settings_object(values, fields));
         if (seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && positional.is_none()
@@ -348,10 +541,16 @@ impl Settings {
             clipboard_objects(&root)?;
         }
         if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
-            let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() } else {
+            let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() }
+            else if dedicated_mouse {
+                unique_mouse_settings_root(&bytes)?
+            } else {
                 serde_json::from_slice(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?
             };
-            mouse_gestures_objects(&root)?;
+            mouse_gestures_objects_inner(&root, dedicated_mouse)?;
+        }
+        if typed_mouse_group {
+            effective_mouse_gesture_settings(&settings)?;
         }
         let mut pending = Vec::new();
         for change in changes.iter().filter(|change| change.desired != change.baseline || (grouped && placement.contains(&change.field)) || change.field == ScopedSetting::ClipboardModifyHideAfterApply) {
@@ -404,9 +603,8 @@ impl Settings {
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
-            if matches!(change.field, ScopedSetting::MouseGesturesEnabled | ScopedSetting::MouseGesturesPracticeMode) {
+            if let Some(member) = change.field.mouse_key() {
                 let (mut plugins, mut mouse) = mouse_gestures_objects(&root)?;
-                let member = if change.field == ScopedSetting::MouseGesturesEnabled { "enabled" } else { "practice_mode" };
                 mouse.insert(member.to_owned(), change.desired.raw()?);
                 plugins.insert("mouse_gestures".to_owned(), raw_value(&mouse).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".to_owned(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
@@ -501,7 +699,7 @@ impl Settings {
                 let error = match read_exact_bytes(path) {
                     Ok(current) if current == bytes => if !committed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) { Some(ScopedSettingsError::Cancelled) } else { committed.set(true); None },
                     Ok(current) => match parse_effective_settings(path, &current) {
-                        Ok(settings) => changes.iter().find(|change| (placement.contains(&change.field) || matches!(change.field, ScopedSetting::MouseGesturesEnabled | ScopedSetting::MouseGesturesPracticeMode | ScopedSetting::ClipboardModifyHideAfterApply)) && change.field.value(&settings) != change.baseline).map(|change| ScopedSettingsError::Conflict(change.field)).or_else(|| Some(ScopedSettingsError::Store("Settings changed while saving; retry the save".into()))),
+                        Ok(settings) => changes.iter().find(|change| (placement.contains(&change.field) || change.field.mouse_key().is_some() || change.field == ScopedSetting::ClipboardModifyHideAfterApply) && change.field.value(&settings) != change.baseline).map(|change| ScopedSettingsError::Conflict(change.field)).or_else(|| Some(ScopedSettingsError::Store("Settings changed while saving; retry the save".into()))),
                         Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
                     },
                     Err(error) => Some(ScopedSettingsError::Store(error.to_string())),
@@ -529,6 +727,111 @@ mod tests {
     use super::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value, *,
     };
+
+    #[test]
+    fn typed_mouse_gesture_save_is_sparse_and_rejects_stale_changed_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"mouse_gestures":{"custom":{"wide":123456789012345678901},"practice_mode":true},"other":{"opaque":[1,2,3]}}}"#,
+        )
+        .unwrap();
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings {
+            trail_width: 4.0,
+            ..baseline.clone()
+        };
+        Settings::save_scoped_preferences_checked(
+            &path,
+            &[change(Field::MouseGesturesPracticeMode, Value::Bool(true), Value::Bool(false))],
+        )
+        .unwrap();
+        let ack = Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, vec![(Field::MouseGesturesTrailWidth, Value::Float(4.0))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let raw = unique_mouse_settings_root(&bytes).unwrap();
+        let (plugins, mouse) = mouse_gestures_objects(&raw).unwrap();
+        assert_eq!(plugins["other"].get(), r#"{"opaque":[1,2,3]}"#);
+        assert_eq!(mouse["custom"].get(), r#"{"wide":123456789012345678901}"#);
+        assert!(!Settings::read_mouse_gesture_settings(&path).unwrap().practice_mode);
+        let stale = MouseGestureSettings { trail_width: 6.0, ..baseline.clone() };
+        assert_eq!(
+            Settings::save_mouse_gesture_settings_checked(&path, &baseline, &stale),
+            Err(ScopedSettingsError::Conflict(Field::MouseGesturesTrailWidth))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn typed_mouse_gesture_live_merge_preserves_unchanged_leaves() {
+        let baseline = MouseGestureSettings::default();
+        let current = MouseGestureSettings { practice_mode: true, ..baseline.clone() };
+        let desired = MouseGestureSettings { show_trail: false, ..baseline.clone() };
+        let merged = Settings::merge_mouse_gesture_settings(&current, &baseline, &desired).unwrap();
+        assert!(merged.practice_mode);
+        assert!(!merged.show_trail);
+        let invalid = MouseGestureSettings { recognition_interval_ms: 501, ..desired };
+        assert_eq!(
+            Settings::merge_mouse_gesture_settings(&current, &baseline, &invalid),
+            Err(ScopedSettingsError::Invalid(Field::MouseGesturesRecognitionInterval))
+        );
+    }
+
+    #[test]
+    fn typed_mouse_gesture_settings_roundtrip_legacy_positional_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let defaults = Settings::default();
+        let positional = super::super::legacy_positional_settings(&defaults);
+        let mut before: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&positional).unwrap();
+        let fields = super::super::omni_preferences::ordered_fields(&defaults).unwrap();
+        let plugin_index = fields.iter().position(|(name, _)| name == "plugin_settings").unwrap();
+        before[plugin_index] = serde_json::value::RawValue::from_string(
+            r#"{"mouse_gestures":{"enabled":true,"custom":{"wide":123456789012345678901}},"other":{"opaque":[1,2,3]}}"#.into(),
+        ).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&before).unwrap()).unwrap();
+
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings { enabled: false, ..baseline.clone() };
+        let ack = Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).unwrap();
+        assert_eq!(ack.values, vec![(Field::MouseGesturesEnabled, Value::Bool(false))]);
+        assert!(!Settings::read_mouse_gesture_settings(&path).unwrap().enabled);
+
+        let after: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (index, (prior, saved)) in before.iter().zip(&after).enumerate() {
+            if index != plugin_index {
+                assert_eq!(prior.get(), saved.get());
+            }
+        }
+        let (plugins, mouse) =
+            mouse_gestures_objects(&positional_settings_object(&after, &fields)).unwrap();
+        assert_eq!(plugins["other"].get(), r#"{"opaque":[1,2,3]}"#);
+        assert_eq!(mouse["custom"].get(), r#"{"wide":123456789012345678901}"#);
+    }
+
+    #[test]
+    fn typed_mouse_gesture_bool_save_rejects_malformed_external_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let baseline = Settings::read_mouse_gesture_settings(&path).unwrap();
+        let desired = MouseGestureSettings { enabled: false, ..baseline.clone() };
+        let malformed = br#"{"plugin_settings":{"mouse_gestures":{"trail_width":"wrong"}}}"#;
+        std::fs::write(&path, malformed).unwrap();
+
+        assert!(Settings::save_mouse_gesture_settings_checked(&path, &baseline, &desired).is_err());
+        assert!(Settings::read_mouse_gesture_settings(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+        Settings::save_scoped_preferences_checked(
+            &path,
+            &[change(Field::MouseGesturesEnabled, Value::Bool(true), Value::Bool(false))],
+        ).unwrap();
+        assert_eq!(Settings::read_mouse_gesture_preferences(&path).unwrap(), (false, false));
+    }
 
     fn change(field: Field, baseline: Value, desired: Value) -> Change {
         Change {

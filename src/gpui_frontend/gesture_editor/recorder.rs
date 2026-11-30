@@ -279,7 +279,7 @@ impl GestureEditor {
         let saved = row.stroke.clone();
         let canvas = div()
             .id("gesture-recorder-canvas")
-            .h(px(260.0))
+            .h(px(168.0))
             .w_full()
             .overflow_hidden()
             .border_1()

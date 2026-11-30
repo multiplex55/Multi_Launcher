@@ -1177,14 +1177,18 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        panel = panel.child(Input::new(&self.tokens).readonly(busy).aria_label("Four direction tokens"));
         let expected = row.clone();
         let token_mount = self.mount.clone();
-        panel = panel.child(Button::new("gesture-save-tokens").label("Save directions").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        let save_directions = Button::new("gesture-save-tokens").label("Save directions").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !token_mount.is_current() || !token_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&expected) { return; }
             let tokens = view.tokens.read(cx).value().to_string();
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
-        })));
+        }));
+        panel = panel.child(div().flex().items_center().gap_2()
+            .child(div().flex_1().min_w(px(0.0)).child(
+                Input::new(&self.tokens).readonly(busy).aria_label("Four direction tokens"),
+            ))
+            .child(save_directions));
         let binding = self.selected_query;
         let query_mount = self.mount.clone();
         let query_row = row.clone();

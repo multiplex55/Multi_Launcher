@@ -564,21 +564,58 @@ impl GpuiGestureOwner {
     /// Apply already-durable preference leaves off the UI thread. Calling this
     /// again retries capture even if the committed values did not change.
     pub fn apply_saved_preferences(&self, enabled: Option<bool>, practice_mode: Option<bool>, current: impl Fn() -> bool) -> Result<GpuiGestureCapture, String> {
-        let mut runtime = SERVICE.get().ok_or_else(|| "Mouse Gestures runtime unavailable".to_owned())?.lock().map_err(|_| "Mouse Gestures runtime unavailable".to_owned())?;
+        self.apply_preferences_checked(current, |settings| {
+            let mut updated = settings.clone();
+            if let Some(enabled) = enabled { updated.enabled = enabled; }
+            if let Some(practice_mode) = practice_mode { updated.practice_mode = practice_mode; }
+            Ok(updated)
+        }).map(|(_, capture)| capture)
+    }
+
+    /// Read the live configuration for the current retained Settings surface.
+    pub fn live_settings(&self, current: impl Fn() -> bool) -> Result<MouseGestureSettings, String> {
+        let runtime = self.checked_settings_runtime(current)?;
+        Ok(runtime.settings.clone())
+    }
+
+    /// Apply only changed fields, leaving durable settings for the Save action.
+    pub fn apply_live_settings(
+        &self,
+        baseline: &MouseGestureSettings,
+        desired: &MouseGestureSettings,
+        current: impl Fn() -> bool,
+    ) -> Result<(MouseGestureSettings, GpuiGestureCapture), String> {
+        self.apply_preferences_checked(current, |settings| {
+            crate::settings::Settings::merge_mouse_gesture_settings(settings, baseline, desired)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn checked_settings_runtime(&self, current: impl Fn() -> bool) -> Result<std::sync::MutexGuard<'static, MouseGestureRuntime>, String> {
+        let runtime = SERVICE.get().ok_or_else(|| "Mouse Gestures runtime unavailable".to_owned())?.lock().map_err(|_| "Mouse Gestures runtime unavailable".to_owned())?;
         if !self.active.load(Ordering::Acquire) || !current() || !runtime.gpui.as_ref().is_some_and(|owner| std::ptr::eq(owner.as_ref(), self)) {
             return Err("Mouse Gestures owner retired".into());
         }
+        Ok(runtime)
+    }
+
+    fn apply_preferences_checked(
+        &self,
+        current: impl Fn() -> bool,
+        patch: impl FnOnce(&MouseGestureSettings) -> Result<MouseGestureSettings, String>,
+    ) -> Result<(MouseGestureSettings, GpuiGestureCapture), String> {
+        let mut runtime = self.checked_settings_runtime(current)?;
+        let updated = patch(&runtime.settings)?;
         let was_ready = self.ready.load(Ordering::Acquire);
         self.close_admission();
-        if let Some(enabled) = enabled { runtime.settings.enabled = enabled; }
-        if let Some(practice_mode) = practice_mode { runtime.settings.practice_mode = practice_mode; }
+        runtime.settings = updated.clone();
         runtime.bump_directory_revision();
         if !runtime.settings.enabled || !runtime.plugin_enabled {
             let mut stopped = Err("Mouse Gestures service unavailable".to_owned());
             with_gesture_service(|service| stopped = service.stop_gesture_checked());
             if let Err(error) = stopped {
                 if was_ready && self.active.load(Ordering::Acquire) { self.open_admission(); }
-                return Ok(GpuiGestureCapture::Failed(error));
+                return Ok((updated, GpuiGestureCapture::Failed(error)));
             }
         }
         if was_ready && self.active.load(Ordering::Acquire) { self.open_admission(); }
@@ -592,7 +629,7 @@ impl GpuiGestureOwner {
                 Ok(()) => GpuiGestureCapture::Idle,
             };
         });
-        Ok(result)
+        Ok((updated, result))
     }
     fn invalidate(&self) { self.generation.fetch_add(1, Ordering::AcqRel); }
     fn close_admission(&self) { self.ready.store(false, Ordering::Release); self.invalidate(); }
