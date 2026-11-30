@@ -2744,6 +2744,60 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn render_workspace_actions(
+        &self,
+        index: usize,
+        row: &MmWorkspace,
+        actions: &[(&str, RowAction)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let issued_revision = self.revision;
+        let mount = self.mount.clone();
+        let mut controls = div().flex().flex_wrap().gap_1();
+        for &(label, action) in actions {
+        let expected = row.clone();
+        let receipt = mount.clone();
+        let overlay_ready =
+            select_overlay(&self.overlays, index, row, issued_revision).is_some();
+        let unavailable = self.pending
+            || match action {
+                RowAction::Capture | RowAction::CaptureMultiple => {
+                    !self.capture_available(cx)
+                        || self.snapshot.is_none()
+                        || row.disabled
+                        || !row.valid
+                        || row.id.is_empty()
+                        || self.rows.iter().filter(|other| other.id == row.id).count() != 1
+                }
+                RowAction::Reconnect => {
+                    self.dirty() || self.snapshot.is_none() || row.disabled || !row.valid
+                }
+                RowAction::Home | RowAction::Target => self.dirty() || !overlay_ready,
+                _ => false,
+            };
+        controls = controls.child(
+            Button::new(SharedString::from(format!("mm-{index}-{label}")))
+                .label(label)
+                .small()
+                .disabled(unavailable)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current() && receipt.matches(&view.mount) {
+                        view.row_action(
+                            action,
+                            index,
+                            &expected,
+                            issued_revision,
+                            window,
+                            cx,
+                        );
+                    }
+                })),
+        );
+    }
+        controls
+    }
+
+    #[inline(never)]
     fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let issued_revision = self.revision;
         let mount = self.mount.clone();
@@ -2753,74 +2807,33 @@ impl MultiManagerView {
             .flex_col()
             .gap_2();
         for (index, row) in self.rows.iter().enumerate() {
+            let expanded = self.all_expanded != self.expansion_overrides.contains(&index);
+            let expected = row.clone();
+            let disclosure_mount = mount.clone();
+            let summary = format!(
+                "{}{} · {} windows",
+                row.name,
+                if row.disabled { " (disabled)" } else { "" },
+                row.windows.len()
+            );
             let mut card = div()
                 .id(SharedString::from(format!("mm-card-{index}")))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .p_2()
-                .child(Label::new(format!(
-                    "{}{} · {} windows",
-                    row.name,
-                    if row.disabled { " (disabled)" } else { "" },
-                    row.windows.len()
-                )));
-            let mut controls = div().flex().flex_wrap().gap_1();
-            for (label, action) in [
-                ("Details", RowAction::Expand),
-                ("Reconnect", RowAction::Reconnect),
-                ("Capture Active Window", RowAction::Capture),
-                ("Capture Multiple Windows", RowAction::CaptureMultiple),
-                ("Move to Home", RowAction::Home),
-                ("Move to Target", RowAction::Target),
-                ("Rename", RowAction::Rename),
-                (
-                    if row.disabled { "Enable" } else { "Disable" },
-                    RowAction::Toggle,
-                ),
-                ("Up", RowAction::Up),
-                ("Down", RowAction::Down),
-                ("Delete", RowAction::Delete),
-            ] {
-                let expected = row.clone();
-                let receipt = mount.clone();
-                let overlay_ready =
-                    select_overlay(&self.overlays, index, row, issued_revision).is_some();
-                let unavailable = self.pending
-                    || match action {
-                        RowAction::Capture | RowAction::CaptureMultiple => {
-                            !self.capture_available(cx)
-                                || self.snapshot.is_none()
-                                || row.disabled
-                                || !row.valid
-                                || row.id.is_empty()
-                                || self.rows.iter().filter(|other| other.id == row.id).count() != 1
-                        }
-                        RowAction::Reconnect => {
-                            self.dirty() || self.snapshot.is_none() || row.disabled || !row.valid
-                        }
-                        RowAction::Home | RowAction::Target => self.dirty() || !overlay_ready,
-                        _ => false,
-                    };
-                controls = controls.child(
-                    Button::new(SharedString::from(format!("mm-{index}-{label}")))
-                        .label(label)
-                        .disabled(unavailable)
+                .child(
+                    Button::new("workspace-disclosure")
+                        .label(format!("{} {summary}", if expanded { "▾" } else { "▸" }))
+                        .accessibility_label(format!("{} {summary}", if expanded { "Collapse" } else { "Expand" }))
+                        .small()
+                        .disabled(self.pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if receipt.is_current() && receipt.matches(&view.mount) {
-                                view.row_action(
-                                    action,
-                                    index,
-                                    &expected,
-                                    issued_revision,
-                                    window,
-                                    cx,
-                                );
+                            if disclosure_mount.is_current() && disclosure_mount.matches(&view.mount) {
+                                view.row_action(RowAction::Expand, index, &expected, issued_revision, window, cx);
                             }
                         })),
                 );
-            }
-            card = card.child(controls);
             if let Some(overlay) = self.overlays.iter().rev().find(|overlay| {
                 overlay_current(overlay, index, row, self.revision)
             }) {
@@ -2835,11 +2848,15 @@ impl MultiManagerView {
                     }
                 )));
             }
-            if self.all_expanded != self.expansion_overrides.contains(&index) {
-                card = card.child(Label::new(format!(
-                    "Workspace ID: {} · Home: {:?} · Target: {:?}",
-                    row.id, row.home_rect, row.target_rect
-                )));
+            if expanded {
+                let authoring = [
+                    ("Rename", RowAction::Rename),
+                    (if row.disabled { "Enable" } else { "Disable" }, RowAction::Toggle),
+                    ("Up", RowAction::Up),
+                    ("Down", RowAction::Down),
+                    ("Delete", RowAction::Delete),
+                ];
+                card = card.child(self.render_workspace_actions(index, row, &authoring, cx));
                 if let Some(hotkey) = &row.hotkey {
                     card = card.child(Label::new(format!(
                         "Hotkey: {}",
@@ -2848,6 +2865,18 @@ impl MultiManagerView {
                 }
                 card = card.child(self.render_edit_hotkey(index, row, cx));
                 card = card.child(self.render_desktop_binding(index, row, cx));
+                let operations = [
+                    ("Capture Active Window", RowAction::Capture),
+                    ("Capture Multiple Windows", RowAction::CaptureMultiple),
+                    ("Reconnect", RowAction::Reconnect),
+                    ("Move to Home", RowAction::Home),
+                    ("Move to Target", RowAction::Target),
+                ];
+                card = card.child(self.render_workspace_actions(index, row, &operations, cx));
+                card = card.child(Label::new(format!(
+                    "Workspace ID: {} · Home: {:?} · Target: {:?}",
+                    row.id, row.home_rect, row.target_rect
+                )));
                 let shared_row = Arc::new(row.clone());
                 for (window_index, entry) in row.windows.iter().enumerate() {
                     let expected_row = shared_row.clone();
