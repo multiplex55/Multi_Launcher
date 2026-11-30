@@ -97,6 +97,8 @@ impl multi_launcher::plugin::Plugin for MultiManagerBare {
             "mm reconnect" => &["mm:reconnect"],
             "mm restore bindings" => &["mm:restore-bindings"],
             "mm recapture all" => &["mm:recapture-all"],
+            "mm save" => &["mm:save"],
+            "mm reload" => &["mm:reload"],
             _ => return Vec::new(),
         };
         multi_launcher::multi_manager::commands::search_mm_commands(query)

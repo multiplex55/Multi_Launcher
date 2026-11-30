@@ -190,6 +190,8 @@ pub(super) fn current_provider(
                     | multi_launcher::commands::MultiManagerCommand::Settings
                     | multi_launcher::commands::MultiManagerCommand::Reconnect
                     | multi_launcher::commands::MultiManagerCommand::RecaptureAll
+                    | multi_launcher::commands::MultiManagerCommand::Save
+                    | multi_launcher::commands::MultiManagerCommand::Reload
             ))
         )
         && super::search_providers::search_routed(
@@ -226,7 +228,19 @@ fn discard_draft(rows: &mut Vec<MmWorkspace>, snapshot: Option<&CheckedWorkspace
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WorkspaceOperationKind { RestoreBindings, CatalogReconnect, RecaptureAll }
+pub(super) enum WorkspaceOperationKind {
+    RestoreBindings,
+    CatalogReconnect,
+    RecaptureAll,
+    Save,
+    Reload,
+}
+
+impl WorkspaceOperationKind {
+    fn requires_clean_workspace(self) -> bool {
+        matches!(self, Self::RestoreBindings | Self::CatalogReconnect)
+    }
+}
 
 pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationKind> {
     if action.args.is_some() { return None; }
@@ -234,6 +248,8 @@ pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationK
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::RestoreBindings) => Some(WorkspaceOperationKind::RestoreBindings),
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Reconnect) => Some(WorkspaceOperationKind::CatalogReconnect),
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::RecaptureAll) => Some(WorkspaceOperationKind::RecaptureAll),
+        Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Save) => Some(WorkspaceOperationKind::Save),
+        Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Reload) => Some(WorkspaceOperationKind::Reload),
         _ => None,
     }
 }
@@ -1321,7 +1337,7 @@ impl MultiManagerView {
             || self.editing()
             || self.review.is_some()
             || self.capture_slot.is_some()
-            || (kind != WorkspaceOperationKind::RecaptureAll && self.dirty())
+            || (kind.requires_clean_workspace() && self.dirty())
             || restore_busy(self.pending, self.loading, self.restore_lease.is_some())
         {
             return false;
@@ -1329,7 +1345,7 @@ impl MultiManagerView {
         let Some(permit) = self.admission.admit() else {
             return false;
         };
-        if kind != WorkspaceOperationKind::RecaptureAll {
+        if kind.requires_clean_workspace() {
             self.retire_auto_reconnect();
         }
         let lease = Arc::new(AtomicBool::new(true));
@@ -1408,7 +1424,7 @@ impl MultiManagerView {
         if self.pending
             || self.editing()
             || self.review.is_some()
-            || (intent.kind != WorkspaceOperationKind::RecaptureAll && self.dirty())
+            || (intent.kind.requires_clean_workspace() && self.dirty())
             || !self.restore_origin_current(&intent, window, cx)
         {
             self.focus_guard = None;
@@ -1417,13 +1433,20 @@ impl MultiManagerView {
             self.restore_lease = None;
             return;
         }
-        if intent.kind == WorkspaceOperationKind::RecaptureAll {
+        if !intent.kind.requires_clean_workspace() {
             self.focus_guard = None;
             self.activation_guard = None;
             self.operation_lease = None;
             self.restore_lease = None;
-            self.adopt_auto_reconnect(cx);
-            self.start_recapture_queue(window, cx);
+            match intent.kind {
+                WorkspaceOperationKind::RecaptureAll => {
+                    self.adopt_auto_reconnect(cx);
+                    self.start_recapture_queue(window, cx);
+                }
+                WorkspaceOperationKind::Save => self.save(window, cx),
+                WorkspaceOperationKind::Reload => self.request_reload(window, cx),
+                _ => unreachable!("Only authoring operations settle here"),
+            }
             return;
         }
         let Some(snapshot) = self.snapshot.clone() else {
@@ -1600,6 +1623,21 @@ impl MultiManagerView {
             if delivered.is_err() { let _ = weak.update(cx, |view, cx| { if attempt_current(&receipt, &view.mount, attempt, view.attempt) { view.pending = false; view.operation_lease = None; view.restore_lease = None; view.focus_guard = None; view.activation_guard = None; view.message = Some("Reconnect finished after the launcher became unavailable.".into()); view.settle_wait(cx); cx.notify(); } }); }
         }).detach(); cx.notify();
         }); }); cx.notify();
+    }
+
+    fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending || self.review.is_some() || self.editing() || !self.current(window, cx) {
+            return;
+        }
+        if self.dirty() {
+            self.review_epoch = self.review_epoch.wrapping_add(1);
+            self.review = Some(Review::Reload);
+            self.review_cancel.focus(window, cx);
+            cx.notify();
+        } else {
+            self.retire_auto_reconnect();
+            self.reload(cx);
+        }
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -2546,24 +2584,10 @@ impl MultiManagerView {
                     .on_click({
                         let mount = mount.clone();
                         cx.listener(move |view, _, window, cx| {
-                            if !mount.is_current()
-                                || !mount.matches(&view.mount)
-                                || view.revision != issued_revision
-                                || view.pending
-                                || view.review.is_some()
-                                || view.editing()
-                                || !view.current(window, cx)
+                            if mount.is_current() && mount.matches(&view.mount)
+                                && view.revision == issued_revision
                             {
-                                return;
-                            }
-                            if view.dirty() {
-                                view.review_epoch = view.review_epoch.wrapping_add(1);
-                                view.review = Some(Review::Reload);
-                                view.review_cancel.focus(window, cx);
-                                cx.notify();
-                            } else {
-                                view.retire_auto_reconnect();
-                                view.reload(cx);
+                                view.request_reload(window, cx);
                             }
                         })
                     }),

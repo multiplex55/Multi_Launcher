@@ -120,3 +120,7 @@ The locked build from `0a782d2e6` with the fixed footer had SHA-256 `F6EAC66BCB9
 ## Recapture All from Search
 
 The locked build from `d31544e43` with the Search route applied had SHA-256 `944D5855BCD450F61A6EFD412FA313DF69E8EEEDC39FD6D1442042AC09EB2374`. Selecting the exact stock `mm recapture all` result from a fresh launcher opened the retained workspace and armed the same queue used by the toolbar. The prompt identified the first of three synthetic members. Escape cancelled the queue and the workspace remained Saved.
+
+## Save and Reload from Search
+
+The locked Windows build from `d7dcc7158` with the Save and Reload Search routes had SHA-256 `AC5FED20304F234A2DA0770B6365E27EAA4511660128401DB5646251AD1A6336`. Adding a workspace and choosing exact `mm save` persisted a second workspace while preserving the original three members. Adding another workspace and choosing `mm reload` opened the checked discard prompt. Cancel preserved all three draft workspaces. Repeating Reload and confirming Discard returned to the two saved workspaces. The disposable workspace file was restored after exit.
