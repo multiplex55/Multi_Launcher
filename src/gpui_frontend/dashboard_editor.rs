@@ -689,6 +689,54 @@ impl Editor {
         controls
     }
 
+    fn drop_preview_slot(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        drag: &PreviewDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.show_preview
+            || !self.mount_is_current(&drag.receipt)
+            || self.revision != drag.revision
+            || bounds.size.width <= px(0.0)
+            || bounds.size.height <= px(0.0)
+        {
+            return;
+        }
+        let Some(origin) = drag.origin.get() else {
+            return;
+        };
+        let delta = window.mouse_position() - origin;
+        let Some(draft) = self.painted.as_ref() else {
+            return;
+        };
+        let Some(slot) = draft.slots.iter().find(|slot| slot.token == drag.token) else {
+            return;
+        };
+        let row_span = slot.row_span.max(1);
+        let col_span = slot.col_span.max(1);
+        let row = slot
+            .row
+            .saturating_add(
+                (delta.y / bounds.size.height * f32::from(draft.grid.rows)).round() as i32,
+            )
+            .clamp(0, i32::from(draft.grid.rows.saturating_sub(row_span)));
+        let col = slot
+            .col
+            .saturating_add(
+                (delta.x / bounds.size.width * f32::from(draft.grid.cols)).round() as i32,
+            )
+            .clamp(0, i32::from(draft.grid.cols.saturating_sub(col_span)));
+        if (row, col) == (slot.row, slot.col) {
+            return;
+        }
+        self.select_slot(drag.token, &drag.receipt, drag.revision, window, cx);
+        self.edit(window, cx, |draft| {
+            draft.set_placement(drag.token, row, col, row_span, col_span)
+        });
+    }
+
     fn select_slot(
         &mut self,
         token: SlotToken,
@@ -1001,19 +1049,46 @@ struct PreviewGrid {
     disabled: bool,
 }
 
+struct PreviewDrag {
+    token: SlotToken,
+    receipt: utility_mount::MountReceipt,
+    revision: u64,
+    origin: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
 impl RenderOnce for PreviewGrid {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let rows = f32::from(self.rows.max(1));
         let cols = f32::from(self.cols.max(1));
         let palette = appearance::current(cx).palette;
         let border = appearance::to_hsla(palette.control_border);
+        let bounds = Rc::new(RefCell::new(None));
+        let measured = bounds.clone();
+        let editor = self.editor.clone();
         let mut preview = div()
+            .id("dashboard-preview-grid")
             .relative()
             .h(px(128.0))
             .flex_shrink_0()
             .border_1()
             .border_color(border)
-            .overflow_hidden();
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, _, _| *measured.borrow_mut() = Some(bounds),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_drop(move |drag: &PreviewDrag, window, app| {
+                let Some(bounds) = bounds.borrow().clone() else {
+                    return;
+                };
+                let _ = editor.update(app, |view, cx| {
+                    view.drop_preview_slot(bounds, drag, window, cx)
+                });
+            });
         for row in 1..self.rows {
             preview = preview.child(
                 div()
@@ -1035,7 +1110,7 @@ impl RenderOnce for PreviewGrid {
             );
         }
         for slot in &self.slots {
-            preview = preview.child(self.tile(slot, rows, cols));
+            preview = preview.child(self.tile(slot, rows, cols, palette));
         }
         preview
     }
@@ -1043,38 +1118,67 @@ impl RenderOnce for PreviewGrid {
 
 impl PreviewGrid {
     #[inline(never)]
-    fn tile(&self, slot: &PaintedSlot, rows: f32, cols: f32) -> Div {
+    fn tile(
+        &self,
+        slot: &PaintedSlot,
+        rows: f32,
+        cols: f32,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Stateful<Div> {
         let editor = self.editor.clone();
         let receipt = self.receipt.clone();
         let revision = self.revision;
         let token = slot.token;
-        div()
+        let drag = PreviewDrag {
+            token,
+            receipt: receipt.clone(),
+            revision,
+            origin: Rc::new(Cell::new(None)),
+        };
+        let border = if self.selected == Some(token) {
+            palette.focus
+        } else {
+            palette.control_border
+        };
+        let tile = div()
+            .id(SharedString::from(format!(
+                "dashboard-preview-tile-{token:?}"
+            )))
             .absolute()
             .left(gpui::relative(slot.col as f32 / cols))
             .top(gpui::relative(slot.row as f32 / rows))
             .w(gpui::relative(f32::from(slot.col_span.max(1)) / cols))
             .h(gpui::relative(f32::from(slot.row_span.max(1)) / rows))
             .overflow_hidden()
+            .border_1()
+            .border_color(appearance::to_hsla(border))
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .px_1()
             .child(
-                Button::new(SharedString::from(format!(
+                Label::new(slot.widget.clone()).id(SharedString::from(format!(
                     "dashboard-preview-slot-{token:?}"
-                )))
-                .label(slot.widget.clone())
-                .accessibility_label(format!(
-                    "Select {} at row {}, column {}",
-                    slot.widget, slot.row, slot.col
-                ))
-                .small()
-                .w_full()
-                .h_full()
-                .selected(self.selected == Some(token))
-                .disabled(self.disabled)
-                .on_click(move |_, window, app| {
-                    let _ = editor.update(app, |view, cx| {
-                        view.select_slot(token, &receipt, revision, window, cx);
-                    });
-                }),
-            )
+                ))),
+            );
+        if self.disabled {
+            return tile;
+        }
+        let origin = drag.origin.clone();
+        tile.role(Role::Button)
+            .aria_label(format!(
+                "Select {} at row {}, column {}",
+                slot.widget, slot.row, slot.col
+            ))
+            .tab_index(0)
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                origin.set(Some(event.position));
+            })
+            .on_drag(drag, |_, _, _, app| app.new(|_| Empty))
+            .on_click(move |_, window, app| {
+                let _ = editor.update(app, |view, cx| {
+                    view.select_slot(token, &receipt, revision, window, cx)
+                });
+            })
     }
 }
 

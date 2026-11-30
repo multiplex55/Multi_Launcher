@@ -2880,3 +2880,7 @@ The open preview uses the canonical draft validator to report placement errors b
 ### P1.02 Dashboard preview tile selection
 
 Preview tiles expose named buttons and use the same checked selection as the slot list, bound to the active host, mount and draft revision. The locked launcher build passed in 37.14 seconds. At 1516 × 937 on Windows, selecting Pinned Commands in the preview highlighted that tile and exposed its placement controls. Save stayed disabled and the editor closed cleanly without a discard prompt. Direct drag remains open.
+
+### P1.02 Dashboard preview drag placement
+
+Dropping a preview tile moves its current draft slot using the pointer displacement in grid cells, retaining the slot token and spans. The editor checks the originating mount and draft revision. Out-of-grid destinations are constrained to the available placement range, and the canonical validator reports overlapping draft placements before publication. The locked build passed in 33.24 seconds. In a disposable 1516 × 937 Windows replay, Browser Tabs moved from row 2 to empty row 3, then to an occupied cell with overlap feedback. A Save attempt left the draft dirty. After discard and clean shutdown, the persisted slot still occupied row 2, column 2. Live drag overlay, collision highlighting, keyboard replay and native Pop Out/Dock remain open.
