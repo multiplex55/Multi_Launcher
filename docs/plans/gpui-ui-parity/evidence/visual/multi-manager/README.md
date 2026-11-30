@@ -17,3 +17,7 @@ The November 30 Windows replay used the locked build from 518129b9a with the Exp
 ## Empty snapshot restore
 
 The November 30 Windows replay used the same matched launcher geometry and attached dark presentation. Both isolated stores contained empty arrays. The locked artifact built from `de9ef5a76` with the restore-toolbar change applied had SHA-256 `EFAA0C15A365778A404DC923010963418056A3B22E8380C7A5419C5DD755D24A`. Bare `mm` exposed Restore HWND Snapshot immediately after Save HWND Snapshot. Both the toolbar button and the original `mm restore bindings` Search result reported zero restored and zero skipped. Both fixture hashes were identical before and after. No HWNDs were inspected. [GPUI restore result](gpui/empty-snapshot-restore.jpg)
+
+## Workspace save status
+
+The November 30 Windows replay used the locked artifact built from `a29131491` with the toolbar status applied. SHA-256 `9A5ED0CBAB1B12669B8C5B25498A69C231D13C4F2BBB5D000101EA3EE6CEC361`. The isolated workspace catalog showed Saved at open and Unsaved changes after Add Workspace. Save persisted the one synthetic workspace and restored Saved.

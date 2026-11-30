@@ -2207,7 +2207,11 @@ impl MultiManagerView {
     #[inline(never)]
     fn render_workspaces(&self, mut panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let toolbar = self.render_operation_buttons(cx);
-        panel = panel.child(toolbar.child(self.render_expand_button(cx)));
+        panel = panel.child(
+            toolbar
+                .child(self.render_expand_button(cx))
+                .children(self.workspace_save_status()),
+        );
         if self.capture_slot.is_some() {
             let capture_mount = self.mount.clone();
             let capture_attempt = self.attempt;
@@ -2235,6 +2239,14 @@ impl MultiManagerView {
             panel = panel.child(Label::new("No workspaces."));
         }
         panel.child(WorkspaceCards { view: cx.weak_entity() })
+    }
+
+    fn workspace_save_status(&self) -> Option<Div> {
+        if self.pending || !self.workspace_ready || self.snapshot.is_none() {
+            return None;
+        }
+        let text = if self.dirty() { "Unsaved changes" } else { "Saved" };
+        Some(div().self_center().child(Label::new(text)))
     }
 
     #[inline(never)]
