@@ -12,6 +12,8 @@ Select `activating_mm_open_opens_multi_manager_dialog`, `cancel_hotkey_edit_leav
 
 [MultiManager visual comparison](../evidence/visual/multi-manager/README.md).
 
+Windows replay verified the desktop distinction in explicit placement. Send All Home used the current desktop, and Move to Target skipped a workspace bound to a different desktop. [Target desktop replay](../evidence/visual/multi-manager/README.md#target-bound-to-another-desktop)
+
 ## Workspace hotkey runtime
 
 GPUI starts one launcher-lifetime hotkey poller from the configured workspace path. It loads the canonical catalog, reuses shared chord admission and Toggle behavior, and checks exact source bytes and native identities before movement. The capture reservation prevents concurrent activation and capture. Unsaved drafts have no effect. Saving a reset, disabling the provider, or changing the workspace source retires the corresponding runtime authority.
