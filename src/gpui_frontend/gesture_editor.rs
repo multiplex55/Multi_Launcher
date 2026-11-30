@@ -3,6 +3,8 @@ use super::*;
 pub(super) mod host;
 mod recorder;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::radio::RadioGroup;
+use multi_launcher::mouse_gestures::db::BindingKind;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
@@ -565,57 +567,73 @@ impl GestureEditor {
         }
         let label = cx.new(|cx| InputState::new(window, cx).placeholder("Binding name"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search query"));
-        let show = cx.new(|_| false);
+        let kind = cx.new(|_| BindingKind::SetQuery);
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         window.open_alert_dialog(cx, move |alert, _, app| {
             let label = label.clone();
             let query = query.clone();
-            let show = show.clone();
-            let show_control = show.clone();
+            let kind = kind.clone();
+            let type_control = kind.clone();
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
-            let show_checked = *show.read(app);
-            let palette = appearance::current(app).palette;
+            let types = [
+                (BindingKind::SetQuery, "Set query"),
+                (BindingKind::SetQueryAndShow, "Set query + show"),
+                (BindingKind::ToggleLauncher, "Toggle launcher"),
+            ];
+            let selected = *kind.read(app);
+            let selector = RadioGroup::horizontal("gesture-binding-type")
+                .children(types.iter().map(|(_, label)| *label))
+                .selected_index(types.iter().position(|(kind, _)| *kind == selected))
+                .on_change(move |index, _, app| {
+                    if let Some((selected, _)) = types.get(*index) {
+                        type_control.update(app, |kind, cx| {
+                            *kind = *selected;
+                            cx.notify();
+                        });
+                    }
+                });
             alert.title(Label::new("Bind action"))
                 .description(div().flex().flex_col().gap_2()
-                    .child(Label::new("Set Query"))
                     .child(Input::new(&label).aria_label("Binding name"))
-                    .child(Input::new(&query).aria_label("Search query"))
-                    .child(Checkbox::new("gesture-bind-show-launcher")
-                        .checked(show_checked)
-                        .accessibility_label("Show launcher")
-                        .child(div().flex().items_center().gap_2()
-                            .child(CheckboxIndicator::new().checked(show_checked).size(px(18.0)).rounded(px(3.0)).border_1()
-                                .border_color(appearance::to_hsla(palette.control_border))
-                                .when(show_checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
-                                .items_center().justify_center().child(if show_checked { "✓" } else { "" }))
-                            .child(Label::new("Show launcher")))
-                        .on_change(move |state, _, _, app| {
-                            show_control.update(app, |show, cx| {
-                                *show = state == CheckboxState::Checked;
-                                cx.notify();
-                            });
-                        })))
+                    .child(Label::new("Type"))
+                    .child(selector)
+                    .when(selected != BindingKind::ToggleLauncher, |form| {
+                        form.child(Input::new(&query).aria_label("Search query"))
+                    }))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
                     let label = label.read(app).value().to_string();
-                    let query = query.read(app).value().to_string();
-                    let target = if *show.read(app) { QueryBindingTarget::CreateAndShow } else { QueryBindingTarget::Create };
-                    if label.trim().is_empty() || query.trim().is_empty() || query.contains(['\r', '\n']) {
+                    if label.trim().is_empty() {
                         return false;
                     }
+                    let selected = *kind.read(app);
                     let owner = owner.clone();
                     let mount = mount.clone();
                     let expected = expected.clone();
+                    let edit = if selected == BindingKind::ToggleLauncher {
+                        GestureEdit::AddToggleLauncher { index, expected: expected.clone(), label }
+                    } else {
+                        let query = query.read(app).value().to_string();
+                        if query.trim().is_empty() || query.contains(['\r', '\n']) {
+                            return false;
+                        }
+                        let target = if selected == BindingKind::SetQueryAndShow {
+                            QueryBindingTarget::CreateAndShow
+                        } else {
+                            QueryBindingTarget::Create
+                        };
+                        GestureEdit::SetQuery { index, expected: expected.clone(), target, label, query }
+                    };
                     window.defer(app, move |window, app| {
                         let _ = owner.update(app, |view, cx| {
                             if mount.is_current() && mount.matches(&view.mount)
                                 && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
                                 && !view.dirty(cx)
                             {
-                                view.run(Some(GestureEdit::SetQuery { index, expected, target, label, query }), window, cx);
+                                view.run(Some(edit), window, cx);
                             }
                         });
                     });
@@ -1208,7 +1226,7 @@ impl GestureEditor {
         let binding = self.selected_query;
         let query_mount = self.mount.clone();
         let query_row = row.clone();
-        panel = panel.child(Button::new("gesture-bind-query").label("Bind Set Query").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(Button::new("gesture-bind-query").label("Bind action").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
                 if query_mount.is_current() && query_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&query_row) {
                     view.open_query_binding(index, query_row.clone(), window, cx);
                 }

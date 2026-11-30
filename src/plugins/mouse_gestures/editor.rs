@@ -33,6 +33,7 @@ pub enum GestureEdit {
     Recording { index: usize, expected: GestureEntry, tokens: String, stroke: Vec<[i16; 2]> },
     ClearStroke { index: usize, expected: GestureEntry },
     SetQuery { index: usize, expected: GestureEntry, target: QueryBindingTarget, label: String, query: String },
+    AddToggleLauncher { index: usize, expected: GestureEntry, label: String },
     Execute { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, target: String, args: Option<String> },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
     BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
@@ -71,7 +72,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
@@ -117,6 +118,17 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
                 };
                 row.bindings.push(BindingEntry { label, kind, action: query, args: None, enabled: true });
             }
+        }
+        GestureEdit::AddToggleLauncher { label, .. } => {
+            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
+            anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
+            db.gestures[index].bindings.push(BindingEntry {
+                label,
+                kind: BindingKind::ToggleLauncher,
+                action: String::new(),
+                args: None,
+                enabled: true,
+            });
         }
         GestureEdit::Execute { binding, label, target, args, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
@@ -389,6 +401,16 @@ mod tests {
         assert_eq!(binding.kind, BindingKind::SetQueryAndShow);
         assert_eq!(binding.action, "  show me  ");
         assert!(binding.enabled);
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::AddToggleLauncher {
+            index: 0,
+            expected: expected.clone(),
+            label: "Toggle launcher".into(),
+        }).unwrap();
+        assert_eq!(&db.gestures[0].bindings[..3], &expected.bindings);
+        let toggle = &db.gestures[0].bindings[3];
+        assert_eq!(toggle.kind, BindingKind::ToggleLauncher);
+        assert!(toggle.enabled && toggle.action.is_empty() && toggle.args.is_none());
     }
 
     #[test]
