@@ -1176,3 +1176,7 @@ The attached Pad on the locked Windows launcher evaluated `12345 * 810` and Copy
 ## P0.16 Windows Temporary File creation and Shell handoff
 
 The locked Windows GPUI candidate used an isolated `ML_TMP_DIR`. `tmp new Café Replay 119` published an empty `temp_Café Replay 119.txt` and the registered Windows editor opened that exact path. Saving a synthetic sentinel in the editor wrote to that file. `tmp create Café Replay 119` opened the separate empty `temp_Café Replay 119_1.txt`, preserving the first file and the unrelated witness hash. History recorded one click for each exact query and the same stock command action. Both disposable editor tabs and the launcher closed.
+
+## P0.16 Windows Temporary Files matched List and Open
+
+GPUI and egui ran sequentially on the same locked Windows executable and isolated `ML_TMP_DIR`. Under `tmp list`, both displayed the edited Unicode original, its numbered sibling, and the unrelated witness in the same order. Selecting the original opened its exact path in the registered editor in both frontends. The edited contents, empty numbered file and witness hash remained intact. Both replay sessions and their owned editor tabs closed.
