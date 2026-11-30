@@ -1,5 +1,6 @@
 //! Retained, inactive MultiManager workspace authoring.
 use super::*;
+mod desktops;
 mod member_edit;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
@@ -280,6 +281,7 @@ pub(super) struct MultiManagerView {
     rename_epoch: u64,
     expansion_overrides: HashSet<usize>,
     all_expanded: bool,
+    desktops: desktops::Catalog,
     message: Option<String>,
     focus_guard: Option<Subscription>,
     activation_guard: Option<Subscription>,
@@ -894,6 +896,7 @@ impl MultiManagerView {
             rename_epoch: 0,
             expansion_overrides: HashSet::new(),
             all_expanded: false,
+            desktops: desktops::Catalog::default(),
             message: None,
             focus_guard: None,
             activation_guard: None,
@@ -2375,6 +2378,7 @@ impl MultiManagerView {
                         })
                     }),
             )
+            .child(self.render_refresh_desktops(cx))
             .child(
                 Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
                     .label("Send All Home")
@@ -2537,6 +2541,7 @@ impl MultiManagerView {
                         hotkey.sequence().unwrap_or_default()
                     )));
                 }
+                card = card.child(self.render_desktop_binding(index, row, cx));
                 let shared_row = Arc::new(row.clone());
                 for (window_index, entry) in row.windows.iter().enumerate() {
                     let expected_row = shared_row.clone();

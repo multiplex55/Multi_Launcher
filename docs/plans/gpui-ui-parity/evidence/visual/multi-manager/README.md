@@ -21,3 +21,7 @@ The November 30 Windows replay used the same matched launcher geometry and attac
 ## Workspace save status
 
 The November 30 Windows replay used the locked artifact built from `a29131491` with the toolbar status applied. SHA-256 `9A5ED0CBAB1B12669B8C5B25498A69C231D13C4F2BBB5D000101EA3EE6CEC361`. The isolated workspace catalog showed Saved at open and Unsaved changes after Add Workspace. Save persisted the one synthetic workspace and restored Saved.
+
+## Virtual desktop binding
+
+The November 30 locked Windows artifact built from `0e348d427` with the virtual desktop authoring change had SHA-256 `BF96BAC9CA1A359FFB5B50C3827AE580A3F5C1B82A96374C94816BF983377315`. Refresh Desktops discovered three live desktop choices. In the resized attached frame, binding the synthetic workspace to Desktop 1 marked the draft unsaved. Save wrote a desktop ID to the isolated workspace store. Clear followed by Save removed the binding from the store. No desktop switch was issued. GPUI currently exposes the desktop choices as buttons in the expanded workspace, where egui uses a selector. At the compact default size the initial replay needed a resize to reach the desktop choices. Compact scrolling remains open.
