@@ -2932,3 +2932,7 @@ The Modify tab groups stage, source and preview controls above Source. Stages an
 ## P0.07 Clipboard Modify pre-add operation chooser
 
 The toolbar now selects a typed pipeline operation from the shared catalog before Add stage. Uppercase remains the initial selection. The retained selection survived a native Pop Out and Dock round trip. The locked build passed in 36.16 seconds and Windows replay verified the Lowercase stage and its two-line result. Clipboard writes remain open. [Windows chooser evidence](evidence/visual/clipboard-modify/README.md)
+
+## P0.08 Snippets attached render recovery
+
+The exact `cs` route reproduced a Windows main-thread stack overflow. The attached frame, editor body and browse list now have separate render boundaries. The locked launcher build passed in 49.09 seconds. The owned Windows profile opened the saved list, showed the masked synthetic row, and opened the visible two-line snippet for editing. [Paired Windows evidence](evidence/visual/snippets/README.md)

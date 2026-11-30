@@ -1,0 +1,15 @@
+# Snippets visual evidence
+
+The dark-mode Windows stock egui baseline was captured on November 29, 2026, in the established 1516 × 937 physical-pixel launcher. The attached frame was approximately 600 × 500 pixels. The locked `fast-dev` executable was built over `7a39f1a02` at SHA-256 `F5DD0E641B5A6051D23A61FCC610782717EE5238AF43783EA603DDEF66F55E87`. Capture used an owned profile with Snippets enabled and both Paste Sequence shortcuts disabled.
+
+Use Launcher Search `cs`, select **edit snippets**, and choose **Edit** on `alpha-demo`. The store contains two synthetic rows, one with a two-line visible body and two tags and the other masked with one tag. Neither capture writes to the store or publishes clipboard content.
+
+- [Stock saved list](egui/saved-list.jpg)
+- [Stock authoring form](egui/edit-snippet.jpg)
+
+The stock list groups Filter and Clear Filters on one line, followed by tags, a count and rows with neighboring Edit and Remove actions. The editor replaces the browse content with Alias, privacy, prompt, tags and Text in that order.
+
+The GPUI candidate built over `5a8d358f7` used executable SHA-256 `7900B1ED5F15EA669F9953115BE7D7EB23C99C45F087EBDD78A0F048A809BF9B`, the same display and fixture, and an approximately 600 × 500 attached frame. The stock Search route now opens both list and editor after separating frame and view builders to resolve a main-thread stack overflow. GPUI currently retains the browse toolbar while editing, uses full-width Pop Out and Add actions, places row actions at variable positions, and clips ordinary bottom actions until scrolled. These are the next structural gaps.
+
+- [GPUI saved list](gpui/saved-list.jpg)
+- [GPUI authoring form](gpui/edit-snippet.jpg)
