@@ -27,3 +27,7 @@ The saved-document candidate built over `964c9bde4` used SHA-256 `653768D8743ED9
 On the saved-document candidate, switching from Automatic to Manual and editing `r1 * 3` to `r1 * 4` kept the prior 12 and 36 results visible as stale. Copy All and both per-row copy actions were disabled. Calculate returned 12 and 48 and restored current result actions. Switching back to Automatic and entering `r1 * 5` computed 60 without pressing Calculate. The synthetic draft was discarded.
 
 - [GPUI manual stale results](gpui/manual-stale-results.jpg)
+
+On the same saved-document candidate, a synthetic Pad put `19 * 3` on physical source line 34. The source pane initially showed only line 1. Scrolling Results exposed row 34 with value 57 while Source stayed at its original position. The row context action Go to source scrolled Source to the exact expression. The draft was discarded.
+
+- [GPUI offscreen source revealed](gpui/offscreen-source-revealed.jpg)
