@@ -10022,7 +10022,7 @@ impl RootWindow {
                                     match choice {
                                         context_authoring::Choice::RecomputePins => root.recompute_result_pins(window, cx),
                                         context_authoring::Choice::Pin { expected, remove } => {
-                                            root.write_result_pin(action.clone(), query.clone(), expected, remove, cx);
+                                            root.write_result_pin(action.clone(), query.clone(), expected, remove, window, cx);
                                         }
                                         context_authoring::Choice::FolderRepair
                                             if root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>

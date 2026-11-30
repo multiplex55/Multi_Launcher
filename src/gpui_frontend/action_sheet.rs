@@ -87,7 +87,7 @@ fn commit_pin(
             (None, None) => true,
             _ => false,
         };
-        anyhow::ensure!(same && matching.next().is_none(), "The pin changed. Reopen the action sheet and try again.");
+        anyhow::ensure!(same && matching.next().is_none(), "The pin changed. Reopen the result actions and try again.");
         match (current.map(|(index, _)| index), replacement) {
             (Some(index), Some(pin)) => pins[index] = pin,
             (Some(index), None) => { pins.remove(index); }
@@ -774,7 +774,7 @@ impl RootWindow {
                         root.recompute_result_pins(window, cx);
                     }
                     operation if let Some(remove) = pin_operation(&operation, &sheet.result.action, &sheet.query) => {
-                        root.write_result_pin(sheet.result.action, sheet.query, sheet.pin, remove, cx);
+                        root.write_result_pin(sheet.result.action, sheet.query, sheet.pin, remove, window, cx);
                     }
                     UniversalActionOperation::InvokePrimary(action)
                         if action == sheet.result.action =>
@@ -844,6 +844,7 @@ impl RootWindow {
         query: String,
         expected: Option<HistoryPin>,
         remove: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(permit) = self.restart_admission.admit() else { return; };
@@ -855,18 +856,24 @@ impl RootWindow {
             query,
             timestamp: chrono::Utc::now().timestamp(),
         });
+        let label = action.label.clone();
+        let replacing = expected.is_some();
         let task = cx.background_executor().spawn(async move {
             let result = commit_pin(history::HISTORY_PINS_FILE, &action, expected.as_ref(), replacement);
             drop(permit);
             result
         });
-        cx.spawn(async move |root, cx| {
-            let result = task.await;
-            let _ = root.update(cx, |root, cx| {
-                if let Err(error) = result {
-                    root.launcher_search_error = Some(format!("Could not update pin: {error}"));
-                    cx.notify();
-                }
+        let host = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            use gpui_kit::component::notification::{Notification, NotificationDelivery};
+            let notification = match task.await {
+                Ok(()) if remove => Notification::success(format!("Unpinned {label}")),
+                Ok(()) if replacing => Notification::success(format!("Updated pin for {label}")),
+                Ok(()) => Notification::success(format!("Pinned {label}")),
+                Err(error) => Notification::error(format!("Could not update pin: {error}")),
+            };
+            let _ = host.update(cx, |_, window, app| {
+                window.push_notification(notification.delivery(NotificationDelivery::InApp), app);
             });
         }).detach();
     }
