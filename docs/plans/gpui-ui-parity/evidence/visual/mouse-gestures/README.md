@@ -15,3 +15,7 @@ On November 29, 2026, GPUI candidate SHA-256 `C6FBA407FE6BFEAF74DEE1A9CC9D58966B
 
 - [Native recorded stroke](gpui/manager-native-recorded.jpg)
 - [Recorded stroke after Dock](gpui/manager-docked-recorded.jpg)
+
+The compact recorder build used SHA-256 `EB429D81B60DEF4BD0B429F88F388A8A4AB86E19DE9D3E7621A353B97781695D`. The attached manager had its default size in the same 1516 × 937 launcher. A rightward stroke saved `R` and its preview. Save directions and Bind Set Query were reachable without resizing or scrolling. Bind Set Query opened the exact row's child dialog, which saved the disposable `calc 2+2` binding. This exercises the editor canvas and authoring. Global gesture dispatch remains unverified.
+
+- [Compact recorder and binding area](gpui/manager-compact-recorder.jpg)
