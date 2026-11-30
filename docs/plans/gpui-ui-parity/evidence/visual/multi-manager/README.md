@@ -24,6 +24,8 @@ The November 30 Windows replay used the locked artifact built from `a29131491` w
 
 ## Virtual desktop binding
 
+In a separate clean-close replay on the stock-width artifact, dragging MultiManager to 352 × 300 left the launcher root at 1516 × 937. The floating frame's Close retired it and returned focus to Search. Without clicking Search, End and typing changed `mm` to `mmx`. Backspace restored `mm`, and reopening MultiManager in the same launcher restored its compact frame rectangle.
+
 The same stock-width GPUI artifact reached its 352 × 300 minimum by dragging the attached resize grip. Wheel scrolling reached both capture actions, member controls and the desktop row within the fixed title bar. The [minimum-size selector capture](gpui/minimum-desktop-selector.jpg) shows the saved Desktop 2 and all three choices in the dark 1516 × 937 root. Down and Enter staged Desktop 1. The floating frame's Close opened a discard review, and Discard preserved the exact previously saved workspace-file hash.
 
 The current [GPUI selector capture](gpui/desktop-selector.jpg) uses the bound Desktop 2 fixture on the locked candidate over 8184a30f1 (SHA-256 9259E6651D325EB93B26EC06A5CE3F3814EB8FDAA67CE3B6DA447D5485622271). The 430 × 420 default attached frame matches the stock proportions on the dark 1516 × 937 Windows root. The wider frame keeps Rotate alongside workspace authoring, and both capture actions sit on the same row below the desktop controls. The existing compact resize floor remains 352 × 300. The locked build completed in 23.14 seconds.
