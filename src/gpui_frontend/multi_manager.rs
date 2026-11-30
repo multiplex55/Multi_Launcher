@@ -1944,204 +1944,226 @@ impl Render for MultiManagerView {
             panel = panel.child(Label::new("Working…"));
         }
         if let Some(review) = self.review.clone() {
-            let review_epoch = self.review_epoch;
-            let label = match &review {
-                Review::Delete { expected, .. } => format!("Delete workspace ‘{}’?", expected.name),
-                Review::Reload => "Discard the draft and reload?".into(),
-                Review::Close => "Discard the draft and close?".into(),
-            };
-            let confirm_label = if matches!(&review, Review::Delete { .. }) {
-                "Delete"
-            } else {
-                "Discard"
-            };
-            panel = panel.child(Label::new(label)).child(
+            return self.render_review(panel, review, cx);
+        }
+        if let Some(rename) = self.rename.clone() {
+            return self.render_rename(panel, rename, cx);
+        }
+        if let Some(draft) = &self.member_edit {
+            return self.render_member_edit(panel, draft, cx);
+        }
+        self.render_workspaces(panel, cx)
+    }
+}
+
+impl MultiManagerView {
+    #[inline(never)]
+    fn render_review(&self, mut panel: Stateful<Div>, review: Review, cx: &mut Context<Self>) -> Stateful<Div> {
+        let review_epoch = self.review_epoch;
+        let label = match &review {
+            Review::Delete { expected, .. } => format!("Delete workspace ‘{}’?", expected.name),
+            Review::Reload => "Discard the draft and reload?".into(),
+            Review::Close => "Discard the draft and close?".into(),
+        };
+        let confirm_label = if matches!(&review, Review::Delete { .. }) {
+            "Delete"
+        } else {
+            "Discard"
+        };
+        panel = panel.child(Label::new(label)).child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("mm-review-cancel")
+                        .label("Cancel")
+                        .track_focus(&self.review_cancel)
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.review_epoch == review_epoch
+                                && view.review.is_some()
+                                && view.current(window, cx)
+                                && !view.pending
+                            {
+                                view.review = None;
+                                view.review_epoch = view.review_epoch.wrapping_add(1);
+                                view.settle_wait(cx);
+                                view.focus.focus(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("mm-review-confirm")
+                        .label(confirm_label)
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.review_epoch != review_epoch
+                                || !view.current(window, cx)
+                                || view.pending
+                            {
+                                return;
+                            }
+                            match (&review, &view.review) {
+                                (
+                                    Review::Delete {
+                                        index,
+                                        expected,
+                                        revision,
+                                    },
+                                    Some(Review::Delete {
+                                        index: current,
+                                        expected: current_note,
+                                        revision: current_rev,
+                                    }),
+                                ) if index == current
+                                    && expected == current_note
+                                    && revision == current_rev
+                                    && row_current(
+                                        &view.rows,
+                                        *index,
+                                        expected,
+                                        *revision,
+                                        view.revision,
+                                    ) =>
+                                {
+                                    view.rows.remove(*index);
+                                    view.overlays.clear();
+                                    view.revision = view.revision.wrapping_add(1);
+                                    view.expanded.clear();
+                                    view.review = None;
+                                    if view.focus.contains_focused(window, cx) {
+                                        view.focus.focus(window, cx);
+                                    }
+                                }
+                                (Review::Reload, Some(Review::Reload)) => {
+                                    view.review = None;
+                                    view.review_epoch = view.review_epoch.wrapping_add(1);
+                                    if view.focus.contains_focused(window, cx) {
+                                        view.focus.focus(window, cx);
+                                    }
+                                    view.reload(cx);
+                                }
+                                (Review::Close, Some(Review::Close)) => view.retire(window, cx),
+                                _ => {}
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+        panel
+    }
+
+    #[inline(never)]
+    fn render_rename(&self, mut panel: Stateful<Div>, (index, expected, revision): (usize, MmWorkspace, u64), cx: &mut Context<Self>) -> Stateful<Div> {
+        let rename_epoch = self.rename_epoch;
+        panel = panel
+            .child(Label::new(format!("Rename {}", expected.name)))
+            .child(Input::new(&self.name).aria_label("Workspace name"))
+            .child(
                 div()
                     .flex()
                     .gap_2()
                     .child(
-                        Button::new("mm-review-cancel")
-                            .label("Cancel")
-                            .track_focus(&self.review_cancel)
+                        Button::new("mm-rename-apply")
+                            .label("Apply")
                             .disabled(self.pending)
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.review_epoch == review_epoch
-                                    && view.review.is_some()
+                                if view.pending
+                                    || view.rename_epoch != rename_epoch
+                                    || !view.current(window, cx)
+                                    || !row_current(
+                                        &view.rows,
+                                        index,
+                                        &expected,
+                                        revision,
+                                        view.revision,
+                                    )
+                                    || !view.rename.as_ref().is_some_and(|(i, row, rev)| {
+                                        *i == index && row == &expected && *rev == revision
+                                    })
+                                {
+                                    return;
+                                }
+                                let name = view.name.read(cx).value().trim().to_owned();
+                                if name.is_empty() {
+                                    view.message = Some("Enter a workspace name.".into());
+                                } else {
+                                    view.rows[index].name = name;
+                                    view.revision = view.revision.wrapping_add(1);
+                                    view.rename = None;
+                                    view.rename_epoch = view.rename_epoch.wrapping_add(1);
+                                    view.message = None;
+                                    view.focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("mm-rename-cancel")
+                            .label("Cancel")
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.rename_epoch == rename_epoch
+                                    && view.rename.is_some()
                                     && view.current(window, cx)
                                     && !view.pending
                                 {
-                                    view.review = None;
-                                    view.review_epoch = view.review_epoch.wrapping_add(1);
+                                    view.rename = None;
+                                    view.rename_epoch = view.rename_epoch.wrapping_add(1);
                                     view.settle_wait(cx);
                                     view.focus.focus(window, cx);
                                     cx.notify();
                                 }
                             })),
-                    )
-                    .child(
-                        Button::new("mm-review-confirm")
-                            .label(confirm_label)
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.review_epoch != review_epoch
-                                    || !view.current(window, cx)
-                                    || view.pending
-                                {
-                                    return;
-                                }
-                                match (&review, &view.review) {
-                                    (
-                                        Review::Delete {
-                                            index,
-                                            expected,
-                                            revision,
-                                        },
-                                        Some(Review::Delete {
-                                            index: current,
-                                            expected: current_note,
-                                            revision: current_rev,
-                                        }),
-                                    ) if index == current
-                                        && expected == current_note
-                                        && revision == current_rev
-                                        && row_current(
-                                            &view.rows,
-                                            *index,
-                                            expected,
-                                            *revision,
-                                            view.revision,
-                                        ) =>
-                                    {
-                                        view.rows.remove(*index);
-                                        view.overlays.clear();
-                                        view.revision = view.revision.wrapping_add(1);
-                                        view.expanded.clear();
-                                        view.review = None;
-                                        if view.focus.contains_focused(window, cx) {
-                                            view.focus.focus(window, cx);
-                                        }
-                                    }
-                                    (Review::Reload, Some(Review::Reload)) => {
-                                        view.review = None;
-                                        view.review_epoch = view.review_epoch.wrapping_add(1);
-                                        if view.focus.contains_focused(window, cx) {
-                                            view.focus.focus(window, cx);
-                                        }
-                                        view.reload(cx);
-                                    }
-                                    (Review::Close, Some(Review::Close)) => view.retire(window, cx),
-                                    _ => {}
-                                }
-                                cx.notify();
-                            })),
                     ),
             );
-            return panel;
+        panel
+    }
+
+    #[inline(never)]
+    fn render_member_edit(&self, mut panel: Stateful<Div>, draft: &member_edit::MemberDraft, cx: &mut Context<Self>) -> Stateful<Div> {
+        let receipt = self.mount.clone();
+        let epoch = self.member_edit_epoch;
+        let row = draft.row; let member = draft.member; let revision = draft.revision;
+        let expected_row = draft.expected_row.clone(); let expected = draft.expected.clone();
+        let mut fields = div().flex().flex_wrap().gap_2();
+        for (i, label) in ["Alias", "Home X", "Home Y", "Home width", "Home height", "Target X", "Target Y", "Target width", "Target height"].into_iter().enumerate() {
+            fields = fields.child(div().flex().flex_col().w(px(if i == 0 { 200.0 } else { 100.0 })).child(Label::new(label)).child(Input::new(&draft.inputs[i]).aria_label(label)));
         }
-        if let Some((index, expected, revision)) = self.rename.clone() {
-            let rename_epoch = self.rename_epoch;
-            panel = panel
-                .child(Label::new(format!("Rename {}", expected.name)))
-                .child(Input::new(&self.name).aria_label("Workspace name"))
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            Button::new("mm-rename-apply")
-                                .label("Apply")
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.pending
-                                        || view.rename_epoch != rename_epoch
-                                        || !view.current(window, cx)
-                                        || !row_current(
-                                            &view.rows,
-                                            index,
-                                            &expected,
-                                            revision,
-                                            view.revision,
-                                        )
-                                        || !view.rename.as_ref().is_some_and(|(i, row, rev)| {
-                                            *i == index && row == &expected && *rev == revision
-                                        })
-                                    {
-                                        return;
-                                    }
-                                    let name = view.name.read(cx).value().trim().to_owned();
-                                    if name.is_empty() {
-                                        view.message = Some("Enter a workspace name.".into());
-                                    } else {
-                                        view.rows[index].name = name;
-                                        view.revision = view.revision.wrapping_add(1);
-                                        view.rename = None;
-                                        view.rename_epoch = view.rename_epoch.wrapping_add(1);
-                                        view.message = None;
-                                        view.focus.focus(window, cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("mm-rename-cancel")
-                                .label("Cancel")
-                                .disabled(self.pending)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.rename_epoch == rename_epoch
-                                        && view.rename.is_some()
-                                        && view.current(window, cx)
-                                        && !view.pending
-                                    {
-                                        view.rename = None;
-                                        view.rename_epoch = view.rename_epoch.wrapping_add(1);
-                                        view.settle_wait(cx);
-                                        view.focus.focus(window, cx);
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
-            return panel;
-        }
-        if let Some(draft) = &self.member_edit {
-            let receipt = self.mount.clone();
-            let epoch = self.member_edit_epoch;
-            let row = draft.row; let member = draft.member; let revision = draft.revision;
-            let expected_row = draft.expected_row.clone(); let expected = draft.expected.clone();
-            let mut fields = div().flex().flex_wrap().gap_2();
-            for (i, label) in ["Alias", "Home X", "Home Y", "Home width", "Home height", "Target X", "Target Y", "Target width", "Target height"].into_iter().enumerate() {
-                fields = fields.child(div().flex().flex_col().w(px(if i == 0 { 200.0 } else { 100.0 })).child(Label::new(label)).child(Input::new(&draft.inputs[i]).aria_label(label)));
-            }
-            panel = panel.child(Label::new(format!("Edit window {}", member + 1))).child(fields)
-                .child(div().flex().gap_2()
-                    .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
-                        if view.member_edit_epoch != epoch || !view.current(window, cx) || view.pending { return; }
-                        if view.member_edit.as_ref().is_some_and(|draft| draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
-                        if let Some(mut draft) = view.member_edit.take() {
-                            if let Err(error) = draft.swap(window, cx) { view.message = Some(error.into()); }
-                            view.member_edit = Some(draft); cx.notify();
+        panel = panel.child(Label::new(format!("Edit window {}", member + 1))).child(fields)
+            .child(div().flex().gap_2()
+                .child(Button::new("mm-member-swap").label("Swap Home / Target").on_click(cx.listener(move |view, _, window, cx| {
+                    if view.member_edit_epoch != epoch || !view.current(window, cx) || view.pending { return; }
+                    if view.member_edit.as_ref().is_some_and(|draft| draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()))) { return; }
+                    if let Some(mut draft) = view.member_edit.take() {
+                        if let Err(error) = draft.swap(window, cx) { view.message = Some(error.into()); }
+                        view.member_edit = Some(draft); cx.notify();
+                    }
+                })))
+                .child(Button::new("mm-member-apply").label("Apply").on_click(cx.listener(move |view, _, window, cx| {
+                    if view.pending || view.member_edit_epoch != epoch || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
+                        || !member_edit::member_current(&view.rows, row, &expected_row, member, &expected, revision, view.revision) { return; }
+                    let Some(draft) = view.member_edit.as_ref() else { return; };
+                    if draft.row != row || draft.member != member || draft.revision != revision || draft.expected != expected || draft.expected_row != expected_row { return; }
+                    if draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) { return; }
+                    match draft.result(cx) {
+                        Ok(updated) => {
+                            if updated != expected { view.retire_auto_reconnect(); view.overlays.clear(); view.rows[row].windows[member] = updated; view.revision = view.revision.wrapping_add(1); }
+                            view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx);
                         }
-                    })))
-                    .child(Button::new("mm-member-apply").label("Apply").on_click(cx.listener(move |view, _, window, cx| {
-                        if view.pending || view.member_edit_epoch != epoch || !receipt.is_current() || !receipt.matches(&view.mount) || !view.current(window, cx)
-                            || !member_edit::member_current(&view.rows, row, &expected_row, member, &expected, revision, view.revision) { return; }
-                        let Some(draft) = view.member_edit.as_ref() else { return; };
-                        if draft.row != row || draft.member != member || draft.revision != revision || draft.expected != expected || draft.expected_row != expected_row { return; }
-                        if draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) { return; }
-                        match draft.result(cx) {
-                            Ok(updated) => {
-                                if updated != expected { view.retire_auto_reconnect(); view.overlays.clear(); view.rows[row].windows[member] = updated; view.revision = view.revision.wrapping_add(1); }
-                                view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx);
-                            }
-                            Err(error) => view.message = Some(error.into()),
-                        }
-                        cx.notify();
-                    })))
-                    .child(Button::new("mm-member-cancel").label("Cancel").on_click(cx.listener(move |view, _, window, cx| {
-                        if view.member_edit_epoch == epoch && view.current(window, cx) && !view.pending { view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx); cx.notify(); }
-                    }))));
-            return panel;
-        }
+                        Err(error) => view.message = Some(error.into()),
+                    }
+                    cx.notify();
+                })))
+                .child(Button::new("mm-member-cancel").label("Cancel").on_click(cx.listener(move |view, _, window, cx| {
+                    if view.member_edit_epoch == epoch && view.current(window, cx) && !view.pending { view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx); cx.notify(); }
+                }))));
+        panel
+    }
+
+    #[inline(never)]
+    fn render_workspaces(&self, mut panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
         let issued_revision = self.revision;
         let issued_attempt = self.attempt;
         let issued_overlay_revision = self.overlay_revision;
@@ -2320,6 +2342,13 @@ impl Render for MultiManagerView {
         if self.rows.is_empty() && !self.pending {
             panel = panel.child(Label::new("No workspaces."));
         }
+        panel.child(self.render_cards(cx))
+    }
+
+    #[inline(never)]
+    fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let issued_revision = self.revision;
+        let mount = self.mount.clone();
         let mut cards = div()
             .id("mm-workspaces")
             .flex()
@@ -2471,7 +2500,7 @@ impl Render for MultiManagerView {
             }
             cards = cards.child(card);
         }
-        panel.child(cards)
+        cards
     }
 }
 
@@ -2621,6 +2650,81 @@ impl RootWindow {
             self.floating_workspace.unmount(super::multi_manager_paths::FLOATING_KEY);
         }
         ready
+    }
+}
+
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<MultiManagerView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    AttachedFrame { root, view, key, mount, palette, metrics }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<MultiManagerView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, ref key, ref mount, palette, metrics, .. } = self;
+        if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
+            return None;
+        }
+        let available = root
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let fitted = root.floating_workspace.fitted_rect(
+            *key,
+            root.floating_workspace
+                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
+            available,
+        )?;
+        let title_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Move,
+        )?;
+        let resize_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Resize,
+        )?;
+        Some(floating_frame(
+            view.clone(),
+            *key,
+            *mount,
+            fitted,
+            title_capture,
+            resize_capture,
+            palette,
+            metrics,
+            window,
+            cx,
+        ))
     }
 }
 

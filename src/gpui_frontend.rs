@@ -13793,42 +13793,15 @@ impl Render for RootWindow {
             });
         let floating_multi_manager_frame = floating_multi_manager
             .as_ref()
-            .and_then(|(view, mount)| {
-                let key = floating_workspace::FloatingWindowKey::MultiManager;
-                if !self.floating_workspace_mount_is_current(key, *mount, cx) {
-                    return None;
-                }
-                let available = self
-                    .root_body_viewport
-                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
-                let fitted = self.floating_workspace.fitted_rect(
-                    key,
-                    self.floating_workspace
-                        .preferred_size(key, multi_manager::FLOATING_DEFAULT_SIZE),
-                    available,
-                )?;
-                let title_capture = self.floating_workspace.reserve_capture(
-                    key,
-                    *mount,
-                    floating_workspace::PointerKind::Move,
-                )?;
-                let resize_capture = self.floating_workspace.reserve_capture(
-                    key,
-                    *mount,
-                    floating_workspace::PointerKind::Resize,
-                )?;
-                Some(multi_manager::floating_frame(
+            .map(|(view, mount)| {
+                multi_manager::attached_frame(
+                    cx.weak_entity(),
                     view.clone(),
-                    key,
+                    floating_workspace::FloatingWindowKey::MultiManager,
                     *mount,
-                    fitted,
-                    title_capture,
-                    resize_capture,
                     palette,
                     metrics,
-                    window,
-                    cx,
-                ))
+                )
             });
         let floating_multi_manager_paths_frame = floating_multi_manager_paths
             .as_ref()
