@@ -46,7 +46,9 @@ pub(super) fn render_current_frame(
     }
     let key = FLOATING_KEY;
     let mount = view.read(cx).floating_mount_identity();
-    if !view.read(cx).frame_should_render(window.window_handle().window_id())
+    if !view
+        .read(cx)
+        .frame_should_render(window.window_handle().window_id())
         || !root.floating_workspace_mount_is_current(key, mount, cx)
     {
         return None;
@@ -57,7 +59,9 @@ pub(super) fn render_current_frame(
     let preferred = root
         .floating_workspace
         .preferred_size(key, FLOATING_DEFAULT_SIZE);
-    let fitted = root.floating_workspace.fitted_rect(key, preferred, available)?;
+    let fitted = root
+        .floating_workspace
+        .fitted_rect(key, preferred, available)?;
     let collapsed = view.read(cx).collapsed();
     let fitted = collapsed_geometry(fitted, available, collapsed);
     let title_capture = root.floating_workspace.reserve_capture(
@@ -70,36 +74,44 @@ pub(super) fn render_current_frame(
         mount,
         floating_workspace::PointerKind::Resize,
     )?;
-    let title = if view.read(cx).alarm { "Alarm" } else { "Timer" };
+    let title = if view.read(cx).alarm {
+        "Alarm"
+    } else {
+        "Timer"
+    };
     let pane_focus = view.read(cx).frame_focus.clone();
     let title_focus = view.read(cx).title_focus.clone();
     let resize_focus = view.read(cx).resize_focus.clone();
     let body_scroll = view.read(cx).body_scroll_handle();
     let busy = view.read(cx).busy.load(Ordering::Acquire);
     let focused = view.read(cx).owns_floating_focus(window, cx);
-    Some(frame(
-        key,
-        mount,
-        fitted,
-        title_capture,
-        resize_capture,
-        title,
-        pane_focus,
-        title_focus,
-        resize_focus,
-        body_scroll,
-        collapsed,
-        busy,
-        focused,
-        view,
-        palette,
-        metrics,
-        cx,
-    ))
+    Some(
+        FloatingFrame {
+            root: cx.weak_entity(),
+            mount,
+            fitted,
+            title_capture,
+            resize_capture,
+            title,
+            pane_focus,
+            title_focus,
+            resize_focus,
+            body_scroll,
+            collapsed,
+            busy,
+            focused,
+            content: view,
+            palette,
+            metrics,
+        }
+        .into_any_element(),
+    )
 }
 
-fn frame(
-    key: floating_workspace::FloatingWindowKey,
+// Build the frame after the launcher render has released its stack frame.
+#[derive(IntoElement)]
+struct FloatingFrame {
+    root: WeakEntity<RootWindow>,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
     title_capture: floating_workspace::PointerCapturePayload,
@@ -115,8 +127,43 @@ fn frame(
     content: Entity<TimerView>,
     palette: multi_launcher::gui::theme::SemanticPalette,
     metrics: multi_launcher::gui::theme::ThemeMetrics,
-    cx: &mut Context<RootWindow>,
-) -> AnyElement {
+}
+
+impl RenderOnce for FloatingFrame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .clone()
+            .update(app, |root, cx| {
+                root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
+                    .then(|| frame(self, cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn frame(frame: FloatingFrame, cx: &mut Context<RootWindow>) -> AnyElement {
+    let FloatingFrame {
+        mount,
+        fitted,
+        title_capture,
+        resize_capture,
+        title,
+        pane_focus,
+        title_focus,
+        resize_focus,
+        body_scroll,
+        collapsed,
+        busy,
+        focused,
+        content,
+        palette,
+        metrics,
+        ..
+    } = frame;
+    let key = FLOATING_KEY;
     let title_geometry = title_drag_geometry(fitted, collapsed);
     let title_payload = FloatingWorkspacePointerPayload {
         capture: title_capture,

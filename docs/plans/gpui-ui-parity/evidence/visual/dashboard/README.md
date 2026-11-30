@@ -8,3 +8,9 @@ The Dashboard occupied the launcher root at startup with a blank Search field, d
 - [GPUI default home](gpui/default-home.jpg)
 
 The egui grid fills the area beneath Search and places the compact New Timer button beside the tile heading in the third row. GPUI shows only the supported Active Timers tile, collapses the unused rows, stretches New Timer across its column, and adds a full-width Customize Dashboard action above it. The stock implementation sizes cells from the available viewport and configured grid, including row and column spans. Restore that geometry while retaining stable slot identity, the checked Timer and Quick Tools operations, and working Editor entry routes. The remaining widgets need real content from their existing owners. This pair covers the default blank Dashboard and does not establish Editor parity.
+
+## Configured grid replay
+
+The corrected GPUI candidate built from this checkpoint has executable SHA-256 `03463E150751F1D1A8C1AB5C0B430FD25C46C89C1F473F07FB0D24CFE18C9C8F`. The same fixture and display at 1516 × 937 show the Active Timers tile in its configured third row with New Timer beside the heading. Customize Dashboard remains available as a compact action. Both entry points opened their forms, and the launcher closed cleanly. Unsupported default widgets still leave empty space. Dashboard Editor comparison, mixed spans and compact-window replay remain open.
+
+- [GPUI configured grid](gpui/default-home-reconciled.jpg)

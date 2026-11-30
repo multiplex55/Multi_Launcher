@@ -46,6 +46,7 @@ pub(super) struct Slot {
     pub row: usize,
     pub col: usize,
     pub col_span: usize,
+    pub row_span: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +58,6 @@ pub(super) struct Snapshot {
 
 #[derive(Default)]
 pub(super) struct UiState {
-    outer: ScrollHandle,
     slots: HashMap<SlotIdentity, ScrollHandle>,
     focuses: HashMap<(SlotIdentity, usize, usize), ToolFocus>,
 }
@@ -65,7 +65,7 @@ pub(super) struct UiState {
 struct ToolFocus {
     handle: FocusHandle,
     _subscription: Subscription,
-    stamp: (u64, u64, u64, usize, usize),
+    stamp: (u64, u64, u64, usize),
 }
 
 fn body_visible(enabled: bool, show_empty: bool, query: &str) -> bool {
@@ -197,6 +197,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 row: slot.row,
                 col: slot.col,
                 col_span: slot.col_span,
+                row_span: slot.row_span,
             })
         })
         .collect()
@@ -482,8 +483,6 @@ impl RootWindow {
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.dashboard_ui.outer)
                 .child(
                     div()
                         .id("dashboard-loading")
@@ -509,13 +508,14 @@ impl RootWindow {
         {
             self.dashboard_tick(cx);
         }
-        let columns = usize::from(snapshot.layout.config.grid.cols.max(1));
+        let border = appearance::to_hsla(appearance::current(cx).palette.control_border);
+        let columns = f32::from(snapshot.layout.config.grid.cols.max(1));
+        let rows = f32::from(snapshot.layout.config.grid.rows.max(1));
         let epoch = self.dashboard_epoch;
         let revision = self
             .root_visibility
             .request_revision
             .load(Ordering::Acquire);
-        let outer = self.dashboard_ui.outer.clone();
         let mut live_slots = HashSet::new();
         let mut live_focuses = HashSet::new();
         let mut body = div()
@@ -525,44 +525,45 @@ impl RootWindow {
             .gap_2()
             .w_full()
             .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .track_scroll(&outer);
+            .min_h(px(0.0));
         let generation = snapshot.generation;
         if !snapshot.slots.is_empty() {
             body = body.child(
-                Button::new("dashboard-customize")
-                    .label("Customize Dashboard")
-                    .on_click(cx.listener(move |root, _, window, cx| {
-                        if window.has_active_dialog(cx)
-                            || !root.dashboard_body_owned(cx)
-                            || root.dashboard_epoch != epoch
-                            || !window.is_window_active()
-                            || !root.external_owner_is_current(
-                                window.focused(cx).as_ref(),
-                                window,
-                                cx,
-                            )
-                            || !root.native_window.is_some_and(|native| {
-                                current_foreground_identity() == Some(native.identity)
-                                    && json_utility::native_host_current(
-                                        &root.root_visibility,
-                                        revision,
-                                        Some(native),
-                                        false,
-                                    )
-                            })
-                        {
-                            return;
-                        }
-                        if let Some(_permit) = root.restart_admission.admit()
-                            && root.dashboard_source.claim(|snapshot| {
-                                snapshot.generation == generation && !snapshot.slots.is_empty()
-                            })
-                        {
-                            root.open_dashboard_editor(window, cx);
-                        }
-                    })),
+                div().flex().justify_end().child(
+                    Button::new("dashboard-customize")
+                        .label("Customize Dashboard")
+                        .small()
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if window.has_active_dialog(cx)
+                                || !root.dashboard_body_owned(cx)
+                                || root.dashboard_epoch != epoch
+                                || !window.is_window_active()
+                                || !root.external_owner_is_current(
+                                    window.focused(cx).as_ref(),
+                                    window,
+                                    cx,
+                                )
+                                || !root.native_window.is_some_and(|native| {
+                                    current_foreground_identity() == Some(native.identity)
+                                        && json_utility::native_host_current(
+                                            &root.root_visibility,
+                                            revision,
+                                            Some(native),
+                                            false,
+                                        )
+                                })
+                            {
+                                return;
+                            }
+                            if let Some(_permit) = root.restart_admission.admit()
+                                && root.dashboard_source.claim(|snapshot| {
+                                    snapshot.generation == generation && !snapshot.slots.is_empty()
+                                })
+                            {
+                                root.open_dashboard_editor(window, cx);
+                            }
+                        })),
+                ),
             );
         }
         for (index, warning) in snapshot.layout.warnings.iter().enumerate() {
@@ -571,169 +572,162 @@ impl RootWindow {
                     .id(SharedString::from(format!("dashboard-warning-{index}"))),
             );
         }
-        let max_row = snapshot
-            .slots
-            .iter()
-            .map(|slot| slot.row)
-            .max()
-            .unwrap_or(0);
-        for row_index in 0..=max_row {
-            let mut row = div()
-                .id(SharedString::from(format!("dashboard-row-{row_index}")))
+        let mut grid = div()
+            .id("dashboard-grid")
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden();
+        let mut entries: Vec<_> = snapshot.slots.iter().enumerate().collect();
+        entries.sort_by_key(|(_, slot)| (slot.row, slot.col));
+        for (slot_index, slot) in entries {
+            let card_width = width * slot.col_span as f32 / columns;
+            let mut card = div()
+                .id(SharedString::from(format!(
+                    "dashboard-slot-{}-{slot_index}",
+                    snapshot.generation
+                )))
+                .absolute()
+                .left(gpui::relative(slot.col as f32 / columns))
+                .top(gpui::relative(slot.row as f32 / rows))
+                .w(gpui::relative(slot.col_span as f32 / columns))
+                .h(gpui::relative(slot.row_span as f32 / rows))
+                .border_1()
+                .border_color(border)
+                .rounded_sm()
+                .p_1()
                 .flex()
-                .gap_2()
-                .w_full();
-            let mut entries: Vec<_> = snapshot
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.row == row_index)
-                .collect();
-            entries.sort_by_key(|(_, slot)| slot.col);
-            let mut cursor = 0;
-            for (slot_index, slot) in entries {
-                if slot.col > cursor {
-                    row = row.child(
-                        div()
-                            .flex_grow((slot.col - cursor) as f32)
-                            .flex_basis(px(0.0)),
-                    );
-                }
-                cursor = slot.col.saturating_add(slot.col_span);
-                let mut card = div()
-                    .id(SharedString::from(format!(
-                        "dashboard-slot-{}-{slot_index}",
-                        snapshot.generation
-                    )))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_grow(slot.col_span as f32)
-                    .flex_basis(px(0.0))
-                    .min_w(px(0.0));
-                match &slot.widget {
-                    Widget::Timers(config) => {
-                        let identity = slot.identity.clone();
-                        let generation = snapshot.generation;
-                        card = card.child(Label::new("Active Timers"));
-                        card = card.child(
-                            Button::new(SharedString::from(format!(
-                                "dashboard-new-timer-{slot_index}"
-                            )))
-                            .label("New Timer")
-                            .on_click(cx.listener(
-                                move |root, _, window, cx| {
-                                    if window.has_active_dialog(cx)
-                                        || !root.dashboard_action_current(
-                                            generation, &identity, epoch, revision, window, cx,
-                                        )
-                                    {
-                                        return;
-                                    }
-                                    if let Some(_permit) = root.restart_admission.admit()
-                                        && root.dashboard_source.claim(|snapshot| {
-                                            current_slot(snapshot, generation, &identity)
-                                                && snapshot.slots.iter().any(|slot| {
-                                                    slot.identity == identity
-                                                        && matches!(&slot.widget, Widget::Timers(_))
-                                                })
-                                        })
-                                    {
-                                        root.open_timer(false, window, cx);
-                                    }
-                                },
-                            )),
-                        );
-                        if running.is_empty() {
-                            card = card.child(Label::new("No running timers"));
-                        }
-                        for timer in running.iter().take(config.count) {
-                            let time = format_remaining(timer.remaining);
-                            card = card.child(
-                                Label::new(format!("{} – {} left", timer.label, time)).id(
-                                    SharedString::from(format!(
-                                        "dashboard-timer-{slot_index}-{}",
-                                        timer.id
-                                    )),
+                .flex_col()
+                .gap_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_y_scroll();
+            match &slot.widget {
+                Widget::Timers(config) => {
+                    let identity = slot.identity.clone();
+                    let generation = snapshot.generation;
+                    card =
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Label::new("Active Timers"))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "dashboard-new-timer-{slot_index}"
+                                    )))
+                                    .label("New Timer")
+                                    .small()
+                                    .on_click(cx.listener(move |root, _, window, cx| {
+                                        if window.has_active_dialog(cx)
+                                            || !root.dashboard_action_current(
+                                                generation, &identity, epoch, revision, window, cx,
+                                            )
+                                        {
+                                            return;
+                                        }
+                                        if let Some(_permit) = root.restart_admission.admit()
+                                            && root.dashboard_source.claim(|snapshot| {
+                                                current_slot(snapshot, generation, &identity)
+                                                    && snapshot.slots.iter().any(|slot| {
+                                                        slot.identity == identity
+                                                            && matches!(
+                                                                &slot.widget,
+                                                                Widget::Timers(_)
+                                                            )
+                                                    })
+                                            })
+                                        {
+                                            root.open_timer(false, window, cx);
+                                        }
+                                    })),
                                 ),
-                            );
-                        }
-                    }
-                    Widget::QuickTools { config, actions } => {
-                        live_slots.insert(slot.identity.clone());
-                        let scroll = self
-                            .dashboard_ui
-                            .slots
-                            .entry(slot.identity.clone())
-                            .or_default()
-                            .clone();
-                        card = card.child(Label::new("Quick Tools"));
-                        let card_width =
-                            (width * slot.col_span as f32 / columns as f32 - spacing).max(0.0);
-                        let per_row = multi_launcher::dashboard::widgets::effective_columns(
-                            config.preferred_columns,
-                            card_width,
-                            spacing,
                         );
-                        let mut tools = div()
-                            .id(SharedString::from(format!("dashboard-tools-{slot_index}")))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .max_h(px(config.visible_rows.max(1) as f32 * 36.0));
-                        for (tool_row_index, chunk) in actions.chunks(per_row).enumerate() {
-                            let mut tool_row = div().flex().gap_2().w_full();
-                            for tool in chunk {
-                                let identity = slot.identity.clone();
-                                let generation = snapshot.generation;
-                                let index = tool.index;
-                                let occurrence = tool.occurrence;
-                                let focus_key = (identity.clone(), index, occurrence);
-                                live_focuses.insert(focus_key.clone());
-                                let stamp =
-                                    (generation, epoch, revision, row_index, tool_row_index);
-                                let existing = self.dashboard_ui.focuses.remove(&focus_key);
-                                let focus = existing
-                                    .as_ref()
-                                    .map(|entry| entry.handle.clone())
-                                    .unwrap_or_else(|| cx.focus_handle());
-                                let entry = if let Some(entry) =
-                                    existing.filter(|entry| entry.stamp == stamp)
-                                {
-                                    entry
-                                } else {
-                                    let focus_identity = identity.clone();
-                                    let inner = scroll.clone();
-                                    let outer = outer.clone();
-                                    let outer_index =
-                                        1 + snapshot.layout.warnings.len() + row_index;
-                                    let subscription =
-                                        cx.on_focus(&focus, window, move |root, window, cx| {
-                                            if root.dashboard_action_current(
-                                                generation,
-                                                &focus_identity,
-                                                epoch,
-                                                revision,
-                                                window,
-                                                cx,
-                                            ) {
-                                                inner.scroll_to_item(tool_row_index);
-                                                outer.scroll_to_item(outer_index);
-                                                cx.notify();
-                                            }
-                                        });
-                                    ToolFocus {
-                                        handle: focus.clone(),
-                                        _subscription: subscription,
-                                        stamp,
-                                    }
-                                };
-                                self.dashboard_ui.focuses.insert(focus_key, entry);
-                                let action = tool.action.action.clone();
-                                let label = action.label.clone();
-                                tool_row = tool_row.child(
+                    if running.is_empty() {
+                        card = card.child(Label::new("No running timers"));
+                    }
+                    for timer in running.iter().take(config.count) {
+                        let time = format_remaining(timer.remaining);
+                        card =
+                            card.child(Label::new(format!("{} – {} left", timer.label, time)).id(
+                                SharedString::from(format!(
+                                    "dashboard-timer-{slot_index}-{}",
+                                    timer.id
+                                )),
+                            ));
+                    }
+                }
+                Widget::QuickTools { config, actions } => {
+                    live_slots.insert(slot.identity.clone());
+                    let scroll = self
+                        .dashboard_ui
+                        .slots
+                        .entry(slot.identity.clone())
+                        .or_default()
+                        .clone();
+                    card = card.child(Label::new("Quick Tools"));
+                    let per_row = multi_launcher::dashboard::widgets::effective_columns(
+                        config.preferred_columns,
+                        (card_width - spacing).max(0.0),
+                        spacing,
+                    );
+                    let mut tools = div()
+                        .id(SharedString::from(format!("dashboard-tools-{slot_index}")))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .max_h(px(config.visible_rows.max(1) as f32 * 36.0));
+                    for (tool_row_index, chunk) in actions.chunks(per_row).enumerate() {
+                        let mut tool_row = div().flex().gap_2().w_full();
+                        for tool in chunk {
+                            let identity = slot.identity.clone();
+                            let generation = snapshot.generation;
+                            let index = tool.index;
+                            let occurrence = tool.occurrence;
+                            let focus_key = (identity.clone(), index, occurrence);
+                            live_focuses.insert(focus_key.clone());
+                            let stamp = (generation, epoch, revision, tool_row_index);
+                            let existing = self.dashboard_ui.focuses.remove(&focus_key);
+                            let focus = existing
+                                .as_ref()
+                                .map(|entry| entry.handle.clone())
+                                .unwrap_or_else(|| cx.focus_handle());
+                            let entry = if let Some(entry) =
+                                existing.filter(|entry| entry.stamp == stamp)
+                            {
+                                entry
+                            } else {
+                                let focus_identity = identity.clone();
+                                let inner = scroll.clone();
+                                let subscription =
+                                    cx.on_focus(&focus, window, move |root, window, cx| {
+                                        if root.dashboard_action_current(
+                                            generation,
+                                            &focus_identity,
+                                            epoch,
+                                            revision,
+                                            window,
+                                            cx,
+                                        ) {
+                                            inner.scroll_to_item(tool_row_index);
+                                            cx.notify();
+                                        }
+                                    });
+                                ToolFocus {
+                                    handle: focus.clone(),
+                                    _subscription: subscription,
+                                    stamp,
+                                }
+                            };
+                            self.dashboard_ui.focuses.insert(focus_key, entry);
+                            let action = tool.action.action.clone();
+                            let label = action.label.clone();
+                            tool_row =
+                                tool_row.child(
                                     Button::new(SharedString::from(format!(
                                         "dashboard-tool-{slot_index}-{index}-{occurrence}"
                                     )))
@@ -769,22 +763,13 @@ impl RootWindow {
                                         }
                                     })),
                                 );
-                            }
-                            tools = tools.child(tool_row);
                         }
-                        card = card.child(tools);
+                        tools = tools.child(tool_row);
                     }
+                    card = card.child(tools);
                 }
-                row = row.child(card);
             }
-            if cursor < columns {
-                row = row.child(
-                    div()
-                        .flex_grow((columns - cursor) as f32)
-                        .flex_basis(px(0.0)),
-                );
-            }
-            body = body.child(row);
+            grid = grid.child(card);
         }
         self.dashboard_ui
             .slots
@@ -792,7 +777,7 @@ impl RootWindow {
         self.dashboard_ui
             .focuses
             .retain(|key, _| live_focuses.contains(key));
-        body.into_any_element()
+        body.child(grid).into_any_element()
     }
 
     pub(super) fn start_dashboard_wake(

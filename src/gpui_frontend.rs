@@ -15085,6 +15085,7 @@ impl Render for RootWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
+            .when(dashboard_body.is_some(), |body| body.flex_1().min_h(px(0.0)))
             .max_h_full()
             .gap_y(px(metrics.item_spacing_y))
             .w(px(search_width))
