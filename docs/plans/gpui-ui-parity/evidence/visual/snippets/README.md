@@ -26,3 +26,7 @@ The authoring-order candidate built over `7c2939c46` used executable SHA-256 `A1
 The prompted-preview candidate built over `13e2ba297` used SHA-256 `5BFA7D22A857552F28FBDE5D485AEAB5CF0F01E9754A3954AA4B790A28173F5D`. On Windows the attached editor discovered Name in the unsaved synthetic draft `Hello {{name}}`. Test / Preview required a value, expanded `River` to `Hello River`, and Return to Editor restored the draft and field. The saved fixture remained unchanged. Pop-out Preview and live clipboard publication remain open.
 
 - [GPUI prompted Preview](gpui/prompted-preview.jpg)
+
+The same candidate also opened the prompted draft in the native Snippets window. Test / Preview expanded `Harbor` to `Hello Harbor`. Return to Editor preserved the unsaved template. Dock retired the popup and restored `Hello {{name}}` and the Name field in the attached editor. The fixture store remained byte-exact.
+
+- [GPUI prompted Preview in the native window](gpui/prompted-preview-popout.jpg)
