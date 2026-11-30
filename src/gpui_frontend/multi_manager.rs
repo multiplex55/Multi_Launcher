@@ -3179,13 +3179,15 @@ impl MultiManagerView {
                 ];
                 card = card.child(self.render_workspace_actions(index, row, &authoring, cx)
                     .child(self.render_workspace_rotation(index, row, cx)));
-                if let Some(hotkey) = &row.hotkey {
-                    card = card.child(Label::new(format!(
-                        "Hotkey: {}",
-                        hotkey.sequence().unwrap_or_default()
-                    )));
-                }
-                card = card.child(self.render_edit_hotkey(index, row, cx));
+                let hotkey_label = row.hotkey.as_ref().map_or_else(
+                    || "Hotkey".to_owned(),
+                    |hotkey| format!("Hotkey: {}", hotkey.sequence().unwrap_or_default()),
+                );
+                card = card.child(
+                    div().flex().flex_wrap().items_center().gap_1()
+                        .child(Label::new(hotkey_label))
+                        .child(self.render_edit_hotkey(index, row, cx)),
+                );
                 card = card.child(self.render_desktop_binding(index, row, cx));
                 let operations = [
                     ("Capture Active Window", RowAction::Capture),

@@ -88,8 +88,9 @@ impl MultiManagerView {
         let mut section = div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_1()
-            .child(Label::new(format!("Virtual desktop · {status}")));
+            .child(Label::new(format!("Desktop: {status}")));
         if row.virtual_desktop.is_some() {
             let mount = mount.clone();
             let expected = expected.clone();
