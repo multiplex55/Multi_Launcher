@@ -12,7 +12,7 @@ pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 220.0,
 };
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 560.0,
+    width: 360.0,
     height: 360.0,
 };
 
@@ -41,6 +41,7 @@ pub(super) struct PathsView {
     title_close_focus: FocusHandle,
     resize_focus: FocusHandle,
     auto_focus: FocusHandle,
+    capture_focus: FocusHandle,
     save_focus: FocusHandle,
     body_scroll: ScrollHandle,
     auto_reconnect_on_load: bool,
@@ -94,6 +95,7 @@ impl PathsView {
             title_close_focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             auto_focus: cx.focus_handle(),
+            capture_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(),
             auto_reconnect_on_load: true,
@@ -164,6 +166,7 @@ impl PathsView {
             || self.workspace.focus_handle(cx).is_focused(window)
             || self.bindings.focus_handle(cx).is_focused(window)
             || self.auto_focus.is_focused(window)
+            || self.capture_focus.is_focused(window)
             || self.save_focus.is_focused(window)
             || self.title_close_focus.is_focused(window)
             || self.resize_focus.is_focused(window)
@@ -333,6 +336,7 @@ impl PathsView {
         let workspace_focus = self.workspace.focus_handle(cx);
         let bindings_focus = self.bindings.focus_handle(cx);
         let auto_focus = self.auto_focus.clone();
+        let capture_focus = self.capture_focus.clone();
         let save_focus = self.save_focus.clone();
         let close_focus = self.title_close_focus.clone();
         let resize_focus = self.resize_focus.clone();
@@ -362,6 +366,7 @@ impl PathsView {
                         || workspace_focus.contains(&current, window)
                         || bindings_focus.contains(&current, window)
                         || auto_focus.contains(&current, window)
+                        || capture_focus.contains(&current, window)
                         || save_focus.contains(&current, window)
                         || close_focus.contains(&current, window)
                         || resize_focus.contains(&current, window)
@@ -510,7 +515,7 @@ impl PathsView {
 }
 impl PathsView {
     #[inline(never)]
-    fn capture_preference(&self, cx: &mut Context<Self>) -> Checkbox {
+    fn capture_preference(&self, window: &Window, cx: &mut Context<Self>) -> Checkbox {
         let mount = self.mount.clone();
         let revision = self.revision;
         let weak = cx.weak_entity();
@@ -520,6 +525,7 @@ impl PathsView {
             .checked(checked)
             .disabled(self.pending || self.uncertain || self.baseline.is_none())
             .accessibility_label(label)
+            .track_focus(&self.capture_focus)
             .on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| {
                     if !mount.is_current() || !mount.matches(&view.mount)
@@ -534,9 +540,22 @@ impl PathsView {
                 });
             })
             .child(div().flex().items_center().gap_2()
-                .child(CheckboxIndicator::new().checked(checked))
+                .child(preference_indicator(checked, self.capture_focus.is_focused(window), appearance::current(cx).palette))
                 .child(Label::new(label)))
     }
+}
+
+fn preference_indicator(
+    checked: bool,
+    focused: bool,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> CheckboxIndicator {
+    CheckboxIndicator::new().checked(checked).size(px(18.0))
+        .rounded(px(3.0)).border_1()
+        .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
+        .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+            .text_color(appearance::to_hsla(palette.primary_text)))
+        .items_center().justify_center().child(if checked { "✓" } else { "" })
 }
 
 impl Render for PathsView {
@@ -553,17 +572,17 @@ impl Render for PathsView {
             .id("multi-manager-paths")
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .w_full()
             .p_3()
-            .child(Label::new("MultiManager source paths"))
-            .child(Label::new("Workspaces"))
+            .child(Label::new("Workspace file path"))
             .child(
                 Input::new(&self.workspace)
                     .aria_label("Workspaces path")
                     .readonly(self.pending || self.uncertain || self.baseline.is_none()),
             )
-            .child(Label::new("Bindings"))
+            .child(Label::new("Bindings file path"))
             .child(
                 Input::new(&self.bindings)
                     .aria_label("Bindings path")
@@ -586,15 +605,10 @@ impl Render for PathsView {
                         });
                     })
                     .child(div().flex().items_center().gap_2()
-                        .child(CheckboxIndicator::new().checked(checked).size(px(18.0))
-                            .rounded(px(3.0)).border_1()
-                            .border_color(appearance::to_hsla(if focused { palette.focus } else { palette.control_border }))
-                            .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
-                                .text_color(appearance::to_hsla(palette.primary_text)))
-                            .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                        .child(preference_indicator(checked, focused, palette))
                         .child(Label::new("Auto-reconnect windows on load"))),
             )
-            .child(self.capture_preference(cx))
+            .child(self.capture_preference(window, cx))
             .children(self.status.clone().map(Label::new))
             .child(
                 div()
@@ -829,7 +843,7 @@ pub(super) fn floating_frame(
     let title_bar = div()
         .id("multi-manager-paths-floating-titlebar")
         .role(Role::Group)
-        .aria_label("MultiManager Paths title bar")
+        .aria_label("MultiManager Settings title bar")
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -843,7 +857,7 @@ pub(super) fn floating_frame(
             div()
                 .id("multi-manager-paths-floating-drag-region")
                 .role(Role::Group)
-                .aria_label("MultiManager Paths title bar drag region")
+                .aria_label("MultiManager Settings title bar drag region")
                 .flex()
                 .flex_1()
                 .h_full()
@@ -861,7 +875,7 @@ pub(super) fn floating_frame(
                     }),
                 )
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
-                .child(Label::new("MultiManager Paths").text_size(px(metrics.heading_text_size))),
+                .child(Label::new("MultiManager Settings").text_size(px(metrics.heading_text_size))),
         )
         .child(close_button);
     let resize_handle = div()
@@ -872,7 +886,7 @@ pub(super) fn floating_frame(
         .size(px(26.0))
         .cursor(CursorStyle::ResizeUpLeftDownRight)
         .role(Role::Button)
-        .aria_label("Resize MultiManager Paths window")
+        .aria_label("Resize MultiManager Settings window")
         .key_context("MultiManagerPathsPane")
         .track_focus(&resize_focus)
         .tab_index(0)
@@ -908,7 +922,7 @@ pub(super) fn floating_frame(
     let focused = view.read(cx).owns_floating_focus(window, cx);
     floating_workspace::floating_frame(
         SharedString::from("multi-manager-paths-floating-frame"),
-        "MultiManager Paths floating window",
+        "MultiManager Settings floating window",
         fitted,
         appearance::to_hsla(palette.panel_surface),
         appearance::to_hsla(if focused {
@@ -930,6 +944,7 @@ pub(super) fn floating_frame(
                 div()
                     .id("multi-manager-paths-floating-body-scroll")
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
