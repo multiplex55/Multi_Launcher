@@ -62,17 +62,31 @@ pub(super) fn current_provider(
 }
 
 #[derive(Clone)]
-struct HostAuthority {
+pub(super) struct HostAuthority {
     window: WindowId,
     native: NativeWindow,
+    popout: bool,
     visibility: RootVisibility,
     visibility_revision: u64,
     mount: utility_mount::MountReceipt,
 }
 
 impl HostAuthority {
-    fn is_foreground(&self) -> bool {
+    pub(super) fn is_foreground(&self) -> bool {
         self.mount.is_current()
+            && current_foreground_identity() == Some(self.native.identity)
+            && json_utility::native_host_current(
+                &self.visibility,
+                self.visibility_revision,
+                Some(self.native),
+                self.popout,
+            )
+    }
+
+    pub(super) fn authorizes_popout(&self, root: &RootWindow, window: &Window) -> bool {
+        !self.popout
+            && self.window == window.window_handle().window_id()
+            && root.native_window == Some(self.native)
             && current_foreground_identity() == Some(self.native.identity)
             && json_utility::native_host_current(
                 &self.visibility,
@@ -93,12 +107,19 @@ impl HostAuthority {
 
 pub(super) struct Editor {
     pub open: bool,
-    root: WeakEntity<RootWindow>,
-    owner: utility_mount::MountOwner,
-    mount: utility_mount::MountReceipt,
-    host: AnyWindowHandle,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) owner: utility_mount::MountOwner,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) host: AnyWindowHandle,
+    pub(super) host_native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) transfer_source: Option<HostAuthority>,
     focus: FocusHandle,
     resize_focus: FocusHandle,
+    body_scroll: ScrollHandle,
+    slots_scroll: ScrollHandle,
+    catalog_scroll: ScrollHandle,
     draft: Option<Arc<Mutex<DashboardDraft>>>,
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
@@ -106,10 +127,10 @@ pub(super) struct Editor {
     show_preview: bool,
     swap: Option<SlotToken>,
     dirty: bool,
-    busy: bool,
+    pub(super) busy: bool,
     unverified: bool,
     revision: u64,
-    status: Option<String>,
+    pub(super) status: Option<String>,
     lease: Option<Arc<AtomicBool>>,
     blur: Option<Subscription>,
     activation: Option<Subscription>,
@@ -127,8 +148,15 @@ impl Editor {
             owner,
             mount,
             host: window.window_handle(),
+            host_native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(),
+            slots_scroll: ScrollHandle::new(),
+            catalog_scroll: ScrollHandle::new(),
             draft: None,
             painted: None,
             selected: None,
@@ -147,7 +175,7 @@ impl Editor {
             last_close_owned_focus: false,
         }
     }
-    fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+    pub(super) fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
         floating_workspace::MountIdentity {
             generation: self.mount.generation(),
             session_epoch: self.mount.owner_identity(),
@@ -157,7 +185,10 @@ impl Editor {
         &self,
         mount: floating_workspace::MountIdentity,
     ) -> bool {
-        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+        self.open
+            && !self.popout
+            && self.mount.is_current()
+            && self.floating_mount_identity() == mount
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
@@ -182,7 +213,7 @@ impl Editor {
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
-        self.busy || (self.open && (self.dirty || self.unverified))
+        self.rehosting || self.busy || (self.open && (self.dirty || self.unverified))
     }
     pub(super) fn revoke(&mut self) {
         if let Some(lease) = &self.lease {
@@ -204,25 +235,29 @@ impl Editor {
                 .is_some_and(|closed| closed.matches(receipt))
     }
     fn current(&self, window: &Window, cx: &App) -> bool {
-        window.is_window_active()
+        !self.rehosting
+            && window.is_window_active()
             && self
                 .host_authority(cx)
                 .is_some_and(|host| host.owns(self, window))
-            && self.root.upgrade().is_some_and(|root| {
-                root.read(cx)
-                    .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            })
+            && (self.popout
+                || self.root.upgrade().is_some_and(|root| {
+                    root.read(cx)
+                        .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+                }))
     }
 
     fn host_authority(&self, cx: &App) -> Option<HostAuthority> {
         let root = self.root.upgrade()?;
         let root = root.read(cx);
-        if root.restart_admission.is_fenced() {
+        let native = self.host_native?;
+        if root.restart_admission.is_fenced() || !self.tracked_host(root, native) {
             return None;
         }
         Some(HostAuthority {
             window: self.host.window_id(),
-            native: root.native_window?,
+            native,
+            popout: self.popout,
             visibility: root.root_visibility.clone(),
             visibility_revision: root
                 .root_visibility
@@ -230,6 +265,54 @@ impl Editor {
                 .load(Ordering::Acquire),
             mount: self.mount.clone(),
         })
+    }
+
+    fn tracked_host(&self, root: &RootWindow, native: NativeWindow) -> bool {
+        if self.popout {
+            root.dashboard_editor_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host.window_id() && popup.native == Some(native)
+            })
+        } else {
+            root.root_window
+                .is_some_and(|window| window.window_id() == self.host.window_id())
+                && root.native_window == Some(native)
+        }
+    }
+
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host.window_id() == id && self.popout == popout
+    }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(authority) = self.host_authority(cx) else {
+            return;
+        };
+        let gesture = hash_dock::Gesture {
+            source: authority.native,
+            foreground_authorized: true,
+            visibility_revision: authority.visibility_revision,
+        };
+        let source = self.mount.clone();
+        let target = !self.popout;
+        self.transfer_source = Some(authority);
+        self.rehosting = true;
+        let root = self.root.clone();
+        window.defer(cx, move |_, app| {
+            let _ = root.update(app, |root, cx| {
+                root.start_dashboard_editor_rehost(target, gesture, source, cx)
+            });
+        });
+        cx.notify();
+    }
+
+    pub(super) fn retire_host(&mut self) {
+        self.revoke();
+        self.open = false;
+        self.owner.retire();
+        self.draft = None;
     }
 
     fn review_is_current(
@@ -246,6 +329,16 @@ impl Editor {
                 .root
                 .upgrade()
                 .is_some_and(|root| !root.read(cx).restart_admission.is_fenced())
+    }
+
+    fn recover_after_settlement(&self, cx: &mut Context<Self>) {
+        if self.popout {
+            let root = self.root.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| root.recover_dashboard_editor(cx));
+            })
+            .detach();
+        }
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,6 +405,7 @@ impl Editor {
                     }
                     Err(error) => view.status = Some(format!("Could not load Dashboard: {error}")),
                 }
+                view.recover_after_settlement(cx);
                 cx.notify();
             });
         })
@@ -482,6 +576,7 @@ impl Editor {
                                 ));
                             }
                         }
+                        view.recover_after_settlement(cx);
                         cx.notify();
                     });
                 })
@@ -540,7 +635,9 @@ impl Editor {
                 root.restart_status = None;
             }
         });
-        if focused {
+        if self.popout {
+            window.defer(cx, |window, _| window.remove_window());
+        } else if focused {
             let _ = self
                 .root
                 .update(cx, |root, cx| root.query.focus_handle(cx).focus(window, cx));
@@ -770,7 +867,8 @@ impl Editor {
             .flex_col()
             .gap_2()
             .max_h(px(220.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.slots_scroll);
         for slot in slots {
             let token = slot.token;
             let receipt = self.mount.clone();
@@ -990,6 +1088,7 @@ impl Editor {
             .gap_2()
             .max_h(px(150.0))
             .overflow_y_scroll()
+            .track_scroll(&self.catalog_scroll)
             .role(Role::Group)
             .aria_label("Available Dashboard widgets");
         for name in WidgetRegistry::with_defaults().names() {
@@ -1187,6 +1286,7 @@ impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .id("dashboard-editor-controls")
+            .track_scroll(&self.body_scroll)
             .flex()
             .flex_1()
             .flex_col()
@@ -1273,6 +1373,15 @@ impl Render for Editor {
                             .disabled(self.busy)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.request_reload(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("dashboard-editor-host")
+                            .small()
+                            .label(if self.popout { "Dock" } else { "Pop Out" })
+                            .disabled(self.busy || self.rehosting)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.request_rehost(window, cx)),
                             ),
                     )
                     .child(
@@ -1467,6 +1576,36 @@ impl FloatingEditor {
 }
 
 impl RootWindow {
+    pub(super) fn recover_dashboard_editor(&mut self, cx: &mut Context<Self>) {
+        if self.dashboard_editor_popup.is_some()
+            || !self.dashboard_editor_retiring.is_empty()
+            || self.restart_admission.is_fenced()
+        {
+            return;
+        }
+        let (Some(view), Some(host)) = (self.dashboard_editor.clone(), self.root_window) else {
+            return;
+        };
+        let native = self.native_window;
+        let mount = view.update(cx, |view, cx| {
+            if !view.open || !view.popout || view.busy || view.rehosting {
+                return None;
+            }
+            view.host = host;
+            view.host_native = native;
+            view.popout = false;
+            view.mount = view.owner.attach();
+            view.status = Some("Dashboard Editor returned to the launcher.".into());
+            cx.notify();
+            Some(view.floating_mount_identity())
+        });
+        if let Some(mount) = mount {
+            self.floating_workspace
+                .mount_preserving_focus(FLOATING_KEY, mount);
+            cx.notify();
+        }
+    }
+
     pub(super) fn open_dashboard_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
@@ -1479,6 +1618,17 @@ impl RootWindow {
             .clone()
             .filter(|view| view.read(cx).open)
         {
+            if view.read(cx).popout {
+                if let Some(native) = self
+                    .dashboard_editor_popup
+                    .as_ref()
+                    .and_then(|popup| popup.native)
+                    && checked_hash_popup_visible(native)
+                {
+                    let _ = activate_native_window(native);
+                }
+                return;
+            }
             let mount = view.read(cx).floating_mount_identity();
             self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
             return;

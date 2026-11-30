@@ -2637,6 +2637,8 @@ struct RootWindow {
     calendar_results: calendar_results::Owner,
     dashboard_source: Arc<dashboard::Source>,
     dashboard_editor: Option<Entity<dashboard_editor::Editor>>,
+    dashboard_editor_popup: Option<utility_mount::UtilityPopup>,
+    dashboard_editor_retiring: Vec<RetiringHashWindow>,
     dashboard_timer_rows: Vec<multi_launcher::plugins::timer_session::TimerRow>,
     dashboard_ticking: bool,
     dashboard_epoch: u64,
@@ -7739,6 +7741,16 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Mouse Gestures window has no checked native handle.".into()); }
+        }
+
+        self.dashboard_editor_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.dashboard_editor_retiring.is_empty() {
+            return Err("A previous Dashboard Editor window has not retired yet.".into());
+        }
+        if let Some(popup) = &self.dashboard_editor_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Dashboard Editor window has no checked native handle.".into()); }
         }
 
         self.gesture_settings_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
@@ -13267,6 +13279,12 @@ impl RootWindow {
         if let Some(popup) = self.quick_notes_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         let mut retiring_timer = std::mem::take(&mut self.timer_retiring);
         if let Some(popup) = self.timer_popup.take() { retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        self.drain_dashboard_editor_geometry(cx, true);
+        retiring_timer.extend(std::mem::take(&mut self.dashboard_editor_retiring));
+        if let Some(popup) = self.dashboard_editor_popup.take() {
+            retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
+        if let Some(view) = &self.dashboard_editor { view.update(cx, |view, _| view.retire_host()); }
         retiring_timer.extend(std::mem::take(&mut self.gesture_settings_retiring));
         if let Some(popup) = self.gesture_settings_popup.take() {
             retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
@@ -13344,6 +13362,7 @@ impl RootWindow {
                 view.busy() || view.rehosting()
             })
             || self.gesture_retiring.iter().any(|window| window.native_window.is_none())
+            || self.dashboard_editor_retiring.iter().any(|window| window.native_window.is_none())
             || self.gesture_settings_retiring.iter().any(|window| window.native_window.is_none())
         {
             return Some(RootCloseBlocker::GestureEditor);
@@ -17210,6 +17229,10 @@ impl RootWindow {
             utility_mount::UtilityKind::MouseGestures => self.gesture_editor.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::DashboardEditor => self.dashboard_editor.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.rehosting && view.mounted(window, false) && view.mount_is_current(receipt)
+            }),
             utility_mount::UtilityKind::MouseGestureSettings => self.gesture_settings.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window)
             }),
@@ -18353,6 +18376,8 @@ pub(crate) fn run_foundation_window(
                 calendar_results: calendar_results::Owner::default(),
                 dashboard_source: dashboard_source_for_root.clone(),
                 dashboard_editor: None,
+                dashboard_editor_popup: None,
+                dashboard_editor_retiring: Vec::new(),
                 dashboard_timer_rows: Vec::new(),
                 dashboard_ticking: false,
                 dashboard_epoch: 0,
@@ -19600,10 +19625,12 @@ pub(crate) fn run_foundation_window(
                                 let timer_view = timer_receipt.as_ref().and_then(|_| root.timer_view.as_ref()).cloned();
                                 let gesture_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestures).map(|(mount, _)| mount.clone());
                                 let gesture_view = gesture_receipt.as_ref().and_then(|_| root.gesture_editor.as_ref()).cloned();
+                                let dashboard_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DashboardEditor).map(|(mount, _)| mount.clone());
+                                let dashboard_view = dashboard_receipt.as_ref().and_then(|_| root.dashboard_editor.as_ref()).cloned();
                                 let gesture_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestureSettings).map(|(mount, _)| mount.clone());
                                 let gesture_settings_view = gesture_settings_receipt.as_ref().and_then(|_| root.gesture_settings.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19655,6 +19682,21 @@ pub(crate) fn run_foundation_window(
                                                 && receipt.is_current()
                                                 && root.floating_workspace.is_mounted(key, mount)
                                                 && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (dashboard_view, dashboard_receipt) {
+                                    let kind = utility_mount::UtilityKind::DashboardEditor;
+                                    let window_id = window.window_handle().window_id();
+                                    if root.utility_destination_current(kind, &receipt, window_id, cx) {
+                                        let key = dashboard_editor::FLOATING_KEY;
+                                        let mount = view.read(cx).floating_mount_identity();
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            utility_focus_delivered = view.update(cx, |view, cx| {
+                                                view.focus_host(window, cx);
+                                                view.owns_focus(window, cx)
+                                            }) && root.utility_destination_current(kind, &receipt, window_id, cx);
                                             cx.notify();
                                         }
                                     }

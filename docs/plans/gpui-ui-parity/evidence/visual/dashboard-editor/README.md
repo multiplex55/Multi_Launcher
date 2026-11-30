@@ -20,3 +20,9 @@ The stock Preview and slot-control organization, native Pop Out and Dock, and Se
 The corrected Windows candidate SHA-256 `B40776F53C729C810CD1DEFFC43C351128CEE6D411C82853F0ABDF3D6E8CFE8F` ran on the same display and launcher dimensions with Windows accessibility active. Customize Dashboard opened a saved four-row, three-column disposable layout with nine slots. Show preview displayed their positions. Rows + added a fifth row to the preview while the dashboard underneath kept its saved grid. Discard closed the editor and the file still held four rows. Dragging slots directly in the preview remains open.
 
 - [GPUI unsaved grid preview](gpui/unsaved-grid-preview.jpg)
+
+## Native Pop Out and Dock replay
+
+On the final Windows candidate SHA-256 `678532077AC6F208E9D75131E58248F2D51A10D97AB633676B8D781F1DD8C1B1`, Customize Dashboard opened the attached editor in the same disposable profile. The 1516 × 937 launcher had a saved 4 × 3 grid. An unsaved 5 × 3 draft transferred to the native 512 × 452 editor. Enabling preview in the native window and clicking Dock returned the same preview and draft to the launcher, with the native window retired. Discard left 4 × 3 saved after clean shutdown.
+
+- [GPUI native editor with unsaved preview](gpui/dirty-native.jpg)

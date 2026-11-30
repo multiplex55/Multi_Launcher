@@ -116,7 +116,7 @@ impl ShellGeometry {
 
 trait HostedUtility: Render + Sized + 'static {
     const KIND: utility_mount::UtilityKind;
-    const PANEL: Panel;
+    const PANEL: Option<Panel>;
     const KEY: &'static str;
     const TITLE: &'static str;
     const INITIAL: (f32, f32);
@@ -185,7 +185,7 @@ trait HostedUtility: Render + Sized + 'static {
 }
 impl HostedUtility for JsonWorkspace {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Json;
-    const PANEL: Panel = Panel::JsonUtilityDialog;
+    const PANEL: Option<Panel> = Some(Panel::JsonUtilityDialog);
     const KEY: &'static str = "json-utility";
     const TITLE: &'static str = "JSON Utility";
     const INITIAL: (f32, f32) = (700.0, 480.0);
@@ -218,7 +218,7 @@ impl HostedUtility for JsonWorkspace {
         root.retire_json_workspace(cx);
     }
     fn observe(root: &mut RootWindow, id: WindowId, cx: &mut Context<RootWindow>) {
-        root.observe_structured_pin_activation(Self::PANEL, id, cx);
+        root.observe_structured_pin_activation(Panel::JsonUtilityDialog, id, cx);
     }
     fn activation_lost(&mut self, cx: &mut Context<Self>) { self.retire_jump(cx); }
     fn root(&self) -> WeakEntity<RootWindow> {
@@ -276,12 +276,12 @@ impl HostedUtility for JsonWorkspace {
         JsonWorkspace::shutdown(self);
     }
     fn pinned(root: &RootWindow) -> bool {
-        root.structured_pins.saved(Self::PANEL)
+        root.structured_pins.saved(Panel::JsonUtilityDialog)
     }
 }
 impl HostedUtility for super::regex_tester::RegexWorkspace {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Regex;
-    const PANEL: Panel = Panel::RegexTesterDialog;
+    const PANEL: Option<Panel> = Some(Panel::RegexTesterDialog);
     const KEY: &'static str = "regex-tester";
     const TITLE: &'static str = "Regex Tester";
     const INITIAL: (f32, f32) = (960.0, 680.0);
@@ -381,7 +381,7 @@ impl HostedUtility for super::regex_tester::RegexWorkspace {
 }
 impl HostedUtility for super::clipboard_history::ClipboardHistory {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::ClipboardHistory;
-    const PANEL: Panel = Panel::ClipboardDialog;
+    const PANEL: Option<Panel> = Some(Panel::ClipboardDialog);
     const KEY: &'static str = "clipboard-history";
     const TITLE: &'static str = "Clipboard History";
     const INITIAL: (f32, f32) = (360.0, 240.0);
@@ -479,7 +479,7 @@ impl HostedUtility for super::clipboard_history::ClipboardHistory {
 }
 impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::ClipboardModify;
-    const PANEL: Panel = Panel::ClipboardModifyDialog;
+    const PANEL: Option<Panel> = Some(Panel::ClipboardModifyDialog);
     const KEY: &'static str = "clipboard-modify";
     const TITLE: &'static str = "Clipboard Modify";
     const INITIAL: (f32, f32) = (900.0, 640.0);
@@ -544,7 +544,7 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
 
 impl HostedUtility for super::snippets::SnippetsView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Snippets;
-    const PANEL: Panel = Panel::SnippetDialog;
+    const PANEL: Option<Panel> = Some(Panel::SnippetDialog);
     const KEY: &'static str = "snippets";
     const TITLE: &'static str = "Snippets";
     const INITIAL: (f32, f32) = (600.0, 500.0);
@@ -619,7 +619,7 @@ impl HostedUtility for super::snippets::SnippetsView {
 
 impl HostedUtility for super::file_search::FileSearchView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileSearch;
-    const PANEL: Panel = Panel::FileSearchDialog;
+    const PANEL: Option<Panel> = Some(Panel::FileSearchDialog);
     const KEY: &'static str = "file-search";
     const TITLE: &'static str = "File Search";
     const INITIAL: (f32, f32) = (760.0, 560.0);
@@ -661,7 +661,7 @@ impl HostedUtility for super::file_search::FileSearchView {
 
 impl HostedUtility for super::folder_size::FolderSizeView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FolderSize;
-    const PANEL: Panel = Panel::FolderSizeDialog;
+    const PANEL: Option<Panel> = Some(Panel::FolderSizeDialog);
     const KEY: &'static str = "folder-size";
     const TITLE: &'static str = "Folder Size";
     const INITIAL: (f32, f32) = (900.0, 620.0);
@@ -702,7 +702,7 @@ impl HostedUtility for super::folder_size::FolderSizeView {
 
 impl HostedUtility for super::file_lock::FileLockView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileLock;
-    const PANEL: Panel = Panel::FileLockDialog;
+    const PANEL: Option<Panel> = Some(Panel::FileLockDialog);
     const KEY: &'static str = "file-lock";
     const TITLE: &'static str = "File Lock Inspector";
     const INITIAL: (f32, f32) = (760.0, 520.0);
@@ -741,7 +741,7 @@ impl HostedUtility for super::file_lock::FileLockView {
 
 impl HostedUtility for super::quick_notes::QuickNotesView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::QuickNotes;
-    const PANEL: Panel = Panel::NotesDialog;
+    const PANEL: Option<Panel> = Some(Panel::NotesDialog);
     const KEY: &'static str = "quick-notes";
     const TITLE: &'static str = "Quick Notes";
     const INITIAL: (f32, f32) = (360.0, 240.0);
@@ -869,7 +869,7 @@ impl HostedUtility for super::quick_notes::QuickNotesView {
 
 impl HostedUtility for super::timer_view::TimerView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::Timer;
-    const PANEL: Panel = Panel::TimerDialog;
+    const PANEL: Option<Panel> = Some(Panel::TimerDialog);
     const KEY: &'static str = "timer";
     const TITLE: &'static str = "Timer";
     const INITIAL: (f32, f32) = (480.0, 320.0);
@@ -994,7 +994,7 @@ impl HostedUtility for super::timer_view::TimerView {
 
 impl HostedUtility for super::gesture_editor::GestureEditor {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MouseGestures;
-    const PANEL: Panel = Panel::MouseGesturesDialog;
+    const PANEL: Option<Panel> = Some(Panel::MouseGesturesDialog);
     const KEY: &'static str = gesture_editor::host::KEY;
     const TITLE: &'static str = "Mouse Gestures";
     const INITIAL: (f32, f32) = (gesture_editor::FLOATING_DEFAULT_SIZE.width, gesture_editor::FLOATING_DEFAULT_SIZE.height);
@@ -1119,9 +1119,101 @@ impl HostedUtility for super::gesture_editor::GestureEditor {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for dashboard_editor::Editor {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DashboardEditor;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "dashboard-editor";
+    const TITLE: &'static str = "Dashboard Editor";
+    const INITIAL: (f32, f32) = (dashboard_editor::DEFAULT_SIZE.width, dashboard_editor::DEFAULT_SIZE.height);
+    const MINIMUM: (f32, f32) = (dashboard_editor::MIN_SIZE.width, dashboard_editor::MIN_SIZE.height);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.dashboard_editor.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.dashboard_editor_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.dashboard_editor_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.dashboard_editor_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let (Some(view), Some(message)) = (&root.dashboard_editor, message) {
+            view.update(cx, |view, cx| { view.status = Some(message); cx.notify(); });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout { root.floating_workspace.unmount(dashboard_editor::FLOATING_KEY); }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(dashboard_editor::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let (Some(view), Some(window)) = (&root.dashboard_editor, root.root_window) {
+            let editor = view.read(cx);
+            if editor.mounted(window.window_id(), false) {
+                root.floating_workspace.mount_preserving_focus(dashboard_editor::FLOATING_KEY, editor.floating_mount_identity());
+                cx.notify();
+            }
+        }
+    }
+    fn retire(root: &mut RootWindow, _: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(dashboard_editor::FLOATING_KEY);
+    }
+    fn retirement_confirmed(root: &mut RootWindow, _: WindowId, _: Option<NativeWindow>, cx: &mut Context<RootWindow>) {
+        root.recover_dashboard_editor(cx);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn popout(&self) -> bool { self.popout }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn fenced(&self) -> bool { self.busy }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        !modal && !root.restart_admission.is_fenced()
+            && self.rehosting && self.transfer_source.as_ref().is_some_and(|source| source.authorizes_popout(root, window))
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.host_native.is_some_and(|native| {
+            self.popout && current_foreground_identity() == Some(native.identity)
+                && Self::popup(root).is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native))
+        })
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        if self.mounted(id, true) && self.blocks_close() {
+            self.status = Some(dashboard_editor::WAIT.into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+    fn close_blocked(&self, _: &App) -> bool { self.blocks_close() }
+    fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke(); }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+        self.host = host;
+        self.host_native = native;
+        self.mount = self.owner.attach();
+        cx.notify();
+    }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value { self.transfer_source = None; }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) { self.status = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { if value.is_some() { self.status = value; } }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire_host(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::gesture_settings::GestureSettingsEditor {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MouseGestureSettings;
-    const PANEL: Panel = Panel::MouseGestureSettingsDialog;
+    const PANEL: Option<Panel> = Some(Panel::MouseGestureSettingsDialog);
     const KEY: &'static str = gesture_settings::host::KEY;
     const TITLE: &'static str = "Mouse Gesture Settings";
     const INITIAL: (f32, f32) = (gesture_settings::FLOATING_DEFAULT_SIZE.width, gesture_settings::FLOATING_DEFAULT_SIZE.height);
@@ -1221,8 +1313,8 @@ impl HostedUtility for super::gesture_settings::GestureSettingsEditor {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
-fn checked_gesture_window(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings)
+fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
+    matches!(kind, utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -1546,6 +1638,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Timer => &mut root.timer_retiring,
         utility_mount::UtilityKind::MouseGestures => &mut root.gesture_retiring,
         utility_mount::UtilityKind::MouseGestureSettings => &mut root.gesture_settings_retiring,
+        utility_mount::UtilityKind::DashboardEditor => &mut root.dashboard_editor_retiring,
         utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
     }
 }
@@ -1920,6 +2013,20 @@ impl RootWindow {
 
     pub(super) fn drain_gesture_settings_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
         self.drain_host_geometry::<super::gesture_settings::GestureSettingsEditor>(cx, detach);
+    }
+
+    pub(super) fn drain_dashboard_editor_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<dashboard_editor::Editor>(cx, detach);
+    }
+
+    pub(super) fn start_dashboard_editor_rehost(
+        &mut self,
+        popout: bool,
+        gesture: hash_dock::Gesture,
+        source: utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_hosted_rehost::<dashboard_editor::Editor>(popout, Some(gesture), source, None, None, cx);
     }
 
     pub(super) fn start_gesture_settings_rehost(
@@ -2446,7 +2553,7 @@ impl RootWindow {
                         let weak = shell_workspace.downgrade();
                         let local_id = window.window_handle().window_id();
                         window.on_window_should_close(app, move |window, app| {
-                            let actual_gesture_host = if checked_gesture_window(T::KIND) {
+                            let actual_checked_host = if requires_checked_native_host(T::KIND) {
                                 if window.has_active_dialog(app) { return false; }
                                 checked_native_window(window).ok().flatten()
                             } else { None };
@@ -2473,10 +2580,10 @@ impl RootWindow {
                                 if !view.mounted(local_id, true) {
                                     return true;
                                 }
-                                if checked_gesture_window(T::KIND)
-                                    && (actual_gesture_host.is_none() || !view.root().upgrade().is_some_and(|root| {
+                                if requires_checked_native_host(T::KIND)
+                                    && (actual_checked_host.is_none() || !view.root().upgrade().is_some_and(|root| {
                                         T::popup(root.read(cx)).is_some_and(|popup| popup.window.window_id() == local_id
-                                            && popup.native == actual_gesture_host)
+                                            && popup.native == actual_checked_host)
                                     }))
                                 {
                                     return false;
@@ -2623,7 +2730,7 @@ impl RootWindow {
                         if let Some(target) = checked_geometry_target(native) {
                             // The native show path bypasses GPUI's deferred hidden-window placement.
                             let geometry = geometry.or_else(|| {
-                                if !checked_gesture_window(T::KIND) {
+                                if !requires_checked_native_host(T::KIND) {
                                     return None;
                                 }
                                 native_window_metrics(target, 1.0).ok().flatten()
@@ -2687,7 +2794,9 @@ impl RootWindow {
                                     })
                                     .detach();
                                     T::retire(root, cx);
-                                    panel_stack::retire(&mut root.panel_stack, T::PANEL);
+                                    if let Some(panel) = T::PANEL {
+                                        panel_stack::retire(&mut root.panel_stack, panel);
+                                    }
                                     cx.notify();
                                 }
                             });
@@ -2715,7 +2824,7 @@ impl RootWindow {
                                 Ok(()) => true,
                                 Err(error) => {
                                     tracing::warn!(%error, utility = T::TITLE, "could not show utility window");
-                                    if checked_gesture_window(T::KIND) {
+                                    if requires_checked_native_host(T::KIND) {
                                         native_popup_error = Some(format!("Could not show {}: {error}.", T::TITLE));
                                     }
                                     false
@@ -2740,13 +2849,13 @@ impl RootWindow {
                                 if inherited.is_some() || cold_lock.is_some() || requires_activation {
                                     let activation = activate_native_window(native);
                                     displayed = activation.is_ok() && current_foreground_identity() == Some(native.identity);
-                                    if !displayed && checked_gesture_window(T::KIND) {
+                                    if !displayed && requires_checked_native_host(T::KIND) {
                                         let reason = activation.err().unwrap_or_else(|| "the destination did not become the foreground window".into());
                                         native_popup_error = Some(format!("Could not activate {}: {reason}.", T::TITLE));
                                     }
                                 } else { let _ = activate_native_window(native); }
                             } else if inherited.is_some() || cold_lock.is_some() || requires_activation {
-                                if displayed && checked_gesture_window(T::KIND) {
+                                if displayed && requires_checked_native_host(T::KIND) {
                                     native_popup_error = Some(format!("The launcher no longer owns the {} Pop Out request.", T::TITLE));
                                 }
                                 displayed = false;
@@ -2787,7 +2896,7 @@ impl RootWindow {
                 }
                 if displayed {
                     displayed = root.update(cx, |root, cx| workspace.read(cx).transfer_commit_current(root, cx)).unwrap_or(false);
-                    if !displayed && checked_gesture_window(T::KIND) {
+                    if !displayed && requires_checked_native_host(T::KIND) {
                         native_popup_error = Some(format!("The launcher or destination changed before {} could complete Pop Out.", T::TITLE));
                     }
                 }
