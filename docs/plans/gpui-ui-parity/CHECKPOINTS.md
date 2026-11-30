@@ -2856,3 +2856,7 @@ Restored viewport-relative row and column geometry, including both configured sl
 ### P1.02 Attached floating Dashboard Editor
 
 The editor uses the shared floating workspace and current mount for movement, resizing, focus and stacking. Checked draft operations retain the existing owner. The frame and body sections render separately after a first Windows replay reproduced a main-thread stack overflow. The final locked build passed in 39.80 seconds. With Windows accessibility active, PID 14708 opened the editor at 1516 × 937, changed the 3 × 3 draft to 4 × 3, moved and resized it, and discarded the edit. The editor closed, Search regained focus, the launcher exited and no dashboard file appeared. [Screenshot evidence](evidence/visual/dashboard-editor/README.md)
+
+### P1.02 Dashboard draft settlement independent of window delivery
+
+Dashboard reads and issued writes now settle against the retained editor and exact mount receipt without acquiring the issuing window. Write admission still requires the current foreground host and focus lease. This establishes the settlement boundary for recovering an editor after native host loss. The locked launcher check and build passed in 11.18 and 31.57 seconds. On Windows at 1516 × 937, the attached editor loaded the default grid, saved a four-row draft with a success receipt, and reloaded it with Save disabled. The disposable file retained four rows and three columns after clean shutdown. Native host loss and Pop Out/Dock remain open.

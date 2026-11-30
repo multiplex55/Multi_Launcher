@@ -226,7 +226,6 @@ impl Editor {
         };
         self.busy = true;
         let receipt = self.mount.clone();
-        let host = self.host;
         let task = cx.background_executor().spawn(async move {
             receiver
                 .recv()
@@ -236,36 +235,32 @@ impl Editor {
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
             let result = task.await;
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) {
-                        return;
+            let _ = weak.update(cx, |view, cx| {
+                if !receipt.is_current() || !receipt.matches(&view.mount) {
+                    return;
+                }
+                view.busy = false;
+                match result {
+                    Ok(draft) => {
+                        view.revision = view.revision.wrapping_add(1);
+                        view.painted = None;
+                        view.draft = Some(Arc::new(Mutex::new(draft)));
+                        view.selected = None;
+                        view.swap = None;
+                        view.dirty = false;
+                        view.unverified = false;
+                        view.status = None;
+                        let _ = view.root.update(cx, |root, _| {
+                            root.dashboard_source.request_reload();
+                            if root.restart_status.as_deref() == Some(WAIT) {
+                                root.restart_status = None;
+                            }
+                        });
                     }
-                    view.busy = false;
-                    match result {
-                        Ok(draft) => {
-                            view.revision = view.revision.wrapping_add(1);
-                            view.painted = None;
-                            view.draft = Some(Arc::new(Mutex::new(draft)));
-                            view.selected = None;
-                            view.swap = None;
-                            view.dirty = false;
-                            view.unverified = false;
-                            view.status = None;
-                            let _ = view.root.update(cx, |root, _| {
-                                root.dashboard_source.request_reload();
-                                if root.restart_status.as_deref() == Some(WAIT) {
-                                    root.restart_status = None;
-                                }
-                            });
-                        }
-                        Err(error) => {
-                            view.status = Some(format!("Could not load Dashboard: {error}"))
-                        }
-                    }
-                    cx.notify();
-                });
-            }
+                    Err(error) => view.status = Some(format!("Could not load Dashboard: {error}")),
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -373,7 +368,6 @@ impl Editor {
         self.lease = Some(lease.clone());
         self.busy = true;
         self.status = None;
-        let host = self.host;
         let weak = cx.entity().downgrade();
         let draft_revision = self.revision;
         window.defer(cx, move |window, app| {
@@ -419,44 +413,42 @@ impl Editor {
                     let _permit = permit;
                     let result = task.await;
                     workers.acknowledge_boolean_preference_save(token.id());
-                    if let Some(view) = weak.upgrade() {
-                        let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
-                            if !mount.is_current() || !mount.matches(&view.mount) {
-                                return;
+                    // Settle the issued write against the retained draft even if the host is gone.
+                    let _ = weak.update(cx, |view, cx| {
+                        if !mount.is_current() || !mount.matches(&view.mount) {
+                            return;
+                        }
+                        view.busy = false;
+                        view.lease = None;
+                        view.blur = None;
+                        view.activation = None;
+                        match result {
+                            Ok(Ok(())) => {
+                                view.dirty = false;
+                                view.status = Some("Dashboard saved.".into());
+                                let _ = view.root.update(cx, |root, _| {
+                                    root.dashboard_source.request_reload();
+                                    if root.restart_status.as_deref() == Some(WAIT) {
+                                        root.restart_status = None;
+                                    }
+                                });
                             }
-                            view.busy = false;
-                            view.lease = None;
-                            view.blur = None;
-                            view.activation = None;
-                            match result {
-                                Ok(Ok(())) => {
-                                    view.dirty = false;
-                                    view.status = Some("Dashboard saved.".into());
-                                    let _ = view.root.update(cx, |root, _| {
-                                        root.dashboard_source.request_reload();
-                                        if root.restart_status.as_deref() == Some(WAIT) {
-                                            root.restart_status = None;
-                                        }
-                                    });
-                                }
-                                Ok(Err(SaveError::CommittedUnverified)) => {
-                                    view.unverified = true;
-                                    view.status = Some(
-                                        "Dashboard may have been saved; reload before editing."
-                                            .into(),
-                                    );
-                                }
-                                Ok(Err(error)) => view.status = Some(error.to_string()),
-                                Err(error) => {
-                                    view.unverified = true;
-                                    view.status = Some(format!(
-                                        "Dashboard save ended without confirmation: {error}"
-                                    ));
-                                }
+                            Ok(Err(SaveError::CommittedUnverified)) => {
+                                view.unverified = true;
+                                view.status = Some(
+                                    "Dashboard may have been saved; reload before editing.".into(),
+                                );
                             }
-                            cx.notify();
-                        });
-                    }
+                            Ok(Err(error)) => view.status = Some(error.to_string()),
+                            Err(error) => {
+                                view.unverified = true;
+                                view.status = Some(format!(
+                                    "Dashboard save ended without confirmation: {error}"
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    });
                 })
                 .detach();
             });
