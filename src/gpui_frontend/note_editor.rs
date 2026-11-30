@@ -2212,64 +2212,212 @@ impl NoteEditor {
     }
 }
 
-impl Render for NoteEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let floating_suffix = match self.floating_key {
-            floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
-            floating_workspace::FloatingWindowKey::HashGenerator
-            | floating_workspace::FloatingWindowKey::QuickNotes(_)
-            | floating_workspace::FloatingWindowKey::CalculationPad
-            | floating_workspace::FloatingWindowKey::ClipboardModify(_)
-            | floating_workspace::FloatingWindowKey::Snippets(_)
-            | floating_workspace::FloatingWindowKey::MultiManager
-            | floating_workspace::FloatingWindowKey::MultiManagerPaths
-            | floating_workspace::FloatingWindowKey::Settings
-            | floating_workspace::FloatingWindowKey::AppEditor
-            | floating_workspace::FloatingWindowKey::AppEditorForm(_)
-            | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
-            | floating_workspace::FloatingWindowKey::TempfileCreate
-            | floating_workspace::FloatingWindowKey::TempfileAlias
-            | floating_workspace::FloatingWindowKey::Timer
-            | floating_workspace::FloatingWindowKey::MouseGestures
-            | floating_workspace::FloatingWindowKey::MouseGestureSettings
-            | floating_workspace::FloatingWindowKey::DashboardEditor
-            | floating_workspace::FloatingWindowKey::TimerFinished => 0,
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<NoteEditor>,
+    key: floating_workspace::FloatingWindowKey,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    AttachedFrame { root, view, key, palette, metrics }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<NoteEditor>,
+    key: floating_workspace::FloatingWindowKey,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, ref key, palette, metrics, .. } = self;
+        let note_available_size = root.root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let editor = view.read(cx);
+        let mount = editor.floating_mount_identity();
+        let title = editor.title();
+        let note_key = editor.floating_key();
+        if note_key != *key || !root.floating_workspace.is_mounted(*key, mount) {
+            return None;
+        }
+        let Some(fitted) = root.floating_workspace.fitted_rect(
+            *key,
+            root.floating_workspace.preferred_size(*key, editor.preferred_size()),
+            note_available_size,
+        ) else {
+            return None;
         };
-        let mut panel = div()
-            .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
-            .key_context("NoteEditorPane")
-            .track_focus(&self.focus)
+        let floating_workspace::FloatingWindowKey::NoteEditor(window_id) = *key else {
+            return None;
+        };
+        let window_key = *key;
+        let resize_focus = editor.resize_focus_handle();
+        let suffix = window_id.0;
+        let Some(title_capture) = root.floating_workspace.reserve_capture(
+            *key,
+            mount,
+            floating_workspace::PointerKind::Move,
+        ) else {
+            return None;
+        };
+        let title_payload = FloatingWorkspacePointerPayload {
+            capture: title_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let title_mouse_down = title_payload.clone();
+        let title_drag = title_payload.clone();
+        let Some(resize_capture) = root.floating_workspace.reserve_capture(
+            *key,
+            mount,
+            floating_workspace::PointerKind::Resize,
+        ) else {
+            return None;
+        };
+        let resize_payload = FloatingWorkspacePointerPayload {
+            capture: resize_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let resize_mouse_down = resize_payload.clone();
+        let resize_drag = resize_payload.clone();
+        let title_bar = div()
+            .id(SharedString::from(format!("note-editor-titlebar-{suffix}")))
+            .role(Role::Group)
+            .aria_label(title.clone())
             .flex()
-            .flex_col()
-            .gap_2()
+            .flex_shrink_0()
+            .items_center()
             .w_full()
-            .h_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .p_3()
-            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Search, window, cx| {
-                if view.open_find(window, cx) { cx.stop_propagation(); }
-            }))
-            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.find_enter(event, window, cx) { window.prevent_default(); cx.stop_propagation(); }
-            }))
-            .capture_action(
-                cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if view.owns_focus(window, cx) {
-                        let root = view.root.clone();
-                        let latched = root
-                            .update(cx, |root, _| {
-                                let was = root.pane_escape_latched;
-                                root.pane_escape_latched = true;
-                                was
-                            })
-                            .unwrap_or(true);
-                        if latched || view.handle_escape(window, cx, false) {
-                            cx.stop_propagation();
-                        }
-                    }
+            .h(px(36.0))
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &title_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
                 }),
-            );
+            )
+            .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .child(Label::new(title).text_size(px(metrics.heading_text_size)));
+        let resize_handle = div()
+            .id(SharedString::from(format!("note-editor-resize-handle-{suffix}")))
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(26.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Note Editor window")
+            .key_context("NoteEditorWindow")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &resize_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(window_key, mount, event.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+        let focused = editor.is_focused(window, cx);
+        Some(floating_workspace::floating_frame(
+            SharedString::from(format!("note-editor-floating-frame-{suffix}")),
+            SharedString::from("Note Editor floating window"),
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(if focused {
+                palette.focus
+            } else {
+                palette.control_border
+            }),
+            metrics.corner_radius,
+            title_bar,
+            div()
+                .id(SharedString::from(format!("note-editor-content-{suffix}")))
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(view.clone())
+                .child(resize_handle),
+        )
+        .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+            root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+        }))
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            root.capture_root_pointer_down(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_workspace_window(window_key, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    window_key,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element())
+    }
+}
+
+impl NoteEditor {
+    #[inline(never)]
+    fn render_header(
+        &mut self,
+        mut panel: Stateful<Div>,
+        floating_suffix: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let mut modes = div().flex().gap_2();
         for (label, mode) in [
             ("Edit", NoteViewMode::Edit),
@@ -2350,70 +2498,15 @@ impl Render for NoteEditor {
             panel = panel.child(tools);
         }
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
-        let mut content = div().flex().flex_1().min_h(px(0.0)).min_w(px(0.0)).gap_2().w_full();
-        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            content = content.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(Textarea::new(&self.body).readonly(self.pending || self.transition_pending).aria_label("Note Markdown")),
-            );
-        }
-        if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
-            if self.settings.rich_preview_enabled() {
-                let weak = cx.entity().downgrade();
-                let render_ready = preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection);
-                let render_revision = self.link_revision.load(Ordering::Acquire);
-                let render_presentation = self.presentation_epoch;
-                let render_slug = self.note.slug.clone();
-                let render_path = self.note.path.clone();
-                let render_mount = self.mount.clone();
-                let text = TextView::new(&self.preview)
-                    .selectable(true)
-                    .markdown_extensions(MarkdownExtensions::default().raw_html(false))
-                    .on_link_click(move |href, event, window, cx| {
-                        let allowed = match event {
-                            ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
-                            ClickEvent::Keyboard(_) => true,
-                            ClickEvent::Touch(click) => !click.long_press,
-                        };
-                        if !allowed || !render_ready { return; }
-                        let href = href.to_string();
-                        let _ = weak.update(cx, |view, cx| view.open_preview_link(&href, render_revision, render_presentation, &render_slug, &render_path, &render_mount, window, cx));
-                    })
-                    .image_source(|_| gpui_kit::ImageSource::Custom(Arc::new(|_, _| None)));
-                content = content.child(
-                    div()
-                        .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(400.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.preview_scroll)
-                        .child(text),
-                );
-            } else {
-                content = content.child(
-                    div()
-                        .id(SharedString::from(format!("note-plain-scroll-{floating_suffix}")))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(400.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.preview_scroll)
-                        .child(Label::new(
-                            preview_source(self.body.read(cx).value().as_str()).to_owned(),
-                        )),
-                );
-            }
-        }
-        panel = panel.child(content);
-        if self.body.read(cx).value().len() > 128 * 1024 {
-            panel = panel.child(Label::new("Preview shows the beginning of this note."));
-        }
-        if let Some(message) = &self.message {
-            panel = panel.child(Label::new(message.clone()));
-        }
+        panel
+    }
+
+    #[inline(never)]
+    fn render_footer(
+        &self,
+        mut panel: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         if self.decision.is_some() {
             let decision_revision = self.decision_epoch.load(Ordering::Acquire);
             let save_receipt = self.mount.clone();
@@ -2492,6 +2585,133 @@ impl Render for NoteEditor {
             );
         }
         panel
+    }
+}
+
+impl Render for NoteEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let floating_suffix = match self.floating_key {
+            floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
+            floating_workspace::FloatingWindowKey::HashGenerator
+            | floating_workspace::FloatingWindowKey::QuickNotes(_)
+            | floating_workspace::FloatingWindowKey::CalculationPad
+            | floating_workspace::FloatingWindowKey::ClipboardModify(_)
+            | floating_workspace::FloatingWindowKey::Snippets(_)
+            | floating_workspace::FloatingWindowKey::MultiManager
+            | floating_workspace::FloatingWindowKey::MultiManagerPaths
+            | floating_workspace::FloatingWindowKey::Settings
+            | floating_workspace::FloatingWindowKey::AppEditor
+            | floating_workspace::FloatingWindowKey::AppEditorForm(_)
+            | floating_workspace::FloatingWindowKey::FolderBookmarkForm(_)
+            | floating_workspace::FloatingWindowKey::TempfileCreate
+            | floating_workspace::FloatingWindowKey::TempfileAlias
+            | floating_workspace::FloatingWindowKey::Timer
+            | floating_workspace::FloatingWindowKey::MouseGestures
+            | floating_workspace::FloatingWindowKey::MouseGestureSettings
+            | floating_workspace::FloatingWindowKey::DashboardEditor
+            | floating_workspace::FloatingWindowKey::TimerFinished => 0,
+        };
+        let mut panel = div()
+            .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
+            .key_context("NoteEditorPane")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .h_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .p_3()
+            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Search, window, cx| {
+                if view.open_find(window, cx) { cx.stop_propagation(); }
+            }))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.find_enter(event, window, cx) { window.prevent_default(); cx.stop_propagation(); }
+            }))
+            .capture_action(
+                cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if view.owns_focus(window, cx) {
+                        let root = view.root.clone();
+                        let latched = root
+                            .update(cx, |root, _| {
+                                let was = root.pane_escape_latched;
+                                root.pane_escape_latched = true;
+                                was
+                            })
+                            .unwrap_or(true);
+                        if latched || view.handle_escape(window, cx, false) {
+                            cx.stop_propagation();
+                        }
+                    }
+                }),
+            );
+        panel = self.render_header(panel, floating_suffix, window, cx);
+        let mut content = div().flex().flex_1().min_h(px(0.0)).min_w(px(0.0)).gap_2().w_full();
+        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+            content = content.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Textarea::new(&self.body).readonly(self.pending || self.transition_pending).aria_label("Note Markdown")),
+            );
+        }
+        if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
+            if self.settings.rich_preview_enabled() {
+                let weak = cx.entity().downgrade();
+                let render_ready = preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection);
+                let render_revision = self.link_revision.load(Ordering::Acquire);
+                let render_presentation = self.presentation_epoch;
+                let render_slug = self.note.slug.clone();
+                let render_path = self.note.path.clone();
+                let render_mount = self.mount.clone();
+                let text = TextView::new(&self.preview)
+                    .selectable(true)
+                    .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                    .on_link_click(move |href, event, window, cx| {
+                        let allowed = match event {
+                            ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),
+                            ClickEvent::Keyboard(_) => true,
+                            ClickEvent::Touch(click) => !click.long_press,
+                        };
+                        if !allowed || !render_ready { return; }
+                        let href = href.to_string();
+                        let _ = weak.update(cx, |view, cx| view.open_preview_link(&href, render_revision, render_presentation, &render_slug, &render_path, &render_mount, window, cx));
+                    })
+                    .image_source(|_| gpui_kit::ImageSource::Custom(Arc::new(|_, _| None)));
+                content = content.child(
+                    div()
+                        .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(400.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.preview_scroll)
+                        .child(text),
+                );
+            } else {
+                content = content.child(
+                    div()
+                        .id(SharedString::from(format!("note-plain-scroll-{floating_suffix}")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(400.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.preview_scroll)
+                        .child(Label::new(
+                            preview_source(self.body.read(cx).value().as_str()).to_owned(),
+                        )),
+                );
+            }
+        }
+        panel = panel.child(content);
+        if self.body.read(cx).value().len() > 128 * 1024 {
+            panel = panel.child(Label::new("Preview shows the beginning of this note."));
+        }
+        if let Some(message) = &self.message {
+            panel = panel.child(Label::new(message.clone()));
+        }
+        self.render_footer(panel, cx)
     }
 }
 

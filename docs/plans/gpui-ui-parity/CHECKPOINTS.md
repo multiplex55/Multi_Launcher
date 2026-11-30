@@ -2940,3 +2940,7 @@ The exact `cs` route reproduced a Windows main-thread stack overflow. The attach
 ## P0.08 Snippets browse and edit grouping
 
 The default attached frame groups filtering, aligns row actions and gives browse and edit their own controls. Locked Windows build passed in 33.89 seconds. The synthetic two-row replay verified browse, edit and Cancel return without changing the fixture. Compact resizing, authoring control ordering, native preview and clipboard publication remain open. [Paired Windows evidence](evidence/visual/snippets/README.md)
+
+## P0.09 Note Editor attached Open recovery
+
+The Quick Notes Open route reproduced a Windows main-thread stack overflow. Moving floating frame construction into its own render pass was insufficient alone. The editor header and footer now build in separate functions as well. The locked build passed in 47.33 seconds. The corrected Windows replay opened the exact synthetic note beside Quick Notes and toggled Split. [Windows evidence](evidence/visual/note-editor/README.md)
