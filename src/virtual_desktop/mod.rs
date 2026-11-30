@@ -74,6 +74,15 @@ impl VirtualDesktopService {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn switch_to_id_guarded(
+        &self,
+        target: &VirtualDesktopId,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(), VirtualDesktopError> {
+        windows::switch_to_guarded(target, current)
+    }
+
     pub fn switch_adjacent(
         &self,
         direction: AdjacentDirection,

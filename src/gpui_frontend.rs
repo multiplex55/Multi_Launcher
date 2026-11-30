@@ -17,6 +17,7 @@ mod missing_search;
 mod history_clear;
 mod note_remove;
 mod multi_manager_auto;
+mod multi_manager_hotkeys;
 mod file_search;
 mod folder_size;
 mod file_lock;
@@ -2620,6 +2621,7 @@ struct RootWindow {
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
+    multi_manager_hotkeys: Arc<multi_manager_hotkeys::Owner>,
     multi_manager_paths: Option<Entity<multi_manager_paths::PathsView>>,
     multi_manager_paths_uncertain: bool,
     calculation_pad_view: Option<Entity<calculation_pad::CalculationPadView>>,
@@ -17062,6 +17064,8 @@ pub(crate) fn run_foundation_window(
     let dashboard_source = Arc::new(dashboard::Source::start(dashboard_settings, dashboard_wake.clone()));
     let multi_manager_auto = Arc::new(multi_manager_auto::Owner::default());
     let multi_manager_auto_for_root = multi_manager_auto.clone();
+    let multi_manager_hotkeys = Arc::new(multi_manager_hotkeys::Owner::default());
+    let multi_manager_hotkeys_for_root = multi_manager_hotkeys.clone();
     let dashboard_source_for_root = dashboard_source.clone();
     let dashboard_wake_for_root = dashboard_wake.clone();
     let calendar_wake_for_root = calendar_wake.clone();
@@ -17440,6 +17444,7 @@ pub(crate) fn run_foundation_window(
                 note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
                 multi_manager_auto: multi_manager_auto_for_root.clone(),
+                multi_manager_hotkeys: multi_manager_hotkeys_for_root.clone(),
                 multi_manager_paths: None,
                 multi_manager_paths_uncertain: false,
                 calculation_pad_view: None,
@@ -19350,6 +19355,7 @@ pub(crate) fn run_foundation_window(
     });
 
     restart_admission.fence();
+    multi_manager_hotkeys.shutdown();
     multi_manager_auto.shutdown();
     dashboard_source.shutdown();
     for worker in notes_worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..) { let _ = worker.join(); }

@@ -14,8 +14,6 @@ Select `activating_mm_open_opens_multi_manager_dialog`, `cancel_hotkey_edit_leav
 
 ## Workspace hotkey runtime
 
-The saved workspace hotkey editor is live in GPUI. The stock shared runtime polls persisted workspace hotkeys and invokes workspace Toggle, but GPUI currently starts only the read-only startup reconnect owner. The runtime handoff needs these steps.
+GPUI starts one launcher-lifetime hotkey poller from the configured workspace path. It loads the canonical catalog, reuses shared chord admission and Toggle behavior, and checks exact source bytes and native identities before movement. The capture reservation prevents concurrent activation and capture. Unsaved drafts have no effect. Saving a reset, disabling the provider, or changing the workspace source retires the corresponding runtime authority.
 
-1. Keep one application-lifetime runtime for the active frontend. Seed it from a checked canonical workspace load and update it only after a successful checked Save or canonical reload. Retire the old catalog when workspace source settings change. An unsaved hotkey draft must have no runtime effect.
-2. Reuse shared key decoding, polling, debounce and activation semantics. Bind each queued activation to its exact catalog and restart admission. Before enabling execution, ensure it cannot race a capture session and recheck native window identity before effects. Preserve runtime binding updates separately from authored drafts.
-3. Verify on Windows with an isolated profile and owned windows. Cover disabled runtime, enabled runtime with a saved chord, the old chord after Reset and Save, capture suppression, and shutdown. Use a known-duration or physical chord for the poller and verify the exact affected window.
+Windows replay verified saved chord Home and Target movement, disabled runtime, capture suppression, and the transition from unsaved reset to saved removal. Cross-desktop activation and live rotation remain open. [Native hotkey replay](../evidence/visual/multi-manager/README.md#live-workspace-hotkey)

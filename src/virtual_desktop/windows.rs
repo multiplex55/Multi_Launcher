@@ -834,8 +834,15 @@ pub(super) fn snapshot() -> Result<VirtualDesktopSnapshot, VirtualDesktopError> 
     })
 }
 pub(super) fn switch_to(target: &VirtualDesktopId) -> Result<(), VirtualDesktopError> {
+    switch_to_guarded(target, &|| true)
+}
+
+pub(super) fn switch_to_guarded(target: &VirtualDesktopId, current: &dyn Fn() -> bool) -> Result<(), VirtualDesktopError> {
     let session = InternalSession::open()?;
     let desktop = session.find(target)?;
+    if !current() {
+        return Err(VirtualDesktopError::new(VirtualDesktopErrorKind::Native, "switch virtual desktop", "Request was superseded"));
+    }
     session.manager.switch(&desktop).map_err(|e| {
         native_error("switch virtual desktop", e).context("desktop_id", target.to_string())
     })

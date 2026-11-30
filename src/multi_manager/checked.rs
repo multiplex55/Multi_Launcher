@@ -428,6 +428,15 @@ pub struct ReconnectedCatalogRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconnectCatalogOutcome { Complete, Partial, NoMatch }
 
+/// Read the canonical workspace catalog through the shared repair/read gate.
+pub fn load_workspace_catalog_checked(
+    path: &Path,
+    current: impl Fn() -> bool,
+) -> Result<CheckedWorkspaceSnapshot> {
+    let _permit = crate::common::repair_watch::require_path_read(path)?;
+    store::load_checked_workspaces(path, current)
+}
+
 /// Load only the committed workspace store and reconnect it without writing.
 pub fn reconnect_catalog_from_path_checked(
     path: &Path,
@@ -884,6 +893,89 @@ fn place_targets_with_previous(workspace: &MmWorkspace, identities: &HashMap<usi
 
 /// Place exact checked rows at Home in canonical workspace and member order.
 /// No model HWND is admitted without an accompanying checked receipt.
+/// Run the shared Toggle rules against one exact committed workspace and its
+/// checked live bindings. Hold the capture reservation until all effects settle.
+#[cfg(windows)]
+pub fn toggle_catalog_workspace_checked(
+    plan: &ReconnectCatalogPlan,
+    index: usize,
+    rotation_offset: usize,
+    current: &dyn Fn() -> bool,
+) -> Result<(crate::multi_manager::activation::ActivationResult, usize)> {
+    use crate::multi_manager::{
+        activation::{self, ActivationDeps, ActivationOperation},
+        capture::CaptureReservation,
+    };
+
+    let row = plan.rows.iter().find(|row| row.index == index)
+        .ok_or_else(|| anyhow::anyhow!("Reconnected workspace is unavailable"))?;
+    let _capture = CaptureReservation::acquire()
+        .map_err(|_| anyhow::anyhow!("Another capture or workspace activation is in progress"))?;
+    let source_current = || current() && plan.source_is_current() && current();
+    anyhow::ensure!(source_current(), "Workspace activation superseded");
+    let exact = |hwnd| {
+        source_current() && row.identities.values().any(|identity| {
+            identity.native.hwnd == hwnd
+                && crate::window_catalog::native_window_identity(hwnd) == Some(identity.native)
+        })
+    };
+    anyhow::ensure!(row.identities.values().any(|identity| exact(identity.native.hwnd)), "No checked live window bindings");
+    let mut workspace = row.workspace.clone();
+    workspace.rotation_offset = rotation_offset;
+    let id = workspace.id.clone();
+    let windows = GuardedToggleWindows { exact: &exact };
+    let desktops = GuardedToggleDesktops { exact: &exact, current: &source_current };
+    let deps = ActivationDeps { window_ops: &windows, is_window: &exact, desktop_ops: &desktops };
+    let result = activation::activate_workspace_with_deps(
+        std::slice::from_mut(&mut workspace),
+        &id,
+        ActivationOperation::Toggle,
+        &deps,
+    ).ok_or_else(|| anyhow::anyhow!("Workspace activation is unavailable"))?;
+    Ok((result, workspace.rotation_offset))
+}
+
+#[cfg(windows)]
+struct GuardedToggleWindows<'a> {
+    exact: &'a dyn Fn(usize) -> bool,
+}
+
+#[cfg(windows)]
+impl crate::multi_manager::runtime::WindowOps for GuardedToggleWindows<'_> {
+    fn is_window_at_rect(&self, hwnd: usize, rect: MmRect) -> bool {
+        (self.exact)(hwnd) && crate::multi_manager::win::is_window_at_rect(hwnd, rect)
+    }
+    fn move_window_to_rect(&self, hwnd: usize, rect: MmRect) -> Result<()> {
+        crate::multi_manager::win::move_window_to_rect_guarded(hwnd, rect, &|| (self.exact)(hwnd))
+    }
+}
+
+#[cfg(windows)]
+struct GuardedToggleDesktops<'a> {
+    exact: &'a dyn Fn(usize) -> bool,
+    current: &'a dyn Fn() -> bool,
+}
+
+#[cfg(windows)]
+impl crate::multi_manager::activation::DesktopOps for GuardedToggleDesktops<'_> {
+    fn resolve_binding(&self, binding: &crate::virtual_desktop::VirtualDesktopBinding) -> std::result::Result<crate::virtual_desktop::VirtualDesktopId, String> {
+        if !(self.current)() { return Err("Workspace activation superseded".into()); }
+        crate::multi_manager::activation::DesktopOps::resolve_binding(
+            &crate::multi_manager::activation::WinDesktopOps, binding,
+        )
+    }
+    fn move_window(&self, hwnd: usize, desktop: &crate::virtual_desktop::VirtualDesktopId) -> std::result::Result<(), String> {
+        crate::virtual_desktop::VirtualDesktopService.move_window_to_desktop_guarded(
+            windows::Win32::Foundation::HWND(hwnd as *mut _), desktop, &|| (self.exact)(hwnd),
+        ).map_err(|error| error.to_string())
+    }
+    fn switch(&self, desktop: &crate::virtual_desktop::VirtualDesktopId) -> std::result::Result<(), String> {
+        if !(self.current)() { return Err("Workspace activation superseded".into()); }
+        crate::virtual_desktop::VirtualDesktopService.switch_to_id_guarded(desktop, self.current)
+            .map_err(|error| error.to_string())
+    }
+}
+
 pub fn place_member_checked(
     receipt: BindingRowReceipt,
     member: usize,

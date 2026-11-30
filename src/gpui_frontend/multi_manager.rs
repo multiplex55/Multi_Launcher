@@ -3000,6 +3000,8 @@ impl RenderOnce for WorkspaceCards {
 
 impl RootWindow {
     pub(super) fn start_auto_multi_manager(&mut self, cx: &mut Context<Self>) {
+        self.configure_multi_manager_hotkeys();
+        self.multi_manager_hotkeys.start(self.restart_admission.clone());
         let settings = &self.search_catalog.multi_manager_settings;
         let base = self.search_catalog.multi_manager_settings_path.parent()
             .unwrap_or_else(|| std::path::Path::new("."));

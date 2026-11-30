@@ -496,6 +496,7 @@ impl PathsView {
                                 if let Some(workspace) = &root.multi_manager_view {
                                     workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
                                 }
+                                root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
                             }).unwrap_or(false);
                             if adopted { view.baseline = Some(ack.snapshot); view.revision = view.revision.wrapping_add(1); view.status = Some("MultiManager settings saved.".into()); } else { view.uncertain = true; view.status = Some("Settings saved; close and relaunch to apply them.".into()); }

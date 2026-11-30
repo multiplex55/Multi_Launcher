@@ -72,9 +72,9 @@ impl CaptureSession {
 
 static CAPTURE_RESERVED: AtomicBool = AtomicBool::new(false);
 
-struct CaptureReservation;
+pub(super) struct CaptureReservation;
 impl CaptureReservation {
-    fn acquire() -> Result<Self, CaptureStartError> {
+    pub(super) fn acquire() -> Result<Self, CaptureStartError> {
         CAPTURE_RESERVED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)

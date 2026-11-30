@@ -436,7 +436,7 @@ impl PluginEditorView {
                         });
                         if let Some(disposition) = disposition {
                             if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; }
-                            match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
+                            match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             root.renew_plugin_membership_projection(cx); cx.notify();
                         }
                     });
@@ -715,6 +715,7 @@ impl PluginEditorView {
                 }
                 if let Some(map) = committed {
                     root.enabled_capabilities = map;
+                    root.configure_multi_manager_hotkeys();
                     root.revalidate_note_remove_provider();
                     if !multi_launcher::settings::provider_search_capability_enabled(
                         root.enabled_capabilities.as_ref(),

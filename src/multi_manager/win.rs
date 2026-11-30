@@ -408,10 +408,10 @@ fn prepare_geometry_activation(
 }
 
 #[cfg(windows)]
-struct SharedGeometryActivation;
+struct SharedGeometryActivation<'a>(&'a dyn Fn() -> bool);
 
 #[cfg(windows)]
-impl GeometryActivationBackend for SharedGeometryActivation {
+impl GeometryActivationBackend for SharedGeometryActivation<'_> {
     fn is_on_current_desktop(&mut self, hwnd: usize) -> Result<bool, String> {
         crate::virtual_desktop::VirtualDesktopService
             .is_window_on_current_desktop(hwnd_from_usize(hwnd))
@@ -419,6 +419,9 @@ impl GeometryActivationBackend for SharedGeometryActivation {
     }
 
     fn activate_on_current_desktop(&mut self, hwnd: usize) -> Result<(), String> {
+        if !(self.0)() {
+            return Err("Workspace window activation superseded".into());
+        }
         crate::window_activation::activate_window(
             crate::window_activation::WindowActivationRequest::current_desktop_only(hwnd),
         )
@@ -428,17 +431,24 @@ impl GeometryActivationBackend for SharedGeometryActivation {
 
 #[cfg(windows)]
 pub fn move_window_to_rect(hwnd: usize, rect: MmRect) -> Result<(), MmWindowError> {
+    move_window_to_rect_guarded(hwnd, rect, &|| true)
+}
+
+#[cfg(windows)]
+pub(super) fn move_window_to_rect_guarded(hwnd: usize, rect: MmRect, current: &dyn Fn() -> bool) -> Result<(), MmWindowError> {
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
         SetWindowPos, ShowWindowAsync,
     };
 
+    anyhow::ensure!(current(), "Workspace window movement superseded");
     if !is_valid_window(hwnd) {
         return Err(anyhow!("invalid window handle: {hwnd}"));
     }
 
-    let activation = prepare_geometry_activation(&mut SharedGeometryActivation, hwnd)
+    let activation = prepare_geometry_activation(&mut SharedGeometryActivation(current), hwnd)
         .map_err(|error| anyhow!("failed to prepare window for rectangle movement: {error}"))?;
+    anyhow::ensure!(current(), "Workspace window movement superseded");
     let hwnd = hwnd_from_usize(hwnd);
     unsafe {
         if activation == GeometryActivation::CrossDesktop && IsIconic(hwnd).as_bool() {
@@ -450,6 +460,7 @@ pub fn move_window_to_rect(hwnd: usize, rect: MmRect) -> Result<(), MmWindowErro
             SWP_SHOWWINDOW
         };
 
+        anyhow::ensure!(current(), "Workspace window movement superseded");
         SetWindowPos(hwnd, HWND_TOPMOST, rect.x, rect.y, rect.w, rect.h, flags)
             .map_err(|err| anyhow!("failed to move window to rect as temporary topmost: {err}"))?;
         SetWindowPos(hwnd, HWND_NOTOPMOST, rect.x, rect.y, rect.w, rect.h, flags)
