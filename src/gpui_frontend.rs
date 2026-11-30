@@ -14235,7 +14235,7 @@ impl Render for RootWindow {
         let (floating_app_editor_frame, floating_app_editor_form_frame) =
             self.app_editor_attached_frames(cx, metrics, palette);
         let floating_folder_bookmark_form_frame =
-            self.render_current_folder_bookmark_frame(window, cx, metrics, palette);
+            self.folder_bookmark_attached_form(cx, metrics, palette);
         let floating_tempfile_frame =
             tempfile_view::render_current_floating_frame(self, window, cx, metrics, palette);
         let floating_tempfile_alias_frame =

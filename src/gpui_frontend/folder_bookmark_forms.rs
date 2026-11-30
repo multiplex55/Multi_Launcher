@@ -260,9 +260,37 @@ impl State {
     }
 }
 
+#[derive(IntoElement)]
+pub(super) struct AttachedForm {
+    root: WeakEntity<RootWindow>,
+    ticket: FormTicket,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedForm {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                root.render_folder_bookmark_attached_form(self.ticket, window, cx, self.metrics, self.palette)
+            })
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
 impl RootWindow {
-    pub(super) fn render_current_folder_bookmark_frame(&mut self, window: &Window, cx: &mut Context<Self>, metrics: multi_launcher::gui::theme::ThemeMetrics, palette: multi_launcher::gui::theme::SemanticPalette) -> Option<AnyElement> {
+    pub(super) fn folder_bookmark_attached_form(
+        &self,
+        cx: &Context<Self>,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> Option<AttachedForm> {
         let ticket = self.folder_bookmark_forms.current_ticket()?;
+        Some(AttachedForm { root: cx.weak_entity(), ticket, metrics, palette })
+    }
+
+    #[inline(never)]
+    fn render_folder_bookmark_attached_form(&mut self, ticket: FormTicket, window: &Window, cx: &mut Context<Self>, metrics: multi_launcher::gui::theme::ThemeMetrics, palette: multi_launcher::gui::theme::SemanticPalette) -> Option<AnyElement> {
         let key = ticket.key;
         let mount = ticket.mount;
         if !self.floating_workspace_mount_is_current(key, mount, cx) { return None; }
