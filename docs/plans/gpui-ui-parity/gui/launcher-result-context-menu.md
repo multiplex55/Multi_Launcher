@@ -24,6 +24,8 @@ The first GPUI route passed the focused tests and native replay. The Grid popup 
 
 ## Direct Folder and Bookmark authoring
 
+Persistent results expose Pin, Replace and Unpin in the row menu. Dispatch rechecks the exact row after dismissal and restores Search focus. The shared transaction verifies the previously captured pin before writing. [Windows pin replay](../CHECKPOINTS.md#g05-checked-result-context-menu-pin-authoring)
+
 The direct Folder menu also exposes Repair target for the exact current row. Its deferred dispatch shares the attached form and checked Folder transaction with Ctrl+Enter. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
 
 Right-click a direct Folder or Bookmark result in List or Grid to open Set Alias or Remove through the existing checked owner. The popup captures the complete result and preserves the selected row. It checks direct provider origin, current membership and Search capability, and the exact current action again after dismissal. Successful secondary authoring refreshes Search while keeping the query, visibility and History/Usage. Paired Windows replay remains open. [Direct result menu checkpoint](../CHECKPOINTS.md#p003-p004-direct-folder-and-bookmark-result-menus)

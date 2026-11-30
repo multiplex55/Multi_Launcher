@@ -32,6 +32,44 @@ fn capture_pin(path: &str, action: &Action) -> anyhow::Result<Option<HistoryPin>
     Ok(pin)
 }
 
+pub(super) fn resolve_pin_capability(
+    context: &mut ActionResolutionContext<'_>,
+    result: &LauncherSearchResult,
+) -> Option<HistoryPin> {
+    if !context.can_add_favorite || matches!(result.origin, LauncherResultOrigin::Missing { .. }) {
+        return None;
+    }
+    match capture_pin(history::HISTORY_PINS_FILE, &result.action) {
+        Ok(current) => {
+            context.pin = PinCapability::Writable { is_pinned: current.is_some() };
+            current
+        }
+        Err(error) => {
+            context.pin = PinCapability::ReadOnly {
+                is_pinned: false,
+                reason: format!("Pinned results are read-only: {error}"),
+            };
+            None
+        }
+    }
+}
+
+pub(super) fn pin_operation(
+    operation: &UniversalActionOperation,
+    action: &Action,
+    query: &str,
+) -> Option<bool> {
+    match operation {
+        UniversalActionOperation::UiIntent(
+            UniversalUiIntent::PinResult { action: candidate, query: issued }
+            | UniversalUiIntent::ReplacePin { action: candidate, query: issued },
+        ) if candidate == action && issued == query => Some(false),
+        UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action: candidate })
+            if candidate == action => Some(true),
+        _ => None,
+    }
+}
+
 fn commit_pin(
     path: &str,
     action: &Action,
@@ -393,21 +431,7 @@ impl RootWindow {
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
         context.can_add_favorite = target.target.persistent_ref().is_some();
-        let mut pin = None;
-        if context.can_add_favorite && !matches!(result.origin, LauncherResultOrigin::Missing { .. }) {
-            match capture_pin(history::HISTORY_PINS_FILE, action) {
-                Ok(current) => {
-                    context.pin = PinCapability::Writable { is_pinned: current.is_some() };
-                    pin = current;
-                }
-                Err(error) => {
-                    context.pin = PinCapability::ReadOnly {
-                        is_pinned: false,
-                        reason: format!("Pinned results are read-only: {error}"),
-                    };
-                }
-            }
-        }
+        let pin = resolve_pin_capability(&mut context, &result);
         let mut actions = UniversalActionRegistry.resolve(&target, &context);
         if omni_child.is_some() {
             let child_resolver = ActionTargetResolverContext::new(
@@ -431,11 +455,7 @@ impl RootWindow {
             UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite {
                 action: candidate,
             }) => candidate == action && context.can_add_favorite,
-            UniversalActionOperation::UiIntent(UniversalUiIntent::PinResult { action: candidate, query: issued }
-                | UniversalUiIntent::ReplacePin { action: candidate, query: issued }) =>
-                    candidate == action && issued == &query,
-            UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action: candidate }) =>
-                candidate == action,
+            operation if pin_operation(operation, action, &query).is_some() => true,
             UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) }) => saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved),
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) =>
                 super::tempfile_alias::admitted(&result, &query, path, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -749,16 +769,8 @@ impl RootWindow {
                     return;
                 }
                 match selected.operation {
-                    UniversalActionOperation::UiIntent(
-                        UniversalUiIntent::PinResult { action, query }
-                        | UniversalUiIntent::ReplacePin { action, query },
-                    ) if action == sheet.result.action && query == sheet.query => {
-                        root.write_sheet_pin(action, query, sheet.pin, false, cx);
-                    }
-                    UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action })
-                        if action == sheet.result.action && sheet.pin.is_some() =>
-                    {
-                        root.write_sheet_pin(action, sheet.query, sheet.pin, true, cx);
+                    operation if let Some(remove) = pin_operation(&operation, &sheet.result.action, &sheet.query) => {
+                        root.write_result_pin(sheet.result.action, sheet.query, sheet.pin, remove, cx);
                     }
                     UniversalActionOperation::InvokePrimary(action)
                         if action == sheet.result.action =>
@@ -822,7 +834,7 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn write_sheet_pin(
+    pub(super) fn write_result_pin(
         &mut self,
         action: Action,
         query: String,

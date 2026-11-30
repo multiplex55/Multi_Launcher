@@ -2,7 +2,15 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Favorite(Action), FolderAlias, FolderRemove, FolderRepair, BookmarkAlias, BookmarkRemove }
+pub(super) enum Choice {
+    Favorite(Action),
+    Pin { expected: Option<multi_launcher::history::HistoryPin>, remove: bool },
+    FolderAlias,
+    FolderRemove,
+    FolderRepair,
+    BookmarkAlias,
+    BookmarkRemove,
+}
 
 pub(super) fn direct_kind(result: &LauncherSearchResult, folder_current: bool, bookmark_current: bool) -> (bool, bool) {
     (matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folders") && folder_current,

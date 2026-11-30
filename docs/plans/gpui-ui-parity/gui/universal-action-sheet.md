@@ -1,6 +1,6 @@
 # Universal Action Sheet
 
-Persistent results expose Pin, Replace and Unpin through the canonical History pin store. The sheet captures the matching pin and the transaction refuses intervening changes. Recompute and context-menu pin actions remain open. [Pin checkpoint](../CHECKPOINTS.md#g05-checked-action-sheet-pin-authoring)
+Persistent results expose Pin, Replace and Unpin through the canonical History pin store from both the action sheet and the result context menu. Each captures the matching pin and the transaction refuses intervening changes. Recompute remains open. [Pin checkpoint](../CHECKPOINTS.md#g05-checked-action-sheet-pin-authoring)
 
 The Folder Repair action checks the exact selected Folder result again after dismissing the sheet, then opens the attached repair form. The live Windows replay covered Ctrl+Enter on a missing direct Folder result and Search focus restoration. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
 

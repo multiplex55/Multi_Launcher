@@ -9927,12 +9927,15 @@ impl RootWindow {
         let surface = receipt.invocation.surface;
         let mut context = ActionResolutionContext::new(surface, &receipt.invocation.history_query);
         context.can_add_favorite = target.target.persistent_ref().is_some();
+        let pin = action_sheet::resolve_pin_capability(&mut context, &receipt.result);
         let choices: Vec<_> = UniversalActionRegistry.resolve(&target, &context).into_iter().filter_map(|item| {
             if !item.is_available() { return None; }
             let presentation = item.effective_presentation(surface);
             if !presentation.visible { return None; }
             let choice = match &item.operation {
                 UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite { action: candidate }) if candidate == action => context_authoring::Choice::Favorite(candidate.clone()),
+                operation if let Some(remove) = action_sheet::pin_operation(operation, action, &receipt.invocation.history_query) =>
+                    context_authoring::Choice::Pin { expected: pin.clone(), remove },
                 operation => context_authoring::authoring_choice(operation, action, folder, bookmark)?,
             };
             Some((presentation.label, choice))
@@ -10015,6 +10018,9 @@ impl RootWindow {
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
                                     match choice {
+                                        context_authoring::Choice::Pin { expected, remove } => {
+                                            root.write_result_pin(action.clone(), query.clone(), expected, remove, cx);
+                                        }
                                         context_authoring::Choice::FolderRepair
                                             if root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
                                             root.open_folder_repair(action, focus, window, cx),

@@ -2982,3 +2982,7 @@ The centered GPUI sheet now shows the selected result in its title and separates
 Pin, Replace Pin and Unpin now use the existing registry and canonical History pin store. The checked background write verifies the issued action, arguments and prior pin metadata under the store transaction. Unrelated pins remain intact. Recompute and context-menu pin parity remain open.
 
 The locked launcher built in 42.28 seconds with executable SHA-256 `F789FC159B530A3C56F40101C06B83E2059CD3C779CD0253892F807B1367161B`. Windows replay pinned the exact disposable Folder result with query `f Paired Folder 173`, replaced its query with `f Paired Folder` while retaining one record, then removed that record. Two focused Nextest cases passed in run `22618cd0-4538-430d-aec8-2c675a6f7725`, including byte-preserving refusal of an intervening metadata change and preservation of a sibling with different arguments.
+
+## G05 checked result context-menu pin authoring
+
+The row menu shares typed pin admission and the canonical background transaction with Ctrl+Enter. It uses its existing deferred dismissal and exact Search-row receipt. The locked build passed in 47.11 seconds on SHA-256 `BFDAAE5FD4D8187AD723AE4BEFD606D6A44F3B6EB660AFE414DB94BBA14A9199`. Windows right-click replay pinned the exact disposable Folder result, replaced its query while retaining one record, and removed the record. Search held focus with the second query. Recompute and Grid-specific pin replay remain open.
