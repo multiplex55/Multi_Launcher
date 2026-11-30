@@ -13,3 +13,7 @@ Bare `mm` opens **Open MultiManager** in Search. The disposable profile used iso
 The same candidate rendered a synthetic workspace after Add Workspace. Details and the title-bar Close remained reachable. Close requested confirmation and Discard retired the frame. No workspace or binding store was saved.
 
 The November 30 Windows replay used the locked build from 518129b9a with the Expand All change applied (SHA-256 A53D9AE67E763CE02253A80E4E370CD2EE4C412055873B53182656C6A27C59F5). Two synthetic workspace cards exposed their details after Expand All and hid them after Collapse All. Both drafts were discarded.
+
+## Empty snapshot restore
+
+The November 30 Windows replay used the same matched launcher geometry and attached dark presentation. Both isolated stores contained empty arrays. The locked artifact built from `de9ef5a76` with the restore-toolbar change applied had SHA-256 `EFAA0C15A365778A404DC923010963418056A3B22E8380C7A5419C5DD755D24A`. Bare `mm` exposed Restore HWND Snapshot immediately after Save HWND Snapshot. Both the toolbar button and the original `mm restore bindings` Search result reported zero restored and zero skipped. Both fixture hashes were identical before and after. No HWNDs were inspected. [GPUI restore result](gpui/empty-snapshot-restore.jpg)

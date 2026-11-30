@@ -207,12 +207,19 @@ pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationK
     }
 }
 
+enum RestoreOrigin {
+    Search {
+        query: String,
+        action: Action,
+        generation: u64,
+        index: usize,
+    },
+    Toolbar,
+}
+
 struct RestoreIntent {
     kind: WorkspaceOperationKind,
-    query: String,
-    action: Action,
-    generation: u64,
-    index: usize,
+    origin: RestoreOrigin,
     visibility_revision: u64,
     native: NativeWindow,
     mount: utility_mount::MountReceipt,
@@ -1084,29 +1091,43 @@ impl MultiManagerView {
             && self.native == Some(intent.native)
             && self.focus.contains_focused(window, cx)
             && self.current(window, cx)
-            && self.root.upgrade().is_some_and(|root| {
-                let root = root.read(cx);
-                root.query.read(cx).value().as_ref() == intent.query.as_str()
-                    && root.launcher_results.resolve_result(intent.generation, intent.index, &intent.query).is_some_and(|result| {
-                        matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "MultiManager")
-                            && result.action == intent.action
-                            && current_provider(&intent.query, &result.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+            && match &intent.origin {
+                RestoreOrigin::Toolbar => true,
+                RestoreOrigin::Search { query, action, generation, index } => {
+                    self.root.upgrade().is_some_and(|root| {
+                        let root = root.read(cx);
+                        root.query.read(cx).value().as_ref() == query
+                            && root.launcher_results.resolve_result(*generation, *index, query).is_some_and(|result| {
+                                matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "MultiManager")
+                                    && result.action == *action
+                                    && current_provider(query, &result.action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref())
+                            })
                     })
-            })
+                }
+            }
+    }
+
+    fn toolbar_restore_available(&self) -> bool {
+        self.workspace_ready
+            && self.snapshot.is_some()
+            && self.binding_source.is_some()
+            && !self.pending
+            && !self.dirty()
+            && !self.editing()
+            && self.review.is_none()
+            && self.capture_slot.is_none()
+            && self.restore_lease.is_none()
     }
 
     fn queue_restore(
         &mut self,
-        query: String,
-        action: Action,
-        generation: u64,
-        index: usize,
+        kind: WorkspaceOperationKind,
+        origin: RestoreOrigin,
         visibility_revision: u64,
         native: NativeWindow,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(kind) = workspace_operation(&action) else { return; };
+    ) -> bool {
         if self.restore_intent.is_some()
             || self.editing()
             || self.review.is_some()
@@ -1114,10 +1135,10 @@ impl MultiManagerView {
             || self.dirty()
             || restore_busy(self.pending, self.loading, self.restore_lease.is_some())
         {
-            return;
+            return false;
         }
         let Some(permit) = self.admission.admit() else {
-            return;
+            return false;
         };
         self.retire_auto_reconnect();
         let lease = Arc::new(AtomicBool::new(true));
@@ -1133,10 +1154,7 @@ impl MultiManagerView {
         }));
         let intent = RestoreIntent {
             kind,
-            query,
-            action,
-            generation,
-            index,
+            origin,
             visibility_revision,
             native,
             mount: self.mount.clone(),
@@ -1147,6 +1165,29 @@ impl MultiManagerView {
         self.restore_lease = Some(intent.lease.clone());
         self.operation_lease = Some(intent.lease.clone());
         self.restore_intent = Some(intent);
+        true
+    }
+
+    fn restore_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.toolbar_restore_available() || !self.current(window, cx) {
+            return;
+        }
+        let Some(native) = self.native else { return; };
+        self.focus.focus(window, cx);
+        if !self.queue_restore(
+            WorkspaceOperationKind::RestoreBindings,
+            RestoreOrigin::Toolbar,
+            self.visibility.request_revision.load(Ordering::Acquire),
+            native,
+            window,
+            cx,
+        ) {
+            return;
+        }
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| view.validate_restore(window, cx));
+        });
     }
 
     fn validate_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2307,6 +2348,7 @@ impl MultiManagerView {
                         })
                     }),
             )
+            .child(self.render_restore_button(cx))
             .child(
                 Button::new("mm-reconnect-windows")
                     .label("Reconnect Windows")
@@ -2339,6 +2381,24 @@ impl MultiManagerView {
                         })
                     }),
             )
+    }
+
+    #[inline(never)]
+    fn render_restore_button(&self, cx: &mut Context<Self>) -> Button {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let attempt = self.attempt;
+        Button::new("mm-restore-hwnd")
+            .label("Restore HWND Snapshot")
+            .small()
+            .disabled(!self.toolbar_restore_available())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if attempt_current(&mount, &view.mount, attempt, view.attempt)
+                    && view.revision == revision
+                {
+                    view.restore_from_toolbar(window, cx);
+                }
+            }))
     }
 
     #[inline(never)]
@@ -2566,6 +2626,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(kind) = workspace_operation(&action) else { return; };
         let Some(native) = self
             .native_window
             .filter(|native| current_foreground_identity() == Some(native.identity))
@@ -2601,7 +2662,12 @@ impl RootWindow {
         };
         view.update(cx, |view, cx| {
             view.queue_restore(
-                query, action, generation, index, revision, native, window, cx,
+                kind,
+                RestoreOrigin::Search { query, action, generation, index },
+                revision,
+                native,
+                window,
+                cx,
             )
         });
         window.defer(cx, move |window, cx| {
