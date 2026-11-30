@@ -1190,3 +1190,9 @@ The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B326
 ## P0.16 Windows Temporary Files directory and Clear review
 
 The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp open`. Explorer displayed that path in its address toolbar and showed the fixture files. `tmp clear` reviewed three direct files in the same directory and described preserving nested folders and reparse entries. Cancel dismissed the review and left all three files present and the witness hash unchanged. The prior matched Create and List captures, editor association, aliasing and exact removal cover the ordinary Stage 3 workflow. Confirmed bulk Clear on Windows and additional file types remain open.
+
+## P0.17 Windows Timer Finished alert
+
+The previous locked executable started a typed eight-second timer and overflowed the main-thread stack at completion. Timer authoring and Timer Finished now defer frame construction in the existing floating stack order. Completion still synchronizes alert capability, focus origin and the alert mount before stacking.
+
+Locked fast-dev launcher build passed in 40.96 seconds. Windows executable SHA-256 `3C277A9378F3155EBE0CC5D8224FCEF6F3E808862C92E45B2F8904340A372126` rendered the attached Timer form. The typed four-second timer then produced Timer Finished with the exact label. OK retired the alert, Search remained available, and the launcher exited without a panic.

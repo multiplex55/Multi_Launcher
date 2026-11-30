@@ -14236,10 +14236,7 @@ impl Render for RootWindow {
             self.app_editor_attached_frames(cx, metrics, palette);
         let floating_folder_bookmark_form_frame =
             self.folder_bookmark_attached_form(cx, metrics, palette);
-        let floating_timer_frame =
-            timer_view::render_current_frame(self, window, cx, metrics, palette);
-        let floating_timer_finished_frame =
-            timer_finished::render_current_frame(self, window, cx, metrics, palette);
+        timer_finished::sync_floating_mount(self, window, cx);
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
@@ -14803,8 +14800,6 @@ impl Render for RootWindow {
         let mut floating_app_editor_frame = floating_app_editor_frame;
         let mut floating_app_editor_form_frame = floating_app_editor_form_frame;
         let mut floating_folder_bookmark_form_frame = floating_folder_bookmark_form_frame;
-        let mut floating_timer_frame = floating_timer_frame;
-        let mut floating_timer_finished_frame = floating_timer_finished_frame;
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
@@ -14859,14 +14854,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(tempfile_floating::AttachedForm {
                     root: cx.weak_entity(), key, metrics, palette,
                 });
-            } else if key == timer_view::FLOATING_KEY
-                && let Some(frame) = floating_timer_frame.take()
-            {
-                workspace = workspace.child(frame);
-            } else if key == timer_finished::KEY
-                && let Some(frame) = floating_timer_finished_frame.take()
-            {
-                workspace = workspace.child(frame);
+            } else if matches!(key, timer_view::FLOATING_KEY | timer_finished::KEY) {
+                workspace = workspace.child(timer_view::AttachedFrame {
+                    root: cx.weak_entity(), key, metrics, palette,
+                });
             } else if key == gesture_editor::FLOATING_KEY
                 && let Some(frame) = floating_gesture_editor_frame.take()
             {

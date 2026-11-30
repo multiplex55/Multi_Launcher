@@ -205,13 +205,11 @@ fn restore_focus_after_dismiss(
     }
 }
 
-pub(super) fn render_current_frame(
+pub(super) fn sync_floating_mount(
     root: &mut RootWindow,
     window: &Window,
     cx: &mut Context<RootWindow>,
-    metrics: multi_launcher::gui::theme::ThemeMetrics,
-    palette: multi_launcher::gui::theme::SemanticPalette,
-) -> Option<AnyElement> {
+) {
     let enabled = multi_launcher::settings::provider_capability_enabled(
         root.enabled_capabilities.as_ref(),
         "timer",
@@ -222,18 +220,26 @@ pub(super) fn render_current_frame(
         let focus_origin = capture_focus_origin(root, window, cx);
         root.timer_finished.update_focus_origin(focus_origin);
     }
-    let Some((revision, message, scroll)) = root.timer_finished.current() else {
-        root.floating_workspace.retire(KEY);
-        return None;
-    };
-    let message = message.to_owned();
     let Some(mount) = root.timer_finished.mount() else {
-        return None;
+        root.floating_workspace.retire(KEY);
+        return;
     };
     if !root.floating_workspace.is_mounted(KEY, mount) {
         root.floating_workspace.mount_preserving_focus(KEY, mount);
         root.floating_workspace.raise_preserving_focus(KEY);
     }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let (revision, message, scroll) = root.timer_finished.current()?;
+    let message = message.to_owned();
+    let mount = root.timer_finished.mount()?;
     if !root.floating_workspace_mount_is_current(KEY, mount, cx) {
         return None;
     }

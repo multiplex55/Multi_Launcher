@@ -1976,14 +1976,28 @@ impl RootWindow {
     }
 }
 
-pub(super) fn render_current_frame(
-    root: &mut RootWindow,
-    window: &Window,
-    cx: &mut Context<RootWindow>,
-    metrics: multi_launcher::gui::theme::ThemeMetrics,
-    palette: multi_launcher::gui::theme::SemanticPalette,
-) -> Option<AnyElement> {
-    floating::render_current_frame(root, window, cx, metrics, palette)
+#[derive(IntoElement)]
+pub(super) struct AttachedFrame {
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) key: floating_workspace::FloatingWindowKey,
+    pub(super) metrics: multi_launcher::gui::theme::ThemeMetrics,
+    pub(super) palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| match self.key {
+                FLOATING_KEY =>
+                    floating::render_current_frame(root, window, cx, self.metrics, self.palette),
+                timer_finished::KEY =>
+                    timer_finished::render_current_frame(root, window, cx, self.metrics, self.palette),
+                _ => None,
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
 }
 
 #[cfg(test)]
