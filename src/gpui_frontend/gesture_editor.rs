@@ -1054,7 +1054,12 @@ impl GestureEditor {
     ) -> Stateful<Div> {
         let four_way = row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four;
         for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (binding.kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery && !editable_executable(binding))) {
-            panel = panel.child(div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}"))).child(Label::new(format!("{} (read-only)", binding.label))));
+            panel = panel.child(
+                div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}")))
+                    .flex().flex_wrap().items_center().gap_2()
+                    .child(Label::new(format!("{} (read-only)", binding.label)))
+                    .child(self.render_remove_binding(index, &row, binding_index, busy, false, cx)),
+            );
         }
         if four_way {
             panel = panel.child(self.render_recorder(index, &row, busy, cx));
@@ -1231,8 +1236,6 @@ impl GestureEditor {
         let expected = row.clone();
         let mount = self.mount.clone();
         let weak = cx.weak_entity();
-        let remove_target = expected.clone();
-        let remove_mount = mount.clone();
         let disabled = busy || self.dirty(cx);
         let checkbox = Checkbox::new(("gesture-binding-enabled", binding))
             .checked(enabled)
@@ -1259,16 +1262,32 @@ impl GestureEditor {
                 });
             });
         panel.child(div().flex().items_center().gap_2().child(checkbox).child(
-            Button::new(("gesture-binding-remove", binding)).label("Remove binding").disabled(disabled)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if remove_mount.is_current() && remove_mount.matches(&view.mount)
-                        && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&remove_target)
-                        && (view.selected_query == Some(binding) || view.selected_execute == Some(binding))
-                    {
-                        view.confirm_delete(index, remove_target.clone(), Some(binding), window, cx);
-                    }
-                })),
+            self.render_remove_binding(index, row, binding, busy, true, cx),
         ))
+    }
+
+    fn render_remove_binding(
+        &self,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        binding: usize,
+        busy: bool,
+        require_editor_selection: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        let expected = row.clone();
+        Button::new(("gesture-binding-remove", binding))
+            .label("Remove binding")
+            .disabled(busy || self.dirty(cx))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount)
+                    && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
+                    && (!require_editor_selection || view.selected_query == Some(binding) || view.selected_execute == Some(binding))
+                {
+                    view.confirm_delete(index, expected.clone(), Some(binding), window, cx);
+                }
+            }))
     }
 
     #[inline(never)]
