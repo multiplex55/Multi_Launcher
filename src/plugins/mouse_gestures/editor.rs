@@ -16,6 +16,13 @@ pub struct GestureEditorSnapshot {
     bytes: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum QueryBindingTarget {
+    Create,
+    CreateAndShow,
+    Edit(usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum GestureEdit {
     Add,
@@ -25,7 +32,7 @@ pub enum GestureEdit {
     Tokens { index: usize, expected: GestureEntry, tokens: String },
     Recording { index: usize, expected: GestureEntry, tokens: String, stroke: Vec<[i16; 2]> },
     ClearStroke { index: usize, expected: GestureEntry },
-    SetQuery { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, query: String },
+    SetQuery { index: usize, expected: GestureEntry, target: QueryBindingTarget, label: String, query: String },
     Execute { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, target: String, args: Option<String> },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
     BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
@@ -93,16 +100,23 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             crate::mouse_gestures::recorder::apply_recording(&mut db.gestures[index], &tokens, stroke);
         }
         GestureEdit::ClearStroke { .. } => db.gestures[index].stroke.clear(),
-        GestureEdit::SetQuery { binding, label, query, .. } => {
+        GestureEdit::SetQuery { target, label, query, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
             anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
             let row = &mut db.gestures[index];
-            if let Some(binding) = binding {
+            if let QueryBindingTarget::Edit(binding) = target {
                 anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| matches!(entry.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)), "Binding changed or is not an editable query binding");
                 row.bindings[binding].label = label;
                 row.bindings[binding].action = query;
-            } else { row.bindings.push(BindingEntry { label, kind: BindingKind::SetQuery, action: query, args: None, enabled: true }); }
+            } else {
+                let kind = if matches!(target, QueryBindingTarget::CreateAndShow) {
+                    BindingKind::SetQueryAndShow
+                } else {
+                    BindingKind::SetQuery
+                };
+                row.bindings.push(BindingEntry { label, kind, action: query, args: None, enabled: true });
+            }
         }
         GestureEdit::Execute { binding, label, target, args, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
@@ -208,7 +222,7 @@ impl GpuiGestureOwner {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_edit, GestureEdit};
+    use super::{apply_edit, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
 
@@ -359,10 +373,22 @@ mod tests {
         assert!(original.enabled && original.tokens.is_empty());
         db.gestures[0].bindings.push(BindingEntry { label: "other".into(), kind: BindingKind::Execute, action: "x".into(), args: None, enabled: true });
         let expected = db.gestures[0].clone();
-        assert!(apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: expected.clone(), binding: Some(0), label: "x".into(), query: "q".into() }).is_err());
-        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected, binding: None, label: "query".into(), query: "hello".into() }).unwrap();
+        assert!(apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: expected.clone(), target: QueryBindingTarget::Edit(0), label: "x".into(), query: "q".into() }).is_err());
+        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected, target: QueryBindingTarget::Create, label: "query".into(), query: "hello".into() }).unwrap();
         assert_eq!(db.gestures[0].bindings[0].kind, BindingKind::Execute);
         assert_eq!(db.gestures[0].bindings[1].kind, BindingKind::SetQuery);
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::SetQuery {
+            index: 0,
+            expected,
+            target: QueryBindingTarget::CreateAndShow,
+            label: "Show query".into(),
+            query: "  show me  ".into(),
+        }).unwrap();
+        let binding = &db.gestures[0].bindings[2];
+        assert_eq!(binding.kind, BindingKind::SetQueryAndShow);
+        assert_eq!(binding.action, "  show me  ");
+        assert!(binding.enabled);
     }
 
     #[test]
@@ -380,7 +406,7 @@ mod tests {
         apply_edit(&mut db, GestureEdit::SetQuery {
             index: 0,
             expected,
-            binding: Some(0),
+            target: QueryBindingTarget::Edit(0),
             label: "Updated".into(),
             query: "  exact query  ".into(),
         }).unwrap();
@@ -403,8 +429,8 @@ mod tests {
         assert_eq!(db.gestures[0].stroke, vec![[1, 2]]);
         let row = db.gestures[0].clone();
         assert!(apply_edit(&mut db, GestureEdit::Rename { index: 0, expected: row.clone(), label: "  ".into() }).is_err());
-        assert!(apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: row.clone(), binding: Some(0), label: "new".into(), query: "a\nb".into() }).is_err());
-        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: row, binding: Some(0), label: "new".into(), query: "value".into() }).unwrap();
+        assert!(apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: row.clone(), target: QueryBindingTarget::Edit(0), label: "new".into(), query: "a\nb".into() }).is_err());
+        apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected: row, target: QueryBindingTarget::Edit(0), label: "new".into(), query: "value".into() }).unwrap();
         assert!(!db.gestures[0].bindings[0].enabled);
         assert_eq!(db.gestures[0].bindings[0].args.as_deref(), Some("kept"));
     }

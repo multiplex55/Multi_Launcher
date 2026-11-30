@@ -4,7 +4,7 @@ pub(super) mod host;
 mod recorder;
 use gpui_kit::base::Selectable;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner};
+use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
@@ -565,11 +565,14 @@ impl GestureEditor {
         }
         let label = cx.new(|cx| InputState::new(window, cx).placeholder("Binding name"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search query"));
+        let show = cx.new(|_| false);
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        window.open_alert_dialog(cx, move |alert, _, app| {
             let label = label.clone();
             let query = query.clone();
+            let show = show.clone();
+            let show_control = show.clone();
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
@@ -577,11 +580,21 @@ impl GestureEditor {
                 .description(div().flex().flex_col().gap_2()
                     .child(Label::new("Set Query"))
                     .child(Input::new(&label).aria_label("Binding name"))
-                    .child(Input::new(&query).aria_label("Search query")))
+                    .child(Input::new(&query).aria_label("Search query"))
+                    .child(Checkbox::new("gesture-bind-show-launcher")
+                        .checked(*show.read(app))
+                        .child(Label::new("Show launcher"))
+                        .on_change(move |state, _, _, app| {
+                            show_control.update(app, |show, cx| {
+                                *show = state == CheckboxState::Checked;
+                                cx.notify();
+                            });
+                        })))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
                     let label = label.read(app).value().to_string();
                     let query = query.read(app).value().to_string();
+                    let target = if *show.read(app) { QueryBindingTarget::CreateAndShow } else { QueryBindingTarget::Create };
                     if label.trim().is_empty() || query.trim().is_empty() || query.contains(['\r', '\n']) {
                         return false;
                     }
@@ -594,7 +607,7 @@ impl GestureEditor {
                                 && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
                                 && !view.dirty(cx)
                             {
-                                view.run(Some(GestureEdit::SetQuery { index, expected, binding: None, label, query }), window, cx);
+                                view.run(Some(GestureEdit::SetQuery { index, expected, target, label, query }), window, cx);
                             }
                         });
                     });
@@ -705,7 +718,7 @@ impl GestureEditor {
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
-        let new_query = matches!(edit, Some(GestureEdit::SetQuery { binding: None, .. }));
+        let new_query = matches!(edit, Some(GestureEdit::SetQuery { target: QueryBindingTarget::Create | QueryBindingTarget::CreateAndShow, .. }));
         let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
         let edited = edit.is_some();
         if added && self.dirty(cx) { self.status = Some("Save or discard the current draft before adding a gesture.".into()); cx.notify(); return; }
@@ -1225,7 +1238,7 @@ impl GestureEditor {
             if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) || view.selected_query != binding { return; }
             let label = view.binding.read(cx).value().to_string();
             let query = view.query.read(cx).value().to_string();
-            view.run(Some(GestureEdit::SetQuery { index, expected: query_row.clone(), binding, label, query }), window, cx);
+            view.run(Some(GestureEdit::SetQuery { index, expected: query_row.clone(), target: QueryBindingTarget::Edit(binding_index), label, query }), window, cx);
         })));
         panel
     }
