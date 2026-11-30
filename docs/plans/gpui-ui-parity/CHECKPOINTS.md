@@ -2991,6 +2991,8 @@ The row menu shares typed pin admission and the canonical background transaction
 
 Both frontends use the same pin resolver and canonical transaction. GPUI exposes Recompute from the action sheet and the row menu. Its worker loads the provider sources before writing and reports errors or unresolved pins. The locked candidate built in 54.08 seconds, SHA-256 `3D2ACB965F23FE278A60E14D32DF2939201576B9E80035EE0A93A3A292FFE7EB`.
 
+GPUI now consults canonical saved actions before indexed actions when recomputing pins, including saved rows omitted from Search. Nextest run `7fc56e7f-e22b-448b-90e7-2787b1cd9bf9` passed three focused cases. The locked Windows build passed in 31.95 seconds. Ctrl+Enter Recompute updated the label and description of a preexisting pin for a hidden saved command and preserved its identity, query and timestamp. SHA-256 `4DAAEA8D295C561073258ADE7A82405C23BB3C3676C9FE7F6BEE5C45513DC78E`.
+
 Paired Windows replay used the exact same two seeded pins in separate profiles. Both frontends updated only the saved URL pin's label and description, preserved its identity, query and timestamp, and kept the unresolved row unchanged. The canonical pins files matched byte for byte. GPUI right-click Recompute then reported zero updates and one unresolved pin and preserved those bytes.
 
 ## G05 Grid pin targeting and feedback

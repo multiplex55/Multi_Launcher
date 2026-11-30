@@ -32,6 +32,14 @@ fn capture_pin(path: &str, action: &Action) -> anyhow::Result<Option<HistoryPin>
     Ok(pin)
 }
 
+fn catalog_action_for_pin<'a>(
+    pin: &HistoryPin,
+    saved: &'a [Action],
+    indexed: &'a [Action],
+) -> Option<&'a Action> {
+    saved.iter().chain(indexed).find(|action| pin.matches_action(action))
+}
+
 pub(super) fn resolve_pin_capability(
     context: &mut ActionResolutionContext<'_>,
     result: &LauncherSearchResult,
@@ -880,14 +888,16 @@ impl RootWindow {
 
     pub(super) fn recompute_result_pins(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(permit) = self.restart_admission.admit() else { return; };
-        let saved = self.search_catalog.actions.clone();
+        let saved = self.search_catalog.canonical_saved.clone();
+        let projected = self.search_catalog.actions.clone();
+        let saved_count = self.search_catalog.saved_count;
         let commands = self.search_catalog.commands.clone();
         let task = cx.background_executor().spawn(async move {
             let sources = multi_launcher::dashboard::data_cache::DashboardDataSnapshot::load_pin_sources()?;
             let result = history::recompute_pins(history::HISTORY_PINS_FILE, |pin| {
                 sources.resolve_pin_action(
                     pin,
-                    || saved.iter().find(|action| pin.matches_action(action)).cloned(),
+                    || catalog_action_for_pin(pin, &saved, &projected[saved_count..]).cloned(),
                     || commands.iter().find(|action| pin.matches_action(action)).cloned(),
                 )
             });
@@ -1136,6 +1146,31 @@ mod tests {
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
         }
+    }
+
+    #[test]
+    fn pin_recompute_prefers_exact_canonical_rows_even_when_hidden_from_search() {
+        use multi_launcher::history::HistoryPin;
+
+        let hidden = Action {
+            label: "Renamed saved command".into(),
+            desc: "Saved action".into(),
+            action: "todo:done:99".into(),
+            args: None,
+        };
+        let indexed = Action { label: "Indexed duplicate".into(), ..hidden.clone() };
+        let other_args = Action { args: Some("--other".into()), ..hidden.clone() };
+        let pin = HistoryPin {
+            action_id: hidden.action.clone(),
+            label: "Old saved command".into(),
+            desc: String::new(),
+            args: None,
+            query: "owned query".into(),
+            timestamp: 17,
+        };
+        let canonical = [other_args.clone(), hidden.clone()];
+        assert_eq!(super::catalog_action_for_pin(&pin, &canonical, std::slice::from_ref(&indexed)), Some(&hidden));
+        assert_eq!(super::catalog_action_for_pin(&pin, &[other_args], std::slice::from_ref(&indexed)), Some(&indexed));
     }
 
     #[test]
