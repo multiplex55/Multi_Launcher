@@ -372,6 +372,7 @@ pub(super) struct ClipboardModifyView {
     reset_resolved: bool,
     stages: Vec<StageEditor>,
     next_stage: u64,
+    selected_stage_operation: OperationId,
     picker: Option<u64>,
     stage_revision: u64,
     section: Section,
@@ -1429,6 +1430,7 @@ impl ClipboardModifyView {
             reset_resolved: false,
             stages: Vec::new(),
             next_stage: 0,
+            selected_stage_operation: OperationId::Uppercase,
             picker: None,
             stage_revision: 0,
             section: Section::Modify,
@@ -1787,13 +1789,10 @@ impl ClipboardModifyView {
         cx.notify();
     }
     fn add_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(op) = catalog::operations()
-            .iter()
-            .find(|op| op.pipeline_available && op.id == OperationId::Uppercase)
-            .map(|op| op.id)
-        else {
+        let op = self.selected_stage_operation;
+        if !catalog::operation_by_id(op).is_some_and(|info| info.pipeline_available) {
             return;
-        };
+        }
         self.next_stage = self.next_stage.wrapping_add(1);
         let id = self.next_stage;
         let stage = self.build_stage(id, op, window, cx);
@@ -3278,6 +3277,48 @@ struct ClipboardModifyToolbar {
     mount: utility_mount::MountReceipt,
 }
 
+#[inline(never)]
+fn render_stage_operation_selector(
+    view: &ClipboardModifyView,
+    mount: utility_mount::MountReceipt,
+    cx: &Context<ClipboardModifyView>,
+) -> AnyElement {
+    let selected = view.selected_stage_operation;
+    let label = catalog::operation_by_id(selected).map_or("Choose operation", |info| info.label);
+    let section_revision = view.section_revision;
+    let owner = cx.entity().downgrade();
+    Button::new("cm-stage-operation")
+        .label(label)
+        .dropdown_menu(move |mut menu, _, _| {
+            for info in catalog::operations().iter().filter(|info| info.pipeline_available) {
+                let operation = info.id;
+                let owner = owner.clone();
+                let mount = mount.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(info.label)
+                        .checked(operation == selected)
+                        .on_click(move |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                if mount.is_current()
+                                    && mount.matches(&view.mount)
+                                    && view.section == Section::Modify
+                                    && view.section_revision == section_revision
+                                    && view.open
+                                    && !view.blocked()
+                                    && host::HostAuthority::capture(view, window, cx).is_some()
+                                {
+                                    view.selected_stage_operation = operation;
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+        .into_any_element()
+}
+
 impl RenderOnce for ClipboardModifyToolbar {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.view.update(app, |view, cx| {
@@ -3295,9 +3336,10 @@ impl RenderOnce for ClipboardModifyToolbar {
             let reset = mount.clone();
             let reload = mount.clone();
             let wrap = mount.clone();
-            let cancel_preview = mount;
+            let cancel_preview = mount.clone();
             let preview_operation = view.preview.current_operation();
             toolbar
+                .child(render_stage_operation_selector(view, mount, cx))
                 .child(Button::new("cm-add-stage").label("Add stage").on_click(
                     cx.listener(move |view, _, window, cx| {
                         if view.blocked()
@@ -3311,22 +3353,6 @@ impl RenderOnce for ClipboardModifyToolbar {
                         }
                     }),
                 ))
-                .child(
-                    Button::new("cm-reload")
-                        .label("Reload clipboard")
-                        .disabled(view.reading || launcher_effect_pending)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.blocked()
-                                || view.section != Section::Modify
-                                || view.section_revision != section_revision
-                            {
-                                return;
-                            }
-                            if reload.is_current() && reload.matches(&view.mount) {
-                                view.read_source(false, window, cx);
-                            }
-                        })),
-                )
                 .child(Button::new("cm-reset").label("Reset").on_click(cx.listener(
                     move |view, _, window, cx| {
                         if view.blocked()
@@ -3352,6 +3378,22 @@ impl RenderOnce for ClipboardModifyToolbar {
                         view.changed(cx);
                     },
                 )))
+                .child(
+                    Button::new("cm-reload")
+                        .label("Reload clipboard")
+                        .disabled(view.reading || launcher_effect_pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.blocked()
+                                || view.section != Section::Modify
+                                || view.section_revision != section_revision
+                            {
+                                return;
+                            }
+                            if reload.is_current() && reload.matches(&view.mount) {
+                                view.read_source(false, window, cx);
+                            }
+                        })),
+                )
                 .child(
                     Button::new("cm-wrap-preview")
                         .label(if view.wrap {

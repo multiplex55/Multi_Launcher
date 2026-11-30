@@ -22,3 +22,7 @@ The next candidate, built over `fb355b089`, moved the effect actions to a fixed 
 The grouped-toolbar candidate was built over `dd83592a5`. Its locked Windows executable SHA-256 was `F5EF98236956FCC61D0D6CFA5C689D13997730BA6C5074FF207798A512131740`. Add stage, Reload clipboard, Reset, Wrap preview and Cancel Preview share a wrapping toolbar above Source. In the same 1516 × 937 launcher, the attached frame was resized to approximately 620 × 460 physical pixels. Scrolling revealed both result lines and all four footer actions stayed visible.
 
 - [GPUI compact scrolled Uppercase result](gpui/uppercase-result-compact.jpg)
+
+The chooser candidate was built over `7a39f1a02` with executable SHA-256 `F5DD0E641B5A6051D23A61FCC610782717EE5238AF43783EA603DDEF66F55E87`. Windows replay selected Lowercase before Add stage, transformed `Alpha BETA` and `Second LINE` to lowercase, and retained the selected operation through Pop Out and Dock. Clipboard-write verification remains open.
+
+- [GPUI selected Lowercase stage and result](gpui/lowercase-stage-chooser.jpg)

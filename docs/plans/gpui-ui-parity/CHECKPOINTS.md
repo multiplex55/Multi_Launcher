@@ -2928,3 +2928,7 @@ Clipboard Modify now owns the body scroll handles in both presentations so its f
 ## P0.07 Clipboard Modify grouped toolbar and compact scrolling
 
 The Modify tab groups stage, source and preview controls above Source. Stages and Result remain in reading order. The reserved preview height keeps the result reachable by scrolling at compact sizes. The locked Windows build passed in 30.17 seconds. The attached replay added Uppercase, resized the frame to approximately 620 × 460 physical pixels and scrolled to the correct two-line preview with the footer still visible. The stock operation chooser and Windows clipboard-write acceptance remain open. [Compact replay](evidence/visual/clipboard-modify/README.md)
+
+## P0.07 Clipboard Modify pre-add operation chooser
+
+The toolbar now selects a typed pipeline operation from the shared catalog before Add stage. Uppercase remains the initial selection. The retained selection survived a native Pop Out and Dock round trip. The locked build passed in 36.16 seconds and Windows replay verified the Lowercase stage and its two-line result. Clipboard writes remain open. [Windows chooser evidence](evidence/visual/clipboard-modify/README.md)
