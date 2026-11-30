@@ -7,4 +7,7 @@ Dark-mode Windows captures on November 30, 2026 used a 1516 × 937 launcher and 
 
 Search and New App precede the catalog in both frontends. GPUI now groups New App and Refresh in one compact toolbar, leaving the saved and indexed list independently scrollable. Saved records keep Edit, Repair target and Remove together. GPUI's wider default frame keeps more of the Windows target path visible. Both open a distinct Edit App frame with Label, Description, Path, Browse, arguments, Save and Cancel in that order. GPUI places that frame over the catalog. Stock placed it just below the catalog in this capture.
 
-The locked GPUI build passed in 37.00 seconds. New App opened and canceled. Edit opened the exact saved label and arguments, and Cancel closed the form. Compact-window sizing and placement comparisons remain open.
+The locked GPUI build passed in 37.00 seconds. New App opened and canceled. Edit opened the exact saved label and arguments, and Cancel closed the form. At approximately 560 × 414 pixels, the catalog retained Search, New App, Refresh and the exact filtered row actions. The separate Edit App frame resized to approximately 420 × 335. Scrolling exposed Args while Save and Cancel stayed visible. Cancel restored the unchanged catalog filter. The default position of the child frame still differs.
+
+- [Compact filtered catalog](gpui/saved-apps-compact.jpg)
+- [Compact Edit App scrolled to Args](gpui/edit-saved-app-compact.jpg)
