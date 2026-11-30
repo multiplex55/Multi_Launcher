@@ -418,6 +418,7 @@ impl RootWindow {
             },
         );
         self.revoke_focus_bound_utility_operations(cx);
+        let title = SharedString::from(format!("Actions for \"{}\"", result.label()));
         self.action_sheet = Some(Sheet {
             serial,
             generation,
@@ -448,7 +449,8 @@ impl RootWindow {
             if first.replace(false) {
                 filter.focus_handle(cx).focus(window, cx);
             }
-            let mut rows = div().flex().flex_col();
+            let palette = appearance::current(cx).palette;
+            let mut rows = div().flex().flex_col().gap_1();
             if let Some(root) = root.upgrade() {
                 let root_state = root.read(cx);
                 if let Some(sheet) = root_state
@@ -459,10 +461,20 @@ impl RootWindow {
                     if sheet.choices.filtered_actions().next().is_none() {
                         rows = rows.child(Label::new("No matching actions"));
                     }
+                    let mut previous_group = None;
                     for (position, choice) in sheet.choices.filtered_actions().cloned().enumerate()
                     {
                         let presentation =
                             choice.effective_presentation(ActionSurface::ActionSheet);
+                        if previous_group.is_some_and(|group| group != presentation.group) {
+                            rows = rows.child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.))
+                                    .bg(appearance::to_hsla(palette.control_border)),
+                            );
+                        }
+                        previous_group = Some(presentation.group);
                         let selected = sheet.choices.selected_position() == Some(position);
                         let mut text = presentation.label;
                         if let Some(short) = presentation.short_label {
@@ -477,7 +489,9 @@ impl RootWindow {
                         let weak = root.downgrade();
                         rows = rows.child(
                             Button::new(("sheet-choice", position))
-                                .label(text)
+                                .accessibility_label(text.clone())
+                                .ghost()
+                                .child(div().w_full().min_w(px(0.)).text_ellipsis().child(text))
                                 .selected(selected)
                                 .disabled(!choice.is_available())
                                 .on_click(move |event, window, cx| {
@@ -506,7 +520,15 @@ impl RootWindow {
                         });
                     });
             dialog
-                .title("Actions")
+                .title(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title.clone()),
+                )
+                .centered()
                 .keyboard(false)
                 .close_button(false)
                 .overlay_closable(false)
@@ -525,7 +547,7 @@ impl RootWindow {
                                 .overflow_y_scroll()
                                 .child(rows),
                         )
-                        .child(close),
+                        .child(div().flex().child(close)),
                 )
         });
         // Kit focuses a new, separate dialog shell synchronously before its

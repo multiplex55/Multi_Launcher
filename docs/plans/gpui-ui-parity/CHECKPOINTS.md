@@ -2974,3 +2974,5 @@ The paired stock and GPUI replay established the 420 px attached form height and
 ## P0.01 direct Folder and Bookmark Execute in the action sheet
 
 GPUI now admits the existing typed primary action for exact direct Folder and Bookmark results after their provider-current checks. Deferred dispatch uses the ordinary checked launcher owner. The locked Windows build passed in 34.81 seconds, and two focused Nextest cases passed in run `89b2f592-348a-4264-bd8d-d7e9bc246897`. Windows opened the exact disposable Folder and recorded one click in History. Bookmark Execute visibility and Escape passed without launching a URL. [Paired action sheet evidence](evidence/visual/universal-action-sheet/README.md)
+
+The centered GPUI sheet now shows the selected result in its title and separates left-aligned action groups. The locked build passed in 33.37 seconds. Matched Windows replay verified keyboard filtering and dispatch, scoped Cancel and the independent Close control returning to Search. [Grouped action sheet capture](evidence/visual/universal-action-sheet/README.md)

@@ -8,3 +8,7 @@ GUI ID `universal-action-sheet`. November 30, 2026 Windows captures used the dar
 Execute appears first again, above Set Alias, Repair target and Remove Folder. GPUI uses the standard top-positioned Kit dialog. Stock uses a centered sheet with grouped rows, includes the selected result in its title and exposes additional pin operations.
 
 Windows replay selected the GPUI Execute button, observed the exact newly opened Explorer directory and verified one history entry for that path, query and click. A separate Bookmark action sheet showed Execute above Set Alias and Remove Bookmark. Escape dismissed it before opening the URL.
+
+The [grouped GPUI action sheet](gpui/folder-grouped.jpg) uses the exact stock label and fixture at the same 1516 × 937 geometry. Its locked executable SHA-256 is `A2129B705C32D8C50311C9DEBDE6A8CB5AFC9FF6F9D108B187B8476CC5DF6EE0` and its source is in this layout checkpoint. Both sheets now center the dialog, identify the selected result in the title and group left-aligned rows with separators. The GPUI dialog keeps its explicit Close footer and short action labels.
+
+Typing Alias filtered to Set Alias, and Enter opened the exact prefilled attached draft. Cancel preserved the folder file byte for byte. The sheet Close button dismissed the dialog and restored focus to the original Search query.
