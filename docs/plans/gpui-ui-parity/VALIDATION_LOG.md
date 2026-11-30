@@ -976,3 +976,7 @@ The locked application build passed in 4m 47s. Candidate SHA-256 `F5FD291EE81FCA
 ## P0.07 Clipboard Modify focused write and transfer verification
 
 On `8ec4c0176`, the locked `fast-dev` Nextest library filter passed four tests covering full output, reviewed overwrite identity, protected or timed-out preflight and stale source reads. Run ID `df42eb3c-5593-4711-bc45-d01df91674a2`. The launcher filter passed all 25 Clipboard Modify ownership, effect and transfer tests. Run ID `4f7a4e0a-ba63-42ce-8dd4-04e112eae935`. The Windows clipboard still requires a disposable value for a write replay. These tests exercised simulated clipboard behavior and do not close the Windows publication gate.
+
+## P0.07 Clipboard Modify native source selection and edit history
+
+Windows GPUI replay on executable SHA-256 `F5DD0E641B5A6051D23A61FCC610782717EE5238AF43783EA603DDEF66F55E87` used the owned profile with both Paste Sequence shortcuts disabled. In the attached Source editor, the replay typed synthetic `alpha beta` and selected the last word with Ctrl+Shift+Left. After Pop Out, typing `GAMMA` directly into the native window replaced that selected word. After Dock, Ctrl+Z restored `alpha beta` and Ctrl+Shift+Z restored `alpha GAMMA` without clicking Source again. The separate post-Redo insertion probe did not establish an exact caret position. Clipboard publication remains open.
