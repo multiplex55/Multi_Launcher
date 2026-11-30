@@ -1169,6 +1169,7 @@ impl PreviewGrid {
                 slot.widget, slot.row, slot.col
             ))
             .tab_index(0)
+            .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
             .cursor(CursorStyle::PointingHand)
             .on_mouse_down(MouseButton::Left, move |event, _, _| {
                 origin.set(Some(event.position));
@@ -1402,7 +1403,7 @@ impl FloatingEditor {
             }))
             .child(Label::new("↘"));
         let grip = floating_workspace::pointer_region(grip, resize, fitted, cx);
-        let close_view = view.clone();
+        let close_view = view.downgrade();
         floating_workspace::floating_frame(
             "dashboard-editor-frame".into(),
             "Dashboard Editor",
@@ -1438,15 +1439,28 @@ impl FloatingEditor {
                 );
             },
         ))
-        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.modifiers == Modifiers::default()
-                && event.keystroke.key == "escape"
-                && root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
-                && !window.has_active_dialog(cx)
+        .capture_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers != Modifiers::default()
+                || event.keystroke.key != "escape"
+                || !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+                || window.has_active_dialog(cx)
             {
-                close_view.update(cx, |view, cx| view.close(window, cx));
-                cx.stop_propagation();
+                return;
             }
+            window.prevent_default();
+            cx.stop_propagation();
+            if event.is_held || root.pane_escape_latched {
+                return;
+            }
+            root.pane_escape_latched = true;
+            let close_view = close_view.clone();
+            window.defer(cx, move |window, app| {
+                let _ = close_view.update(app, |view, cx| {
+                    if view.floating_mount_is_current(mount) && view.owns_focus(window, cx) {
+                        view.close(window, cx);
+                    }
+                });
+            });
         }))
         .into_any_element()
     }

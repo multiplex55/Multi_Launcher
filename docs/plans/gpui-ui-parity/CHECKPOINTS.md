@@ -2884,3 +2884,7 @@ Preview tiles expose named buttons and use the same checked selection as the slo
 ### P1.02 Dashboard preview drag placement
 
 Dropping a preview tile moves its current draft slot using the pointer displacement in grid cells, retaining the slot token and spans. The editor checks the originating mount and draft revision. Out-of-grid destinations are constrained to the available placement range, and the canonical validator reports overlapping draft placements before publication. The locked build passed in 33.24 seconds. In a disposable 1516 × 937 Windows replay, Browser Tabs moved from row 2 to empty row 3, then to an occupied cell with overlap feedback. A Save attempt left the draft dirty. After discard and clean shutdown, the persisted slot still occupied row 2, column 2. Live drag overlay, collision highlighting, keyboard replay and native Pop Out/Dock remain open.
+
+### P1.02 Dashboard preview keyboard path
+
+Preview tiles now show keyboard focus. The initial replay selected a tile but the launcher exited on Escape. Dashboard Escape now consumes the key and defers Close until the launcher entity update returns, then rechecks the focused mount. The final locked build passed in 32 seconds. At 1516 × 937 on Windows, Tab focused the first tile visibly, Enter exposed its placement controls while Save stayed disabled, and Escape closed the editor and restored Search focus in the same launcher window. The test launcher exited cleanly when closed afterward.
