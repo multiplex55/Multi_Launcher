@@ -2936,3 +2936,7 @@ The toolbar now selects a typed pipeline operation from the shared catalog befor
 ## P0.08 Snippets attached render recovery
 
 The exact `cs` route reproduced a Windows main-thread stack overflow. The attached frame, editor body and browse list now have separate render boundaries. The locked launcher build passed in 49.09 seconds. The owned Windows profile opened the saved list, showed the masked synthetic row, and opened the visible two-line snippet for editing. [Paired Windows evidence](evidence/visual/snippets/README.md)
+
+## P0.08 Snippets browse and edit grouping
+
+The default attached frame groups filtering, aligns row actions and gives browse and edit their own controls. Locked Windows build passed in 33.89 seconds. The synthetic two-row replay verified browse, edit and Cancel return without changing the fixture. Compact resizing, authoring control ordering, native preview and clipboard publication remain open. [Paired Windows evidence](evidence/visual/snippets/README.md)

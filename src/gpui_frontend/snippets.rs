@@ -1805,15 +1805,13 @@ impl Render for SnippetsView {
                     }
                 }
             }))
-            .w_full().flex().flex_col().gap_2().p_3()
-            .child(Label::new("Snippets"))
-            .child(Input::new(&self.filter).aria_label("Filter snippets"));
+            .w_full().flex().flex_col().gap_2().p_3();
         let rehost = mount.clone();
-        panel = panel.child(Button::new("snippets-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
+        panel = panel.child(div().flex().child(Button::new("snippets-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
             .disabled(self.rehosting || self.busy())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if rehost.is_current() && rehost.matches(&view.mount) { view.request_rehost(!view.popout, window, cx); }
-            })));
+            }))));
         if let Some(error) = &self.presentation_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(error) = &self.geometry_error { panel = panel.child(Label::new(error.clone())); }
         if let Some(child) = &self.preview_child {
@@ -1834,19 +1832,34 @@ impl Render for SnippetsView {
         } else if self.removal.is_some() {
             panel = panel.child(Label::new("Finish or cancel the Snippet removal review before changing windows."));
         }
-        let mut tag_row = div().flex().flex_wrap().gap_2();
-        for (index, tag) in tags.into_iter().enumerate() {
-            let selected = self.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase());
-            let receipt = mount.clone();
-            tag_row = tag_row.child(Button::new(SharedString::from(format!("snippet-filter-tag-{index}")))
-                .label(tag.clone()).selected(selected).on_click(cx.listener(move |view, _, _, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) || !view.open || view.removal.is_some() || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                    if view.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase()) { view.selected_tags.retain(|value| value.to_lowercase() != tag.to_lowercase()); }
-                    else { view.selected_tags.push(tag.clone()); }
-                    cx.notify();
-                })));
+        if self.edit.is_none() {
+            let clear = mount.clone();
+            panel = panel.child(Label::new("Saved snippets")).child(
+                div().flex().items_center().gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter).aria_label("Filter snippets")))
+                    .child(Button::new("snippet-clear-filter").label("Clear Filters").disabled(self.removal.is_some() || self.pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if clear.is_current() && clear.matches(&view.mount) && view.open && view.removal.is_none() && !view.pending {
+                                view.selected_tags.clear();
+                                view.filter.update(cx, |input, cx| input.set_value("", window, cx));
+                                cx.notify();
+                            }
+                        })))
+            );
+            let mut tag_row = div().flex().flex_wrap().gap_2();
+            for (index, tag) in tags.into_iter().enumerate() {
+                let selected = self.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase());
+                let receipt = mount.clone();
+                tag_row = tag_row.child(Button::new(SharedString::from(format!("snippet-filter-tag-{index}")))
+                    .label(tag.clone()).selected(selected).on_click(cx.listener(move |view, _, _, cx| {
+                        if !receipt.is_current() || !receipt.matches(&view.mount) || !view.open || view.removal.is_some() || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                        if view.selected_tags.iter().any(|value| value.to_lowercase() == tag.to_lowercase()) { view.selected_tags.retain(|value| value.to_lowercase() != tag.to_lowercase()); }
+                        else { view.selected_tags.push(tag.clone()); }
+                        cx.notify();
+                    })));
+            }
+            panel = panel.child(tag_row);
         }
-        panel = panel.child(tag_row);
         if let Some(message) = &self.diagnostic { panel = panel.child(Label::new(message.clone())); }
         if let Some(message) = &self.feedback { panel = panel.child(Label::new(message.clone())); }
         if self.loading { panel = panel.child(Label::new("Loading snippets…")); }
@@ -1877,20 +1890,14 @@ impl Render for SnippetsView {
         } else {
             panel = panel.child(SnippetsBody { view: cx.entity(), mount: mount.clone(), discovered });
         }
+        if self.edit.is_some() {
+            return panel;
+        }
         let reload = mount.clone();
-        let clear = mount.clone();
         let close = mount;
         panel.child(div().flex().gap_2()
             .child(Button::new("snippet-reload").label("Reload").disabled(self.loading || self.edit.is_some() || self.removal.is_some() || self.pending)
                 .on_click(cx.listener(move |view, _, _, cx| { if reload.is_current() && reload.matches(&view.mount) { view.refresh(cx); } })))
-            .child(Button::new("snippet-clear-filter").label("Clear Filters").disabled(self.removal.is_some() || self.pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if clear.is_current() && clear.matches(&view.mount) && view.open && view.removal.is_none() && !view.pending {
-                        view.selected_tags.clear();
-                        view.filter.update(cx, |input, cx| input.set_value("", window, cx));
-                        cx.notify();
-                    }
-                })))
             .child(Button::new("snippet-close").label("Close").disabled(self.pending || self.removal.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| { if close.is_current() && close.matches(&view.mount) { view.close(window, cx); } }))))
     }
@@ -2057,7 +2064,7 @@ impl SnippetsView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let filter = self.filter.read(cx).value().to_string();
-        let mut list = div().id("snippet-list-scroll").overflow_y_scroll().h(px(240.)).flex().flex_col();
+        let mut list = div().id("snippet-list-scroll").overflow_y_scroll().h(px(195.)).flex().flex_col().gap_1();
         for (index, entry) in self.rows.iter().enumerate() {
             if !snippets::snippet_matches_list_filter(entry, &filter, &self.selected_tags) { continue; }
             let generation = self.generation;
@@ -2066,14 +2073,14 @@ impl SnippetsView {
             let remove_mount = mount.clone();
             let selected = self.selected == Some((generation, index));
             list = list.child(div().id(SharedString::from(format!("snippet-row-{generation}-{index}"))).flex().gap_2()
-                .child(Button::new(SharedString::from(format!("snippet-select-{generation}-{index}")))
+                .child(div().flex_1().min_w_0().overflow_hidden().child(Button::new(SharedString::from(format!("snippet-select-{generation}-{index}")))
                     .label(format!("{}: {}", entry.alias, snippets::snippet_preview_text(entry)))
                     .selected(selected).disabled(self.loading || self.diagnostic.is_some())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if select.is_current() && select.matches(&view.mount) && view.row_visible(generation, index, cx) {
                             view.selected = Some((generation, index)); cx.notify();
                         }
-                    })))
+                    }))))
                 .child(Button::new(SharedString::from(format!("snippet-edit-{generation}-{index}"))).label("Edit")
                     .disabled(self.loading || self.diagnostic.is_some())
                     .on_click(cx.listener(move |view, _, window, cx| {

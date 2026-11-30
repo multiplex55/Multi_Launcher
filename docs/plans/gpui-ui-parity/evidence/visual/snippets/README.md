@@ -13,3 +13,8 @@ The GPUI candidate built over `5a8d358f7` used executable SHA-256 `7900B1ED5F15E
 
 - [GPUI saved list](gpui/saved-list.jpg)
 - [GPUI authoring form](gpui/edit-snippet.jpg)
+
+The grouped GPUI layout was verified on locked executable SHA-256 `6F6FF5864C6A2838B03DEBB6ECE715D08A6703AFC38A0BD4DFF61ED84FB8CBEF`, built over `6dfde356a`. In the same fixture and attached frame, Filter and Clear Filters share a row, Edit and Remove align across snippets, and Add, Reload and Close fit without scrolling. Edit replaces the browse controls and exposes Save, Test / Preview and Cancel at the default size. Cancel returned to the filter.
+
+- [Grouped GPUI saved list](gpui/saved-list-grouped.jpg)
+- [Grouped GPUI authoring form](gpui/edit-snippet-grouped.jpg)
