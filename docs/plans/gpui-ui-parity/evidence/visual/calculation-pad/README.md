@@ -7,3 +7,8 @@ In Launcher Search, enter `calc pad`, open **Calculation Pad**, and enter two sy
 - [Stock two-line calculation](egui/two-line-results.jpg)
 
 The GPUI replay terminated on the same Search route with a main-thread stack overflow. Separate attached frame and results builders still reproduced the crash in the first candidate. The corrected GPUI capture remains open.
+
+The corrected GPUI candidate built over `16e572387` used SHA-256 `6A447FDE7F17AAB291658EDABC206E09CD2B32FCEF28BDC27AA60FA095F2FAEC`. The Pad opened from Search and evaluated the same two-line source to 12 and 36. The title and source are visible on entry, but Results currently sit below formatting and saved-document controls and require scrolling. Close offered Discard for the unsaved calculation.
+
+- [GPUI source before scrolling](gpui/two-line-source.jpg)
+- [GPUI results after scrolling](gpui/two-line-results.jpg)

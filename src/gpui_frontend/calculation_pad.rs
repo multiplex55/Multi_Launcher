@@ -2145,6 +2145,557 @@ impl Drop for CalculationPadView {
     }
 }
 
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<CalculationPadView>,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    AttachedFrame { root, view, mount, palette, metrics }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<CalculationPadView>,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, mount, palette, metrics, .. } = self;
+        if !view.read(cx).floating_mount_is_current(mount)
+            || !root.floating_workspace.is_mounted(
+                floating_workspace::CALCULATION_PAD_WINDOW,
+                mount,
+            )
+        {
+            return None;
+        }
+        let available = root
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let fitted = root.floating_workspace.fitted_rect(
+            floating_workspace::CALCULATION_PAD_WINDOW,
+            root.floating_workspace.preferred_size(
+                floating_workspace::CALCULATION_PAD_WINDOW,
+                FLOATING_DEFAULT_SIZE,
+            ),
+            available,
+        )?;
+        let resize_focus = view.read(cx).resize_focus_handle();
+        let close_disabled = view.read(cx).close_button_disabled();
+        let body_scroll = view.read(cx).floating_body_scroll_handle();
+        let Some(title_capture) = root.floating_workspace.reserve_capture(
+            floating_workspace::CALCULATION_PAD_WINDOW,
+            mount,
+            floating_workspace::PointerKind::Move,
+        ) else {
+            return None;
+        };
+        let title_payload = FloatingWorkspacePointerPayload {
+            capture: title_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let title_mouse_down = title_payload.clone();
+        let title_drag = title_payload;
+        let Some(resize_capture) = root.floating_workspace.reserve_capture(
+            floating_workspace::CALCULATION_PAD_WINDOW,
+            mount,
+            floating_workspace::PointerKind::Resize,
+        ) else {
+            return None;
+        };
+        let resize_payload = FloatingWorkspacePointerPayload {
+            capture: resize_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let resize_mouse_down = resize_payload.clone();
+        let resize_drag = resize_payload;
+        let title_drag_region = div()
+            .id("calculation-pad-floating-drag-region")
+            .role(Role::Group)
+            .aria_label("Calculation Pad title bar")
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .items_center()
+            .h(px(36.0))
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &title_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .child(Label::new("Calculation Pad").text_size(px(metrics.heading_text_size)));
+        let pad_to_close = view.clone();
+        let close_button = Button::new("calculation-pad-floating-close")
+            .label("Close")
+            .disabled(close_disabled)
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let pad = pad_to_close.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = pad.update(cx, |view, cx| {
+                        view.close_from_floating_frame(mount, window, cx)
+                    });
+                });
+            }));
+        let title_bar = div()
+            .id("calculation-pad-floating-titlebar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .w_full()
+            .h(px(36.0))
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .child(title_drag_region)
+            .child(close_button);
+        let key = floating_workspace::CALCULATION_PAD_WINDOW;
+        let escape_action_pad = view.clone();
+        let escape_key_pad = view.clone();
+        let resize_handle = div()
+            .id("calculation-pad-floating-resize-handle")
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(26.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Calculation Pad window")
+            .key_context("CalculationPad")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &resize_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .capture_action(cx.listener(move |_, _: &gpui_kit::base::input::Escape, window, cx| {
+                if escape_action_pad.read(cx).has_escape_state(mount) {
+                    let pad = escape_action_pad.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = pad.update(cx, |view, cx| {
+                            if view.floating_mount_is_current(mount) {
+                                view.handle_escape(window, cx, false);
+                            }
+                        });
+                    });
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && !event.is_held
+                    && escape_key_pad.read(cx).has_escape_state(mount)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let pad = escape_key_pad.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = pad.update(cx, |view, cx| {
+                            if view.floating_mount_is_current(mount) {
+                                view.handle_escape(window, cx, false);
+                            }
+                        });
+                    });
+                }
+            }))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(
+                        key,
+                        mount,
+                        event.keystroke.key.as_str(),
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+        let focused = view.read(cx).owns_floating_focus(window, cx);
+        let frame = floating_workspace::floating_frame(
+            SharedString::from("calculation-pad-floating-frame"),
+            SharedString::from("Calculation Pad floating window"),
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(if focused {
+                palette.focus
+            } else {
+                palette.control_border
+            }),
+            metrics.corner_radius,
+            title_bar,
+            div()
+                .id("calculation-pad-floating-content")
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("calculation-pad-floating-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&body_scroll)
+                        .child(view.clone()),
+                )
+                .child(resize_handle),
+        )
+        .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+            root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+        }))
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+            root.capture_root_pointer_down(cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_workspace_window(key, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    key,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element();
+        Some(frame)
+    }
+}
+
+impl CalculationPadView {
+    #[inline(never)]
+    fn render_controls(
+        &self,
+        basis: Option<EvaluationBasis>,
+        policy: Option<CalculationPolicy>,
+        controls_pending: bool,
+        current_evaluation: bool,
+        pending: Option<calculation_pad::PendingTransition>,
+        document_revision: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut controls = div().flex().gap_2();
+        for (name, kind) in [
+            ("Calculate", 0),
+            ("Cancel", 1),
+            ("Undo", 2),
+            ("Redo", 3),
+            (if policy == Some(CalculationPolicy::Automatic) { "Automatic" } else { "Manual" }, 4),
+            ("Copy All", 5),
+            ("Close", 6),
+        ] {
+            controls = controls.child(
+                Button::new(SharedString::from(if kind == 5 { format!("calculation-pad-{kind}-{:?}", basis) } else { format!("calculation-pad-{kind}") }))
+                    .label(name)
+                    .disabled(controls_pending || (kind == 5 && (!current_evaluation || self.pending_copy)) || (kind == 6 && (self.format.busy || (self.format.dirty() && !self.format.uncertain))))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.current(window, cx) || view.session.as_ref().is_none_or(|session| session.pending_transition().is_some()) {
+                            return;
+                        }
+                        match kind {
+                            0 => { view.revoke_copy(); if let Some(session) = view.session.as_mut() { session.request_calculate(); } },
+                            1 => {
+                                if let Some(basis) = basis {
+                                    if view.session.as_ref().is_some_and(|session| session.evaluation_basis() == Some(basis) && session.evaluation_status() == calculation_pad::EvaluationStatus::Pending) {
+                                        view.revoke_copy();
+                                        if let Some(session) = view.session.as_mut() { session.cancel_calculation(basis); }
+                                    }
+                                }
+                            }
+                            2 | 3 => {
+                                view.revoke_copy();
+                                if if kind == 2 {
+                                    view.session.as_mut().is_some_and(|session| session.undo())
+                                } else {
+                                    view.session.as_mut().is_some_and(|session| session.redo())
+                                } {
+                                    view.set_editor_from_session(window, cx);
+                                }
+                            }
+                            4 => {
+                                view.revoke_copy();
+                                if let Some(session) = view.session.as_mut() {
+                                  if let Some(mut options) = session.document_options() {
+                                    options.calculation =
+                                        if options.calculation == CalculationPolicy::Automatic {
+                                            CalculationPolicy::Manual
+                                        } else {
+                                            CalculationPolicy::Automatic
+                                        };
+                                    let _ = session.set_document_options(options);
+                                    session.advance_automatic();
+                                  }
+                                }
+                            }
+                            5 => {
+                                if let Some(basis) = basis {
+                                    view.copy(CopyTarget::CanonicalAll, basis, window, cx);
+                                }
+                            }
+                            6 => {
+                                view.document_command(DocumentCommand::Close, basis, pending, document_revision, window, cx);
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        controls
+    }
+
+    #[inline(never)]
+    fn render_documents(
+        &self,
+        basis: Option<EvaluationBasis>,
+        pending: Option<calculation_pad::PendingTransition>,
+        controls_pending: bool,
+        document_revision: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut documents = div().flex().flex_col().gap_2().child(Label::new("Saved Pads"));
+        let mut document_controls = div().flex().gap_2();
+        for (label, command) in [("Refresh", DocumentCommand::List), ("New", DocumentCommand::New), ("Save", DocumentCommand::Save)] {
+            let receipt = self.mount.clone();
+            document_controls = document_controls.child(Button::new(SharedString::from(format!("pad-doc-{label}")))
+                .label(label).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current() { view.document_command(command.clone(), basis, pending, document_revision, window, cx); }
+                })));
+        }
+        let save_receipt = self.mount.clone();
+        documents = documents.child(document_controls)
+            .child(Input::new(&self.save_name).aria_label("Saved Pad name").readonly(self.format.busy || self.transition_pending))
+            .child(Button::new("pad-save-as").label("Save As").disabled(self.format.busy || controls_pending).on_click(cx.listener(move |view, _, window, cx| {
+                if save_receipt.is_current() {
+                    let name = view.save_name.read(cx).value().to_string();
+                    view.document_command(DocumentCommand::SaveAs(name), basis, pending, document_revision, window, cx);
+                }
+            })));
+        for document in &self.documents {
+            let id = document.id;
+            let receipt = self.mount.clone();
+            documents = documents.child(Button::new(SharedString::from(format!("pad-open-{id}")))
+                .label(format!("Open {}", document.name)).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current() { view.document_command(DocumentCommand::Open(id), basis, pending, document_revision, window, cx); }
+                })));
+        }
+        if pending.is_some() {
+            let mut decision = div().flex().gap_2().child(Label::new("Save changes before continuing?"));
+            for (label, choice) in [("Save", calculation_pad::TransitionDecision::Save), ("Discard", calculation_pad::TransitionDecision::Discard), ("Cancel", calculation_pad::TransitionDecision::Cancel)] {
+                let receipt = self.mount.clone();
+                decision = decision.child(Button::new(SharedString::from(format!("pad-decision-{label}"))).label(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if receipt.is_current() { view.document_command(DocumentCommand::Resolve(choice), basis, pending, document_revision, window, cx); }
+                    })));
+            }
+            documents = documents.child(decision);
+        }
+        documents
+    }
+
+    #[inline(never)]
+    fn render_results(
+        &mut self,
+        mut panel: Stateful<Div>,
+        displayed: Option<Arc<calculation_pad::SessionEvaluation>>,
+        document_pending: bool,
+        current_evaluation: bool,
+        stale: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if displayed.is_none() { self.result_focus.clear(); self.result_context = None; }
+        if let Some(evaluation) = displayed {
+            let current_lines = evaluation.lines.iter().map(|row| row.id).collect::<HashSet<_>>();
+            self.result_focus.retain(|id, _| current_lines.contains(id));
+            if let Some(diagnostic) = &evaluation.diagnostic {
+                panel = panel.child(Label::new(format!("Document error: {diagnostic}")));
+            }
+            let mut rows = div()
+                .id("calculation-pad-results")
+                .flex()
+                .flex_col()
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .track_scroll(&self.results_scroll);
+            for row in &evaluation.lines {
+                let value = match &row.outcome {
+                    LineOutcome::Value(value) => {
+                        calculation_pad::result_format::display(value, self.format.display())
+                            .unwrap_or_else(|| "unavailable".into())
+                    }
+                    LineOutcome::Error(error) => format!("error: {error}"),
+                    LineOutcome::Continuation { .. } => "continued".into(),
+                    _ => String::new(),
+                };
+                let id = row.id;
+                let row_basis = evaluation.basis;
+                let row_mount = self.mount.clone();
+                let open_mount = row_mount.clone();
+                let key_mount = row_mount.clone();
+                let row_focus = self.result_focus.entry(id).or_insert_with(|| cx.focus_handle()).clone();
+                let context_focus = self.result_context_focus.clone();
+                let key_focus = row_focus.clone();
+                let row_visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
+                let context_serial = self.result_context.and_then(|(basis, line, revision, serial)|
+                    (basis == row_basis && line == id && revision == row_visibility_revision).then_some(serial));
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "calculation-pad-result-{:?}-{}",
+                            row_basis,
+                            id.get()
+                        )))
+                        .flex()
+                        .gap_2()
+                        .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                            let modifiers = event.keystroke.modifiers;
+                            if !event.is_held && event.keystroke.key == "f10" && modifiers.shift
+                                && !modifiers.control && !modifiers.alt && !modifiers.platform
+                                && key_focus.is_focused(window) {
+                                window.prevent_default(); cx.stop_propagation();
+                                if key_mount.is_current() && key_mount.matches(&view.mount)
+                                    && view.visibility.request_revision.load(Ordering::Acquire) == row_visibility_revision
+                                    && view.navigation_current(row_basis, window, cx) {
+                                    view.result_context_serial = view.result_context_serial.wrapping_add(1);
+                                    view.result_context = Some((row_basis, id, row_visibility_revision, view.result_context_serial));
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
+                            if open_mount.is_current() && open_mount.matches(&view.mount)
+                                && view.visibility.request_revision.load(Ordering::Acquire) == row_visibility_revision
+                                && view.navigation_current(row_basis, window, cx) {
+                                view.result_context_serial = view.result_context_serial.wrapping_add(1);
+                                view.result_context = Some((row_basis, id, row_visibility_revision, view.result_context_serial));
+                                cx.notify();
+                            }
+                        }))
+                        .child(Button::new(SharedString::from(format!("calculation-pad-row-focus-{:?}-{}", row_basis, id.get())))
+                            .label(format!("{}  {value}", row.line_index + 1)).tab_stop(true).track_focus(&row_focus))
+                        .when_some(context_serial, |row, serial| row.child(
+                            Button::new(SharedString::from(format!("calculation-pad-go-source-{:?}-{}", row_basis, id.get())))
+                                .label("Go to source")
+                                .track_focus(&context_focus)
+                                .disabled(document_pending || !current_evaluation || stale)
+                                .on_click(cx.listener(move |view, _, window, cx| view.navigate_result(row_basis, id, &row_mount, row_visibility_revision, serial, window, cx)))
+                        ))
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "calculation-pad-copy-{:?}-{}",
+                                row_basis,
+                                id.get()
+                            )))
+                            .label("Copy Result")
+                            .disabled(
+                                document_pending
+                                    || self.pending_copy
+                                    || !current_evaluation
+                                    || stale
+                                    || !matches!(row.outcome, LineOutcome::Value(_)),
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.copy(CopyTarget::CanonicalLine(id), row_basis, window, cx)
+                                },
+                            )),
+                        )
+                        .child({
+                            let format_revision = self.format.revision;
+                            Button::new(SharedString::from(format!(
+                                "calculation-pad-copy-formatted-{:?}-{}-{}",
+                                row_basis,
+                                id.get(),
+                                format_revision
+                            )))
+                            .label("Copy Formatted Result")
+                            .disabled(
+                                document_pending
+                                    || self.pending_copy
+                                    || self.format.busy
+                                    || self.format.uncertain
+                                    || self.format.baseline.is_none()
+                                    || !current_evaluation
+                                    || stale
+                                    || !matches!(row.outcome, LineOutcome::Value(_)),
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.copy(
+                                        CopyTarget::FormattedLine {
+                                            line: id,
+                                            revision: format_revision,
+                                        },
+                                        row_basis,
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            ))
+                        }),
+                );
+            }
+            panel = panel.child(rows);
+        }
+        panel
+    }
+}
+
 impl Render for CalculationPadView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(session) = self.session.as_mut() else {
@@ -2256,253 +2807,16 @@ impl Render for CalculationPadView {
         panel = panel.child(Textarea::new(&self.editor).readonly(controls_pending).aria_label("Calculation Pad source"))
             .child(Label::new(format!("Calculation: {status}")));
         panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
-        let mut controls = div().flex().gap_2();
-        for (name, kind) in [
-            ("Calculate", 0),
-            ("Cancel", 1),
-            ("Undo", 2),
-            ("Redo", 3),
-            (if policy == Some(CalculationPolicy::Automatic) { "Automatic" } else { "Manual" }, 4),
-            ("Copy All", 5),
-            ("Close", 6),
-        ] {
-            controls = controls.child(
-                Button::new(SharedString::from(if kind == 5 { format!("calculation-pad-{kind}-{:?}", basis) } else { format!("calculation-pad-{kind}") }))
-                    .label(name)
-                    .disabled(controls_pending || (kind == 5 && (!current_evaluation || self.pending_copy)) || (kind == 6 && (self.format.busy || (self.format.dirty() && !self.format.uncertain))))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !view.current(window, cx) || view.session.as_ref().is_none_or(|session| session.pending_transition().is_some()) {
-                            return;
-                        }
-                        match kind {
-                            0 => { view.revoke_copy(); if let Some(session) = view.session.as_mut() { session.request_calculate(); } },
-                            1 => {
-                                if let Some(basis) = basis {
-                                    if view.session.as_ref().is_some_and(|session| session.evaluation_basis() == Some(basis) && session.evaluation_status() == calculation_pad::EvaluationStatus::Pending) {
-                                        view.revoke_copy();
-                                        if let Some(session) = view.session.as_mut() { session.cancel_calculation(basis); }
-                                    }
-                                }
-                            }
-                            2 | 3 => {
-                                view.revoke_copy();
-                                if if kind == 2 {
-                                    view.session.as_mut().is_some_and(|session| session.undo())
-                                } else {
-                                    view.session.as_mut().is_some_and(|session| session.redo())
-                                } {
-                                    view.set_editor_from_session(window, cx);
-                                }
-                            }
-                            4 => {
-                                view.revoke_copy();
-                                if let Some(session) = view.session.as_mut() {
-                                  if let Some(mut options) = session.document_options() {
-                                    options.calculation =
-                                        if options.calculation == CalculationPolicy::Automatic {
-                                            CalculationPolicy::Manual
-                                        } else {
-                                            CalculationPolicy::Automatic
-                                        };
-                                    let _ = session.set_document_options(options);
-                                    session.advance_automatic();
-                                  }
-                                }
-                            }
-                            5 => {
-                                if let Some(basis) = basis {
-                                    view.copy(CopyTarget::CanonicalAll, basis, window, cx);
-                                }
-                            }
-                            6 => {
-                                view.document_command(DocumentCommand::Close, basis, pending, document_revision, window, cx);
-                            }
-                            _ => {}
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        panel = panel.child(controls);
-        let mut documents = div().flex().flex_col().gap_2().child(Label::new("Saved Pads"));
-        let mut document_controls = div().flex().gap_2();
-        for (label, command) in [("Refresh", DocumentCommand::List), ("New", DocumentCommand::New), ("Save", DocumentCommand::Save)] {
-            let receipt = self.mount.clone();
-            document_controls = document_controls.child(Button::new(SharedString::from(format!("pad-doc-{label}")))
-                .label(label).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() { view.document_command(command.clone(), basis, pending, document_revision, window, cx); }
-                })));
-        }
-        let save_receipt = self.mount.clone();
-        documents = documents.child(document_controls)
-            .child(Input::new(&self.save_name).aria_label("Saved Pad name").readonly(self.format.busy || host_transition_pending))
-            .child(Button::new("pad-save-as").label("Save As").disabled(self.format.busy || controls_pending).on_click(cx.listener(move |view, _, window, cx| {
-                if save_receipt.is_current() {
-                    let name = view.save_name.read(cx).value().to_string();
-                    view.document_command(DocumentCommand::SaveAs(name), basis, pending, document_revision, window, cx);
-                }
-            })));
-        for document in &self.documents {
-            let id = document.id;
-            let receipt = self.mount.clone();
-            documents = documents.child(Button::new(SharedString::from(format!("pad-open-{id}")))
-                .label(format!("Open {}", document.name)).disabled(controls_pending || self.format.busy).on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() { view.document_command(DocumentCommand::Open(id), basis, pending, document_revision, window, cx); }
-                })));
-        }
-        if pending.is_some() {
-            let mut decision = div().flex().gap_2().child(Label::new("Save changes before continuing?"));
-            for (label, choice) in [("Save", calculation_pad::TransitionDecision::Save), ("Discard", calculation_pad::TransitionDecision::Discard), ("Cancel", calculation_pad::TransitionDecision::Cancel)] {
-                let receipt = self.mount.clone();
-                decision = decision.child(Button::new(SharedString::from(format!("pad-decision-{label}"))).label(label)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if receipt.is_current() { view.document_command(DocumentCommand::Resolve(choice), basis, pending, document_revision, window, cx); }
-                    })));
-            }
-            documents = documents.child(decision);
-        }
-        panel = panel.child(documents);
+        panel = panel.child(self.render_controls(basis, policy, controls_pending, current_evaluation, pending, document_revision, cx));
+        panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
         if stale {
             panel = panel.child(Label::new("Results are out of date."));
         }
-        if displayed.is_none() { self.result_focus.clear(); self.result_context = None; }
-        if let Some(evaluation) = displayed {
-            let current_lines = evaluation.lines.iter().map(|row| row.id).collect::<HashSet<_>>();
-            self.result_focus.retain(|id, _| current_lines.contains(id));
-            if let Some(diagnostic) = &evaluation.diagnostic {
-                panel = panel.child(Label::new(format!("Document error: {diagnostic}")));
-            }
-            let mut rows = div()
-                .id("calculation-pad-results")
-                .flex()
-                .flex_col()
-                .max_h(px(360.))
-                .overflow_y_scroll()
-                .track_scroll(&self.results_scroll);
-            for row in &evaluation.lines {
-                let value = match &row.outcome {
-                    LineOutcome::Value(value) => {
-                        calculation_pad::result_format::display(value, self.format.display())
-                            .unwrap_or_else(|| "unavailable".into())
-                    }
-                    LineOutcome::Error(error) => format!("error: {error}"),
-                    LineOutcome::Continuation { .. } => "continued".into(),
-                    _ => String::new(),
-                };
-                let id = row.id;
-                let row_basis = evaluation.basis;
-                let row_mount = self.mount.clone();
-                let open_mount = row_mount.clone();
-                let key_mount = row_mount.clone();
-                let row_focus = self.result_focus.entry(id).or_insert_with(|| cx.focus_handle()).clone();
-                let context_focus = self.result_context_focus.clone();
-                let key_focus = row_focus.clone();
-                let row_visibility_revision = self.visibility.request_revision.load(Ordering::Acquire);
-                let context_serial = self.result_context.and_then(|(basis, line, revision, serial)|
-                    (basis == row_basis && line == id && revision == row_visibility_revision).then_some(serial));
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "calculation-pad-result-{:?}-{}",
-                            row_basis,
-                            id.get()
-                        )))
-                        .flex()
-                        .gap_2()
-                        .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                            let modifiers = event.keystroke.modifiers;
-                            if !event.is_held && event.keystroke.key == "f10" && modifiers.shift
-                                && !modifiers.control && !modifiers.alt && !modifiers.platform
-                                && key_focus.is_focused(window) {
-                                window.prevent_default(); cx.stop_propagation();
-                                if key_mount.is_current() && key_mount.matches(&view.mount)
-                                    && view.visibility.request_revision.load(Ordering::Acquire) == row_visibility_revision
-                                    && view.navigation_current(row_basis, window, cx) {
-                                    view.result_context_serial = view.result_context_serial.wrapping_add(1);
-                                    view.result_context = Some((row_basis, id, row_visibility_revision, view.result_context_serial));
-                                    cx.notify();
-                                }
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
-                            if open_mount.is_current() && open_mount.matches(&view.mount)
-                                && view.visibility.request_revision.load(Ordering::Acquire) == row_visibility_revision
-                                && view.navigation_current(row_basis, window, cx) {
-                                view.result_context_serial = view.result_context_serial.wrapping_add(1);
-                                view.result_context = Some((row_basis, id, row_visibility_revision, view.result_context_serial));
-                                cx.notify();
-                            }
-                        }))
-                        .child(Button::new(SharedString::from(format!("calculation-pad-row-focus-{:?}-{}", row_basis, id.get())))
-                            .label(format!("{}  {value}", row.line_index + 1)).tab_stop(true).track_focus(&row_focus))
-                        .when_some(context_serial, |row, serial| row.child(
-                            Button::new(SharedString::from(format!("calculation-pad-go-source-{:?}-{}", row_basis, id.get())))
-                                .label("Go to source")
-                                .track_focus(&context_focus)
-                                .disabled(pending.is_some() || !current_evaluation || stale)
-                                .on_click(cx.listener(move |view, _, window, cx| view.navigate_result(row_basis, id, &row_mount, row_visibility_revision, serial, window, cx)))
-                        ))
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "calculation-pad-copy-{:?}-{}",
-                                row_basis,
-                                id.get()
-                            )))
-                            .label("Copy Result")
-                            .disabled(
-                                pending.is_some()
-                                    || self.pending_copy
-                                    || !current_evaluation
-                                    || stale
-                                    || !matches!(row.outcome, LineOutcome::Value(_)),
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.copy(CopyTarget::CanonicalLine(id), row_basis, window, cx)
-                                },
-                            )),
-                        )
-                        .child({
-                            let format_revision = self.format.revision;
-                            Button::new(SharedString::from(format!(
-                                "calculation-pad-copy-formatted-{:?}-{}-{}",
-                                row_basis,
-                                id.get(),
-                                format_revision
-                            )))
-                            .label("Copy Formatted Result")
-                            .disabled(
-                                pending.is_some()
-                                    || self.pending_copy
-                                    || self.format.busy
-                                    || self.format.uncertain
-                                    || self.format.baseline.is_none()
-                                    || !current_evaluation
-                                    || stale
-                                    || !matches!(row.outcome, LineOutcome::Value(_)),
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.copy(
-                                        CopyTarget::FormattedLine {
-                                            line: id,
-                                            revision: format_revision,
-                                        },
-                                        row_basis,
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            ))
-                        }),
-                );
-            }
-            panel = panel.child(rows);
-        }
-        panel.into_any_element()
+        self.render_results(panel, displayed, pending.is_some(), current_evaluation, stale, cx)
+            .into_any_element()
     }
 }
 
