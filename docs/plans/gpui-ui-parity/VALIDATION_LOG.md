@@ -1062,3 +1062,7 @@ The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86
 ## P0.06 Windows Omni Folder and Bookmark visibility
 
 On the same locked Windows artifact and mixed fixture, Save Omni Search in the native Settings window persisted Folder off and removed only the Folder row under the unchanged `o OmniMixReplay` query. Restoring Folder and turning Bookmark off restored the Folder and omitted only the Bookmark. Restoring Bookmark returned all four rows. The saved and indexed app rows remained present throughout. The final on-disk visibility settings matched the initial values, all three source catalogs retained their SHA-256 hashes, and the replay process exited.
+
+## P0.06 Windows Omni Note, Todo and Calendar visibility
+
+The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the Note, Todo and Calendar Search rows together under `o OmniToggleReplay`. Native Settings Save independently omitted each category while keeping the other two rows and query intact. Restoring each option returned its row without restarting. The Calendar restoration also survived a restart. The saved options finished enabled, all three source files retained their original SHA-256 hashes, and both replay processes exited.
