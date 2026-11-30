@@ -2110,7 +2110,7 @@ impl SnippetsView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let filter = self.filter.read(cx).value().to_string();
-        let mut list = div().id("snippet-list-scroll").overflow_y_scroll().h(px(195.)).flex().flex_col().gap_1();
+        let mut list = div().id("snippet-list-scroll").overflow_y_scroll().max_h(px(195.)).flex_shrink_0().flex().flex_col().gap_1();
         for (index, entry) in self.rows.iter().enumerate() {
             if !snippets::snippet_matches_list_filter(entry, &filter, &self.selected_tags) { continue; }
             let generation = self.generation;
@@ -2143,13 +2143,13 @@ impl SnippetsView {
                     }))));
         }
         let add = mount.clone();
-        panel = panel.child(list).child(Button::new("snippet-add").label("Add Snippet")
+        panel = panel.child(list).child(div().flex().child(Button::new("snippet-add").label("Add Snippet")
             .disabled(self.loading || self.pending || self.diagnostic.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if add.is_current() && add.matches(&view.mount) && !window.has_active_dialog(cx) && window.is_window_active() {
                     view.begin_new(window, cx);
                 }
-            })));
+            }))));
         panel
     }
 }

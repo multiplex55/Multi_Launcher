@@ -30,3 +30,7 @@ The prompted-preview candidate built over `13e2ba297` used SHA-256 `5BFA7D22A857
 The same candidate also opened the prompted draft in the native Snippets window. Test / Preview expanded `Harbor` to `Hello Harbor`. Return to Editor preserved the unsaved template. Dock retired the popup and restored `Hello {{name}}` and the Name field in the attached editor. The fixture store remained byte-exact.
 
 - [GPUI prompted Preview in the native window](gpui/prompted-preview-popout.jpg)
+
+The compact browse candidate built over `1ce2a31b5` used SHA-256 `EEA33462F8E43B2831FE68DB361E24508F5CB6CDE3EEE27621A6B4ADBC36B808`. At approximately 466 × 388 physical pixels, both synthetic rows and Add Snippet, Reload and Close were visible together. The list now grows to its scroll limit instead of reserving empty height for short results. Compact authoring and longer-list scrolling remain open.
+
+- [GPUI compact saved list](gpui/saved-list-compact.jpg)
