@@ -1000,6 +1000,11 @@ impl MultiManagerView {
                     match result {
                         Ok(reconnect) => {
                             let count = reconnect.identities.len();
+                            let binding = if view.auto_save && count > 0 {
+                                checked::BindingRowReceipt::from_reconnected(&snapshot, index, &reconnect)
+                            } else {
+                                None
+                            };
                             view.overlays.retain(|item| {
                                 item.index != index
                                     || !matches!(&item.source, OverlaySource::Reconnect(_))
@@ -1011,6 +1016,9 @@ impl MultiManagerView {
                                 source: OverlaySource::Reconnect(reconnect),
                             });
                             view.message = Some(format!("Reconnected {count} window(s)."));
+                            if let Some(binding) = binding {
+                                view.save_reconnected_bindings(vec![binding], cx);
+                            }
                         }
                         Err(error) => {
                             view.message = Some(format!("Could not reconnect: {error:#}"))
@@ -1658,12 +1666,21 @@ impl MultiManagerView {
                 if current { match result {
                     Ok(plan) if view.snapshot.as_ref().is_some_and(|snapshot| plan.matches_snapshot(snapshot)) => {
                         let plan = Arc::new(plan);
+                        let bindings = if view.auto_save {
+                            plan.rows().iter()
+                                .filter(|row| !row.identities.is_empty())
+                                .filter_map(|row| checked::BindingRowReceipt::from_catalog(&plan, row.index))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let rows = plan.rows().iter().filter_map(|row| view.rows.get(row.index).cloned().map(|expected| PlacementOverlay {
                             index: row.index, revision, expected, source: OverlaySource::Catalog(plan.clone()),
                         })).collect::<Vec<_>>();
                         replace_restore_entries(&mut view.overlays, rows, |old| matches!(&old.source, OverlaySource::Reconnect(_) | OverlaySource::Catalog(_)));
                         let state = match plan.outcome { checked::ReconnectCatalogOutcome::Complete => "Reconnect complete", checked::ReconnectCatalogOutcome::Partial => "Reconnect partially complete", checked::ReconnectCatalogOutcome::NoMatch => "No windows matched" };
                         view.message = Some(format!("{state}: {} matched, {} missing, {} ambiguous, {} metadata mismatch, {} workspaces skipped.", plan.summary.reconnected + plan.summary.already_valid, plan.summary.missing, plan.summary.ambiguous, plan.summary.metadata_mismatch, plan.skipped));
+                        view.save_reconnected_bindings(bindings, cx);
                     }
                     Ok(_) => view.message = Some("Workspaces changed; reload before reconnecting.".into()),
                     Err(error) => view.message = Some(format!("Could not reconnect: {error:#}")),
@@ -1833,6 +1850,48 @@ impl MultiManagerView {
             Err(error) => self.message = Some(format!("Could not save window bindings: {error}")),
         }
         self.settle_wait(cx);
+        cx.notify();
+    }
+
+    fn save_reconnected_bindings(
+        &mut self,
+        rows: Vec<checked::BindingRowReceipt>,
+        cx: &mut Context<Self>,
+    ) {
+        if rows.is_empty() || self.pending || !self.open || !self.mount.is_current() {
+            return;
+        }
+        let (Some(snapshot), Some(binding_source)) =
+            (self.snapshot.clone(), self.binding_source.clone())
+        else {
+            return;
+        };
+        let Some(permit) = self.admission.admit() else { return; };
+        self.pending = true;
+        self.attempt = self.attempt.wrapping_add(1);
+        let attempt = self.attempt;
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let admission = self.admission.clone();
+        let settings_path = self.settings_path.clone();
+        let settings_paths = self.settings_paths.clone();
+        let task = cx.background_executor().spawn(async move {
+            let current = || worker_mount.is_current() && !admission.is_fenced();
+            let gate = super::external_launch::EffectGate::default();
+            let result = checked::update_binding_snapshot_checked(
+                &settings_path, &settings_paths, &snapshot, &binding_source, &rows,
+                &current, || gate.claim(&current), &checked::NativeRestore,
+            ).map_err(|error| format!("{error:#}"));
+            (permit, result)
+        });
+        cx.spawn(async move |weak, cx| {
+            let (_permit, result) = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if attempt_current(&mount, &view.mount, attempt, view.attempt) && view.pending {
+                    view.settle_binding_snapshot(result, cx);
+                }
+            });
+        }).detach();
         cx.notify();
     }
 

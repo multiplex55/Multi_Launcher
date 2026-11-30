@@ -148,3 +148,7 @@ The standalone Nextest build for `positional_group_updates_only_auto_save_slot` 
 ## Save on launcher exit
 
 The locked Windows artifact from `cc93b2705` with workspace exit saving applied had SHA-256 `DB602034E516A8D87383B5738A8935C5B487E6A22B013696568B8A103409B93B`. In the disposable profile, enabling Save on launcher exit in GPUI Settings left Auto-save disabled. Add Workspace showed Unsaved changes. Alt+F4 saved the draft before closing the process. The canonical file contained two workspaces and retained the original three members. With an external edit on disk, Alt+F4 left the process and draft open, reported the conflict, and preserved the external hash. Disabling the preference restored the existing Save or discard guard and left the hash unchanged. The fixture was restored. Binding persistence on exit and frontend restart remain separate from this ordinary exit replay.
+
+## Reconnect binding Auto-save
+
+The locked Windows artifact from `a65a7f1f0` with checked Reconnect Auto-save applied had SHA-256 `9E641026CEC66D2D16E602EB4A89841B627561A7F38C231F87B2DF84ED7B2F1A`. With Auto-save enabled, exact `mm reconnect` matched one owned Alpha window and saved its exact HWND. A second workspace had no live match and its existing saved binding record was unchanged. After an external append to the bindings file, Reconnect reported that the file had changed and left the external hash intact. The disposable profile was restored after exit. The shared writer regression remains pending for grouped Nextest verification.

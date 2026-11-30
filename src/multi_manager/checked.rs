@@ -166,6 +166,41 @@ pub fn save_binding_snapshot_checked(
     claim: impl Fn() -> bool,
     observer: &impl RestoreObserver,
 ) -> Result<BindingSaveResult> {
+    write_binding_snapshot_checked(settings_path, settings_paths, workspace_source, binding_source,
+        rows, BindingWrite::ReplaceCatalog, current, claim, observer)
+}
+
+/// Publish newly verified workspace rows without clearing saved, untouched rows.
+pub fn update_binding_snapshot_checked(
+    settings_path: &Path,
+    settings_paths: &crate::settings::MultiManagerPaths,
+    workspace_source: &CheckedWorkspaceSnapshot,
+    binding_source: &CheckedBindingSource,
+    rows: &[BindingRowReceipt],
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    observer: &impl RestoreObserver,
+) -> Result<BindingSaveResult> {
+    write_binding_snapshot_checked(settings_path, settings_paths, workspace_source, binding_source,
+        rows, BindingWrite::UpdateRows, current, claim, observer)
+}
+
+enum BindingWrite {
+    ReplaceCatalog,
+    UpdateRows,
+}
+
+fn write_binding_snapshot_checked(
+    settings_path: &Path,
+    settings_paths: &crate::settings::MultiManagerPaths,
+    workspace_source: &CheckedWorkspaceSnapshot,
+    binding_source: &CheckedBindingSource,
+    rows: &[BindingRowReceipt],
+    mode: BindingWrite,
+    current: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    observer: &impl RestoreObserver,
+) -> Result<BindingSaveResult> {
     crate::settings::store::with_checked_multi_manager_sources(
         settings_path, settings_paths, workspace_source.path(), binding_source.path(), |paths_current| {
             let _workspace_permit = crate::common::repair_watch::require_path_read(workspace_source.path())?;
@@ -211,6 +246,21 @@ pub fn save_binding_snapshot_checked(
                 let binding = snapshot.windows.iter().find(|binding| binding.window_id == *member).context("Binding could not be serialized")?;
                 anyhow::ensure!(unique_member(&original[*row], binding) == Some(*member), "Window identity is ambiguous");
             }
+            let snapshots = match mode {
+                BindingWrite::ReplaceCatalog => snapshots,
+                BindingWrite::UpdateRows => {
+                    let mut merged = binding_source.summary().unwrap_or_default().to_vec();
+                    merged.retain(|snapshot| {
+                        !unique_workspace(&original, snapshot).is_some_and(|index| seen_rows.contains(&index))
+                    });
+                    anyhow::ensure!(!merged.iter().flat_map(|row| &row.windows)
+                        .any(|member| seen_hwnds.contains(&member.hwnd)),
+                        "A live HWND is already saved to another workspace; review the binding snapshot");
+                    merged.extend(snapshots.into_iter().enumerate()
+                        .filter_map(|(index, snapshot)| seen_rows.contains(&index).then_some(snapshot)));
+                    merged
+                }
+            };
             let bytes = serde_json::to_vec_pretty(&snapshots)?;
             let claimed = std::cell::Cell::new(false);
             let final_current = || {
@@ -1461,6 +1511,17 @@ mod tests {
         assert!(restored.matches_binding_source(&saved.source));
         assert!(!restored.matches_binding_source(&binding_source));
         assert_eq!(std::fs::read(&workspace_path).unwrap(), original);
+
+        let untouched = saved.source.summary().unwrap()[1].clone();
+        let updated = update_binding_snapshot_checked(
+            &settings, &paths, &workspace_source, &saved.source, &rows[..1],
+            || true, || true, &observer,
+        ).unwrap();
+        let BindingSaveResult::Published(updated) = updated else { panic!("expected verified update") };
+        assert_eq!(updated.count, 1);
+        let merged = updated.source.summary().unwrap();
+        assert_eq!(merged.len(), 2);
+        assert!(merged.contains(&untouched));
     }
 
     #[test]
