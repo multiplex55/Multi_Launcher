@@ -16856,7 +16856,7 @@ fn settle_failed_gesture_show(visibility: &RootVisibility, revision: u64, native
 }
 
 #[cfg(windows)]
-fn activate_for_root_request(
+fn submit_root_activation_request(
     visibility: &RootVisibility,
     revision: u64,
     desired_visible: bool,
@@ -16887,7 +16887,7 @@ fn activate_for_root_request(
         tracing::debug!(%error, "GPUI foreground activation was refused");
         return false;
     }
-    current() && current_foreground_identity() == Some(target.identity)
+    current()
 }
 
 #[cfg(windows)]
@@ -19347,7 +19347,7 @@ pub(crate) fn run_foundation_window(
                         let activation_turn = turn.clone();
                         root_activation_accepted = cx.background_executor()
                             .spawn(async move {
-                                activate_for_root_request(
+                                submit_root_activation_request(
                                     &visibility,
                                     revision,
                                     desired_visible,
@@ -19364,12 +19364,12 @@ pub(crate) fn run_foundation_window(
                             if !turn.current() || turn.pending() || !visibility.is_current(revision, true) { continue; }
                             if was_visible {
                                 if let Some((issued, _)) = saved.as_mut() { *issued = revision; }
-                            } else if root_activation_accepted
-                                && current_foreground_identity() == Some(native_window.identity)
-                            {
-                                    *saved = snippet_origin
-                                        .filter(|_| foreground == foreground_before_transition && return_target == foreground && show_request_is_current)
-                                        .map(|origin| (revision, origin));
+                            } else if root_activation_accepted {
+                                // USER32 can accept activation before the target actually owns foreground.
+                                // Snippet admission checks its native host and the same visibility revision.
+                                *saved = snippet_origin
+                                    .filter(|_| foreground == foreground_before_transition && return_target == foreground && show_request_is_current)
+                                    .map(|origin| (revision, origin));
                             } else {
                                 *saved = None;
                             }
