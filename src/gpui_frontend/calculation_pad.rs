@@ -437,6 +437,7 @@ pub(super) struct CalculationPadView {
     results_scroll: ScrollHandle,
     find: find::FindOwner,
     format: format::FormatOwner,
+    config_open: bool,
     _editor_subscription: Subscription,
     session: Option<CalculationPadSession>,
     documents: Vec<calculation_pad::PadDocumentSummary>,
@@ -552,6 +553,7 @@ impl CalculationPadView {
             results_scroll: ScrollHandle::new(),
             find,
             format: format::FormatOwner::new(cx),
+            config_open: false,
             _editor_subscription: subscription,
             session: Some(session),
             documents: Vec::new(),
@@ -1487,6 +1489,7 @@ impl CalculationPadView {
         self.message = message;
         if close_settled {
             self.open = false;
+            self.config_open = false;
             self.result_context = None;
             self.result_focus.clear();
             self.owner.retire();
@@ -2429,7 +2432,7 @@ impl CalculationPadView {
         document_revision: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut controls = div().flex().gap_2();
+        let mut controls = div().flex().flex_wrap().gap_2();
         for (name, kind) in [
             ("Calculate", 0),
             ("Cancel", 1),
@@ -2534,18 +2537,26 @@ impl CalculationPadView {
                     if receipt.is_current() { view.document_command(DocumentCommand::Open(id), basis, pending, document_revision, window, cx); }
                 })));
         }
-        if pending.is_some() {
-            let mut decision = div().flex().gap_2().child(Label::new("Save changes before continuing?"));
-            for (label, choice) in [("Save", calculation_pad::TransitionDecision::Save), ("Discard", calculation_pad::TransitionDecision::Discard), ("Cancel", calculation_pad::TransitionDecision::Cancel)] {
-                let receipt = self.mount.clone();
-                decision = decision.child(Button::new(SharedString::from(format!("pad-decision-{label}"))).label(label)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if receipt.is_current() { view.document_command(DocumentCommand::Resolve(choice), basis, pending, document_revision, window, cx); }
-                    })));
-            }
-            documents = documents.child(decision);
-        }
         documents
+    }
+
+    #[inline(never)]
+    fn render_document_decision(
+        &self,
+        basis: Option<EvaluationBasis>,
+        pending: calculation_pad::PendingTransition,
+        document_revision: u64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut decision = div().flex().flex_wrap().gap_2().child(Label::new("Save changes before continuing?"));
+        for (label, choice) in [("Save", calculation_pad::TransitionDecision::Save), ("Discard", calculation_pad::TransitionDecision::Discard), ("Cancel", calculation_pad::TransitionDecision::Cancel)] {
+            let receipt = self.mount.clone();
+            decision = decision.child(Button::new(SharedString::from(format!("pad-decision-{label}"))).label(label)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current() { view.document_command(DocumentCommand::Resolve(choice), basis, Some(pending), document_revision, window, cx); }
+                })));
+        }
+        decision
     }
 
     #[inline(never)]
@@ -2785,8 +2796,6 @@ impl Render for CalculationPadView {
             .p_3()
             .w_full()
             .min_w(px(0.0))
-            .child(Label::new("Calculation Pad"))
-            .child(Label::new(format!("{name}{}", if dirty { " · Unsaved" } else { "" })))
             ;
         let target_presentation = match self.presentation {
             calculation_pad_host::Presentation::Attached => calculation_pad_host::Presentation::Popout,
@@ -2796,14 +2805,37 @@ impl Render for CalculationPadView {
             calculation_pad_host::Presentation::Attached => "Dock",
             calculation_pad_host::Presentation::Popout => "Pop Out",
         };
-        panel = panel.child(
-            Button::new("calculation-pad-change-window")
-                .label(target_label)
-                .disabled(host_transition_pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.request_transition(target_presentation, window, cx);
-                })),
-        );
+        let config_mount = self.mount.clone();
+        let config_open = self.config_open;
+        let toolbar = div().flex().flex_wrap().items_center().gap_2()
+            .child(
+                Button::new("calculation-pad-config")
+                    .label(if config_open { "Hide Config" } else { "Config Menu" })
+                    .disabled(host_transition_pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if config_mount.is_current()
+                            && config_mount.matches(&view.mount)
+                            && view.current(window, cx)
+                            && !view.transition_pending
+                        {
+                            view.config_open = !view.config_open;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(Label::new(format!("{name}{}", if dirty { " · Unsaved" } else { "" })))
+            .child(
+                Button::new("calculation-pad-change-window")
+                    .label(target_label)
+                    .disabled(host_transition_pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.request_transition(target_presentation, window, cx);
+                    })),
+            );
+        panel = panel.child(toolbar);
+        if let Some(decision) = pending {
+            panel = panel.child(self.render_document_decision(basis, decision, document_revision, cx));
+        }
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         let source = div()
             .flex()
@@ -2831,9 +2863,13 @@ impl Render for CalculationPadView {
         }
         let results = self.render_results(results, displayed, pending.is_some(), current_evaluation, stale, cx);
         panel = panel.child(div().flex().gap_3().w_full().child(source).child(results));
-        panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
         panel = panel.child(self.render_controls(basis, policy, controls_pending, current_evaluation, pending, document_revision, cx));
-        panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
+        if config_open || self.format.busy || self.format.dirty() {
+            panel = panel.child(self.format_panel(basis, has_precision, has_percent, controls_pending, cx));
+        }
+        if config_open {
+            panel = panel.child(self.render_documents(basis, pending, controls_pending, document_revision, cx));
+        }
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }

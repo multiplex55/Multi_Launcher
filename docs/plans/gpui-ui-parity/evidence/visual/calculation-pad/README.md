@@ -16,3 +16,8 @@ The corrected GPUI candidate built over `16e572387` used SHA-256 `6A447FDE7F17AA
 The side-by-side candidate built over `4c4e555eb` used SHA-256 `A4077D58CD09A938D9C2E497D26E544E242EC172ACADE021EE6585B97F2D0FD1`. At the same default attached size, Source and Results showed both inputs and both values without scrolling. Dirty Pop Out retained the two-line calculation and its results. Dock retired the native window and restored both values in the attached Pad. Compact resizing and stock Config Menu grouping remain open.
 
 - [GPUI side-by-side two-line calculation](gpui/two-line-side-by-side.jpg)
+
+The Config disclosure candidate built over `2c4e38950` used SHA-256 `9BEE1636C4B01F711CE2DAE541C62EDA51DB41B8F9A102589A48EFE107717C80`. The Windows replay opened and hid Number format and Saved Pads, and resized the attached Pad to approximately 624 × 446 physical pixels. With Config closed, the two results stayed visible and their actions wrapped within Results. Closing the dirty Pad displayed Discard above the panes. Discard closed the Pad while leaving Search open.
+
+- [GPUI with Config closed](gpui/two-line-config-collapsed.jpg)
+- [GPUI compact view with wrapped result actions](gpui/two-line-config-compact.jpg)
