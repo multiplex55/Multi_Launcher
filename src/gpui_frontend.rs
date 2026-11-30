@@ -18863,8 +18863,7 @@ pub(crate) fn run_foundation_window(
                                         root.floating_workspace.mount(key, mount);
                                         if root.floating_workspace.raise(key) {
                                             utility_focus_delivered = view.update(cx, |tool, cx| {
-                                                tool.focus_host(window, cx);
-                                                tool.contains_focus(window, cx)
+                                                tool.focus_dock_frame(window, cx)
                                             }) && receipt.is_current()
                                                 && root.floating_workspace.is_mounted(key, mount)
                                                 && root.floating_workspace.focused_window() == Some(key)

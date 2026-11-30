@@ -865,6 +865,11 @@ impl TimerView {
         (self.host.window_id() == window && self.mount.is_current()).then(|| self.body_scroll.clone())
     }
 
+    pub(super) fn focus_dock_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.frame_focus.focus(window, cx);
+        self.frame_focus.is_focused(window)
+    }
+
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let window_id = window.window_handle().window_id();
         let staged = self.rehosting && self.pending_transfer.as_ref().is_some_and(|prepared| {
@@ -922,19 +927,6 @@ impl TimerView {
         else if self.resize_focus.is_focused(window) { timer_host::FocusTarget::Resize }
         else if self.title_focus.is_focused(window) { timer_host::FocusTarget::Title }
         else { timer_host::FocusTarget::Panel }
-    }
-
-    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        if self.focus.is_focused(window) || self.focus.contains_focused(window, cx)
-            || self.frame_focus.is_focused(window) || self.frame_focus.contains_focused(window, cx)
-            || self.title_focus.is_focused(window) || self.title_focus.contains_focused(window, cx)
-            || self.resize_focus.is_focused(window)
-        { return true; }
-        let inputs = self.pending_transfer.as_ref().filter(|prepared| {
-            prepared.destination_window.window_id() == window.window_handle().window_id()
-                && prepared.destination.is_current()
-        }).map(|prepared| prepared.inputs.clone()).unwrap_or_else(|| self.inputs());
-        inputs.ordered().iter().any(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub(super) fn frame_should_render(&self, root_window: WindowId) -> bool {
