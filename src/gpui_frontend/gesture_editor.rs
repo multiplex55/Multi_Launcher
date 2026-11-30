@@ -25,33 +25,18 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
 const TITLE_HEIGHT: f32 = 36.0;
 
 fn collapsed_geometry(
-    mut fitted: floating_workspace::FittedFloatingRect,
+    fitted: floating_workspace::FittedFloatingRect,
     available: AppliedWindowSize,
     collapsed: bool,
 ) -> floating_workspace::FittedFloatingRect {
-    if collapsed {
-        fitted.fitted = floating_workspace::fit_rect(
-            floating_workspace::FloatingRect {
-                x: fitted.requested.x,
-                y: fitted.requested.y,
-                width: fitted.requested.width,
-                height: TITLE_HEIGHT,
-            },
-            available,
-        );
-    }
-    fitted
+    if collapsed { fitted.fit_title_only(TITLE_HEIGHT, available) } else { fitted }
 }
 
 fn title_drag_geometry(
-    mut fitted: floating_workspace::FittedFloatingRect,
+    fitted: floating_workspace::FittedFloatingRect,
     collapsed: bool,
 ) -> floating_workspace::FittedFloatingRect {
-    if collapsed {
-        fitted.requested.width = fitted.fitted.width;
-        fitted.requested.height = fitted.fitted.height;
-    }
-    fitted
+    if collapsed { fitted.drag_visible_size() } else { fitted }
 }
 
 #[derive(Clone)]

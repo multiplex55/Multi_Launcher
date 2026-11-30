@@ -160,6 +160,8 @@ fn focus_out_revokes(started: bool, launcher_foreground: bool) -> bool {
     !started || launcher_foreground
 }
 
+const TITLE_HEIGHT: f32 = 36.0;
+
 pub(super) const WAIT: &str = "Save or discard the MultiManager workspace or paths draft before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 352.0,
@@ -309,6 +311,8 @@ pub(super) struct MultiManagerView {
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     title_close_focus: FocusHandle,
+    collapse_focus: FocusHandle,
+    collapsed: bool,
     resize_focus: FocusHandle,
     snapshot_focus: FocusHandle,
     all_home_focus: FocusHandle,
@@ -1064,6 +1068,8 @@ impl MultiManagerView {
             mount,
             focus: cx.focus_handle(),
             title_close_focus: cx.focus_handle(),
+            collapse_focus: cx.focus_handle(),
+            collapsed: false,
             resize_focus: cx.focus_handle(),
             snapshot_focus: cx.focus_handle(),
             all_home_focus: cx.focus_handle(),
@@ -1180,6 +1186,7 @@ impl MultiManagerView {
     pub(super) fn owns_floating_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
             || self.title_close_focus.is_focused(window)
+            || self.collapse_focus.is_focused(window)
             || self.resize_focus.is_focused(window)
     }
     pub(super) fn pane_focus_handle(&self) -> FocusHandle {
@@ -1215,6 +1222,25 @@ impl MultiManagerView {
             self.focus_content(window, cx);
         }
     }
+    fn collapse_button(&self, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) -> Button {
+        Button::new("multi-manager-window-collapse")
+            .label(if self.collapsed { "▸" } else { "▾" })
+            .accessibility_label(if self.collapsed { "Expand MultiManager window" } else { "Collapse MultiManager window" })
+            .small()
+            .track_focus(&self.collapse_focus)
+            .tab_stop(true)
+            .disabled(self.pending || self.editing() || self.review.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !view.pending && !view.editing() && view.review.is_none()
+                    && view.floating_mount_is_current(mount) && view.current(window, cx)
+                {
+                    view.collapsed = !view.collapsed;
+                    view.collapse_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
+    }
+
     fn floating_close_button(
         &mut self,
         key: floating_workspace::FloatingWindowKey,
@@ -1976,6 +2002,7 @@ impl MultiManagerView {
         let owns = self.owns_floating_focus(window, cx);
         let focus = self.focus.clone();
         let title_close_focus = self.title_close_focus.clone();
+        let collapse_focus = self.collapse_focus.clone();
         let resize_focus = self.resize_focus.clone();
         let root = self.root.clone();
         let entity = cx.entity_id();
@@ -2033,6 +2060,7 @@ impl MultiManagerView {
                     && window.focused(cx).is_none_or(|current| {
                         focus.contains(&current, window)
                             || title_close_focus.contains(&current, window)
+                            || collapse_focus.contains(&current, window)
                             || resize_focus.contains(&current, window)
                     });
                 if valid {
@@ -3173,6 +3201,7 @@ impl RootWindow {
                     view.mount = view.owner.attach();
                     view.reload(cx);
                 }
+                view.collapsed = false;
                 view.focus_content(window, cx);
             });
             view
@@ -3270,6 +3299,8 @@ impl AttachedFrame {
                 .preferred_size(*key, FLOATING_DEFAULT_SIZE),
             available,
         )?;
+        let collapsed = view.read(cx).collapsed;
+        let fitted = if collapsed { fitted.fit_title_only(TITLE_HEIGHT, available) } else { fitted };
         let title_capture = root.floating_workspace.reserve_capture(
             *key,
             *mount,
@@ -3307,13 +3338,14 @@ pub(super) fn floating_frame(
     window: &Window,
     cx: &mut Context<RootWindow>,
 ) -> AnyElement {
+    let collapsed = view.read(cx).collapsed;
     let resize_focus = view.read(cx).resize_focus_handle();
     let pane_focus = view.read(cx).pane_focus_handle();
     let body_scroll = view.read(cx).floating_body_scroll_handle();
     let title_payload = super::FloatingWorkspacePointerPayload {
         capture: title_capture,
         resize: None,
-        geometry: fitted,
+        geometry: if collapsed { fitted.drag_visible_size() } else { fitted },
     };
     let title_mouse_down = title_payload.clone();
     let title_drag = title_payload;
@@ -3324,7 +3356,9 @@ pub(super) fn floating_frame(
     };
     let resize_mouse_down = resize_payload.clone();
     let resize_drag = resize_payload;
-    let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
+    let (collapse_button, close_button) = view.update(cx, |view, cx| {
+        (view.collapse_button(mount, cx), view.floating_close_button(key, mount, cx))
+    });
     let title_bar = div()
         .id("multi-manager-floating-titlebar")
         .role(Role::Group)
@@ -3333,7 +3367,7 @@ pub(super) fn floating_frame(
         .flex_shrink_0()
         .items_center()
         .w_full()
-        .h(px(36.0))
+        .h(px(TITLE_HEIGHT))
         .px(px(metrics.panel_padding))
         .gap_2()
         .bg(appearance::to_hsla(palette.panel_surface))
@@ -3362,6 +3396,7 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("MultiManager").text_size(px(metrics.heading_text_size))),
         )
+        .child(collapse_button)
         .child(close_button);
     let resize_handle = div()
         .id("multi-manager-floating-resize-handle")
@@ -3425,7 +3460,7 @@ pub(super) fn floating_frame(
             .min_h(px(0.0))
             .min_w(px(0.0))
             .overflow_hidden()
-            .child(
+            .children((!collapsed).then(||
                 div()
                     .id("multi-manager-floating-body-scroll")
                     .flex()
@@ -3435,9 +3470,9 @@ pub(super) fn floating_frame(
                     .min_w(px(0.0))
                     .overflow_y_scroll()
                     .track_scroll(&body_scroll)
-                    .child(view.clone()),
-            )
-            .child(resize_handle),
+                    .child(view.clone())
+            ))
+            .children((!collapsed).then_some(resize_handle)),
     )
     .track_focus(&pane_focus)
     .key_context("MultiManagerPane")

@@ -97,6 +97,19 @@ pub(super) struct FittedFloatingRect {
     pub fitted: FloatingRect,
 }
 
+impl FittedFloatingRect {
+    pub fn fit_title_only(mut self, title_height: f32, viewport: AppliedWindowSize) -> Self {
+        self.fitted = fit_rect(FloatingRect { height: title_height, ..self.requested }, viewport);
+        self
+    }
+
+    pub fn drag_visible_size(mut self) -> Self {
+        self.requested.width = self.fitted.width;
+        self.requested.height = self.fitted.height;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ActivePointerCapture {
     pub payload: PointerCapturePayload,
