@@ -271,7 +271,8 @@ pub(super) struct MultiManagerView {
     review: Option<Review>,
     review_epoch: u64,
     rename_epoch: u64,
-    expanded: HashSet<usize>,
+    expansion_overrides: HashSet<usize>,
+    all_expanded: bool,
     message: Option<String>,
     focus_guard: Option<Subscription>,
     activation_guard: Option<Subscription>,
@@ -884,7 +885,8 @@ impl MultiManagerView {
             review: None,
             review_epoch: 0,
             rename_epoch: 0,
-            expanded: HashSet::new(),
+            expansion_overrides: HashSet::new(),
+            all_expanded: false,
             message: None,
             focus_guard: None,
             activation_guard: None,
@@ -1401,7 +1403,7 @@ impl MultiManagerView {
                             view.revision = view.revision.wrapping_add(1);
                             view.rename = None;
                             view.review = None;
-                            view.expanded.clear();
+                            view.expansion_overrides.clear();
                             view.message = None;
                         }
                         Err(error) => {
@@ -1693,7 +1695,7 @@ impl MultiManagerView {
         self.pending = false;
         discard_draft(&mut self.rows, self.snapshot.as_ref());
         self.revision = self.revision.wrapping_add(1);
-        self.expanded.clear();
+        self.expansion_overrides.clear();
         self.name
             .update(cx, |name, cx| name.set_value(String::new(), window, cx));
         self.rename = None;
@@ -1859,13 +1861,13 @@ impl MultiManagerView {
                 self.overlays.clear();
                 self.rows.swap(index, index - 1);
                 self.revision = self.revision.wrapping_add(1);
-                self.expanded.clear();
+                self.expansion_overrides.clear();
             }
             RowAction::Down if index + 1 < self.rows.len() => {
                 self.overlays.clear();
                 self.rows.swap(index, index + 1);
                 self.revision = self.revision.wrapping_add(1);
-                self.expanded.clear();
+                self.expansion_overrides.clear();
             }
             RowAction::Delete => {
                 self.review_epoch = self.review_epoch.wrapping_add(1);
@@ -1877,8 +1879,8 @@ impl MultiManagerView {
                 self.review_cancel.focus(window, cx);
             }
             RowAction::Expand => {
-                if !self.expanded.remove(&index) {
-                    self.expanded.insert(index);
+                if !self.expansion_overrides.remove(&index) {
+                    self.expansion_overrides.insert(index);
                 }
             }
             RowAction::Reconnect => self.reconnect(index, expected, revision, window, cx),
@@ -2029,7 +2031,7 @@ impl MultiManagerView {
                                     view.rows.remove(*index);
                                     view.overlays.clear();
                                     view.revision = view.revision.wrapping_add(1);
-                                    view.expanded.clear();
+                                    view.expansion_overrides.clear();
                                     view.review = None;
                                     if view.focus.contains_focused(window, cx) {
                                         view.focus.focus(window, cx);
@@ -2163,149 +2165,8 @@ impl MultiManagerView {
 
     #[inline(never)]
     fn render_workspaces(&self, mut panel: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        let issued_revision = self.revision;
-        let issued_attempt = self.attempt;
-        let issued_overlay_revision = self.overlay_revision;
-        let snapshot_available = self.snapshot_available();
-        let all_home_available = self.workspace_ready && !self.pending && !self.dirty()
-            && !self.editing() && self.review.is_none() && self.capture_slot.is_none()
-            && self.snapshot.is_some() && self.rows.iter().enumerate().any(|(index, row)|
-                select_overlay(&self.overlays, index, row, self.revision).is_some());
-        let mount = self.mount.clone();
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    Button::new("mm-add")
-                        .label("Add Workspace")
-                        .small()
-                        .disabled(self.pending || self.snapshot.is_none())
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current()
-                                    && mount.matches(&view.mount)
-                                    && view.revision == issued_revision
-                                    && !view.pending
-                                    && view.review.is_none()
-                                    && !view.editing()
-                                    && view.snapshot.is_some()
-                                    && view.current(window, cx)
-                                {
-                                    view.retire_auto_reconnect();
-                                    view.rows.push(MmWorkspace {
-                                        id: new_workspace_id(),
-                                        name: "New Workspace".into(),
-                                        ..Default::default()
-                                    });
-                                    view.overlays.clear();
-                                    view.revision = view.revision.wrapping_add(1);
-                                    cx.notify();
-                                }
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("mm-save")
-                        .label("Save")
-                        .small()
-                        .disabled(self.pending || !self.dirty())
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current()
-                                    && mount.matches(&view.mount)
-                                    && view.revision == issued_revision
-                                {
-                                    view.save(window, cx);
-                                }
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("mm-reload")
-                        .label("Reload")
-                        .small()
-                        .disabled(self.pending)
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if !mount.is_current()
-                                    || !mount.matches(&view.mount)
-                                    || view.revision != issued_revision
-                                    || view.pending
-                                    || view.review.is_some()
-                                    || view.editing()
-                                    || !view.current(window, cx)
-                                {
-                                    return;
-                                }
-                                if view.dirty() {
-                                    view.review_epoch = view.review_epoch.wrapping_add(1);
-                                    view.review = Some(Review::Reload);
-                                    view.review_cancel.focus(window, cx);
-                                    cx.notify();
-                                } else {
-                                    view.retire_auto_reconnect();
-                                    view.reload(cx);
-                                }
-                            })
-                        }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("mm-save-hwnd-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
-                        .label("Save HWND Snapshot")
-                        .small()
-                        .track_focus(&self.snapshot_focus)
-                        .tab_stop(true)
-                        .disabled(!snapshot_available)
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current() && mount.matches(&view.mount)
-                                    && view.revision == issued_revision && view.attempt == issued_attempt
-                                    && view.overlay_revision == issued_overlay_revision
-                                {
-                                    view.save_binding_snapshot(window, cx);
-                                }
-                            })
-                        }),
-                )
-                .child(
-                    Button::new("mm-reconnect-windows")
-                        .label("Reconnect Windows")
-                        .small()
-                        .disabled(self.pending || self.dirty() || self.snapshot.is_none())
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current() && mount.matches(&view.mount) && view.revision == issued_revision {
-                                    view.start_catalog(None, window, cx);
-                                }
-                            })
-                        }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
-                        .label("Send All Home")
-                        .small()
-                        .track_focus(&self.all_home_focus)
-                        .tab_stop(true)
-                        .disabled(!all_home_available)
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current() && mount.matches(&view.mount)
-                                    && view.revision == issued_revision && view.attempt == issued_attempt
-                                    && view.overlay_revision == issued_overlay_revision {
-                                    view.move_all_home(window, cx);
-                                }
-                            })
-                        }),
-                ),
-        );
+        let toolbar = self.render_operation_buttons(cx);
+        panel = panel.child(toolbar.child(self.render_expand_button(cx)));
         if self.capture_slot.is_some() {
             let capture_mount = self.mount.clone();
             let capture_attempt = self.attempt;
@@ -2333,6 +2194,173 @@ impl MultiManagerView {
             panel = panel.child(Label::new("No workspaces."));
         }
         panel.child(WorkspaceCards { view: cx.weak_entity() })
+    }
+
+    #[inline(never)]
+    fn render_operation_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let issued_revision = self.revision;
+        let issued_attempt = self.attempt;
+        let issued_overlay_revision = self.overlay_revision;
+        let snapshot_available = self.snapshot_available();
+        let all_home_available = self.workspace_ready && !self.pending && !self.dirty()
+            && !self.editing() && self.review.is_none() && self.capture_slot.is_none()
+            && self.snapshot.is_some() && self.rows.iter().enumerate().any(|(index, row)|
+                select_overlay(&self.overlays, index, row, self.revision).is_some());
+        let mount = self.mount.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(
+                Button::new("mm-add")
+                    .label("Add Workspace")
+                    .small()
+                    .disabled(self.pending || self.snapshot.is_none())
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if mount.is_current()
+                                && mount.matches(&view.mount)
+                                && view.revision == issued_revision
+                                && !view.pending
+                                && view.review.is_none()
+                                && !view.editing()
+                                && view.snapshot.is_some()
+                                && view.current(window, cx)
+                            {
+                                view.retire_auto_reconnect();
+                                view.rows.push(MmWorkspace {
+                                    id: new_workspace_id(),
+                                    name: "New Workspace".into(),
+                                    ..Default::default()
+                                });
+                                view.overlays.clear();
+                                view.revision = view.revision.wrapping_add(1);
+                                cx.notify();
+                            }
+                        })
+                    }),
+            )
+            .child(
+                Button::new("mm-save")
+                    .label("Save")
+                    .small()
+                    .disabled(self.pending || !self.dirty())
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if mount.is_current()
+                                && mount.matches(&view.mount)
+                                && view.revision == issued_revision
+                            {
+                                view.save(window, cx);
+                            }
+                        })
+                    }),
+            )
+            .child(
+                Button::new("mm-reload")
+                    .label("Reload")
+                    .small()
+                    .disabled(self.pending)
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if !mount.is_current()
+                                || !mount.matches(&view.mount)
+                                || view.revision != issued_revision
+                                || view.pending
+                                || view.review.is_some()
+                                || view.editing()
+                                || !view.current(window, cx)
+                            {
+                                return;
+                            }
+                            if view.dirty() {
+                                view.review_epoch = view.review_epoch.wrapping_add(1);
+                                view.review = Some(Review::Reload);
+                                view.review_cancel.focus(window, cx);
+                                cx.notify();
+                            } else {
+                                view.retire_auto_reconnect();
+                                view.reload(cx);
+                            }
+                        })
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!("mm-save-hwnd-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
+                    .label("Save HWND Snapshot")
+                    .small()
+                    .track_focus(&self.snapshot_focus)
+                    .tab_stop(true)
+                    .disabled(!snapshot_available)
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if mount.is_current() && mount.matches(&view.mount)
+                                && view.revision == issued_revision && view.attempt == issued_attempt
+                                && view.overlay_revision == issued_overlay_revision
+                            {
+                                view.save_binding_snapshot(window, cx);
+                            }
+                        })
+                    }),
+            )
+            .child(
+                Button::new("mm-reconnect-windows")
+                    .label("Reconnect Windows")
+                    .small()
+                    .disabled(self.pending || self.dirty() || self.snapshot.is_none())
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if mount.is_current() && mount.matches(&view.mount) && view.revision == issued_revision {
+                                view.start_catalog(None, window, cx);
+                            }
+                        })
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
+                    .label("Send All Home")
+                    .small()
+                    .track_focus(&self.all_home_focus)
+                    .tab_stop(true)
+                    .disabled(!all_home_available)
+                    .on_click({
+                        let mount = mount.clone();
+                        cx.listener(move |view, _, window, cx| {
+                            if mount.is_current() && mount.matches(&view.mount)
+                                && view.revision == issued_revision && view.attempt == issued_attempt
+                                && view.overlay_revision == issued_overlay_revision {
+                                view.move_all_home(window, cx);
+                            }
+                        })
+                    }),
+            )
+    }
+
+    #[inline(never)]
+    fn render_expand_button(&self, cx: &mut Context<Self>) -> Button {
+        let mount = self.mount.clone();
+        let issued_revision = self.revision;
+        Button::new("mm-expand-all")
+            .label(if self.all_expanded { "Collapse All" } else { "Expand All" })
+            .small()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current()
+                    && mount.matches(&view.mount)
+                    && view.revision == issued_revision
+                    && view.current(window, cx)
+                    && view.review.is_none()
+                    && !view.editing()
+                {
+                    view.all_expanded = !view.all_expanded;
+                    view.expansion_overrides.clear();
+                    cx.notify();
+                }
+            }))
     }
 
     #[inline(never)]
@@ -2426,7 +2454,7 @@ impl MultiManagerView {
                     }
                 )));
             }
-            if self.expanded.contains(&index) {
+            if self.all_expanded != self.expansion_overrides.contains(&index) {
                 card = card.child(Label::new(format!(
                     "Workspace ID: {} · Home: {:?} · Target: {:?}",
                     row.id, row.home_rect, row.target_rect
