@@ -1070,3 +1070,7 @@ The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86
 ## P0.07 Windows Clipboard Modify Load, Apply and Undo
 
 On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, `cm` opened the attached Modify pane with the known Windows clipboard text `Gpui cLip 17` in Source. Adding Uppercase yielded the exact preview `GPUI CLIP 17`. Apply published that preview to the system clipboard. After closing the pane, the stock `cm undo` Search result restored the exact mixed-case source. The previous Windows clipboard text was restored after the replay.
+
+## P0.07 Windows Clipboard Modify changed-clipboard review
+
+On the same locked Windows executable, the attached Modify pane loaded `Review sOurce 29` and previewed `REVIEW SOURCE 29`. After a separate process replaced the clipboard with `External cHange 41`, Apply opened the changed-clipboard review. Cancel preserved the external text. Retrying Apply and explicitly selecting Overwrite clipboard published the exact preview. The stock `cm undo` Search action restored the external text displaced by the confirmed overwrite. The original Windows clipboard text was restored after the replay.
