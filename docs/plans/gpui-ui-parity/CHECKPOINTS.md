@@ -2952,3 +2952,9 @@ The Windows Search route reproduced a main-thread stack overflow after entering 
 ## P0.10 MultiManager render recovery and compact toolbar
 
 The stock Windows Search route and Add Workspace each reproduced a main-thread stack overflow in intermediate GPUI candidates. The attached frame, editor panels and populated card list now build across separate render boundaries. The locked launcher build passed in 47.55 seconds. The Windows replay verified the compact 352 × 420 frame, Add Workspace and its scoped dirty Close and Discard decision. Remaining stock toolbar actions and native capture, reconnect and placement replay are open. [Paired Windows evidence](evidence/visual/multi-manager/README.md)
+
+## P0.03 and P0.06 attached Folder Repair
+
+Direct Search, its row context menu and Omni Search dispatch an exact live saved Folder record into the compact attached Repair Target form. The shared repair coordinator applies the checked replacement and publishes the Folder snapshot. GPUI refreshes the current Search projection and applies the committed ranking-key update.
+
+The final locked Windows build passed in 43.77 seconds. Three focused action sheet and context menu tests passed in Nextest run `260f2f7d-6afc-455e-a249-57ad2f94272b`. Paired Windows evidence covers the attached presentation, native picker Cancel and selection, form Cancel, stale refusal, exact persistence and refreshed direct and Omni results. Cross-store reference replay and native Explorer drop remain open. [Paired Folder Repair evidence](evidence/visual/folder-repair/README.md)

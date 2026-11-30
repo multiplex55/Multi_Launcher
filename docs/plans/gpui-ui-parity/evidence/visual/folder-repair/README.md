@@ -1,9 +1,18 @@
 # Folder Repair
 
-Windows stock egui and GPUI ran on locked executable SHA-256 `35BB880A31A89611C55C065B3D4C1755327D7E8B28AF18652E455EE58E7772E0` with the 1516 × 937 dark launcher and both Paste Sequence shortcuts disabled. The disposable catalog has one saved alias pointing to a missing directory and one separate existing replacement directory.
+GUI IDs `universal-action-sheet`, `launcher-result-context-menu` and `add-action` cover the entry routes and retained form. Captured on November 30, 2026 at 100% Windows display scaling with a 1516 × 937 physical-pixel launcher, dark theme and both Paste Sequence shortcuts disabled. The disposable catalog contained one saved alias pointing to a missing directory and a separate existing replacement directory.
 
-Search `f Folder Repair Replay 173`, select the row and press Ctrl+Enter. Stock Repair target opens a floating form with the saved label, alias and original path, an empty replacement path, Choose folder, Confirm repair and Cancel. Confirming a typed existing replacement updated the canonical path and preserved the alias.
+The stock capture and initial GPUI comparison use the locked executable SHA-256 `35BB880A31A89611C55C065B3D4C1755327D7E8B28AF18652E455EE58E7772E0` with source represented by `41d892b20`. The corrected GPUI capture uses the source in this implementation checkpoint and locked `fast-dev` executable SHA-256 `AE6AD6142F76CC985BD0990E75769E6E6C3FE48552F18837A634FA53559F23A7`.
+
+Search `f Folder Repair Replay 173`, select the row and press Ctrl+Enter. Repair target opens an attached floating form with the saved label, alias and original path above the blank replacement input. Choose folder sits below the input, with Confirm repair and Cancel together in the footer. Stock measured approximately 340 × 420 physical pixels and GPUI measured 380 × 420. GPUI wraps the long path at the wider body width, uses the standard workspace header and gives Choose folder the available row width. Both keep the same field and action order and keep the form separate from Search.
 
 - [Stock missing-folder repair form](egui/missing-folder.jpg)
+- [GPUI missing-folder repair form](gpui/missing-folder.jpg)
 
-GPUI showed Set Alias and Remove Folder for the same missing row. The action sheet did not expose Repair, and the restored fixture bytes stayed unchanged. The stock executor resolves the exact live Folder entry and dispatches the shared selected-target repair transaction. GPUI needs that admission and the folder-specific picker and apply path in its retained repair editor.
+The first GPUI replay showed Set Alias and Remove Folder. The first candidate that exposed Repair reproduced a main-thread stack overflow opening the form. Separating the ordinary App form and the repair body, path controls and footer into distinct render functions corrected it on the same route.
+
+The corrected GPUI replay opened Repair through Ctrl+Enter and the exact row's right-click menu. Cancelling the owned native picker retained the form and blank path. Cancelling the form returned to Search and preserved the original store bytes. Confirming a typed replacement updated the single record's path, preserved the label and alias, and refreshed and refocused Search. The replacement directory did not open. Stock egui had already committed the same fixture change on its own replay.
+
+A separate GPUI replay selected the replacement in the native folder picker. Selection populated the retained field without changing the store. An external alias edit made the open draft stale. Confirm refused the stale request, retained the replacement field and preserved the external edit byte for byte.
+
+The `o Folder Repair Replay 173` replay selected the exact Folder row alongside the Calendar command, repaired it via Ctrl+Enter and returned the new path under the unchanged Omni query. Broader cross-store repair acceptance remains open.

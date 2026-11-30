@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Favorite(Action), FolderAlias, FolderRemove, BookmarkAlias, BookmarkRemove }
+pub(super) enum Choice { Favorite(Action), FolderAlias, FolderRemove, FolderRepair, BookmarkAlias, BookmarkRemove }
 
 pub(super) fn direct_kind(result: &LauncherSearchResult, folder_current: bool, bookmark_current: bool) -> (bool, bool) {
     (matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folders") && folder_current,
@@ -13,6 +13,7 @@ pub(super) fn authoring_choice(operation: &UniversalActionOperation, action: &Ac
     if !action_sheet::child_authoring_choice(operation, action, folder, bookmark) { return None; }
     match operation {
         UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { .. }) => Some(Choice::FolderAlias),
+        UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { .. }) => Some(Choice::FolderRepair),
         UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(_)), .. } => Some(Choice::FolderRemove),
         UniversalActionOperation::UiIntent(UniversalUiIntent::OpenBookmarkAlias { .. }) => Some(Choice::BookmarkAlias),
         UniversalActionOperation::Command { command: Command::Storage(StorageCommand::BookmarkRemove(_)), .. } => Some(Choice::BookmarkRemove),

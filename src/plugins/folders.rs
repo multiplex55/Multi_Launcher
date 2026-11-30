@@ -29,9 +29,9 @@ fn bump_folders_version() {
 /// Legacy search rows contain only a display label and path. Repair needs the
 /// complete saved record and rejects rows that are ambiguous or no longer
 /// match the live folder snapshot.
-pub(crate) fn unique_entry_for_result(
+pub fn repair_target_for_result(
     action: &Action,
-) -> Result<(FolderEntry, usize, u64), &'static str> {
+) -> Result<crate::target_repair::SelectedTarget, &'static str> {
     if action.args.is_some() || action.action != action.desc {
         return Err("The folder result is no longer available for repair.");
     }
@@ -53,7 +53,9 @@ pub(crate) fn unique_entry_for_result(
     if matches.next().is_some() {
         return Err("This folder result is ambiguous; select it from the folder list.");
     }
-    Ok((entry, index, after))
+    Ok(crate::target_repair::SelectedTarget::folder_at_version(
+        entry, index, after,
+    ))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]

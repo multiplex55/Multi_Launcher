@@ -12,6 +12,8 @@ Select `target_repair_ui_uses_explicit_typed_picker_and_confirm`, `target_repair
 
 Add and checked Edit now open a separate attached form while keeping the App Editor catalog, filter and list mounted. The form retains the checked draft and native Browse owner across Save and Cancel. The saved catalog Repair action uses the shared checked transaction, with focused evidence. Matched Windows replay and remaining stock Repair entry points remain open. [App Repair checkpoint](../CHECKPOINTS.md#p002g06-checked-app-editor-repair-target) [App authoring frame checkpoint](../CHECKPOINTS.md#p002g06-standalone-attached-add-and-edit-app)
 
+The exact Folder Search result opens the compact attached Repair Target form from Ctrl+Enter and the direct row context menu. The form uses the shared repair transaction and the owned native folder picker. The Windows replay covered cancellation, native selection, stale refusal, exact persistence and Search focus restoration. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
+
 ## First native Add App packet
 
 1. Move Add App candidate validation into `src/actions` and reuse it from the existing egui Add adapter. Require an existing nonempty Path, retain Label and Description exactly, and keep exact nonblank Args when enabled. Add appends one row through `actions::update_actions`, including duplicate labels or paths. Preserve the egui indexed-tail publication and the separate Edit and Repair owners.

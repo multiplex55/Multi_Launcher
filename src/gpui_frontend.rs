@@ -6447,12 +6447,14 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, add_action::FLOATING_DEFAULT_SIZE),
             )),
-            floating_workspace::FloatingWindowKey::AppEditorForm(_) => Some((
-                add_action::FORM_FLOATING_MIN_SIZE,
-                add_action::FORM_FLOATING_MAX_SIZE,
-                self.floating_workspace
-                    .preferred_size(key, add_action::FORM_FLOATING_DEFAULT_SIZE),
-            )),
+            floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                let (minimum, default) = self.app_editor.form_sizes();
+                Some((
+                    minimum,
+                    add_action::FORM_FLOATING_MAX_SIZE,
+                    self.floating_workspace.preferred_size(key, default),
+                ))
+            }
             floating_workspace::FloatingWindowKey::FolderBookmarkForm(_) => Some((
                 folder_bookmark_forms::FLOATING_MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
@@ -10013,6 +10015,9 @@ impl RootWindow {
                                     let action = &receipt.result.action;
                                     let remove = matches!(&choice, context_authoring::Choice::FolderRemove | context_authoring::Choice::BookmarkRemove);
                                     match choice {
+                                        context_authoring::Choice::FolderRepair
+                                            if root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>
+                                            root.open_folder_repair(action, focus, window, cx),
                                         context_authoring::Choice::FolderAlias | context_authoring::Choice::FolderRemove
                                             if !root.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
                                                 && root.search_catalog.providers.folder_row_is_current(query, action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()) =>

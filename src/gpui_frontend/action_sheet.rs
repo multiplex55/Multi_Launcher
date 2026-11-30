@@ -59,6 +59,8 @@ fn alias_origin_matches(origin: &LauncherResultOrigin, source: multi_launcher::p
 
 pub(super) fn child_authoring_choice(operation: &UniversalActionOperation, action: &Action, folder: bool, bookmark: bool) -> bool {
     match operation {
+        UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action: candidate }) =>
+            folder && candidate == action,
         UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path })
         | UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } => folder && *path == action.action,
         UniversalActionOperation::UiIntent(UniversalUiIntent::OpenBookmarkAlias { url })
@@ -380,6 +382,8 @@ impl RootWindow {
                 bookmark_provider && *url == action.action,
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenFolderAlias { path }) =>
                 folder_provider && *path == action.action,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action: candidate }) =>
+                folder_provider && candidate == action,
             UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. } =>
                 folder_provider && *path == action.action,
             _ => false,
@@ -694,6 +698,21 @@ impl RootWindow {
                         if path == sheet.result.action.action => {
                         root.start_folder_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), false, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Folder).then(|| projection.clone())), window, cx);
                     }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult { action })
+                        if action == sheet.result.action => {
+                        let folder = multi_launcher::plugins::omni_search::OmniSource::Folder;
+                        let current = match (&sheet.result.origin, sheet.omni_child.as_ref()) {
+                            (LauncherResultOrigin::Provider(name), _) if name == "folders" =>
+                                root.search_catalog.providers.folder_row_is_current(&sheet.query, &action, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                            (LauncherResultOrigin::Omni(source), Some((projected, projection)))
+                                if *source == folder && *projected == folder =>
+                                    root.search_catalog.providers.omni.child_is_current(&sheet.query, &action, folder, projection, root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref()),
+                            _ => false,
+                        };
+                        if current {
+                            root.open_folder_repair(&action, sheet.return_focus, window, cx);
+                        }
+                    }
                     UniversalActionOperation::Command { command: Command::Storage(StorageCommand::FolderRemove(path)), .. }
                         if path == sheet.result.action.action => {
                         root.start_folder_sheet(sheet.generation, sheet.row, &sheet.query, sheet.result.action.clone(), true, source, sheet.omni_child.as_ref().and_then(|(kind, projection)| (*kind == multi_launcher::plugins::omni_search::OmniSource::Folder).then(|| projection.clone())), window, cx);
@@ -927,6 +946,26 @@ mod tests {
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
         }
+    }
+
+    #[test]
+    fn folder_repair_choice_requires_the_exact_provider_row() {
+        use multi_launcher::universal_actions::{UniversalActionOperation, UniversalUiIntent};
+
+        let row = Action {
+            label: "Projects".into(),
+            desc: r"C:\missing".into(),
+            action: r"C:\missing".into(),
+            args: None,
+        };
+        let operation = UniversalActionOperation::UiIntent(UniversalUiIntent::RepairFolderResult {
+            action: row.clone(),
+        });
+        assert!(super::child_authoring_choice(&operation, &row, true, false));
+        assert!(!super::child_authoring_choice(&operation, &row, false, true));
+        let mut replaced = row;
+        replaced.label = "Another saved folder".into();
+        assert!(!super::child_authoring_choice(&operation, &replaced, true, false));
     }
 
     #[test]

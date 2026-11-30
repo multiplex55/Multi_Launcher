@@ -1,5 +1,7 @@
 # Universal Action Sheet
 
+The Folder Repair action checks the exact selected Folder result again after dismissing the sheet, then opens the attached repair form. The live Windows replay covered Ctrl+Enter on a missing direct Folder result and Search focus restoration. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
+
 G05 owns `universal-action-sheet`. Exact Ctrl+Enter from Search opens the current selected or sole result's action sheet when its input owner permits it.
 
 | Criterion | Source-backed behavior |

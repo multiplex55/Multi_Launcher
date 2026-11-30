@@ -604,13 +604,9 @@ impl LauncherApp {
                 }
             }
             UniversalUiIntent::RepairFolderResult { action } => {
-                match crate::plugins::folders::unique_entry_for_result(&action) {
-                    Ok((entry, index, version)) => {
-                        self.editor.open_repair(
-                            crate::target_repair::SelectedTarget::folder_at_version(
-                                entry, index, version,
-                            ),
-                        );
+                match crate::plugins::folders::repair_target_for_result(&action) {
+                    Ok(target) => {
+                        self.editor.open_repair(target);
                         self.focus_panel(super::Panel::Editor);
                     }
                     Err(message) => self.report_error_message("target.repair", message),

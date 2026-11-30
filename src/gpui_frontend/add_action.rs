@@ -29,6 +29,14 @@ pub(super) const FORM_FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSi
     width: 8192.0,
     height: 8192.0,
 };
+const FOLDER_REPAIR_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 380.0,
+    height: 420.0,
+};
+const FOLDER_REPAIR_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 320.0,
+    height: 300.0,
+};
 pub(super) const FLOATING_TITLE_HEIGHT: f32 = 36.0;
 static NEXT_REPAIR_PRESENTATION_TOKEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -324,8 +332,14 @@ fn apply_usage_repair_keys(
 
 #[derive(Clone)]
 struct AppRepairSuccess {
-    catalog: Result<Option<(u64, CatalogSnapshot)>, String>,
+    publication: RepairPublication,
     usage_keys: Result<Option<UsageRepairKeys>, String>,
+}
+
+#[derive(Clone)]
+enum RepairPublication {
+    AppCatalog(Result<(u64, CatalogSnapshot), String>),
+    Folders,
 }
 
 #[derive(Clone)]
@@ -347,16 +361,16 @@ struct AppRepairReceipt {
 fn repair_catalog_snapshot(
     root: &std::path::Path,
     commit: &multi_launcher::target_repair::RepairCommit,
-) -> Result<Option<(u64, CatalogSnapshot)>, String> {
+) -> Result<(u64, CatalogSnapshot), String> {
     if let (Some(rows), Some(version)) = (&commit.custom_actions, commit.actions_version)
         && multi_launcher::actions::actions_version() == version
     {
-        return Ok(Some((
+        return Ok((
             version,
             CatalogSnapshot::at_version(rows.clone(), version),
-        )));
+        ));
     }
-    load_canonical_app_catalog(root).map(Some)
+    load_canonical_app_catalog(root)
 }
 
 pub(super) fn load_canonical_app_catalog(
@@ -588,6 +602,16 @@ impl AppEditorState {
         expected: floating_workspace::MountIdentity,
     ) -> bool {
         self.current_form_mount() == Some((key, expected))
+    }
+
+    pub(super) fn form_sizes(&self) -> (PreferredWindowSize, PreferredWindowSize) {
+        if matches!(self.draft.as_ref().map(|draft| &draft.mode),
+            Some(DraftMode::Repair { selected, .. }) if selected.is_folder_entry())
+        {
+            (FOLDER_REPAIR_MIN_SIZE, FOLDER_REPAIR_DEFAULT_SIZE)
+        } else {
+            (FORM_FLOATING_MIN_SIZE, FORM_FLOATING_DEFAULT_SIZE)
+        }
     }
 
     fn is_current_repair_form(
@@ -1124,6 +1148,61 @@ impl RootWindow {
         );
     }
 
+    pub(super) fn open_folder_repair(
+        &mut self,
+        action: &CatalogAction,
+        origin: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.app_editor.accepts_external_drop()
+            || self.folder_authoring.busy()
+            || self.bookmark_authoring.busy()
+            || self.external_drop.busy()
+            || self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "folders")
+            || self.restart_admission.is_fenced()
+            || !self.external_owner_is_current(Some(&origin), window, cx)
+        {
+            return;
+        }
+        let selected = match multi_launcher::plugins::folders::repair_target_for_result(action) {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.launcher_search_error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        if !self.app_editor.open {
+            self.app_editor.open = true;
+            self.app_editor.return_focus = Some(origin);
+        }
+        self.open_app_draft(
+            DraftMode::Repair {
+                selected,
+                replacement_kind: multi_launcher::target_repair::FilesystemTargetKind::Folder,
+                token: NEXT_REPAIR_PRESENTATION_TOKEN.fetch_add(1, Ordering::Relaxed).max(1),
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn finish_standalone_repair(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_editor.open = false;
+        let origin = self.app_editor.return_focus.take();
+        if let (Some(window), Some(origin)) = (window, origin)
+            && self.focus_handle.contains(&origin, window)
+        {
+            origin.focus(window, cx);
+        }
+    }
+
     fn open_app_draft(
         &mut self,
         mode: DraftMode,
@@ -1518,7 +1597,6 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if self.app_editor.operation_pending()
-            || self.app_editor.catalog_stale
             || self.restart_admission.is_fenced()
             || !self.app_editor.is_current_form_mount(key, mount)
             || !self.app_editor.owns_form_focus(window, cx)
@@ -1574,6 +1652,9 @@ impl RootWindow {
             return;
         };
         let selected = selected.clone();
+        if self.app_editor.catalog_stale && !selected.is_folder_entry() {
+            return;
+        }
         let replacement_kind = *replacement_kind;
         let token = *token;
         let replacement = std::path::PathBuf::from(draft.path.value(cx));
@@ -1640,10 +1721,14 @@ impl RootWindow {
                 multi_launcher::hotfolder::HotFolderRulesStore::new(&app_data_root),
             );
             let commit = coordinator.repair(request)?;
-            let catalog = repair_catalog_snapshot(app_data_root.path(), &commit);
+            let publication = if commit.updated_folder.is_some() {
+                RepairPublication::Folders
+            } else {
+                RepairPublication::AppCatalog(repair_catalog_snapshot(app_data_root.path(), &commit))
+            };
             let usage_keys = repair_usage_keys(app_data_root.path(), commit.usage_rekey.as_ref());
             Ok::<_, multi_launcher::target_repair::RepairFailure>(AppRepairSuccess {
-                catalog,
+                publication,
                 usage_keys,
             })
         });
@@ -1713,7 +1798,7 @@ impl RootWindow {
                 }
             }
             Ok(success) => {
-                let AppRepairSuccess { catalog, usage_keys } = success;
+                let AppRepairSuccess { publication, usage_keys } = success;
                 let usage_warning = match usage_keys {
                     Ok(Some(keys)) => {
                         apply_usage_repair_keys(&mut self.search_catalog.usage, keys);
@@ -1727,8 +1812,8 @@ impl RootWindow {
 
                 let mut refresh_catalog = false;
                 let mut publication_warning = usage_warning;
-                match catalog {
-                    Ok(Some((version, snapshot)))
+                match publication {
+                    RepairPublication::AppCatalog(Ok((version, snapshot)))
                         if multi_launcher::actions::actions_version() == version =>
                     {
                         self.app_editor.reads.invalidate();
@@ -1740,13 +1825,14 @@ impl RootWindow {
                             cx,
                         );
                     }
-                    Ok(Some(_)) | Ok(None) => {
+                    RepairPublication::Folders => self.folder_updated(false, cx),
+                    RepairPublication::AppCatalog(Ok(_)) => {
                         refresh_catalog = true;
                         publication_warning.get_or_insert_with(|| {
                             "Target repaired. Actions changed during refresh; reloading the saved catalog.".to_owned()
                         });
                     }
-                    Err(error) => {
+                    RepairPublication::AppCatalog(Err(error)) => {
                         refresh_catalog = true;
                         publication_warning.get_or_insert_with(|| {
                             format!("Target repaired, but the saved catalog could not be refreshed: {error}")
@@ -1763,7 +1849,10 @@ impl RootWindow {
                     if self.restart_status.as_deref() == Some(APP_WRITE_RESTART_STATUS) {
                         self.restart_status = None;
                     }
-                    if focus_restore
+                    if self.app_editor.floating_mount_identity().is_none() {
+                        self.launcher_search_error = self.app_editor.status.take();
+                        self.finish_standalone_repair(window.as_deref_mut().filter(|_| focus_restore), cx);
+                    } else if focus_restore
                         && let Some(window) = window.as_deref_mut()
                     {
                         if self
@@ -1923,6 +2012,11 @@ impl RootWindow {
             None
         };
         clear_app_diagnostic(&mut self.restart_status);
+        if self.app_editor.floating_mount_identity().is_none() {
+            self.finish_standalone_repair(restore_catalog.then_some(window), cx);
+            cx.notify();
+            return;
+        }
         if restore_catalog {
             if self
                 .app_editor
@@ -2125,7 +2219,7 @@ impl RootWindow {
             .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
         let preferred = self
             .floating_workspace
-            .preferred_size(key, FORM_FLOATING_DEFAULT_SIZE);
+            .preferred_size(key, self.app_editor.form_sizes().1);
         let fitted = self.floating_workspace.fitted_rect(key, preferred, available)?;
         let title_capture = self.floating_workspace.reserve_capture(
             key,
@@ -2359,21 +2453,30 @@ impl AddAppFormPanel {
     }
 }
 
+#[inline(never)]
 fn render_repair_form(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
     let metrics = panel.metrics;
-    let root = panel.root.clone();
-    let key = panel.key;
-    let mount = panel.mount;
-    let draft_id = panel.draft.label.entity_id();
-    let selected = repair.selected.clone();
-    let selected_for_folder = selected.clone();
-    let selected_for_file = selected.clone();
-    let selected_for_browse = selected.clone();
-    let selected_for_submit = selected.clone();
-    let token = repair.token;
-    let current_kind = repair.replacement_kind;
-    let replacement_id = panel.draft.path.entity_id();
+    let mut frame = div()
+        .id("app-editor-repair-form")
+        .key_context("AppEditorForm")
+        .flex()
+        .flex_col()
+        .gap_y(px(metrics.item_spacing_y))
+        .w(px(panel.width))
+        .max_w_full()
+        .text_color(appearance::to_hsla(panel.palette.primary_text))
+        .text_size(px(metrics.body_text_size))
+        .line_height(px(metrics.line_height))
+        .child(render_repair_body(panel, repair));
+    if panel.pending {
+        frame = frame.child(Label::new("Repair in progress"));
+    }
+    frame.child(render_repair_footer(panel, repair)).into_any_element()
+}
 
+#[inline(never)]
+fn render_repair_body(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
+    let metrics = panel.metrics;
     let (label, description, metadata) = match &repair.selected {
         multi_launcher::target_repair::SelectedTarget::Action { original, .. } => (
             original.label.clone(),
@@ -2394,11 +2497,6 @@ fn render_repair_form(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> Any
     };
     let old_path = repair.selected.original_path().to_owned();
 
-    let file_root = root.clone();
-    let folder_root = root.clone();
-    let browse_root = root.clone();
-    let submit_root = root.clone();
-    let cancel_root = root.clone();
     let mut body = div()
         .id("app-repair-body")
         .flex()
@@ -2414,80 +2512,112 @@ fn render_repair_form(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> Any
         body = body.child(Label::new(description).w_full().min_w(px(0.0)).whitespace_normal());
     }
     if let Some((name, value)) = metadata {
-        body = body
-            .child(Label::new(name))
-            .child(Label::new(value).w_full().min_w(px(0.0)).whitespace_normal());
+        if repair.selected.is_folder_entry() {
+            body = body.child(Label::new(format!("{name}  {value}")).w_full().min_w(px(0.0)).whitespace_normal());
+        } else {
+            body = body
+                .child(Label::new(name))
+                .child(Label::new(value).w_full().min_w(px(0.0)).whitespace_normal());
+        }
     }
     body = body
         .child(Label::new(old_path).w_full().min_w(px(0.0)).whitespace_normal())
         .child(Label::new(
             "Choose an existing replacement. Repair updates the saved target and its supported references; it never launches it.",
         ).w_full().min_w(px(0.0)).whitespace_normal());
-
     if !repair.selected.is_folder_entry() {
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_x(px(metrics.item_spacing_x))
-                .items_center()
-                .child(Label::new("Replacement type"))
-                .child(
-                    Button::new("app-repair-kind-file")
-                        .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::File {
-                            "✓ File or application"
-                        } else {
-                            "File or application"
-                        })
-                        .disabled(panel.pending)
-                        .on_click(move |_, window, app| {
-                            let selected = selected_for_file.clone();
-                            let _ = file_root.update(app, |root, cx| {
-                                root.set_repair_kind(
-                                    key,
-                                    mount,
-                                    draft_id,
-                                    selected,
-                                    multi_launcher::target_repair::FilesystemTargetKind::File,
-                                    token,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("app-repair-kind-folder")
-                        .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::Folder {
-                            "✓ Folder"
-                        } else {
-                            "Folder"
-                        })
-                        .disabled(panel.pending)
-                        .on_click(move |_, window, app| {
-                            let selected = selected_for_folder.clone();
-                            let _ = folder_root.update(app, |root, cx| {
-                                root.set_repair_kind(
-                                    key,
-                                    mount,
-                                    draft_id,
-                                    selected,
-                                    multi_launcher::target_repair::FilesystemTargetKind::Folder,
-                                    token,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                ),
-        );
+        body = body.child(render_repair_kind_choices(panel, repair));
     }
+    body.child(render_repair_path(panel, repair)).into_any_element()
+}
 
+#[inline(never)]
+fn render_repair_kind_choices(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
+    let metrics = panel.metrics;
+    let key = panel.key;
+    let mount = panel.mount;
+    let draft_id = panel.draft.label.entity_id();
+    let file_root = panel.root.clone();
+    let folder_root = panel.root.clone();
+    let selected_for_file = repair.selected.clone();
+    let selected_for_folder = repair.selected.clone();
+    let current_kind = repair.replacement_kind;
+    let token = repair.token;
+    div()
+        .flex()
+        .flex_row()
+        .gap_x(px(metrics.item_spacing_x))
+        .items_center()
+        .child(Label::new("Replacement type"))
+        .child(
+            Button::new("app-repair-kind-file")
+                .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::File {
+                    "✓ File or application"
+                } else {
+                    "File or application"
+                })
+                .disabled(panel.pending)
+                .on_click(move |_, window, app| {
+                    let selected = selected_for_file.clone();
+                    let _ = file_root.update(app, |root, cx| {
+                        root.set_repair_kind(
+                            key,
+                            mount,
+                            draft_id,
+                            selected,
+                            multi_launcher::target_repair::FilesystemTargetKind::File,
+                            token,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .child(
+            Button::new("app-repair-kind-folder")
+                .label(if current_kind == multi_launcher::target_repair::FilesystemTargetKind::Folder {
+                    "✓ Folder"
+                } else {
+                    "Folder"
+                })
+                .disabled(panel.pending)
+                .on_click(move |_, window, app| {
+                    let selected = selected_for_folder.clone();
+                    let _ = folder_root.update(app, |root, cx| {
+                        root.set_repair_kind(
+                            key,
+                            mount,
+                            draft_id,
+                            selected,
+                            multi_launcher::target_repair::FilesystemTargetKind::Folder,
+                            token,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .into_any_element()
+}
+
+#[inline(never)]
+fn render_repair_path(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
+    let key = panel.key;
+    let mount = panel.mount;
+    let draft_id = panel.draft.label.entity_id();
+    let replacement_id = panel.draft.path.entity_id();
+    let browse_root = panel.root.clone();
+    let selected_for_browse = repair.selected.clone();
+    let current_kind = repair.replacement_kind;
+    let token = repair.token;
     let chooser = match current_kind {
         multi_launcher::target_repair::FilesystemTargetKind::File => "Choose file…",
         multi_launcher::target_repair::FilesystemTargetKind::Folder => "Choose folder…",
     };
-    body = body
+    div()
+        .flex()
+        .flex_col()
+        .gap_y(px(panel.metrics.item_spacing_y))
         .child(Label::new("Replacement path"))
         .child(panel.draft.path.render("Replacement path", panel.pending))
         .child(
@@ -2512,60 +2642,56 @@ fn render_repair_form(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> Any
                     });
                 }),
         )
-        .children(panel.status.clone().map(Label::new));
+        .children(panel.status.clone().map(Label::new))
+        .into_any_element()
+}
 
-    let mut frame = div()
-        .id("app-editor-repair-form")
-        .key_context("AppEditorForm")
+#[inline(never)]
+fn render_repair_footer(panel: &AddAppFormPanel, repair: &RepairPanelDraft) -> AnyElement {
+    let metrics = panel.metrics;
+    let key = panel.key;
+    let mount = panel.mount;
+    let draft_id = panel.draft.label.entity_id();
+    let submit_root = panel.root.clone();
+    let cancel_root = panel.root.clone();
+    let selected_for_submit = repair.selected.clone();
+    let current_kind = repair.replacement_kind;
+    let token = repair.token;
+    div()
         .flex()
-        .flex_col()
-        .gap_y(px(metrics.item_spacing_y))
-        .w(px(panel.width))
-        .max_w_full()
-        .text_color(appearance::to_hsla(panel.palette.primary_text))
-        .text_size(px(metrics.body_text_size))
-        .line_height(px(metrics.line_height))
-        .child(body);
-    if panel.pending {
-        frame = frame.child(Label::new("Repair in progress"));
-    }
-    frame = frame.child(
-        div()
-            .flex()
-            .flex_row()
-            .gap_x(px(metrics.item_spacing_x))
-            .child(
-                Button::new("app-repair-confirm")
-                    .label("Confirm repair")
-                    .disabled(panel.pending)
-                    .on_click(move |_, window, app| {
-                        let selected = selected_for_submit.clone();
-                        let _ = submit_root.update(app, |root, cx| {
-                            if root.app_editor.is_current_repair_form(
-                                key,
-                                mount,
-                                draft_id,
-                                &selected,
-                                current_kind,
-                                token,
-                            ) {
-                                root.submit_repair_target(key, mount, draft_id, window, cx);
-                            }
-                        });
-                    }),
-            )
-            .child(
-                Button::new("app-repair-cancel")
-                    .label("Cancel")
-                    .disabled(panel.pending)
-                    .on_click(move |_, window, app| {
-                        let _ = cancel_root.update(app, |root, cx| {
-                            root.cancel_app_editor_form(key, mount, window, cx);
-                        });
-                    }),
-            ),
-    );
-    frame.into_any_element()
+        .flex_row()
+        .gap_x(px(metrics.item_spacing_x))
+        .child(
+            Button::new("app-repair-confirm")
+                .label("Confirm repair")
+                .disabled(panel.pending)
+                .on_click(move |_, window, app| {
+                    let selected = selected_for_submit.clone();
+                    let _ = submit_root.update(app, |root, cx| {
+                        if root.app_editor.is_current_repair_form(
+                            key,
+                            mount,
+                            draft_id,
+                            &selected,
+                            current_kind,
+                            token,
+                        ) {
+                            root.submit_repair_target(key, mount, draft_id, window, cx);
+                        }
+                    });
+                }),
+        )
+        .child(
+            Button::new("app-repair-cancel")
+                .label("Cancel")
+                .disabled(panel.pending)
+                .on_click(move |_, window, app| {
+                    let _ = cancel_root.update(app, |root, cx| {
+                        root.cancel_app_editor_form(key, mount, window, cx);
+                    });
+                }),
+        )
+        .into_any_element()
 }
 
 fn render_saved_catalog_group(
@@ -2801,6 +2927,13 @@ impl RenderOnce for AddAppFormPanel {
         if let Some(repair) = self.draft.repair.as_ref() {
             return render_repair_form(&self, repair);
         }
+        self.render_app_draft()
+    }
+}
+
+impl AddAppFormPanel {
+    #[inline(never)]
+    fn render_app_draft(self) -> AnyElement {
         let metrics = self.metrics;
         let mount = self.mount;
         let key = self.key;
