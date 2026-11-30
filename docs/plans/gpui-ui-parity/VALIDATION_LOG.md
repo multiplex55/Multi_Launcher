@@ -1086,3 +1086,7 @@ On the same locked Windows executable, a keyboard edit seeded the attached sourc
 ## P0.07 P0.14 Windows named template visibility
 
 On the locked Windows artifact, `cm template markdown-quote` applied the stock template to disposable text and hid the launcher with the stock setting enabled. The initial fixture used a noncanonical key, which was ignored. On a second launch, native Settings saved `hide_launcher_after_apply: false` under Clipboard Modify while preserving the extra key. The same named command immediately published the same quoted text and left that launcher window visible. No restart occurred between the Settings Save and the second command. The original clipboard text was restored.
+
+## P0.07 P0.14 Windows egui clipboard visibility readback
+
+Explicit `--ui=egui` on the same locked executable opened the disposable profile with canonical `hide_launcher_after_apply: false` saved by GPUI. Running `cm template markdown-quote` through the actual stock result published the expected quoted text and left the same egui window visible. The instance exited and the original Windows clipboard text was restored.
