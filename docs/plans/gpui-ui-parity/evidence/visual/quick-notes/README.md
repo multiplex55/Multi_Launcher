@@ -8,3 +8,7 @@ In Launcher Search, enter `note`, select **edit notes**, and open **Add Note**. 
 - [GPUI browse](gpui/browse.jpg) and [GPUI draft](gpui/add-draft.jpg)
 
 Stock groups browse actions before Search and uses a compact row with title, slug and preview. GPUI puts Add next to Filter and uses full-width row controls. The matched GPUI replay opened the panel, edited the inline draft and returned to Browse on Cancel. The toolbar, row density and native window round trip remain open.
+
+The grouped browse candidate built over `1eaedb3b2` used SHA-256 `2F86ED522A409E317045A1490CA3C5E8431E554A37944FB222FCAE76DCB500F5`. Add Note sits above Search. The note title and Open share a row, followed by the slug and bounded preview. At the same default dimensions, filtering by the synthetic body word `needle` retained the exact note. Activating Open then reproduced a main-thread stack overflow in the downstream Note Editor route. That route and native Quick Notes transitions remain open.
+
+- [Grouped GPUI Quick Notes browse](gpui/browse-grouped.jpg)

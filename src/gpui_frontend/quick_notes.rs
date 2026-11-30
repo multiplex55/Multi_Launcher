@@ -2294,17 +2294,17 @@ impl Render for QuickNotesView {
             let version = self.version;
             panel = panel
                 .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .child(Input::new(&filter).flex_1().aria_label("Filter notes"))
-                        .child(
-                            Button::new("quick-notes-add")
-                                .label("Add note")
-                                .disabled(!controls_enabled)
-                                .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
-                        ),
+                    div().flex().flex_shrink_0().child(
+                        Button::new("quick-notes-add")
+                            .label("Add Note")
+                            .disabled(!controls_enabled)
+                            .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
+                    ),
+                )
+                .child(
+                    div().flex().flex_shrink_0().items_center().gap_2()
+                        .child(Label::new("Search"))
+                        .child(Input::new(&filter).flex_1().aria_label("Filter notes")),
                 );
             let controls_enabled = controls_enabled;
             let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, _, _| {
@@ -2322,13 +2322,16 @@ impl Render for QuickNotesView {
                         let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
                         Some(
                             div()
-                                .h(px(90.0))
+                                .h(px(92.0))
                                 .w_full()
                                 .flex()
                                 .flex_col()
+                                .child(div().flex().items_center().gap_2()
                                 .child(
                                     Button::new(SharedString::from(format!("quick-note-{index}")))
                                         .label(title)
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .disabled(!controls_enabled)
                                         .on_click(move |_, window, cx| {
                                             let _ = owner.update(cx, |view, cx| {
@@ -2352,11 +2355,6 @@ impl Render for QuickNotesView {
                                                 }
                                             });
                                         }),
-                                )
-                                .child(
-                                    Label::new(row.preview).id(SharedString::from(format!(
-                                        "quick-note-preview-{index}"
-                                    ))),
                                 )
                                 .child(
                                     Button::new(SharedString::from(format!(
@@ -2417,6 +2415,14 @@ impl Render for QuickNotesView {
                                                 });
                                             });
                                         },
+                                    ),
+                                ))
+                                .child(Label::new(format!("Slug: {}", row.note.slug)))
+                                .child(
+                                    div().max_h(px(36.0)).overflow_hidden().child(
+                                        Label::new(row.preview).id(SharedString::from(format!(
+                                            "quick-note-preview-{index}"
+                                        ))),
                                     ),
                                 )
                                 .into_any_element(),
