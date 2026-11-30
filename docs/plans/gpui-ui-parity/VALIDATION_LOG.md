@@ -1200,3 +1200,9 @@ Locked fast-dev launcher build passed in 40.96 seconds. Windows executable SHA-2
 ## P0.17 Windows alarm restart and Cancel
 
 On the locked Timer Finished fix, `alarm 1d 12:00 Alarm Replay 153` wrote one exact future entry to the disposable alarms file. After restarting GPUI, the attached Timer form displayed that label and its remaining time. Clicking the restored row's Cancel removed the entry from the canonical file. Before Cancel, expanding the frame to reach Pop Out and clicking it reported Could not show Timer window. The alarm remained available in the attached form and the launcher exited normally after Cancel.
+
+## P0.17 Windows Timer Pop Out transfer
+
+The staged destination advances the Timer mount generation before Pop Out commits. Commit now compares the exact recorded source and prepared transfer receipts, then checks the source launcher identity and visibility and the active native destination. The previous source-current check always failed after staging.
+
+The locked fast-dev build passed in 32.74 seconds. On Windows, Pop Out moved an unsaved `9m` duration and the exact scheduled alarm `Alarm Transfer 154` to a native Timer window. Dock reported that it could not focus the launcher and restored the native session with both values intact. The native Cancel removed the scheduled alarm and both windows then closed.

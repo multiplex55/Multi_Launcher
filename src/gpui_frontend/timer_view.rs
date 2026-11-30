@@ -481,6 +481,7 @@ impl TimerView {
         };
         if !self.open || !self.rehosting || self.busy.load(Ordering::Acquire)
             || ticket.id != prepared.ticket
+            || !ticket.source.matches(&prepared.source)
             || !prepared.destination.is_current()
             || !prepared.destination.matches(&self.mount)
             || prepared.destination_window.window_id() != self.host.window_id()
@@ -490,8 +491,9 @@ impl TimerView {
         }
         if prepared.target_popout {
             let Some(native) = prepared.native else { return !cfg!(windows); };
+            // Installing the staged destination retires the source mount.
+            // The transfer ticket still identifies the exact source host.
             let source_attached_current = !ticket.source.popout
-                && ticket.source.mount.is_current()
                 && root.root_window.is_some_and(|host| host.window_id() == ticket.source.window)
                 && root.native_window == ticket.source.native
                 && ticket.source.native.is_some_and(|source_native| {
