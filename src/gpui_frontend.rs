@@ -14261,44 +14261,9 @@ impl Render for RootWindow {
                     cx,
                 ))
             });
-        let floating_quick_notes_frame = floating_quick_notes
-            .as_ref()
-            .and_then(|(view, key, mount)| {
-                if !self.floating_workspace_mount_is_current(*key, *mount, cx) {
-                    return None;
-                }
-                let available = self
-                    .root_body_viewport
-                    .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
-                let fitted = self.floating_workspace.fitted_rect(
-                    *key,
-                    self.floating_workspace
-                        .preferred_size(*key, quick_notes::FLOATING_DEFAULT_SIZE),
-                    available,
-                )?;
-                let title_capture = self.floating_workspace.reserve_capture(
-                    *key,
-                    *mount,
-                    floating_workspace::PointerKind::Move,
-                )?;
-                let resize_capture = self.floating_workspace.reserve_capture(
-                    *key,
-                    *mount,
-                    floating_workspace::PointerKind::Resize,
-                )?;
-                Some(quick_notes::floating_frame(
-                    view.clone(),
-                    *key,
-                    *mount,
-                    fitted,
-                    title_capture,
-                    resize_capture,
-                    palette,
-                    metrics,
-                    window,
-                    cx,
-                ))
-            });
+        let floating_quick_notes_frame = floating_quick_notes.as_ref().map(|(view, key, mount)| {
+            quick_notes::attached_frame(cx.weak_entity(), view.clone(), *key, *mount, palette, metrics)
+        });
         let floating_snippets_frame = floating_snippets.as_ref().map(|(view, key, mount)| {
             snippets::attached_frame(cx.weak_entity(), view.clone(), *key, *mount, metrics, palette)
         });

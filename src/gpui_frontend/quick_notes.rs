@@ -1936,6 +1936,81 @@ impl QuickNotesView {
     }
 }
 
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<QuickNotesView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    AttachedFrame { root, view, key, mount, palette, metrics }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<QuickNotesView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, ref key, ref mount, palette, metrics, .. } = self;
+        if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
+            return None;
+        }
+        let available = root
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let fitted = root.floating_workspace.fitted_rect(
+            *key,
+            root.floating_workspace
+                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
+            available,
+        )?;
+        let title_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Move,
+        )?;
+        let resize_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Resize,
+        )?;
+        Some(floating_frame(
+            view.clone(),
+            *key,
+            *mount,
+            fitted,
+            title_capture,
+            resize_capture,
+            palette,
+            metrics,
+            window,
+            cx,
+        ))
+    }
+}
+
 pub(super) fn floating_frame(
     view: Entity<QuickNotesView>,
     key: floating_workspace::FloatingWindowKey,
