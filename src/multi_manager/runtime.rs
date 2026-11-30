@@ -189,19 +189,10 @@ fn run_shared_runtime_tick(
         let workspaces = workspaces.lock().map_err(|_| ())?;
         workspaces
             .iter()
-            .filter(|workspace| !workspace.disabled && workspace.valid)
-            .filter_map(|workspace| {
-                let sequence = workspace.hotkey.as_ref().and_then(hotkey_sequence)?;
-                if !hotkey_ops.is_hotkey_pressed(&sequence)
-                    || debounce
-                        .get(&workspace.id)
-                        .is_some_and(|last| now.duration_since(*last) < debounce_duration)
-                {
-                    return None;
-                }
-                debounce.insert(workspace.id.clone(), now);
-                Some(workspace.clone())
+            .filter(|workspace| {
+                claim_workspace_hotkey(workspace, debounce, debounce_duration, hotkey_ops, now)
             })
+            .cloned()
             .collect::<Vec<_>>()
     };
     let activated_count = selected.len();
@@ -379,6 +370,32 @@ fn move_workspace_windows(workspace: &MmWorkspace, kind: RectKind, ops: &impl Wi
     }
 }
 
+/// Claim one eligible hotkey poll for the exact workspace ID. Callers own
+/// catalog freshness and effect admission before invoking workspace activation.
+pub fn claim_workspace_hotkey(
+    workspace: &MmWorkspace,
+    debounce: &mut HashMap<String, Instant>,
+    debounce_duration: Duration,
+    hotkey_ops: &impl HotkeyOps,
+    now: Instant,
+) -> bool {
+    if workspace.disabled || !workspace.valid {
+        return false;
+    }
+    let Some(sequence) = workspace.hotkey.as_ref().and_then(hotkey_sequence) else {
+        return false;
+    };
+    if !hotkey_ops.is_hotkey_pressed(&sequence)
+        || debounce
+            .get(&workspace.id)
+            .is_some_and(|last| now.saturating_duration_since(*last) < debounce_duration)
+    {
+        return false;
+    }
+    debounce.insert(workspace.id.clone(), now);
+    true
+}
+
 fn hotkey_sequence(hotkey: &MmHotkey) -> Option<String> {
     let key = hotkey.key.trim();
     if key.is_empty() {
@@ -445,20 +462,10 @@ pub fn runtime_tick_with_desktop_ops(
     if !control.enabled.load(Ordering::Relaxed) || control.capture_pending.load(Ordering::Relaxed) {
         return;
     }
-    for workspace in workspaces.iter_mut().filter(|w| !w.disabled && w.valid) {
-        let Some(sequence) = workspace.hotkey.as_ref().and_then(hotkey_sequence) else {
-            continue;
-        };
-        if !hotkey_ops.is_hotkey_pressed(&sequence) {
+    for workspace in workspaces {
+        if !claim_workspace_hotkey(workspace, debounce, debounce_duration, hotkey_ops, now) {
             continue;
         }
-        if debounce
-            .get(&workspace.id)
-            .is_some_and(|last| now.duration_since(*last) < debounce_duration)
-        {
-            continue;
-        }
-        debounce.insert(workspace.id.clone(), now);
         let workspace_id = workspace.id.clone();
         let deps = ActivationDeps {
             window_ops,
