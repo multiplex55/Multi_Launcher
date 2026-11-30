@@ -1090,3 +1090,7 @@ On the locked Windows artifact, `cm template markdown-quote` applied the stock t
 ## P0.07 P0.14 Windows egui clipboard visibility readback
 
 Explicit `--ui=egui` on the same locked executable opened the disposable profile with canonical `hide_launcher_after_apply: false` saved by GPUI. Running `cm template markdown-quote` through the actual stock result published the expected quoted text and left the same egui window visible. The instance exited and the original Windows clipboard text was restored.
+
+## P0.07 P0.14 Windows saved pipeline visibility
+
+On the locked Windows executable, `cm apply apply-prompt-context` published the expected Context prefix and test text while the saved Hide Launcher option was off. The same launcher stayed visible. Native Settings saved `hide_launcher_after_apply: true`, and the next activation of the same pipeline published the second expected output and hid the launcher without a restart. The canonical modifier catalog SHA-256 stayed unchanged and the original clipboard text was restored.
