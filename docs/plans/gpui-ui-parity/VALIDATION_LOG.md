@@ -1189,7 +1189,9 @@ The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B326
 
 ## P0.16 Windows Temporary Files directory and Clear review
 
-The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp open`. Explorer displayed that path in its address toolbar and showed the fixture files. `tmp clear` reviewed three direct files in the same directory and described preserving nested folders and reparse entries. Cancel dismissed the review and left all three files present and the witness hash unchanged. The prior matched Create and List captures, editor association, aliasing and exact removal cover the ordinary Stage 3 workflow. Confirmed bulk Clear on Windows and additional file types remain open.
+The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp open`. Explorer displayed that path in its address toolbar and showed the fixture files. `tmp clear` reviewed three direct files in the same directory and described preserving nested folders and reparse entries. Cancel dismissed the review and left all three files present and the witness hash unchanged. The prior matched Create and List captures, editor association, aliasing and exact removal cover the ordinary Stage 3 workflow.
+
+The paired Windows replay used the locked `b4e66aa9c` artifact (SHA-256 `DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175`) with both Paste Sequence shortcuts disabled. Four isolated `ML_TMP_DIR` profiles each contained a Unicode text file, an extensionless file, a binary file and a nested witness. GPUI reviewed the exact directory and count. In both GPUI and stock egui, Cancel preserved all four hashes and left History and Usage unissued. Confirmed Clear and Clear with confirmation disabled each left only the unchanged nested witness. Every successful run settled one `tempfile:clear` History entry and one Usage increment. Stock egui persisted Usage on exit. These fixtures exercised real local files and a directory; reparse exclusion remains covered by the focused tests described in the checkpoint.
 
 ## P0.17 Windows Timer Finished alert
 

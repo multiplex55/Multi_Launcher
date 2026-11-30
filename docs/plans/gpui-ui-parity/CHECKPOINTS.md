@@ -2505,7 +2505,7 @@ The canonical worker binds the ordinary local directory and exact direct regular
 
 The initial locked `fast-dev` library check passed in 1m 01s. The corrected library check passed in 24.47s after removing a duplicate Windows import. The first integrated check exposed launcher App/Context type errors. The corrected integrated check passed in 34.71s. Independent review covered held inventory and partial outcomes, exact routed action and effect ownership, and success accounting. The grouped link took 12m 30s. Nextest run `beac224f-2072-4be5-8fe2-847fb75f84b4` passed all fifteen focused cases in 3.743s across two binaries, with 9703 skipped.
 
-P0.16 remains Stage 2. Paired Windows replay remains open at 1516 × 937 with matching scale and both Paste Sequences shortcuts disabled. Use the owned `ML_TMP_DIR` profiles with text, non-text, extensionless and nested witness files. Verify Cancel, confirmed Clear, configured direct Clear, unchanged nested bytes and stock History/Usage settlement.
+The [paired Windows replay](VALIDATION_LOG.md#p016-windows-temporary-files-directory-and-clear-review) verified Cancel, confirmed Clear, direct Clear, nested witness preservation, and one History and Usage settlement per successful action in both frontends. The readiness ledger tracks the overall Temporary Files stage.
 
 Continue the newly adopted daily-driver windowing contract. The planned inline Snippet Add and Edit remains queued under P0.08.
 
