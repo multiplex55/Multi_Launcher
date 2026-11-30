@@ -25,3 +25,7 @@ The November 30 Windows replay used the locked artifact built from `a29131491` w
 ## Virtual desktop binding
 
 The November 30 locked Windows artifact built from `0e348d427` with the virtual desktop authoring change had SHA-256 `BF96BAC9CA1A359FFB5B50C3827AE580A3F5C1B82A96374C94816BF983377315`. Refresh Desktops discovered three live desktop choices. In the resized attached frame, binding the synthetic workspace to Desktop 1 marked the draft unsaved. Save wrote a desktop ID to the isolated workspace store. Clear followed by Save removed the binding from the store. No desktop switch was issued. GPUI currently exposes the desktop choices as buttons in the expanded workspace, where egui uses a selector. At the compact default size the initial replay needed a resize to reach the desktop choices. Compact scrolling remains open.
+
+## Compact workspace scrolling
+
+The locked Windows artifact built from `5b5d261b2` with the body sizing fix had SHA-256 `8F6248B4B9BAEB9472C3A6346A5ABC40123A6D23C652AB1AAE9B3CDBD67A1719`. At the default 352 × 420 attached size, the mouse wheel exposed the desktop choices, the Desktop 1 button updated the synthetic draft, and scrolling up returned to the toolbar. The fixed title bar opened the discard confirmation. The draft was discarded. [GPUI compact replay](gpui/compact-workspace-scroll.jpg)

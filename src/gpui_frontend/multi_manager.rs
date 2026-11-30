@@ -1976,6 +1976,7 @@ impl Render for MultiManagerView {
             )
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .w_full()
             .p_2();
@@ -2976,6 +2977,7 @@ pub(super) fn floating_frame(
                 div()
                     .id("multi-manager-floating-body-scroll")
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
