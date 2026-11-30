@@ -31,3 +31,5 @@ On the saved-document candidate, switching from Automatic to Manual and editing 
 On the same saved-document candidate, a synthetic Pad put `19 * 3` on physical source line 34. The source pane initially showed only line 1. Scrolling Results exposed row 34 with value 57 while Source stayed at its original position. The row context action Go to source scrolled Source to the exact expression. The draft was discarded.
 
 - [GPUI offscreen source revealed](gpui/offscreen-source-revealed.jpg)
+
+On the same candidate, the replay changed `r1 * 3` to `r1 * 4` in the native Pad, then docked the calculation with result 48. The docked Undo button restored `r1 * 3` and 36. Redo restored `r1 * 4` and 48. Discard closed the unsaved Pad. This checks retained document history through the Pad controls. Keyboard shortcut delivery and exact caret position remain open.
