@@ -13219,6 +13219,37 @@ impl RootWindow {
         }
     }
 
+    fn defer_native_root_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.start_multi_manager_exit_binding_save(cx) {
+            return true;
+        }
+        if self.gesture_owner.is_some()
+            || self.timer_session.is_some()
+            || self.timer_popup.is_some()
+            || !self.timer_retiring.is_empty()
+            || self.xml_view.is_some()
+            || self.file_lock_popup.is_some()
+            || !self.file_lock_retiring.is_empty()
+            || self.folder_size_popup.is_some()
+            || !self.folder_size_retiring.is_empty()
+            || self.file_search_popup.is_some()
+            || !self.file_search_retiring.is_empty()
+            || self.regex_popup.is_some()
+            || !self.regex_retiring.is_empty()
+            || self.clipboard_popup.is_some()
+            || !self.clipboard_retiring.is_empty()
+            || self.clipboard_modify_popup.is_some()
+            || !self.clipboard_modify_retiring.is_empty()
+            || self.snippets_popup.is_some()
+            || !self.snippets_retiring.is_empty()
+            || self.settings_host.has_native_window()
+        {
+            self.quit_after_xml_drain(cx);
+            return true;
+        }
+        false
+    }
+
     fn quit_after_xml_drain(&mut self, cx: &mut Context<Self>) {
         if self.xml_terminal_quit { return; }
         self.xml_terminal_quit = true;
@@ -17909,10 +17940,7 @@ pub(crate) fn run_foundation_window(
                 match blocker {
                     None => {
                         let deferred = root_for_window_close.update(app, |root, cx| {
-                            if root.start_multi_manager_exit_binding_save(cx) {
-                                return true;
-                            }
-                            if root.gesture_owner.is_some() || root.timer_session.is_some() || root.timer_popup.is_some() || !root.timer_retiring.is_empty() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
+                            root.defer_native_root_close(cx)
                         }).unwrap_or(true);
                         if deferred { return false; }
                         let _ = root_for_window_close.update(app, |root, cx| {
@@ -17948,7 +17976,7 @@ pub(crate) fn run_foundation_window(
                             .unwrap_or(false);
                         if close_now {
                             let deferred = root_for_window_close.update(app, |root, cx| {
-                                if root.gesture_owner.is_some() || root.timer_session.is_some() || root.timer_popup.is_some() || !root.timer_retiring.is_empty() || root.xml_view.is_some() || root.file_lock_popup.is_some() || !root.file_lock_retiring.is_empty() || root.folder_size_popup.is_some() || !root.folder_size_retiring.is_empty() || root.file_search_popup.is_some() || !root.file_search_retiring.is_empty() || root.regex_popup.is_some() || !root.regex_retiring.is_empty() || root.clipboard_popup.is_some() || !root.clipboard_retiring.is_empty() || root.clipboard_modify_popup.is_some() || !root.clipboard_modify_retiring.is_empty() || root.snippets_popup.is_some() || !root.snippets_retiring.is_empty() || root.settings_host.has_native_window() { root.quit_after_xml_drain(cx); true } else { false }
+                                root.defer_native_root_close(cx)
                             }).unwrap_or(true);
                             if deferred { return false; }
                             let _ = root_for_window_close.update(app, |root, cx| {

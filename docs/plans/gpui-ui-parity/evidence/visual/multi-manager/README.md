@@ -143,7 +143,7 @@ The locked Windows artifact from `83f6ebcd0` with workspace Auto-save applied ha
 
 The locked Windows artifact from `c4d74fe90` with GPUI Auto-save authoring applied had SHA-256 `E85D752533EBED5ABEEE32DCCF2D2D116A0385552AEA673B868B443BC9D86766`. Enabling the checkbox in Settings and saving persisted the preference. Add Workspace then saved automatically in the same process. Disabling the preference and reopening the retained workspace kept the next edit unsaved, with the file still containing two workspaces. A separate live replay confirmed only slot 3 changed in a positional MultiManager settings group. Both profiles were restored after exit. Binding Auto-save and Save on launcher exit remain open.
 
-The standalone Nextest build for `positional_group_updates_only_auto_save_slot` was stopped during compilation to release the Cargo lock for native exit verification. The positional write was verified in the live replay above. The added regression test remains pending for a grouped library run.
+The standalone Nextest build for `positional_group_updates_only_auto_save_slot` was stopped during compilation to release the Cargo lock for native exit verification. The positional write was verified in the live replay above. The positional test subsequently passed under Nextest with the full `settings::store::multi_manager_paths` module path.
 
 ## Save on launcher exit
 
@@ -151,13 +151,13 @@ The locked Windows artifact from `cc93b2705` with workspace exit saving applied 
 
 ## Reconnect binding Auto-save
 
-The locked Windows artifact from `a65a7f1f0` with checked Reconnect Auto-save applied had SHA-256 `9E641026CEC66D2D16E602EB4A89841B627561A7F38C231F87B2DF84ED7B2F1A`. With Auto-save enabled, exact `mm reconnect` matched one owned Alpha window and saved its exact HWND. A second workspace had no live match and its existing saved binding record was unchanged. After an external append to the bindings file, Reconnect reported that the file had changed and left the external hash intact. The disposable profile was restored after exit. The shared writer regression remains pending for grouped Nextest verification.
+The locked Windows artifact from `a65a7f1f0` with checked Reconnect Auto-save applied had SHA-256 `9E641026CEC66D2D16E602EB4A89841B627561A7F38C231F87B2DF84ED7B2F1A`. With Auto-save enabled, exact `mm reconnect` matched one owned Alpha window and saved its exact HWND. A second workspace had no live match and its existing saved binding record was unchanged. After an external append to the bindings file, Reconnect reported that the file had changed and left the external hash intact. The disposable profile was restored after exit. The shared writer regression subsequently passed in the grouped Nextest build.
 
 ## Reconnect binding flush on exit
 
 The locked Windows artifact from `e189a5fdf` with the exit flush applied had SHA-256 `6742DEE2C2AF837735C481F7DC6A4995E597471578336653A7B18AA2B491E30D`. With both Auto-save and workspace Save on launcher exit disabled, exact `mm reconnect` matched one owned Alpha window. Closing the MultiManager pane left the binding file empty. Alt+F4 then wrote the exact owned HWND before the launcher exited. On a second replay, an external append after closing the pane produced a binding conflict, retained the launcher, and preserved the external hash. Reopening the workspace adopted the external source and allowed normal exit. The disposable profile was restored.
 
-The locked Windows artifact from `654c870d7` with binding evidence carried across committed catalog edits had SHA-256 `5EE21F9C4E909CD4BD9FBD4410FE2DE4D6EA50789696440F74DDC923C6425F96`. With Auto-save disabled, Reconnect matched the owned Alpha window. Add Workspace and Save produced a two-workspace catalog and left the binding file empty. Alt+F4 then persisted the exact Alpha HWND and exited. The fixture was restored. Reordering an unchanged workspace is covered by the added regression case awaiting the grouped library run.
+The locked Windows artifact from `654c870d7` with binding evidence carried across committed catalog edits had SHA-256 `5EE21F9C4E909CD4BD9FBD4410FE2DE4D6EA50789696440F74DDC923C6425F96`. With Auto-save disabled, Reconnect matched the owned Alpha window. Add Workspace and Save produced a two-workspace catalog and left the binding file empty. Alt+F4 then persisted the exact Alpha HWND and exited. The fixture was restored. The grouped library run passed the checked writer regression, including reordering an unchanged workspace.
 
 ## Target bound to another desktop
 
