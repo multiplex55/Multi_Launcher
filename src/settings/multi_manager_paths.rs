@@ -14,8 +14,9 @@ pub struct MultiManagerPathsSnapshot {
     pub auto_reconnect_on_load: bool,
     pub ignore_launcher_capture: bool,
     pub runtime_enabled: bool,
+    pub hotkey_poll_ms: u64,
     path: PathBuf,
-    owned: [Option<String>; 5],
+    owned: [Option<String>; 6],
     positional: bool,
     group_positional: bool,
 }
@@ -216,7 +217,7 @@ fn inspect(
         Root::Positional(a) => a.get(position),
     };
     let owned = match raw {
-        None => [None, None, None, None, None],
+        None => [None, None, None, None, None, None],
         Some(raw) if raw.get().trim_start().starts_with('[') => {
             let a: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())?;
             [
@@ -225,6 +226,7 @@ fn inspect(
                 a.get(8).map(|v| v.get().to_owned()),
                 a.get(10).map(|v| v.get().to_owned()),
                 a.first().map(|v| v.get().to_owned()),
+                a.get(7).map(|v| v.get().to_owned()),
             ]
         }
         Some(raw) => {
@@ -235,6 +237,7 @@ fn inspect(
                 o.get("auto_reconnect_on_load").map(|v| v.get().to_owned()),
                 o.get("ignore_launcher_window_on_capture").map(|v| v.get().to_owned()),
                 o.get("enabled").map(|v| v.get().to_owned()),
+                o.get("hotkey_poll_ms").map(|v| v.get().to_owned()),
             ]
         }
     };
@@ -247,6 +250,7 @@ fn inspect(
             auto_reconnect_on_load: settings.multi_manager.auto_reconnect_on_load,
             ignore_launcher_capture: settings.multi_manager.ignore_launcher_window_on_capture,
             runtime_enabled: settings.multi_manager.enabled,
+            hotkey_poll_ms: settings.multi_manager.hotkey_poll_ms,
             path: path.to_owned(),
             owned,
             positional: matches!(root, Root::Positional(_)),
@@ -275,7 +279,7 @@ impl Settings {
         desired: &MultiManagerPaths,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
-        save(path.as_ref(), baseline, desired, None, None, None, None, current)
+        save(path.as_ref(), baseline, desired, None, None, None, None, None, current)
     }
     pub fn save_multi_manager_settings_checked(
         path: impl AsRef<Path>,
@@ -284,7 +288,7 @@ impl Settings {
         auto_reconnect_on_load: bool,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
-        save(path.as_ref(), baseline, desired, Some(auto_reconnect_on_load), None, None, None, current)
+        save(path.as_ref(), baseline, desired, Some(auto_reconnect_on_load), None, None, None, None, current)
     }
     pub(crate) fn save_multi_manager_paths_cancellable(
         path: &Path,
@@ -293,13 +297,14 @@ impl Settings {
         auto_reconnect_on_load: Option<bool>,
         ignore_launcher_capture: Option<bool>,
         runtime_enabled: Option<bool>,
+        hotkey_poll_ms: Option<u64>,
         token: &SettingsBooleanSaveToken,
         current: impl Fn() -> bool,
     ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
         if !token.mark_waiting_for_settings() {
             return Err(MultiManagerPathsError::Canceled);
         }
-        save(path, baseline, desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, Some(token), current)
+        save(path, baseline, desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, Some(token), current)
     }
 }
 fn save(
@@ -309,6 +314,7 @@ fn save(
     auto_reconnect_on_load: Option<bool>,
     ignore_launcher_capture: Option<bool>,
     runtime_enabled: Option<bool>,
+    hotkey_poll_ms: Option<u64>,
     token: Option<&SettingsBooleanSaveToken>,
     current: impl Fn() -> bool,
 ) -> Result<MultiManagerPathsAcknowledgement, MultiManagerPathsError> {
@@ -327,7 +333,7 @@ fn save(
         && actual.owned[..2] == baseline.owned[..2]
         && actual.positional == baseline.positional
         && actual.group_positional == baseline.group_positional;
-    if !paths_match || ((auto_reconnect_on_load.is_some() || ignore_launcher_capture.is_some() || runtime_enabled.is_some()) && actual != *baseline) {
+    if !paths_match || ((auto_reconnect_on_load.is_some() || ignore_launcher_capture.is_some() || runtime_enabled.is_some() || hotkey_poll_ms.is_some()) && actual != *baseline) {
         return Err(MultiManagerPathsError::Conflict);
     }
     let auto_reconnect_on_load = auto_reconnect_on_load.unwrap_or(actual.auto_reconnect_on_load);
@@ -343,8 +349,13 @@ fn save(
     let capture_changed = actual.ignore_launcher_capture != ignore_launcher_capture;
     let runtime_enabled = runtime_enabled.unwrap_or(actual.runtime_enabled);
     let runtime_changed = actual.runtime_enabled != runtime_enabled;
-    let bool_changed = auto_changed || capture_changed || runtime_changed;
-    let source_basis = if paths_changed || !bool_changed {
+    let hotkey_poll_ms = hotkey_poll_ms.unwrap_or(actual.hotkey_poll_ms);
+    let poll_changed = actual.hotkey_poll_ms != hotkey_poll_ms;
+    if poll_changed && !(10..=5000).contains(&hotkey_poll_ms) {
+        return Err(MultiManagerPathsError::Store("Hotkey poll interval must be 10–5000 ms.".into()));
+    }
+    let preferences_changed = auto_changed || capture_changed || runtime_changed || poll_changed;
+    let source_basis = if paths_changed || !preferences_changed {
         if desired.workspaces.trim().is_empty() || desired.bindings.trim().is_empty() {
             return Err(MultiManagerPathsError::Store("Source paths cannot be empty".into()));
         }
@@ -374,7 +385,7 @@ fn save(
     if source(path).ok().as_ref() != Some(&bytes) {
         return Err(MultiManagerPathsError::Conflict);
     }
-    if !paths_changed && !bool_changed {
+    if !paths_changed && !preferences_changed {
         if !active() {
             return Err(MultiManagerPathsError::Canceled);
         }
@@ -406,6 +417,8 @@ fn save(
         .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
     let runtime_raw = serde_json::value::to_raw_value(&runtime_enabled)
         .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
+    let poll_raw = serde_json::value::to_raw_value(&hotkey_poll_ms)
+        .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
     let new_group = if old.is_some_and(|v| v.get().trim_start().starts_with('[')) {
         let mut a: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(old.unwrap().get())
             .map_err(|e| MultiManagerPathsError::Store(e.to_string()))?;
@@ -413,6 +426,8 @@ fn save(
             11
         } else if auto_changed {
             9
+        } else if poll_changed {
+            8
         } else if desired.bindings != actual.paths.bindings {
             3
         } else {
@@ -425,7 +440,7 @@ fn save(
                 2 => serde_json::value::to_raw_value(&actual.paths.bindings),
                 3 | 4 => serde_json::value::to_raw_value(&true),
                 5 | 6 => serde_json::value::to_raw_value(&false),
-                7 => serde_json::value::to_raw_value(&crate::settings::MultiManagerSettings::default().hotkey_poll_ms),
+                7 => serde_json::value::to_raw_value(&actual.hotkey_poll_ms),
                 8 => serde_json::value::to_raw_value(&actual.auto_reconnect_on_load),
                 9 => serde_json::value::to_raw_value(&false),
                 _ => serde_json::value::to_raw_value(&actual.ignore_launcher_capture),
@@ -438,6 +453,9 @@ fn save(
         }
         if desired.bindings != actual.paths.bindings {
             a[2] = bindings_raw;
+        }
+        if poll_changed {
+            a[7] = poll_raw;
         }
         if runtime_changed {
             a[0] = runtime_raw;
@@ -460,6 +478,9 @@ fn save(
         }
         if desired.bindings != actual.paths.bindings {
             o.insert("bindings_path".into(), bindings_raw);
+        }
+        if poll_changed {
+            o.insert("hotkey_poll_ms".into(), poll_raw);
         }
         if runtime_changed {
             o.insert("enabled".into(), runtime_raw);
@@ -494,6 +515,7 @@ fn save(
     if expected.paths != *desired || expected.auto_reconnect_on_load != auto_reconnect_on_load
         || expected.ignore_launcher_capture != ignore_launcher_capture
         || expected.runtime_enabled != runtime_enabled
+        || expected.hotkey_poll_ms != hotkey_poll_ms
     {
         return Err(MultiManagerPathsError::Store(
             "MultiManager paths failed round trip".into(),
@@ -672,7 +694,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"multi_manager": group.clone(), "opaque": 9})).unwrap()).unwrap();
         std::fs::write(dir.path().join("broken.json"), b"broken").unwrap();
         let baseline = Settings::multi_manager_paths_snapshot(&path).unwrap();
-        let ack = save(&path, &baseline, &baseline.paths, None, Some(false), None, None, || true).unwrap();
+        let ack = save(&path, &baseline, &baseline.paths, None, Some(false), None, None, None, || true).unwrap();
         assert!(!ack.snapshot.ignore_launcher_capture);
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         for index in 0..11 {

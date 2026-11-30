@@ -110,3 +110,7 @@ The locked build with last-hotkey status applied had SHA-256 `679013AF773AF0D927
 ## Live runtime enablement from Settings
 
 The locked Windows artifact built from `e7c428c6f` with Enabled authoring applied had SHA-256 `4F024C247907F0E220B04FC2E01D8F0F0D374D15B1848D67F1CE8D82F543CC18`. The disposable profile initially had runtime disabled and a saved Ctrl+Alt+F10 chord. A 120 ms chord did not move Alpha. Checking Enabled and saving in the attached form activated the next chord in the same process and moved Alpha to its exact Home rectangle. Unchecking Enabled and saving again stopped the chord immediately. Capture exclusion and startup reconnect retained their prior values. The profile was restored after exit.
+
+## Hotkey poll interval
+
+The locked Windows build from `44f96d224` with interval authoring applied had SHA-256 `E97D88BD9F91C0B07061B9478698CAD779840EFB6462FFD7403E05B7324AEE69`. The attached Settings form rejected 9 ms with the stock 10–5000 ms range, then saved 75 ms without changing runtime enablement, startup reconnect, or capture exclusion. Saving 50 ms restored the disposable profile's original interval. The validation message pushed Save below the initial viewport, where scrolling exposed it. Runtime timing at the new interval was not measured.

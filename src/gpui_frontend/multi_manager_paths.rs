@@ -50,6 +50,7 @@ pub(super) struct PathsView {
     revision: u64,
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
+    hotkey_poll: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     baseline: Option<MultiManagerPathsSnapshot>,
     status: Option<String>,
@@ -70,7 +71,8 @@ impl PathsView {
         let mount = owner.attach();
         let workspace = cx.new(|cx| InputState::new(window, cx).placeholder("Workspaces path"));
         let bindings = cx.new(|cx| InputState::new(window, cx).placeholder("Bindings path"));
-        let subscriptions = [&workspace, &bindings]
+        let hotkey_poll = cx.new(|cx| InputState::new(window, cx));
+        let subscriptions = [&workspace, &bindings, &hotkey_poll]
             .into_iter()
             .map(|input| {
                 cx.subscribe(input, |view: &mut Self, _, event: &InputEvent, cx| {
@@ -105,6 +107,7 @@ impl PathsView {
             revision: 0,
             workspace,
             bindings,
+            hotkey_poll,
             _subscriptions: subscriptions,
             baseline: None,
             status: None,
@@ -126,6 +129,7 @@ impl PathsView {
                 || baseline.auto_reconnect_on_load != self.auto_reconnect_on_load
                 || baseline.ignore_launcher_capture != self.ignore_launcher_capture
                 || baseline.runtime_enabled != self.runtime_enabled
+                || self.hotkey_poll_value(cx) != Some(baseline.hotkey_poll_ms)
         })
     }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
@@ -168,6 +172,7 @@ impl PathsView {
         self.focus.contains_focused(window, cx)
             || self.workspace.focus_handle(cx).is_focused(window)
             || self.bindings.focus_handle(cx).is_focused(window)
+            || self.hotkey_poll.focus_handle(cx).is_focused(window)
             || self.auto_focus.is_focused(window)
             || self.capture_focus.is_focused(window)
             || self.save_focus.is_focused(window)
@@ -290,6 +295,9 @@ impl PathsView {
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                         view.runtime_enabled = snapshot.runtime_enabled;
+                        view.hotkey_poll.update(cx, |input, cx| {
+                            input.set_value(snapshot.hotkey_poll_ms.to_string(), window, cx);
+                        });
                         view.revision = view.revision.wrapping_add(1);
                         view.baseline = Some(snapshot);
                         view.status = None;
@@ -339,6 +347,7 @@ impl PathsView {
         let pane_focus = self.focus.clone();
         let workspace_focus = self.workspace.focus_handle(cx);
         let bindings_focus = self.bindings.focus_handle(cx);
+        let poll_focus = self.hotkey_poll.focus_handle(cx);
         let auto_focus = self.auto_focus.clone();
         let capture_focus = self.capture_focus.clone();
         let save_focus = self.save_focus.clone();
@@ -369,6 +378,7 @@ impl PathsView {
                     pane_focus.contains(&current, window)
                         || workspace_focus.contains(&current, window)
                         || bindings_focus.contains(&current, window)
+                        || poll_focus.contains(&current, window)
                         || auto_focus.contains(&current, window)
                         || capture_focus.contains(&current, window)
                         || save_focus.contains(&current, window)
@@ -412,6 +422,10 @@ impl PathsView {
         }
         true
     }
+    fn hotkey_poll_value(&self, cx: &App) -> Option<u64> {
+        self.hotkey_poll.read(cx).value().trim().parse().ok()
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || self.uncertain || !self.current(window, cx) {
             return;
@@ -423,6 +437,13 @@ impl PathsView {
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let ignore_launcher_capture = self.ignore_launcher_capture;
         let runtime_enabled = self.runtime_enabled;
+        let Some(hotkey_poll_ms) = self.hotkey_poll_value(cx)
+            .filter(|value| *value == baseline.hotkey_poll_ms || (10..=5000).contains(value))
+        else {
+            self.status = Some("Hotkey poll interval must be 10–5000 ms.".into());
+            cx.notify();
+            return;
+        };
         let paths_changed = baseline.paths != desired;
         let Some(root) = self.root.upgrade() else {
             return;
@@ -475,11 +496,11 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
-            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
+            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
             let task = cx.background_executor().spawn(async move { receiver.recv() });
             cx.spawn(async move |weak, cx| { let _permit = permit; let result = task.await; workers.acknowledge_boolean_preference_save(token.id()); let Some(entity) = weak.upgrade() else { return; };
                 let fallback = mount.clone();
@@ -487,7 +508,7 @@ impl PathsView {
                     if !mount.is_current() || !mount.matches(&view.mount) || !view.pending || view.attempt != attempt { return; }
                     view.pending = false; view.lease = None; view.blur = None; view.active = None;
                     match result {
-                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled => {
+                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms => {
                             let adopted = root.update(cx, |root, cx| {
                                 if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
                                 if paths_changed {
@@ -502,6 +523,7 @@ impl PathsView {
                                     workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
                                 }
                                 root.search_catalog.multi_manager_settings.enabled = runtime_enabled;
+                                root.search_catalog.multi_manager_settings.hotkey_poll_ms = hotkey_poll_ms;
                                 root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
                             }).unwrap_or(false);
@@ -646,6 +668,10 @@ impl Render for PathsView {
                         .child(Label::new("Auto-reconnect windows on load"))),
             )
             .child(self.capture_preference(window, cx))
+            .child(Label::new("Hotkey poll interval (ms)"))
+            .child(Input::new(&self.hotkey_poll)
+                .aria_label("Hotkey poll interval in milliseconds")
+                .readonly(self.pending || self.uncertain || self.baseline.is_none()))
             .children(self.status.clone().map(Label::new))
             .child(
                 div()

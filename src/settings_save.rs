@@ -1094,7 +1094,7 @@ impl SettingsSaveWorkerRegistry {
         &self, settings_path: String, baseline: crate::settings::MultiManagerPathsSnapshot,
         desired: crate::settings::MultiManagerPaths, current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(Receiver<Result<crate::settings::MultiManagerPathsAcknowledgement, crate::settings::MultiManagerPathsError>>, SettingsBooleanSaveToken), String> {
-        self.begin_multi_manager_save_scoped(settings_path, baseline, desired, None, None, None, current)
+        self.begin_multi_manager_save_scoped(settings_path, baseline, desired, None, None, None, None, current)
     }
 
     pub fn begin_multi_manager_settings_save(
@@ -1102,10 +1102,11 @@ impl SettingsSaveWorkerRegistry {
         desired: crate::settings::MultiManagerPaths, auto_reconnect_on_load: bool,
         ignore_launcher_capture: bool,
         runtime_enabled: bool,
+        hotkey_poll_ms: u64,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(Receiver<Result<crate::settings::MultiManagerPathsAcknowledgement, crate::settings::MultiManagerPathsError>>, SettingsBooleanSaveToken), String> {
         self.begin_multi_manager_save_scoped(
-            settings_path, baseline, desired, Some(auto_reconnect_on_load), Some(ignore_launcher_capture), Some(runtime_enabled), current,
+            settings_path, baseline, desired, Some(auto_reconnect_on_load), Some(ignore_launcher_capture), Some(runtime_enabled), Some(hotkey_poll_ms), current,
         )
     }
 
@@ -1114,13 +1115,14 @@ impl SettingsSaveWorkerRegistry {
         desired: crate::settings::MultiManagerPaths, auto_reconnect_on_load: Option<bool>,
         ignore_launcher_capture: Option<bool>,
         runtime_enabled: Option<bool>,
+        hotkey_poll_ms: Option<u64>,
         current: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(Receiver<Result<crate::settings::MultiManagerPathsAcknowledgement, crate::settings::MultiManagerPathsError>>, SettingsBooleanSaveToken), String> {
         let token = self.reserve_preference_token()?;
         let (sender, receiver) = mpsc::channel();
         let registry = self.clone(); let worker_token = token.clone();
         if let Err(error) = self.spawn(move || {
-            let result = Settings::save_multi_manager_paths_cancellable(std::path::Path::new(&settings_path), &baseline, &desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, &worker_token, || current());
+            let result = Settings::save_multi_manager_paths_cancellable(std::path::Path::new(&settings_path), &baseline, &desired, auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, &worker_token, || current());
             let failure = result.as_ref().err().filter(|error| !matches!(error, crate::settings::MultiManagerPathsError::Canceled)).map(ToString::to_string);
             registry.complete_preference_token(worker_token.id(), failure); let _ = sender.send(result);
         }) {
