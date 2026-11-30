@@ -14232,9 +14232,8 @@ impl Render for RootWindow {
         let floating_settings_frame = floating_settings_mount.and_then(|mount| {
             settings_editor::render_attached_frame(self, mount, metrics, palette, cx)
         });
-        let floating_app_editor_frame = self.render_app_editor_frame(window, cx, metrics, palette);
-        let floating_app_editor_form_frame =
-            self.render_app_editor_form_frame(window, cx, metrics, palette);
+        let (floating_app_editor_frame, floating_app_editor_form_frame) =
+            self.app_editor_attached_frames(cx, metrics, palette);
         let floating_folder_bookmark_form_frame =
             self.render_current_folder_bookmark_frame(window, cx, metrics, palette);
         let floating_tempfile_frame =

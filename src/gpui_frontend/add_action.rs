@@ -2024,7 +2024,28 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn render_app_editor_frame(
+    pub(super) fn app_editor_attached_frames(
+        &self,
+        cx: &Context<Self>,
+        metrics: multi_launcher::gui::theme::ThemeMetrics,
+        palette: multi_launcher::gui::theme::SemanticPalette,
+    ) -> (Option<AppEditorAttachedFrame>, Option<AppEditorAttachedFrame>) {
+        let attached = |key, mount| AppEditorAttachedFrame {
+            root: cx.weak_entity(),
+            key,
+            mount,
+            palette,
+            metrics,
+        };
+        let catalog = self.app_editor.floating_mount_identity()
+            .map(|mount| attached(FLOATING_KEY, mount));
+        let form = self.app_editor.current_form_mount()
+            .map(|(key, mount)| attached(key, mount));
+        (catalog, form)
+    }
+
+    #[inline(never)]
+    fn render_app_editor_frame(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
@@ -2083,7 +2104,8 @@ impl RootWindow {
         ))
     }
 
-    pub(super) fn render_app_editor_form_frame(
+    #[inline(never)]
+    fn render_app_editor_form_frame(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
@@ -2967,6 +2989,34 @@ impl RenderOnce for AddAppFormPanel {
                     ),
             );
         panel.into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct AppEditorAttachedFrame {
+    root: WeakEntity<RootWindow>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AppEditorAttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                if !root.floating_workspace_mount_is_current(self.key, self.mount, cx) {
+                    return None;
+                }
+                match self.key {
+                    FLOATING_KEY => root.render_app_editor_frame(window, cx, self.metrics, self.palette),
+                    floating_workspace::FloatingWindowKey::AppEditorForm(_) => {
+                        root.render_app_editor_form_frame(window, cx, self.metrics, self.palette)
+                    }
+                    _ => None,
+                }
+            })
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
     }
 }
 
