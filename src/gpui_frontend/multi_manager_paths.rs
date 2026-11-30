@@ -545,7 +545,7 @@ impl PathsView {
     }
 }
 
-fn preference_indicator(
+pub(super) fn preference_indicator(
     checked: bool,
     focused: bool,
     palette: multi_launcher::gui::theme::SemanticPalette,

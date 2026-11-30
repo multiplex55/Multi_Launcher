@@ -2039,6 +2039,7 @@ impl Drop for MultiManagerView {
 enum RowAction {
     Rename,
     Toggle,
+    ToggleRotation,
     Up,
     Down,
     Delete,
@@ -2068,7 +2069,7 @@ impl MultiManagerView {
         {
             return;
         }
-        if matches!(action, RowAction::Rename | RowAction::Toggle | RowAction::Delete | RowAction::Capture | RowAction::CaptureMultiple)
+        if matches!(action, RowAction::Rename | RowAction::Toggle | RowAction::ToggleRotation | RowAction::Delete | RowAction::Capture | RowAction::CaptureMultiple)
             || matches!(action, RowAction::Up) && index > 0
             || matches!(action, RowAction::Down) && index + 1 < self.rows.len()
         {
@@ -2087,6 +2088,11 @@ impl MultiManagerView {
             RowAction::Toggle => {
                 self.overlays.clear();
                 self.rows[index].disabled = !self.rows[index].disabled;
+                self.revision = self.revision.wrapping_add(1);
+            }
+            RowAction::ToggleRotation => {
+                self.overlays.clear();
+                self.rows[index].rotate = !expected.rotate;
                 self.revision = self.revision.wrapping_add(1);
             }
             RowAction::Up if index > 0 => {
@@ -2744,6 +2750,34 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn render_workspace_rotation(
+        &self,
+        index: usize,
+        row: &MmWorkspace,
+        cx: &mut Context<Self>,
+    ) -> Checkbox {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let expected = row.clone();
+        let weak = cx.weak_entity();
+        let palette = appearance::current(cx).palette;
+        Checkbox::new("workspace-rotate")
+            .checked(row.rotate)
+            .disabled(self.pending)
+            .accessibility_label(format!("Rotate windows in {}", row.name))
+            .on_change(move |_, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) {
+                        view.row_action(RowAction::ToggleRotation, index, &expected, revision, window, cx);
+                    }
+                });
+            })
+            .child(div().flex().items_center().gap_1()
+                .child(super::multi_manager_paths::preference_indicator(row.rotate, false, palette))
+                .child(Label::new("Rotate")))
+    }
+
+    #[inline(never)]
     fn render_workspace_actions(
         &self,
         index: usize,
@@ -2856,7 +2890,8 @@ impl MultiManagerView {
                     ("Down", RowAction::Down),
                     ("Delete", RowAction::Delete),
                 ];
-                card = card.child(self.render_workspace_actions(index, row, &authoring, cx));
+                card = card.child(self.render_workspace_actions(index, row, &authoring, cx)
+                    .child(self.render_workspace_rotation(index, row, cx)));
                 if let Some(hotkey) = &row.hotkey {
                     card = card.child(Label::new(format!(
                         "Hotkey: {}",
