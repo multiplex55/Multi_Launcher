@@ -54,6 +54,36 @@ pub(super) fn current_provider(
         .any(|(name, candidate)| name == "settings" && candidate == action)
 }
 
+#[derive(Clone)]
+struct HostAuthority {
+    window: WindowId,
+    native: NativeWindow,
+    visibility: RootVisibility,
+    visibility_revision: u64,
+    mount: utility_mount::MountReceipt,
+}
+
+impl HostAuthority {
+    fn is_foreground(&self) -> bool {
+        self.mount.is_current()
+            && current_foreground_identity() == Some(self.native.identity)
+            && json_utility::native_host_current(
+                &self.visibility,
+                self.visibility_revision,
+                Some(self.native),
+                false,
+            )
+    }
+
+    fn owns(&self, editor: &Editor, window: &Window) -> bool {
+        editor.open
+            && self.window == window.window_handle().window_id()
+            && self.window == editor.host.window_id()
+            && self.mount.matches(&editor.mount)
+            && self.is_foreground()
+    }
+}
+
 pub(super) struct Editor {
     pub open: bool,
     root: WeakEntity<RootWindow>,
@@ -166,35 +196,50 @@ impl Editor {
                 .is_some_and(|closed| closed.matches(receipt))
     }
     fn current(&self, window: &Window, cx: &App) -> bool {
-        self.open
-            && self.mount.is_current()
-            && self.host.window_id() == window.window_handle().window_id()
-            && window.is_window_active()
+        window.is_window_active()
+            && self
+                .host_authority(cx)
+                .is_some_and(|host| host.owns(self, window))
             && self.root.upgrade().is_some_and(|root| {
-                let root = root.read(cx);
-                !root.restart_admission.is_fenced()
-                    && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-                    && root.native_window.is_some_and(|native| {
-                        current_foreground_identity() == Some(native.identity)
-                            && json_utility::native_host_current(
-                                &root.root_visibility,
-                                root.root_visibility
-                                    .request_revision
-                                    .load(Ordering::Acquire),
-                                Some(native),
-                                false,
-                            )
-                    })
+                root.read(cx)
+                    .external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             })
     }
-    fn presentation_stamp(&self, cx: &App) -> Option<(NativeWindow, RootVisibility, u64)> {
+
+    fn host_authority(&self, cx: &App) -> Option<HostAuthority> {
         let root = self.root.upgrade()?;
         let root = root.read(cx);
-        let native = root.native_window?;
-        let visibility = root.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
-        Some((native, visibility, revision))
+        if root.restart_admission.is_fenced() {
+            return None;
+        }
+        Some(HostAuthority {
+            window: self.host.window_id(),
+            native: root.native_window?,
+            visibility: root.root_visibility.clone(),
+            visibility_revision: root
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+            mount: self.mount.clone(),
+        })
     }
+
+    fn review_is_current(
+        &self,
+        authority: &HostAuthority,
+        revision: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        !self.busy
+            && self.revision == revision
+            && authority.owns(self, window)
+            && self
+                .root
+                .upgrade()
+                .is_some_and(|root| !root.read(cx).restart_admission.is_fenced())
+    }
+
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
             return;
@@ -275,15 +320,13 @@ impl Editor {
             return;
         }
         let weak = cx.entity().downgrade();
-        let mount = self.mount.clone();
         let revision = self.revision;
-        let Some((native, visibility, visible_revision)) = self.presentation_stamp(cx) else {
+        let Some(authority) = self.host_authority(cx) else {
             return;
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
-            let mount = mount.clone();
-            let visibility = visibility.clone();
+            let authority = authority.clone();
             alert
                 .title(Label::new("Discard Dashboard draft and reload?"))
                 .description(Label::new(
@@ -292,20 +335,9 @@ impl Editor {
                 .confirm()
                 .close_button(true)
                 .keyboard(true)
-                .on_ok(move |_, _, app| {
+                .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
-                        if !mount.is_current()
-                            || !mount.matches(&view.mount)
-                            || view.revision != revision
-                            || view.busy
-                            || current_foreground_identity() != Some(native.identity)
-                            || !json_utility::native_host_current(
-                                &visibility,
-                                visible_revision,
-                                Some(native),
-                                false,
-                            )
-                        {
+                        if !view.review_is_current(&authority, revision, window, cx) {
                             return false;
                         }
                         view.begin_load(cx);
@@ -337,22 +369,17 @@ impl Editor {
         let Some(permit) = root.restart_admission.admit() else {
             return;
         };
-        let Some(native) = root.native_window else {
+        let Some(authority) = self.host_authority(cx) else {
             return;
         };
         let admission = root.restart_admission.clone();
-        let visibility = root.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
         let mount = self.mount.clone();
-        let worker_mount = mount.clone();
         let lease = Arc::new(AtomicBool::new(true));
         let worker_lease = lease.clone();
         let current = Arc::new(move || {
-            worker_mount.is_current()
-                && worker_lease.load(Ordering::Acquire)
+            worker_lease.load(Ordering::Acquire)
                 && !admission.is_fenced()
-                && current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&visibility, revision, Some(native), false)
+                && authority.is_foreground()
         });
         let workers = root.settings_save_workers.clone();
         let blur = lease.clone();
@@ -464,15 +491,13 @@ impl Editor {
             return;
         }
         let weak = cx.entity().downgrade();
-        let mount = self.mount.clone();
         let revision = self.revision;
-        let Some((native, visibility, visible_revision)) = self.presentation_stamp(cx) else {
+        let Some(authority) = self.host_authority(cx) else {
             return;
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
-            let mount = mount.clone();
-            let visibility = visibility.clone();
+            let authority = authority.clone();
             alert
                 .title(Label::new("Discard Dashboard draft?"))
                 .description(Label::new("Unsaved Dashboard changes will be discarded."))
@@ -481,18 +506,7 @@ impl Editor {
                 .keyboard(true)
                 .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
-                        if !mount.is_current()
-                            || !mount.matches(&view.mount)
-                            || view.revision != revision
-                            || view.busy
-                            || current_foreground_identity() != Some(native.identity)
-                            || !json_utility::native_host_current(
-                                &visibility,
-                                visible_revision,
-                                Some(native),
-                                false,
-                            )
-                        {
+                        if !view.review_is_current(&authority, revision, window, cx) {
                             return false;
                         }
                         window.close_dialog(cx);
@@ -560,7 +574,6 @@ impl Editor {
             return;
         }
         let weak = cx.entity().downgrade();
-        let mount = self.mount.clone();
         let revision = self.revision;
         let description = self
             .painted
@@ -573,13 +586,12 @@ impl Editor {
                 )
             })
             .unwrap_or_else(|| "Remove the selected widget?".into());
-        let Some((native, visibility, visible_revision)) = self.presentation_stamp(cx) else {
+        let Some(authority) = self.host_authority(cx) else {
             return;
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let weak = weak.clone();
-            let mount = mount.clone();
-            let visibility = visibility.clone();
+            let authority = authority.clone();
             let description = description.clone();
             alert
                 .title(Label::new("Remove Dashboard widget?"))
@@ -587,20 +599,11 @@ impl Editor {
                 .confirm()
                 .close_button(true)
                 .keyboard(true)
-                .on_ok(move |_, _window, app| {
+                .on_ok(move |_, window, app| {
                     weak.update(app, |view, cx| {
-                        if !mount.is_current()
-                            || !mount.matches(&view.mount)
-                            || view.revision != revision
-                            || view.busy
+                        if !view.review_is_current(&authority, revision, window, cx)
+                            || view.unverified
                             || view.selected != Some(token)
-                            || current_foreground_identity() != Some(native.identity)
-                            || !json_utility::native_host_current(
-                                &visibility,
-                                visible_revision,
-                                Some(native),
-                                false,
-                            )
                         {
                             return false;
                         }

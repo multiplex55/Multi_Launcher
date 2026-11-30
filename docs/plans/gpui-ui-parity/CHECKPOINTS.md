@@ -2860,3 +2860,7 @@ The editor uses the shared floating workspace and current mount for movement, re
 ### P1.02 Dashboard draft settlement independent of window delivery
 
 Dashboard reads and issued writes now settle against the retained editor and exact mount receipt without acquiring the issuing window. Write admission still requires the current foreground host and focus lease. This establishes the settlement boundary for recovering an editor after native host loss. The locked launcher check and build passed in 11.18 and 31.57 seconds. On Windows at 1516 × 937, the attached editor loaded the default grid, saved a four-row draft with a success receipt, and reloaded it with Save disabled. The disposable file retained four rows and three columns after clean shutdown. Native host loss and Pop Out/Dock remain open.
+
+### P1.02 Dashboard editor host authority
+
+Dashboard edits, saves and confirmation callbacks now use the same host authority, which binds the editor mount, GPUI window, native foreground identity and launcher visibility revision. Confirmations also check the current draft revision and restart fence. The locked Windows launcher build passed in 42.56 seconds. An attached replay changed a saved 4 × 3 layout to an unsaved 5 × 3 draft, confirmed Reload, and recovered the exact 4 × 3 layout with Save disabled. The disposable file still held 4 × 3 after close. The authority currently covers the attached host. Native transfer and host-loss verification remain open.
