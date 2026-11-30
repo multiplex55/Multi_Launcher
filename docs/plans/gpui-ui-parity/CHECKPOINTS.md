@@ -1935,7 +1935,7 @@ The polling owner checks exact saved text and typed route dependencies. It valid
 
 Seven scoped locked `fast-dev` checks passed across the shared reservation and Settings code and the launcher. The final check took 1m 11s. The first typed runtime integration check found a moved app profile value, which was corrected. Independent review covered exact owner and durable authority, held chords, Settings and runtime rollback, and suspended or disconnected save settlement. The grouped locked `fast-dev` build took 16m 57s after correcting a test-only runtime-helper import. The corrective build used one Cargo job. Cargo reported 43.99 s for the regular library, 12.86 s for the launcher test binary, and 958.70 s for the library test binary, including link time where applicable. Nextest run `e96ab294-73cb-4f4a-b242-59a87cc73e4b` passed 31/31 across two binaries in 11.525 s.
 
-P0.14 stays Stage 2. Paired 1516 × 937 Windows replay remains open for actual old-to-new chord replacement, new-chord same-HWND reveal and Search focus, held-key suppression, Cancel, conflict diagnostics and saved-profile egui readback. Known-duration F2, second-desktop recovery, mixed DPI, and other Hotkeys controls remain open. Continue P0.06 checked Todo search and completion.
+P0.14 stays Stage 2. The [Windows live replacement replay](VALIDATION_LOG.md#p014-windows-live-launcher-hotkey-replacement) verified old-to-new replacement, same-HWND reveal and immediate Search typing, and suppression of repeated toggles during a held chord. Cancel, conflict diagnostics, and stock runtime readback remain open. Default F2 hardware input, mixed DPI and other Hotkeys controls remain open. Cross-desktop reveal has its own checkpoint.
 
 ### P0.06 checked Omni Todo and View Todos
 
