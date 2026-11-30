@@ -1050,3 +1050,7 @@ The locked candidate from `ded24d76d` with the generated result lifetime correct
 ## P0.06 Windows Omni Todo completion
 
 The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the exact unchecked task under `o OmniTodoReplay target`. Clicking the result updated the same row to checked under the unchanged query. The canonical `todo.json` changed only the target task's completion flag, and the neighboring task retained its exact serialized record. The disposable profile was restored after exit.
+
+## P0.06 Windows Omni Note Open
+
+The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the exact Note under `o OmniNoteReplay target`. Down then Enter opened the attached Note Editor with the target title. Edit exposed the target Markdown and its distinctive body. Both the target and neighboring Markdown files retained their original SHA-256 hashes, and the disposable profile was restored.
