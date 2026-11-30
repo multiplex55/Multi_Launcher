@@ -1122,3 +1122,7 @@ The locked GPUI executable opened the exact saved snippet via `cs edit replay-li
 ## P0.08 Windows native Snippet Add and Remove
 
 The remembered native Snippets editor opened from `cs` and Edit Snippets. Add Snippet saved the exact alias `replay-added` and Unicode body `Disposable Ω addition` to the canonical catalog. Removal review identified that exact record. Cancel retained it. A second review and confirmation removed it, returning the entire catalog to its pre-Add SHA-256. The removed alias was absent from Search in the same process. The paired structural captures, successful Run and Fill, and native authoring and rehosting establish the ordinary Stage 3 workflow. Foreground title substitution remains open.
+
+## P0.09 Windows Note Editor history through rehosting
+
+On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, both Edit and Split transferred an unsaved selected `x` into the native Note Editor. Direct typing replaced it with `y`. Ctrl+Z and Ctrl+Y restored the exact values before and after Dock without clicking Markdown. Edit also accepted direct typing after Dock. Discard closed the dirty editor and the canonical Markdown file retained its SHA-256. The earlier Split-mode history failure did not reproduce on this executable.
