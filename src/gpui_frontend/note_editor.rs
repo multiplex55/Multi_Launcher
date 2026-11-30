@@ -2,6 +2,7 @@
 #[path = "note_editor_find.rs"]
 mod find;
 use super::*;
+use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
 use multi_launcher::notes_markdown::{MarkdownInlineFormat, PreparedMarkdownEdit, prepare_inline_format};
@@ -2418,32 +2419,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut modes = div().flex().gap_2();
-        for (label, mode) in [
-            ("Edit", NoteViewMode::Edit),
-            ("Render", NoteViewMode::Preview),
-            ("Split", NoteViewMode::Split),
-        ] {
-            if mode == NoteViewMode::Split && !self.settings.can_use_split() {
-                continue;
-            }
-            modes = modes.child(
-                Button::new(SharedString::from(format!("note-mode-{label}")))
-                    .label(label)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current(window, cx) && !view.pending && view.decision.is_none() {
-                            if view.mode != mode {
-                                view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
-                                if mode == NoteViewMode::Preview { view.suspend_find(cx); }
-                            }
-                            view.mode = mode;
-                            view.focus_content(window, cx);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        panel = panel.child(modes);
+        let mut toolbar = div().flex().flex_wrap().items_center().gap_2();
         #[cfg(windows)]
         {
             let target = match self.presentation {
@@ -2452,7 +2428,7 @@ impl NoteEditor {
             };
             let label = if target == note_editor_host::Presentation::Popout { "Pop Out" } else { "Dock" };
             let captured_focus = self.capture_focus(window, cx);
-            panel = panel.child(
+            toolbar = toolbar.child(
                 Button::new(SharedString::from(format!("note-editor-presentation-{floating_suffix}-{}", self.presentation_epoch)))
                     .label(label)
                     .disabled(self.pending || self.transition_pending || self.decision.is_some())
@@ -2473,8 +2449,44 @@ impl NoteEditor {
                     })),
             );
         }
+        if self.decision.is_none() {
+            toolbar = toolbar.child(
+                Button::new("note-save")
+                    .label("Save")
+                    .disabled(self.pending)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.save(AfterSave::Stay, window, cx)
+                    })),
+            );
+        }
+        for (label, mode) in [
+            ("Edit", NoteViewMode::Edit),
+            ("Render", NoteViewMode::Preview),
+            ("Split", NoteViewMode::Split),
+        ] {
+            if mode == NoteViewMode::Split && !self.settings.can_use_split() {
+                continue;
+            }
+            toolbar = toolbar.child(
+                Button::new(SharedString::from(format!("note-mode-{label}")))
+                    .label(label)
+                    .selected(self.mode == mode)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.current(window, cx) && !view.pending && view.decision.is_none() {
+                            if view.mode != mode {
+                                view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
+                                if mode == NoteViewMode::Preview { view.suspend_find(cx); }
+                            }
+                            view.mode = mode;
+                            view.focus_content(window, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        panel = panel.child(toolbar);
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            let mut tools = div().flex().gap_2();
+            let mut tools = div().flex().flex_wrap().gap_2();
             for (label, format) in [("Bold Selection", MarkdownInlineFormat::Strong), ("Italic Selection", MarkdownInlineFormat::Emphasis)] {
                 let receipt = self.mount.clone();
                 let mode = self.mode;
@@ -2566,14 +2578,6 @@ impl NoteEditor {
                 div()
                     .flex()
                     .gap_2()
-                    .child(
-                        Button::new("note-save")
-                            .label("Save")
-                            .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.save(AfterSave::Stay, window, cx)
-                            })),
-                    )
                     .child(
                         Button::new("note-close")
                             .label("Close")
