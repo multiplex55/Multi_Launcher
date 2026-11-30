@@ -1,7 +1,8 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::gui::action_sheet::ActionSheetChoices;
-use multi_launcher::universal_actions::UniversalAction;
+use multi_launcher::history::{self, HistoryPin};
+use multi_launcher::universal_actions::{PinCapability, UniversalAction};
 
 pub(super) struct Sheet {
     serial: u64,
@@ -17,8 +18,47 @@ pub(super) struct Sheet {
     filter_focus: FocusHandle,
     shell: Option<FocusHandle>,
     choices: ActionSheetChoices,
+    pin: Option<HistoryPin>,
     _subscription: Subscription,
     retirement_pending: bool,
+}
+
+fn capture_pin(path: &str, action: &Action) -> anyhow::Result<Option<HistoryPin>> {
+    let mut matching = history::load_pins(path)?
+        .into_iter()
+        .filter(|pin| pin.matches_action(action));
+    let pin = matching.next();
+    anyhow::ensure!(matching.next().is_none(), "Multiple pins match this result");
+    Ok(pin)
+}
+
+fn commit_pin(
+    path: &str,
+    action: &Action,
+    expected: Option<&HistoryPin>,
+    replacement: Option<HistoryPin>,
+) -> anyhow::Result<()> {
+    history::update_pins(path, |pins| {
+        let mut matching = pins.iter().enumerate().filter(|(_, pin)| pin.matches_action(action));
+        let current = matching.next();
+        let same = match (current, expected) {
+            (Some((_, pin)), Some(expected)) => {
+                pin.label == expected.label && pin.desc == expected.desc
+                    && pin.query == expected.query && pin.timestamp == expected.timestamp
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        anyhow::ensure!(same && matching.next().is_none(), "The pin changed. Reopen the action sheet and try again.");
+        match (current.map(|(index, _)| index), replacement) {
+            (Some(index), Some(pin)) => pins[index] = pin,
+            (Some(index), None) => { pins.remove(index); }
+            (None, Some(pin)) => pins.push(pin),
+            (None, None) => return Ok(false),
+        }
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 fn saved_row_receipt(
@@ -353,6 +393,21 @@ impl RootWindow {
         let mut context = ActionResolutionContext::new(ActionSurface::ActionSheet, &query);
         context.custom_action_row = saved_row.as_ref().map(|(_, _, target)| target.clone());
         context.can_add_favorite = target.target.persistent_ref().is_some();
+        let mut pin = None;
+        if context.can_add_favorite && !matches!(result.origin, LauncherResultOrigin::Missing { .. }) {
+            match capture_pin(history::HISTORY_PINS_FILE, action) {
+                Ok(current) => {
+                    context.pin = PinCapability::Writable { is_pinned: current.is_some() };
+                    pin = current;
+                }
+                Err(error) => {
+                    context.pin = PinCapability::ReadOnly {
+                        is_pinned: false,
+                        reason: format!("Pinned results are read-only: {error}"),
+                    };
+                }
+            }
+        }
         let mut actions = UniversalActionRegistry.resolve(&target, &context);
         if omni_child.is_some() {
             let child_resolver = ActionTargetResolverContext::new(
@@ -376,6 +431,11 @@ impl RootWindow {
             UniversalActionOperation::UiIntent(UniversalUiIntent::AddFavorite {
                 action: candidate,
             }) => candidate == action && context.can_add_favorite,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::PinResult { action: candidate, query: issued }
+                | UniversalUiIntent::ReplacePin { action: candidate, query: issued }) =>
+                    candidate == action && issued == &query,
+            UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action: candidate }) =>
+                candidate == action,
             UniversalActionOperation::UiIntent(UniversalUiIntent::EditCustomAction { index, action: candidate, row: Some(target) }) => saved_row.as_ref().is_some_and(|(_, expected, saved)| index == expected && candidate == action && target == saved),
             UniversalActionOperation::UiIntent(UniversalUiIntent::OpenTempfileAlias { path }) =>
                 super::tempfile_alias::admitted(&result, &query, path, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
@@ -436,6 +496,7 @@ impl RootWindow {
             filter_focus: filter.focus_handle(cx),
             shell: None,
             choices,
+            pin,
             _subscription: subscription,
             retirement_pending: false,
         });
@@ -688,6 +749,17 @@ impl RootWindow {
                     return;
                 }
                 match selected.operation {
+                    UniversalActionOperation::UiIntent(
+                        UniversalUiIntent::PinResult { action, query }
+                        | UniversalUiIntent::ReplacePin { action, query },
+                    ) if action == sheet.result.action && query == sheet.query => {
+                        root.write_sheet_pin(action, query, sheet.pin, false, cx);
+                    }
+                    UniversalActionOperation::UiIntent(UniversalUiIntent::UnpinResult { action })
+                        if action == sheet.result.action && sheet.pin.is_some() =>
+                    {
+                        root.write_sheet_pin(action, sheet.query, sheet.pin, true, cx);
+                    }
                     UniversalActionOperation::InvokePrimary(action)
                         if action == sheet.result.action =>
                     {
@@ -748,6 +820,39 @@ impl RootWindow {
             });
         });
         cx.notify();
+    }
+
+    fn write_sheet_pin(
+        &mut self,
+        action: Action,
+        query: String,
+        expected: Option<HistoryPin>,
+        remove: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let replacement = (!remove).then(|| HistoryPin {
+            action_id: action.action.clone(),
+            label: action.label.clone(),
+            desc: action.desc.clone(),
+            args: action.args.clone(),
+            query,
+            timestamp: chrono::Utc::now().timestamp(),
+        });
+        let task = cx.background_executor().spawn(async move {
+            let result = commit_pin(history::HISTORY_PINS_FILE, &action, expected.as_ref(), replacement);
+            drop(permit);
+            result
+        });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if let Err(error) = result {
+                    root.launcher_search_error = Some(format!("Could not update pin: {error}"));
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
     fn start_sheet_app_edit(
@@ -972,6 +1077,45 @@ mod tests {
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
         }
+    }
+
+    #[test]
+    fn pin_commit_refuses_changed_metadata_and_preserves_argument_siblings() {
+        use multi_launcher::history::{HistoryPin, load_pins, save_pins};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("pins.json");
+        let path = path.to_str().unwrap();
+        let action = Action {
+            label: "Current".into(),
+            desc: "Folder".into(),
+            action: r"C:\fixture".into(),
+            args: None,
+        };
+        let existing = HistoryPin {
+            action_id: action.action.clone(),
+            label: "Prior".into(),
+            desc: action.desc.clone(),
+            args: None,
+            query: "f prior".into(),
+            timestamp: 10,
+        };
+        let sibling = HistoryPin { args: Some("--other".into()), ..existing.clone() };
+        super::commit_pin(path, &action, None, Some(existing.clone())).unwrap();
+        let issued = super::capture_pin(path, &action).unwrap().unwrap();
+        let newer = HistoryPin { label: "Newer".into(), ..existing.clone() };
+        save_pins(path, &[newer.clone(), sibling]).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert!(super::commit_pin(path, &action, Some(&issued), None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let replacement = HistoryPin { label: action.label.clone(), ..existing };
+        super::commit_pin(path, &action, Some(&newer), Some(replacement)).unwrap();
+        assert_eq!(load_pins(path).unwrap()[0].label, action.label);
+        let current = super::capture_pin(path, &action).unwrap().unwrap();
+        super::commit_pin(path, &action, Some(&current), None).unwrap();
+        let surviving = load_pins(path).unwrap();
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].args.as_deref(), Some("--other"));
     }
 
     #[test]

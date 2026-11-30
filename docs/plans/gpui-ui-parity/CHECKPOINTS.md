@@ -2976,3 +2976,9 @@ The paired stock and GPUI replay established the 420 px attached form height and
 GPUI now admits the existing typed primary action for exact direct Folder and Bookmark results after their provider-current checks. Deferred dispatch uses the ordinary checked launcher owner. The locked Windows build passed in 34.81 seconds, and two focused Nextest cases passed in run `89b2f592-348a-4264-bd8d-d7e9bc246897`. Windows opened the exact disposable Folder and recorded one click in History. Bookmark Execute visibility and Escape passed without launching a URL. [Paired action sheet evidence](evidence/visual/universal-action-sheet/README.md)
 
 The centered GPUI sheet now shows the selected result in its title and separates left-aligned action groups. The locked build passed in 33.37 seconds. Matched Windows replay verified keyboard filtering and dispatch, scoped Cancel and the independent Close control returning to Search. [Grouped action sheet capture](evidence/visual/universal-action-sheet/README.md)
+
+## G05 checked action-sheet pin authoring
+
+Pin, Replace Pin and Unpin now use the existing registry and canonical History pin store. The checked background write verifies the issued action, arguments and prior pin metadata under the store transaction. Unrelated pins remain intact. Recompute and context-menu pin parity remain open.
+
+The locked launcher built in 42.28 seconds with executable SHA-256 `F789FC159B530A3C56F40101C06B83E2059CD3C779CD0253892F807B1367161B`. Windows replay pinned the exact disposable Folder result with query `f Paired Folder 173`, replaced its query with `f Paired Folder` while retaining one record, then removed that record. Two focused Nextest cases passed in run `22618cd0-4538-430d-aec8-2c675a6f7725`, including byte-preserving refusal of an intervening metadata change and preservation of a sibling with different arguments.
