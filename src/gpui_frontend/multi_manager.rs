@@ -301,7 +301,7 @@ pub(super) struct MultiManagerView {
     capture_slot: Option<multi_launcher::multi_manager::capture::CaptureCancel>,
     recapture_queue: Option<capture_queue::RecaptureQueue>,
     capture_identities: Vec<multi_launcher::window_catalog::WindowNativeIdentity>,
-    ignore_launcher_capture: bool,
+    pub(super) ignore_launcher_capture: bool,
     overlays: Vec<PlacementOverlay>,
     overlay_revision: u64,
     auto: Arc<super::multi_manager_auto::Owner>,

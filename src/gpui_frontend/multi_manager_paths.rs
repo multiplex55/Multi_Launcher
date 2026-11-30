@@ -44,6 +44,7 @@ pub(super) struct PathsView {
     save_focus: FocusHandle,
     body_scroll: ScrollHandle,
     auto_reconnect_on_load: bool,
+    ignore_launcher_capture: bool,
     revision: u64,
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
@@ -96,6 +97,7 @@ impl PathsView {
             save_focus: cx.focus_handle(),
             body_scroll: ScrollHandle::new(),
             auto_reconnect_on_load: true,
+            ignore_launcher_capture: true,
             revision: 0,
             workspace,
             bindings,
@@ -118,6 +120,7 @@ impl PathsView {
         self.baseline.as_ref().is_some_and(|baseline| {
             baseline.paths != self.draft(cx)
                 || baseline.auto_reconnect_on_load != self.auto_reconnect_on_load
+                || baseline.ignore_launcher_capture != self.ignore_launcher_capture
         })
     }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
@@ -279,6 +282,7 @@ impl PathsView {
                             input.set_value(snapshot.paths.bindings.clone(), window, cx)
                         });
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
+                        view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
                         view.revision = view.revision.wrapping_add(1);
                         view.baseline = Some(snapshot);
                         view.status = None;
@@ -408,6 +412,7 @@ impl PathsView {
         };
         let desired = self.draft(cx);
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
+        let ignore_launcher_capture = self.ignore_launcher_capture;
         let paths_changed = baseline.paths != desired;
         let Some(root) = self.root.upgrade() else {
             return;
@@ -460,11 +465,11 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
-            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
+            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
             let task = cx.background_executor().spawn(async move { receiver.recv() });
             cx.spawn(async move |weak, cx| { let _permit = permit; let result = task.await; workers.acknowledge_boolean_preference_save(token.id()); let Some(entity) = weak.upgrade() else { return; };
                 let fallback = mount.clone();
@@ -472,7 +477,7 @@ impl PathsView {
                     if !mount.is_current() || !mount.matches(&view.mount) || !view.pending || view.attempt != attempt { return; }
                     view.pending = false; view.lease = None; view.blur = None; view.active = None;
                     match result {
-                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load => {
+                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture => {
                             let adopted = root.update(cx, |root, cx| {
                                 if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
                                 if paths_changed {
@@ -482,6 +487,10 @@ impl PathsView {
                                     root.multi_manager_view = None;
                                 }
                                 root.search_catalog.multi_manager_settings.auto_reconnect_on_load = auto_reconnect_on_load;
+                                root.search_catalog.multi_manager_settings.ignore_launcher_window_on_capture = ignore_launcher_capture;
+                                if let Some(workspace) = &root.multi_manager_view {
+                                    workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
+                                }
                                 cx.notify(); true
                             }).unwrap_or(false);
                             if adopted { view.baseline = Some(ack.snapshot); view.revision = view.revision.wrapping_add(1); view.status = Some("MultiManager settings saved.".into()); } else { view.uncertain = true; view.status = Some("Settings saved; close and relaunch to apply them.".into()); }
@@ -499,6 +508,37 @@ impl PathsView {
         cx.notify();
     }
 }
+impl PathsView {
+    #[inline(never)]
+    fn capture_preference(&self, cx: &mut Context<Self>) -> Checkbox {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let weak = cx.weak_entity();
+        let checked = self.ignore_launcher_capture;
+        let label = "Ignore launcher window on capture";
+        Checkbox::new("mm-ignore-launcher-capture")
+            .checked(checked)
+            .disabled(self.pending || self.uncertain || self.baseline.is_none())
+            .accessibility_label(label)
+            .on_change(move |state, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount)
+                        || view.revision != revision || view.pending || view.uncertain
+                        || view.baseline.is_none() || !view.current(window, cx)
+                    {
+                        return;
+                    }
+                    view.ignore_launcher_capture = state == CheckboxState::Checked;
+                    view.revision = view.revision.wrapping_add(1);
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(checked))
+                .child(Label::new(label)))
+    }
+}
+
 impl Render for PathsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let save = self.mount.clone();
@@ -554,6 +594,7 @@ impl Render for PathsView {
                             .items_center().justify_center().child(if checked { "✓" } else { "" }))
                         .child(Label::new("Auto-reconnect windows on load"))),
             )
+            .child(self.capture_preference(cx))
             .children(self.status.clone().map(Label::new))
             .child(
                 div()
@@ -668,6 +709,81 @@ fn mount_identity(mount: &utility_mount::MountReceipt) -> floating_workspace::Mo
     floating_workspace::MountIdentity {
         generation: mount.generation(),
         session_epoch: mount.owner_identity(),
+    }
+}
+
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<PathsView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+) -> AnyElement {
+    AttachedFrame { root, view, key, mount, palette, metrics }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<PathsView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, ref key, ref mount, palette, metrics, .. } = self;
+        if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
+            return None;
+        }
+        let available = root
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let fitted = root.floating_workspace.fitted_rect(
+            *key,
+            root.floating_workspace
+                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
+            available,
+        )?;
+        let title_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Move,
+        )?;
+        let resize_capture = root.floating_workspace.reserve_capture(
+            *key,
+            *mount,
+            floating_workspace::PointerKind::Resize,
+        )?;
+        Some(floating_frame(
+            view.clone(),
+            *key,
+            *mount,
+            fitted,
+            title_capture,
+            resize_capture,
+            palette,
+            metrics,
+            window,
+            cx,
+        ))
     }
 }
 

@@ -65,3 +65,7 @@ The locked Windows artifact built from `dd2dd5e93` with the workspace hotkey edi
 ## Member ordering
 
 The locked Windows artifact built from `1f14eecf0` with member ordering applied had SHA-256 `FACDCD3DF8CA1A42D65C1210F1786F075954428DE91284FAE32CD37FE005291F`. The three-member workspace exposed Move Up and Move Down with the outer boundaries disabled. Moving the first member down exchanged the first and second members in the draft. Save persisted the new order and preserved the third member.
+
+## Capture exclusion settings
+
+The locked Windows artifact built from `e72d1d018` with the capture exclusion checkbox and isolated frame render applied had SHA-256 `8FFE0C1D1E804F98F6790B9154D17BBF7A4DE894548256294EF29DC4A6526C8C`. The stock `mm settings` route opened the attached form. Unchecking Ignore launcher window on capture and saving persisted false while preserving the existing Auto-reconnect and runtime choices. Rechecking and saving persisted true. Bare `mm` opened the workspace from the settled form. This replay verified the setting and handoff. It did not arm a capture with the launcher as target.
