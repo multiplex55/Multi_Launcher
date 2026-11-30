@@ -166,3 +166,7 @@ The same locked Windows artifact was replayed with Alpha on the current desktop 
 ## Cross-desktop hotkey activation
 
 The same locked Windows artifact replayed the owned Alpha window with a saved Ctrl+Alt+F10 chord and an adjacent desktop bound to the workspace. The first 120 ms chord moved Alpha to (780,450) on the original desktop. After refocusing the launcher, the second chord moved Alpha to the bound desktop, switched Windows to that desktop, and placed Alpha at (900,510). Native readback reported both rectangles at 420 × 240. The original desktop was made current again, both test processes closed, and the profile was restored.
+
+## Reconnect binding flush on frontend restart
+
+The locked Windows artifact from `62b4730a2` with the restart flush applied had SHA-256 `767FB0C22C78B8907245CA0F510D932C94C9EC624BE16CFF391347B4C33E092A`. With Auto-save disabled, exact `mm reconnect` matched one owned window. Confirming Restart in egui wrote the exact binding, exited GPUI, and displayed the egui launcher. A second confirmation after a competing external file edit reported the conflict, preserved the external hash and left GPUI running without launching egui. The disposable profile was restored. Restart with unsaved workspace edits still uses the workspace draft guard.

@@ -306,6 +306,15 @@ enum WorkspaceSave<'a> {
     Quit,
 }
 
+enum ReconnectBindingSave {
+    Automatic,
+    Quit,
+    Restart {
+        context: RestartContext,
+        expected_drafts: RestartDrafts,
+    },
+}
+
 pub(super) struct MultiManagerView {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -1021,7 +1030,7 @@ impl MultiManagerView {
                             if let Some(binding) = binding {
                                 view.reconnected_bindings.insert(index, binding);
                                 if view.auto_save {
-                                    view.save_reconnected_bindings(false, cx);
+                                    view.save_reconnected_bindings(ReconnectBindingSave::Automatic, cx);
                                 }
                             }
                         }
@@ -1687,7 +1696,7 @@ impl MultiManagerView {
                         let state = match plan.outcome { checked::ReconnectCatalogOutcome::Complete => "Reconnect complete", checked::ReconnectCatalogOutcome::Partial => "Reconnect partially complete", checked::ReconnectCatalogOutcome::NoMatch => "No windows matched" };
                         view.message = Some(format!("{state}: {} matched, {} missing, {} ambiguous, {} metadata mismatch, {} workspaces skipped.", plan.summary.reconnected + plan.summary.already_valid, plan.summary.missing, plan.summary.ambiguous, plan.summary.metadata_mismatch, plan.skipped));
                         if view.auto_save {
-                            view.save_reconnected_bindings(false, cx);
+                            view.save_reconnected_bindings(ReconnectBindingSave::Automatic, cx);
                         }
                     }
                     Ok(_) => view.message = Some("Workspaces changed; reload before reconnecting.".into()),
@@ -1865,11 +1874,12 @@ impl MultiManagerView {
 
     fn save_reconnected_bindings(
         &mut self,
-        quit: bool,
+        reason: ReconnectBindingSave,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.reconnected_bindings.is_empty() || self.pending
-            || (!quit && (!self.open || !self.mount.is_current()))
+            || (matches!(reason, ReconnectBindingSave::Automatic)
+                && (!self.open || !self.mount.is_current()))
         {
             return false;
         }
@@ -1911,13 +1921,23 @@ impl MultiManagerView {
                 }
             });
             drop(permit);
-            if quit && let Ok(Some(message)) = outcome {
+            if !matches!(reason, ReconnectBindingSave::Automatic)
+                && let Ok(Some(message)) = outcome
+            {
                 let _ = root.update(cx, |root, cx| {
-                    if published {
-                        root.request_quit(cx);
-                    } else {
+                    if !published {
                         root.restart_status = message;
                         cx.notify();
+                        return;
+                    }
+                    match reason {
+                        ReconnectBindingSave::Quit => root.request_quit(cx),
+                        ReconnectBindingSave::Restart { context, expected_drafts } => {
+                            if root.restart_admission.begin_confirmation() {
+                                root.finish_restart_confirmation(context, &expected_drafts, cx);
+                            }
+                        }
+                        ReconnectBindingSave::Automatic => {}
                     }
                 });
             }
@@ -3255,13 +3275,41 @@ impl RenderOnce for WorkspaceCards {
 impl RootWindow {
     pub(super) fn start_multi_manager_exit_binding_save(&mut self, cx: &mut Context<Self>) -> bool {
         let started = self.multi_manager_view.as_ref().is_some_and(|view| {
-            view.update(cx, |view, cx| view.save_reconnected_bindings(true, cx))
+            view.update(cx, |view, cx| view.save_reconnected_bindings(ReconnectBindingSave::Quit, cx))
         });
         if started {
             self.restart_status = Some("Saving MultiManager bindings before closing…".into());
             cx.notify();
         }
         started
+    }
+
+    pub(super) fn defer_restart_for_multi_manager_bindings(
+        &mut self,
+        context: RestartContext,
+        expected_drafts: RestartDrafts,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.multi_manager_view.as_ref() else {
+            return false;
+        };
+        if view.read(cx).reconnected_bindings.is_empty() {
+            return false;
+        }
+        self.restart_admission.cancel_confirmation();
+        let started = view.update(cx, |view, cx| {
+            view.save_reconnected_bindings(
+                ReconnectBindingSave::Restart { context, expected_drafts },
+                cx,
+            )
+        });
+        self.restart_status = Some(if started {
+            "Saving MultiManager bindings before restarting…"
+        } else {
+            "MultiManager bindings are unresolved. Reopen the workspace and reconcile them before restarting."
+        }.into());
+        cx.notify();
+        true
     }
 
     pub(super) fn start_multi_manager_exit_save(&mut self, cx: &mut Context<Self>) -> bool {

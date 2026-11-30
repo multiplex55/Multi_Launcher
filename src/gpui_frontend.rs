@@ -8019,36 +8019,44 @@ impl RootWindow {
                     });
                 })
                 .on_ok(move |_, _, app| {
-                    let root_for_task = root_for_accept.clone();
-                    let accepted = root_for_accept.update(app, |root, cx| {
-                        root.accept_restart(
+                    let _ = root_for_accept.update(app, |root, cx| {
+                        if !root.defer_restart_for_multi_manager_bindings(
                             context_for_accept.clone(),
-                            &expected_drafts_for_accept,
+                            expected_drafts_for_accept.clone(),
                             cx,
-                        )
+                        ) {
+                            root.finish_restart_confirmation(
+                                context_for_accept.clone(),
+                                &expected_drafts_for_accept,
+                                cx,
+                            );
+                        }
                     });
-                    match accepted {
-                        Ok(Ok(accepted)) => {
-                            app.spawn(async move |cx| {
-                                Self::complete_restart(root_for_task, accepted, cx).await;
-                            })
-                            .detach();
-                        }
-                        Ok(Err(error)) => {
-                            let _ = root_for_accept.update(app, |root, cx| {
-                                root.restart_admission.cancel_confirmation();
-                                root.restart_status = Some(error);
-                                cx.notify();
-                            });
-                        }
-                        Err(error) => {
-                            tracing::error!(%error, "could not validate the GPUI restart request");
-                        }
-                    }
                     true
                 })
         });
         true
+    }
+
+    fn finish_restart_confirmation(
+        &mut self,
+        context: RestartContext,
+        expected_drafts: &RestartDrafts,
+        cx: &mut Context<Self>,
+    ) {
+        match self.accept_restart(context, expected_drafts, cx) {
+            Ok(accepted) => {
+                cx.spawn(async move |root, cx| {
+                    Self::complete_restart(root, accepted, cx).await;
+                })
+                .detach();
+            }
+            Err(error) => {
+                self.restart_admission.cancel_confirmation();
+                self.restart_status = Some(error);
+                cx.notify();
+            }
+        }
     }
 
     fn accept_restart(
