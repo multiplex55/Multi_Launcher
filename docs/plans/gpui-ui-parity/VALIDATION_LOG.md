@@ -1036,3 +1036,11 @@ The Windows replay added a raw HTTP sibling to the saved HTTPS bookmark in the d
 The Windows candidate from `d359b86d3` with the shared form correction applied had SHA-256 `C5DB691F256D7C94B657D7207C571FA1BA6A24761EEB40F70C196DC53352877D`. Settings → Edit Settings opened the remembered native Settings host. Its Omni Search section displayed the six category controls. Turning off Search apps and saving persisted `include_apps: false` while the other five values stayed true. The exact saved app was absent from the Omni query. Turning Apps back on from the native Settings host restored the matching result under the unchanged root query without restarting. Both windows closed and the isolated profile was restored.
 
 The same artifact returned a disposable app, folder, and Bookmark in one `o OmniFusion` query. Selecting the Bookmark in the action sheet opened Set Alias for that exact source. Save changed the canonical Bookmark alias, preserved the neighboring app and folder records and showed the revised Bookmark result in the combined query. The profile was restored after exit.
+
+## P0.06 Windows Omni Calendar search and agenda
+
+The same locked Windows artifact opened a disposable two-event Calendar catalog. Selecting Calendar Search under `o OmniAgendaReplay` rewrote Search to `cal find OmniAgendaReplay` and displayed both same-day occurrences in chronological order. Bare `cal` opened the agenda, which displayed both time ranges. Selecting the morning occurrence showed its exact title in Details. The event file's SHA-256 stayed unchanged. Activating a generated date Jump by mouse and keyboard separately did not update Calendar state in this replay. That route remains open for diagnosis.
+
+## P0.05 Explorer drop receiver regression
+
+Locked `fast-dev` Nextest run `a826a299-32b5-42a3-a401-cfa8e032742f` passed four focused launcher tests. They covered mixed directory and file ordering, revocation after an earlier folder commit, duplicate or stale settlement, and rejecting delivery to a replaced draft. A cross-window Windows drop remains unverified because the desktop controller rejected an endpoint outside the Explorer source window.
