@@ -99,7 +99,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
             let row = &mut db.gestures[index];
             if let Some(binding) = binding {
-                anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| entry.kind == BindingKind::SetQuery), "Binding changed or is not a Set Query binding");
+                anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| matches!(entry.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)), "Binding changed or is not an editable query binding");
                 row.bindings[binding].label = label;
                 row.bindings[binding].action = query;
             } else { row.bindings.push(BindingEntry { label, kind: BindingKind::SetQuery, action: query, args: None, enabled: true }); }
@@ -363,6 +363,32 @@ mod tests {
         apply_edit(&mut db, GestureEdit::SetQuery { index: 0, expected, binding: None, label: "query".into(), query: "hello".into() }).unwrap();
         assert_eq!(db.gestures[0].bindings[0].kind, BindingKind::Execute);
         assert_eq!(db.gestures[0].bindings[1].kind, BindingKind::SetQuery);
+    }
+
+    #[test]
+    fn editing_query_and_show_preserves_kind_and_enabled_state() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        db.gestures[0].bindings.push(BindingEntry {
+            label: "Existing".into(),
+            kind: BindingKind::SetQueryAndShow,
+            action: "old query".into(),
+            args: None,
+            enabled: false,
+        });
+        let expected = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::SetQuery {
+            index: 0,
+            expected,
+            binding: Some(0),
+            label: "Updated".into(),
+            query: "  exact query  ".into(),
+        }).unwrap();
+        let binding = &db.gestures[0].bindings[0];
+        assert_eq!(binding.kind, BindingKind::SetQueryAndShow);
+        assert_eq!(binding.label, "Updated");
+        assert_eq!(binding.action, "  exact query  ");
+        assert!(!binding.enabled);
     }
 
     #[test]

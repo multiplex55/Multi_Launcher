@@ -120,6 +120,11 @@ enum RowProjection {
     Execute,
 }
 
+fn editable_query(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
+    use multi_launcher::mouse_gestures::db::BindingKind;
+    matches!(binding.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)
+}
+
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
         && !binding.label.contains(['\r', '\n'])
@@ -409,7 +414,7 @@ impl GestureEditor {
         let Some(row) = self.snapshot.as_ref().and_then(|snapshot| snapshot.database.gestures.get(index)) else { return; };
         self.recording_preview = None;
         self.selected = Some(index);
-        self.selected_query = row.bindings.iter().position(|binding| binding.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery);
+        self.selected_query = row.bindings.iter().position(editable_query);
         self.selected_execute = row.bindings.iter().position(editable_executable);
         self.selected_basis = Some(row.clone());
         self.renaming = false;
@@ -1053,7 +1058,7 @@ impl GestureEditor {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let four_way = row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four;
-        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (binding.kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery && !editable_executable(binding))) {
+        for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (!editable_query(binding) && !editable_executable(binding))) {
             panel = panel.child(
                 div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}")))
                     .flex().flex_wrap().items_center().gap_2()
@@ -1187,7 +1192,7 @@ impl GestureEditor {
                     view.open_query_binding(index, query_row.clone(), window, cx);
                 }
         })));
-        for (binding_index, entry) in row.bindings.iter().enumerate().filter(|(_, item)| item.kind == multi_launcher::mouse_gestures::db::BindingKind::SetQuery) {
+        for (binding_index, entry) in row.bindings.iter().enumerate().filter(|(_, item)| editable_query(item)) {
             let mount = self.mount.clone();
             let expected = row.clone();
             panel = panel.child(Button::new(("gesture-query-binding", binding_index))
@@ -1211,7 +1216,12 @@ impl GestureEditor {
         let query_row = row.clone();
         panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
         panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
-        panel = panel.child(Button::new("gesture-save-query").label("Save Set Query").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
+        let save_label = if row.bindings[binding_index].kind == multi_launcher::mouse_gestures::db::BindingKind::SetQueryAndShow {
+            "Save Set Query and Show"
+        } else {
+            "Save Set Query"
+        };
+        panel = panel.child(Button::new("gesture-save-query").label(save_label).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) || view.selected_query != binding { return; }
             let label = view.binding.read(cx).value().to_string();
             let query = view.query.read(cx).value().to_string();
@@ -1252,7 +1262,7 @@ impl GestureEditor {
                     let next = state == CheckboxState::Checked;
                     if next != enabled && !view.dirty(cx) && mount.is_current() && mount.matches(&view.mount)
                         && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&expected)
-                        && (expected.bindings[binding].kind != multi_launcher::mouse_gestures::db::BindingKind::SetQuery
+                        && (!editable_query(&expected.bindings[binding])
                             || view.selected_query == Some(binding))
                         && (expected.bindings[binding].kind != multi_launcher::mouse_gestures::db::BindingKind::Execute
                             || view.selected_execute == Some(binding))
