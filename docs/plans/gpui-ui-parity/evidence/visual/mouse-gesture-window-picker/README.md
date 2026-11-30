@@ -9,4 +9,4 @@ The GPUI candidate SHA-256 `9DBDD0BFC273EC14FF0A7599ED1CC7EAA598C9250414F5B331BF
 - [GPUI attached picker after Add](gpui/picker-attached-added.jpg)
 - [GPUI native-parent picker after Add](gpui/picker-native-parent-added.jpg)
 
-The stock picker can independently Pop Out. The GPUI picker currently follows its parent presentation.
+The independent GPUI picker candidate SHA-256 `CD8AF7C5EBEC521FB99DBF7CC7C93F13F964CFFBF31540CEE6F51D5E4D257FC5` opened at 482 × 412 physical pixels including frame chrome. Dock and Pop Out restored its moved position. [Independent native picker](gpui/picker-independent-native.jpg)

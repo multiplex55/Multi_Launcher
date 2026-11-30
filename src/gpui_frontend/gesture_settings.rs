@@ -212,7 +212,7 @@ impl GestureSettingsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.picker = None;
+        self.retire_picker(cx);
         self.mount = mount;
         self.host = host;
         self.native = native;
@@ -223,7 +223,7 @@ impl GestureSettingsEditor {
     }
 
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
-        self.picker = None;
+        self.retire_picker(cx);
         self.open = false;
         self.mount_owner.retire();
         self.transition = None;
@@ -277,7 +277,7 @@ impl GestureSettingsEditor {
     }
 
     fn close_attached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || !self.current_window(window) || window.has_active_dialog(cx) {
+        if self.busy() || self.picker.is_some() || !self.current_window(window) || window.has_active_dialog(cx) {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -368,14 +368,17 @@ impl GestureSettingsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.busy
-            || !self.current_window(window)
-            || !window.is_window_active()
-            || self.picker.as_ref().map(|picker| picker.epoch) != picker_epoch
-            || window.has_active_dialog(cx) != picker_epoch.is_some()
-        {
+        if self.busy || !window.is_window_active() {
             return false;
         }
+        let picker_authority = match picker_epoch {
+            Some(epoch) => match self.picker_operation(epoch, window, cx) {
+                Some(authority) => authority,
+                None => return false,
+            },
+            None if self.picker.is_none() && self.current_window(window) && !window.has_active_dialog(cx) => None,
+            None => return false,
+        };
         let (Some(root), Some(native)) = (self.root.upgrade(), self.native) else {
             return false;
         };
@@ -397,10 +400,14 @@ impl GestureSettingsEditor {
         self.busy = true;
         self.error = None;
         self.message = None;
+        window.refresh();
         let task = cx.background_executor().spawn(async move {
             let current = || {
                 mount.is_current()
-                    && current_foreground_identity() == Some(native.identity)
+                    && picker_authority.as_ref().map_or_else(
+                        || current_foreground_identity() == Some(native.identity),
+                        picker::PickerAuthority::current,
+                    )
                     && if popout {
                         checked_hash_popup_visible(native)
                     } else {
@@ -421,7 +428,11 @@ impl GestureSettingsEditor {
             let _permit = permit;
             let result = task.await;
             let submitted_title = weak
-                .update(cx, |view, cx| view.finish(result, cx))
+                .update(cx, |view, cx| {
+                    let title = view.finish(result, cx);
+                    view.refresh_picker(cx);
+                    title
+                })
                 .ok()
                 .flatten();
             if let Some(view) = weak.upgrade() {
@@ -507,7 +518,7 @@ impl Render for GestureSettingsEditor {
             self.fields.reload(shown, window, cx);
             self.sync_fields = false;
         }
-        let disabled = self.rehosting || self.busy();
+        let disabled = self.rehosting || self.busy() || self.picker.is_some();
         let unapplied_draft = shown.is_some_and(|shown| self.fields.has_unapplied_draft(shown, cx));
         let can_save = self
             .session

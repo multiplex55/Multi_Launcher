@@ -168,7 +168,7 @@ impl GestureSettingsEditor {
             self.close_attached(window, cx);
             return;
         }
-        if !self.current_window(window) || window.has_active_dialog(cx) {
+        if self.picker.is_some() || !self.current_window(window) || window.has_active_dialog(cx) {
             return;
         }
         let id = window.window_handle().window_id();
@@ -200,6 +200,7 @@ impl GestureSettingsEditor {
     pub(in crate::gpui_frontend) fn native_close_current(&self, id: WindowId, cx: &App) -> bool {
         self.mounted(id, true)
             && !self.busy()
+            && self.picker.is_none()
             && !self.rehosting
             && self.native.is_some_and(|native| {
                 native_window_is_valid(native)
@@ -239,6 +240,7 @@ impl GestureSettingsEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.busy()
+            || self.picker.is_some()
             || !self.current_window(window)
             || popout == self.popout
             || window.has_active_dialog(cx)

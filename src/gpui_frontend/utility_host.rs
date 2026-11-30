@@ -4,7 +4,7 @@ use super::utility_mount::UtilityPopup;
 use super::*;
 use multi_launcher::settings::{RememberedPresentation, SavedWindowPosition, UtilityToolKey};
 
-fn default_popup_geometry(
+pub(super) fn default_popup_geometry(
     metrics: NativeWindowMetrics,
     client_size: (f32, f32),
 ) -> Option<NativeWindowGeometry> {
