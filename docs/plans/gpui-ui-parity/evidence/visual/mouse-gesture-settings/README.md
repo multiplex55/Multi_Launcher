@@ -7,4 +7,9 @@ Opened through Search `mg settings` on a disposable profile with one empty gestu
 - [Stock settings top](egui/settings-attached.jpg)
 - [Stock settings lower sections](egui/settings-attached-lower.jpg)
 
-The common Settings shortcut, native geometry and matched GPUI comparison remain open.
+The GPUI candidate SHA-256 `79B2BF949511B58A68D1AC1B1B466F2D40D651B7EDBB403EFEDABCE1949E7B8D` used the same 1516 × 937 launcher size and dark theme, with Windows accessibility active. Search `MG SETTINGS` opened the attached form. The checkbox was visibly checked after Save and after native Reload from an unsaved change. The native popup was 522 × 512 including frame chrome. Dock restored the 520 × 480 attached form. The launcher keeps Search above the workspace, so the attached frame starts lower than in egui.
+
+- [GPUI attached after Dock](gpui/settings-docked.jpg)
+- [GPUI native after Reload](gpui/settings-native-reloaded.jpg)
+
+The common Settings shortcut, lower-section comparison and visibility and focus edge cases remain open.

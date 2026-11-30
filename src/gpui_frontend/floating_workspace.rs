@@ -32,6 +32,7 @@ pub(super) enum FloatingWindowKey {
     TempfileAlias,
     Timer,
     MouseGestures,
+    MouseGestureSettings,
     TimerFinished,
 }
 

@@ -15,6 +15,7 @@ pub(super) enum UtilityKind {
     QuickNotes,
     Timer,
     MouseGestures,
+    MouseGestureSettings,
     Settings,
     FileSearch,
     FolderSize,

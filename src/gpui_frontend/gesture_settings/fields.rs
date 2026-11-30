@@ -1,0 +1,613 @@
+//! Compact controls for the dedicated gesture settings body.
+use super::super::*;
+use gpui_kit::component::{
+    Sizable as _, Size,
+    menu::{DropdownMenu as _, PopupMenuItem},
+};
+use multi_launcher::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
+use multi_launcher::plugins::mouse_gestures::{MouseGestureSettings, add_ignore_window_title};
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub(super) enum Edit {
+    Enabled(bool),
+    DebugLogging(bool),
+    ShowTrail(bool),
+    TrailColor([u8; 4]),
+    TrailWidth(f32),
+    TrailInterval(u64),
+    RecognitionInterval(u64),
+    ShowHint(bool),
+    HintX(f32),
+    HintY(f32),
+    Wheel(WheelCycleGate),
+    Cancel(CancelBehavior),
+    NoMatch(NoMatchBehavior),
+    AddTitle(String),
+    RemoveTitle(String),
+}
+
+impl Edit {
+    pub(super) fn is_text_change(&self) -> bool {
+        matches!(
+            self,
+            Self::TrailColor(_)
+                | Self::TrailWidth(_)
+                | Self::TrailInterval(_)
+                | Self::RecognitionInterval(_)
+                | Self::HintX(_)
+                | Self::HintY(_)
+        )
+    }
+
+    pub(super) fn apply(self, settings: &mut MouseGestureSettings) -> bool {
+        match self {
+            Self::Enabled(value) => replace(&mut settings.enabled, value),
+            Self::DebugLogging(value) => replace(&mut settings.debug_logging, value),
+            Self::ShowTrail(value) => replace(&mut settings.show_trail, value),
+            Self::TrailColor(value) => replace(&mut settings.trail_color, value),
+            Self::TrailWidth(value) => replace(&mut settings.trail_width, value),
+            Self::TrailInterval(value) => replace(&mut settings.trail_interval_ms, value),
+            Self::RecognitionInterval(value) => {
+                replace(&mut settings.recognition_interval_ms, value)
+            }
+            Self::ShowHint(value) => replace(&mut settings.show_hint, value),
+            Self::HintX(value) => replace(&mut settings.hint_offset.0, value),
+            Self::HintY(value) => replace(&mut settings.hint_offset.1, value),
+            Self::Wheel(value) => replace(&mut settings.wheel_cycle_gate, value),
+            Self::Cancel(value) => replace(&mut settings.cancel_behavior, value),
+            Self::NoMatch(value) => replace(&mut settings.no_match_behavior, value),
+            Self::AddTitle(title) => {
+                add_ignore_window_title(&mut settings.ignore_window_titles, &title)
+            }
+            Self::RemoveTitle(title) => {
+                if let Some(index) = settings
+                    .ignore_window_titles
+                    .iter()
+                    .position(|value| *value == title)
+                {
+                    settings.ignore_window_titles.remove(index);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn replace<T: PartialEq>(field: &mut T, value: T) -> bool {
+    if *field == value {
+        return false;
+    }
+    *field = value;
+    true
+}
+
+pub(super) type EditHandler = Rc<dyn Fn(Edit, &mut Window, &mut App)>;
+
+type Parser = fn(&str) -> Option<Edit>;
+const PARSERS: [Parser; 6] = [
+    |value| parse_color(value).map(Edit::TrailColor),
+    |value| parse_range(value, 1.0..=20.0).map(Edit::TrailWidth),
+    |value| parse_range(value, 4..=250).map(Edit::TrailInterval),
+    |value| parse_range(value, 4..=500).map(Edit::RecognitionInterval),
+    |value| parse_range(value, -200.0..=200.0).map(Edit::HintX),
+    |value| parse_range(value, -200.0..=200.0).map(Edit::HintY),
+];
+
+pub(super) struct Fields {
+    color: Entity<InputState>,
+    width: Entity<InputState>,
+    trail_interval: Entity<InputState>,
+    recognition_interval: Entity<InputState>,
+    hint_x: Entity<InputState>,
+    hint_y: Entity<InputState>,
+    ignore: Entity<InputState>,
+}
+
+impl Fields {
+    pub(super) fn new(settings: &MouseGestureSettings, window: &mut Window, cx: &mut App) -> Self {
+        let [
+            color,
+            width,
+            trail_interval,
+            recognition_interval,
+            hint_x,
+            hint_y,
+            ignore,
+        ] = field_values(settings)
+            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
+        Self {
+            color,
+            width,
+            trail_interval,
+            recognition_interval,
+            hint_x,
+            hint_y,
+            ignore,
+        }
+    }
+
+    pub(super) fn inputs(&self) -> [&Entity<InputState>; 7] {
+        [
+            &self.color,
+            &self.width,
+            &self.trail_interval,
+            &self.recognition_interval,
+            &self.hint_x,
+            &self.hint_y,
+            &self.ignore,
+        ]
+    }
+
+    pub(super) fn replace_inputs(
+        &mut self,
+        [
+            color,
+            width,
+            trail_interval,
+            recognition_interval,
+            hint_x,
+            hint_y,
+            ignore,
+        ]: [Entity<InputState>; 7],
+    ) {
+        *self = Self {
+            color,
+            width,
+            trail_interval,
+            recognition_interval,
+            hint_x,
+            hint_y,
+            ignore,
+        };
+    }
+
+    pub(super) fn reload(
+        &self,
+        settings: &MouseGestureSettings,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (input, value) in self.inputs().into_iter().zip(field_values(settings)) {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+    }
+
+    pub(super) fn clear_submitted_title(&self, submitted: &str, window: &mut Window, cx: &mut App) {
+        self.ignore.update(cx, |input, cx| {
+            if input.value().as_str() == submitted {
+                input.set_value("", window, cx);
+            }
+        });
+    }
+
+    pub(super) fn has_unapplied_draft(&self, settings: &MouseGestureSettings, cx: &App) -> bool {
+        self.inputs()
+            .into_iter()
+            .zip(PARSERS)
+            .zip(field_values(settings))
+            .any(|((input, parse), current)| {
+                let value = input.read(cx).value();
+                value.as_str() != current
+                    && parse(value.as_str()).is_none_or(|edit| edit.apply(&mut settings.clone()))
+            })
+    }
+
+    pub(super) fn subscribe<V: 'static>(
+        &self,
+        window: &Window,
+        cx: &mut Context<V>,
+        on_edit: impl Fn(&mut V, Edit, &mut Window, &mut Context<V>) + Copy + 'static,
+    ) -> Vec<Subscription> {
+        let mut subscriptions = self
+            .inputs()
+            .into_iter()
+            .zip(PARSERS)
+            .map(|(input, parse)| {
+                cx.subscribe_in(
+                    input,
+                    window,
+                    move |view, source, event: &InputEvent, window, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let value = source.read(cx).value();
+                            if let Some(edit) = parse(value.as_str()) {
+                                on_edit(view, edit, window, cx);
+                            }
+                            cx.notify();
+                        }
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        subscriptions.push(cx.subscribe_in(
+            &self.ignore,
+            window,
+            move |view, source, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    let title = source.read(cx).value().to_string();
+                    on_edit(view, Edit::AddTitle(title), window, cx);
+                }
+            },
+        ));
+        subscriptions
+    }
+
+    pub(super) fn render(
+        &self,
+        settings: &MouseGestureSettings,
+        disabled: bool,
+        text_disabled: bool,
+        on_edit: EditHandler,
+        cx: &App,
+    ) -> impl IntoElement {
+        let color = u32::from_be_bytes(settings.trail_color);
+        let palette = appearance::current(cx).palette;
+        let border = appearance::to_hsla(palette.control_border);
+        let checkbox =
+            |id, label, checked, edit| check(id, label, checked, disabled, edit, &on_edit, palette);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .child(checkbox(
+                "gesture-settings-enabled",
+                "Enable mouse gestures",
+                settings.enabled,
+                Edit::Enabled,
+            ))
+            .child(checkbox(
+                "gesture-settings-debug",
+                "Enable debug logging",
+                settings.debug_logging,
+                Edit::DebugLogging,
+            ))
+            .child(rule(border))
+            .child(checkbox(
+                "gesture-settings-trail",
+                "Show trail overlay",
+                settings.show_trail,
+                Edit::ShowTrail,
+            ))
+            .child(
+                row("Trail color")
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(border)
+                            .bg(rgba(color)),
+                    )
+                    .child(input(
+                        &self.color,
+                        "Trail color, hexadecimal RGBA",
+                        122.0,
+                        text_disabled,
+                    )),
+            )
+            .child(row("Trail width").child(input(
+                &self.width,
+                "Trail width, 1 to 20",
+                68.0,
+                text_disabled,
+            )))
+            .child(rule(border))
+            .child(Label::new("Timing / Performance"))
+            .child(row("Trail refresh interval (ms)").child(input(
+                &self.trail_interval,
+                "Trail refresh interval, 4 to 250 milliseconds",
+                68.0,
+                text_disabled,
+            )))
+            .child(row("Recognition interval (ms)").child(input(
+                &self.recognition_interval,
+                "Recognition interval, 4 to 500 milliseconds",
+                68.0,
+                text_disabled,
+            )))
+            .child(
+                div()
+                    .text_sm()
+                    .child("Lower intervals update more frequently but may use more CPU."),
+            )
+            .child(rule(border))
+            .child(checkbox(
+                "gesture-settings-hint",
+                "Show hint overlay",
+                settings.show_hint,
+                Edit::ShowHint,
+            ))
+            .child(
+                row("Hint offset (x, y)")
+                    .child(input(
+                        &self.hint_x,
+                        "Horizontal hint offset, −200 to 200",
+                        68.0,
+                        text_disabled,
+                    ))
+                    .child(input(
+                        &self.hint_y,
+                        "Vertical hint offset, −200 to 200",
+                        68.0,
+                        text_disabled,
+                    )),
+            )
+            .child(row("Wheel cycling").child(choice(
+                "gesture-settings-wheel",
+                settings.wheel_cycle_gate,
+                disabled,
+                [
+                    (WheelCycleGate::Deadzone, "After deadzone"),
+                    (WheelCycleGate::Shift, "Shift + wheel"),
+                ],
+                Edit::Wheel,
+                &on_edit,
+            )))
+            .child(rule(border))
+            .child(row("Cancel behavior").child(choice(
+                "gesture-settings-cancel",
+                settings.cancel_behavior,
+                disabled,
+                [
+                    (CancelBehavior::DoNothing, "Do nothing"),
+                    (CancelBehavior::PassThroughClick, "Pass through right-click"),
+                ],
+                Edit::Cancel,
+                &on_edit,
+            )))
+            .child(row("No-match behavior").child(choice(
+                "gesture-settings-no-match",
+                settings.no_match_behavior,
+                disabled,
+                [
+                    (NoMatchBehavior::DoNothing, "Do nothing"),
+                    (
+                        NoMatchBehavior::PassThroughClick,
+                        "Pass through right-click",
+                    ),
+                    (NoMatchBehavior::ShowNoMatchHint, "Show no-match hint"),
+                ],
+                Edit::NoMatch,
+                &on_edit,
+            )))
+            .child(
+                div()
+                    .text_sm()
+                    .child("Fallback runs when a gesture does not match."),
+            )
+            .child(rule(border))
+            .child(self.render_ignored(settings, disabled, text_disabled, on_edit))
+    }
+
+    #[inline(never)]
+    fn render_ignored(
+        &self,
+        settings: &MouseGestureSettings,
+        disabled: bool,
+        text_disabled: bool,
+        on_edit: EditHandler,
+    ) -> impl IntoElement {
+        let add_input = self.ignore.clone();
+        let on_add = on_edit.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Ignore windows (disable gestures)"))
+            .child(div().text_sm().child(
+                "Gestures are ignored when the active window title contains one of these entries.",
+            ))
+            .when(settings.ignore_window_titles.is_empty(), |view| {
+                view.child(Label::new("No ignored windows."))
+            })
+            .children(settings.ignore_window_titles.iter().cloned().map(|title| {
+                let on_remove = on_edit.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Label::new(title.clone()).id(SharedString::from(format!(
+                                "gesture-settings-ignore-title:{title}"
+                            )))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "gesture-settings-ignore-remove-{title}"
+                        )))
+                        .label("Remove")
+                        .with_size(Size::Small)
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            on_remove(Edit::RemoveTitle(title.clone()), window, cx)
+                        }),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("gesture-settings-ignore-input-scope")
+                            .accessibility_id("gesture-settings-ignore-input-scope")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                Input::new(&self.ignore)
+                                    .aria_label("Ignored window title")
+                                    .with_size(Size::Small)
+                                    .readonly(text_disabled),
+                            ),
+                    )
+                    .child(
+                        Button::new("gesture-settings-ignore-add")
+                            .label("Add")
+                            .with_size(Size::Small)
+                            .disabled(disabled)
+                            .on_click(move |_, window, cx| {
+                                let title = add_input.read(cx).value().to_string();
+                                on_add(Edit::AddTitle(title), window, cx);
+                            }),
+                    ),
+            )
+    }
+}
+
+fn field_values(settings: &MouseGestureSettings) -> [String; 7] {
+    [
+        format!("#{:08X}", u32::from_be_bytes(settings.trail_color)),
+        settings.trail_width.to_string(),
+        settings.trail_interval_ms.to_string(),
+        settings.recognition_interval_ms.to_string(),
+        settings.hint_offset.0.to_string(),
+        settings.hint_offset.1.to_string(),
+        String::new(),
+    ]
+}
+
+fn parse_color(value: &str) -> Option<[u8; 4]> {
+    let value = value.trim();
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if digits.len() != 8 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok().map(u32::to_be_bytes)
+}
+
+fn parse_range<T: PartialOrd + std::str::FromStr>(
+    value: &str,
+    range: std::ops::RangeInclusive<T>,
+) -> Option<T> {
+    let parsed = value.trim().parse().ok()?;
+    range.contains(&parsed).then_some(parsed)
+}
+
+fn row(label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(Label::new(label).id(label))
+}
+
+fn rule(border: Hsla) -> Div {
+    div().my_1().w_full().h(px(1.0)).bg(border)
+}
+
+fn input(
+    state: &Entity<InputState>,
+    label: &'static str,
+    width: f32,
+    disabled: bool,
+) -> impl IntoElement {
+    div().id(label).accessibility_id(label).w(px(width)).child(
+        Input::new(state)
+            .aria_label(label)
+            .with_size(Size::Small)
+            .readonly(disabled),
+    )
+}
+
+fn check(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    disabled: bool,
+    edit: fn(bool) -> Edit,
+    on_edit: &EditHandler,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> impl IntoElement {
+    let on_edit = on_edit.clone();
+    Checkbox::new(id)
+        .accessibility_label(label)
+        .checked(checked)
+        .disabled(disabled)
+        .on_change(move |state, _, window, cx| {
+            on_edit(edit(state == CheckboxState::Checked), window, cx)
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    CheckboxIndicator::new()
+                        .checked(checked)
+                        .size(px(18.0))
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(appearance::to_hsla(palette.control_border))
+                        .when(checked, |indicator| {
+                            indicator
+                                .bg(appearance::to_hsla(palette.accent))
+                                .text_color(appearance::to_hsla(palette.primary_text))
+                        })
+                        .items_center()
+                        .justify_center()
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child(Label::new(label).id(label)),
+        )
+}
+
+fn choice<T: Copy + Eq + 'static, const N: usize>(
+    id: &'static str,
+    current: T,
+    disabled: bool,
+    options: [(T, &'static str); N],
+    edit: fn(T) -> Edit,
+    on_edit: &EditHandler,
+) -> impl IntoElement {
+    let caption = options
+        .iter()
+        .find_map(|(value, label)| (*value == current).then_some(*label))
+        .unwrap_or_default();
+    let on_edit = on_edit.clone();
+    div().id(id).accessibility_id(id).child(
+        Button::new(id)
+            .label(caption)
+            .with_size(Size::Small)
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, label) in options {
+                    let on_edit = on_edit.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(value == current)
+                            .on_click(move |_, window, cx| on_edit(edit(value), window, cx)),
+                    );
+                }
+                menu
+            }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gesture_settings_field_parsing_keeps_alpha_and_rejects_invalid_drafts() {
+        assert_eq!(parse_color("#FF00807F"), Some([255, 0, 128, 127]));
+        assert_eq!(parse_color("#FF0080"), None);
+        assert_eq!(parse_range("250", 4_u64..=250), Some(250));
+        assert_eq!(parse_range("251", 4_u64..=250), None);
+        assert_eq!(parse_range("NaN", -200.0_f32..=200.0), None);
+    }
+}

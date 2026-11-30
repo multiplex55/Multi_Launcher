@@ -79,6 +79,7 @@ mod calendar_results;
 mod dashboard;
 mod dashboard_editor;
 mod gesture_editor;
+mod gesture_settings;
 mod gesture_query;
 mod invocation;
 #[cfg(windows)]
@@ -2634,7 +2635,10 @@ struct RootWindow {
     dashboard_epoch: u64,
     dashboard_ui: dashboard::UiState,
     gesture_editor: Option<Entity<gesture_editor::GestureEditor>>,
+    gesture_settings: Option<Entity<gesture_settings::GestureSettingsEditor>>,
     gesture_popup: Option<utility_mount::UtilityPopup>,
+    gesture_settings_popup: Option<utility_mount::UtilityPopup>,
+    gesture_settings_retiring: Vec<RetiringHashWindow>,
     gesture_retiring: Vec<RetiringHashWindow>,
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     timer_wake: Arc<HashWakeSignal>,
@@ -5652,6 +5656,8 @@ impl RootWindow {
                     .gesture_editor
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::MouseGestureSettings => self
+                    .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
                     .timer_finished
                     .is_current_mount(mount),
@@ -5950,6 +5956,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::MouseGestureSettings => {
+                    if let Some(view) = &self.gesture_settings {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::TimerFinished => {}
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
@@ -5979,6 +5990,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::TempfileAlias
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
+                | floating_workspace::FloatingWindowKey::MouseGestureSettings
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -6066,6 +6078,11 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::MouseGestures => {
                 if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::MouseGestureSettings => {
+                if let Some(view) = &self.gesture_settings {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
@@ -6276,6 +6293,11 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::MouseGestureSettings => {
+                if let Some(view) = &self.gesture_settings {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
@@ -6433,6 +6455,11 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, gesture_editor::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::MouseGestureSettings => Some((
+                gesture_settings::FLOATING_MIN_SIZE,
+                gesture_settings::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, gesture_settings::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
@@ -6509,6 +6536,8 @@ impl RootWindow {
                 .gesture_editor
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::MouseGestureSettings => self
+                .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -6628,6 +6657,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
+            | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
@@ -6716,6 +6746,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::MouseGestures) => {
                 if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::MouseGestureSettings) => {
+                if let Some(view) = &self.gesture_settings {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             Some(floating_workspace::FloatingWindowKey::TimerFinished) => {}
@@ -7374,6 +7409,12 @@ impl RootWindow {
         if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) {
             return Err("Finish the Mouse Gestures operation or window transition, or save or discard its draft before restarting.".into());
         }
+        if self.gesture_settings.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.busy() || view.rehosting()
+        }) {
+            return Err("Finish the Mouse Gesture Settings operation before restarting.".into());
+        }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(folder_size::WAIT.into()); }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(file_lock::WAIT.into()); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
@@ -7660,6 +7701,16 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Mouse Gestures window has no checked native handle.".into()); }
+        }
+
+        self.gesture_settings_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.gesture_settings_retiring.is_empty() {
+            return Err("A previous Mouse Gesture Settings window has not retired yet.".into());
+        }
+        if let Some(popup) = &self.gesture_settings_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Mouse Gesture Settings window has no checked native handle.".into()); }
         }
 
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
@@ -7977,6 +8028,7 @@ impl RootWindow {
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
+        self.drain_gesture_settings_geometry(cx, true);
 
         self.query
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -8009,6 +8061,7 @@ impl RootWindow {
         self.root_visibility.deactivate();
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
+        if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
         self.snippets_search.wake.close();
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
@@ -10394,7 +10447,11 @@ impl RootWindow {
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "mouse_gestures") {
             if gesture_editor::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_gesture_editor(result.action.action == "mg:dialog:binding", window, cx);
+                if result.action.action == "mg:dialog:settings" {
+                    self.open_gesture_settings(window, cx);
+                } else {
+                    self.open_gesture_editor(result.action.action == "mg:dialog:binding", window, cx);
+                }
             }
             return;
         }
@@ -13157,6 +13214,7 @@ impl RootWindow {
         self.drain_quick_notes_geometry(cx, true);
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
+        self.drain_gesture_settings_geometry(cx, true);
         self.drain_xml_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -13171,6 +13229,10 @@ impl RootWindow {
         if let Some(popup) = self.quick_notes_popup.take() { retiring_clipboard.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         let mut retiring_timer = std::mem::take(&mut self.timer_retiring);
         if let Some(popup) = self.timer_popup.take() { retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_timer.extend(std::mem::take(&mut self.gesture_settings_retiring));
+        if let Some(popup) = self.gesture_settings_popup.take() {
+            retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         retiring_timer.extend(std::mem::take(&mut self.gesture_retiring));
         if let Some(popup) = self.gesture_popup.take() {
             retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
@@ -13179,6 +13241,7 @@ impl RootWindow {
         if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
+        if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
@@ -13238,7 +13301,12 @@ impl RootWindow {
         { return Some(RootCloseBlocker::TimerRehost); }
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Some(RootCloseBlocker::DashboardEditor); }
         if self.gesture_editor.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx))
+            || self.gesture_settings.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.busy() || view.rehosting()
+            })
             || self.gesture_retiring.iter().any(|window| window.native_window.is_none())
+            || self.gesture_settings_retiring.iter().any(|window| window.native_window.is_none())
         {
             return Some(RootCloseBlocker::GestureEditor);
         }
@@ -14942,6 +15010,8 @@ impl Render for RootWindow {
             timer_finished::render_current_frame(self, window, cx, metrics, palette);
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
+        let floating_gesture_settings_frame =
+            gesture_settings::render_current_frame(self, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
             root: cx.entity().downgrade(),
             rows: self.toast_log_viewer.rows.clone(),
@@ -15420,6 +15490,7 @@ impl Render for RootWindow {
             || self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).open)
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
+            || floating_gesture_settings_frame.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15505,6 +15576,7 @@ impl Render for RootWindow {
         let mut floating_timer_frame = floating_timer_frame;
         let mut floating_timer_finished_frame = floating_timer_finished_frame;
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
+        let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
                 && let Some(frame) = floating_hash_frame.take()
@@ -15568,6 +15640,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == gesture_editor::FLOATING_KEY
                 && let Some(frame) = floating_gesture_editor_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == gesture_settings::FLOATING_KEY
+                && let Some(frame) = floating_gesture_settings_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -17091,6 +17167,9 @@ impl RootWindow {
             utility_mount::UtilityKind::MouseGestures => self.gesture_editor.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::MouseGestureSettings => self.gesture_settings.as_ref().is_some_and(|view| {
+                view.read(cx).dock_destination_current(receipt, window)
+            }),
             utility_mount::UtilityKind::Timer => self.timer_view.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window) && receipt.is_current()
             }),
@@ -17930,11 +18009,13 @@ pub(crate) fn run_foundation_window(
                     root.drain_quick_notes_geometry(cx, true);
                     root.drain_timer_geometry(cx, true);
                     root.drain_gesture_geometry(cx, true);
+                    root.drain_gesture_settings_geometry(cx, true);
                     root.drain_settings_native_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
+                    if let Some(view) = &root.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
                     if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -18234,7 +18315,10 @@ pub(crate) fn run_foundation_window(
                 dashboard_epoch: 0,
                 dashboard_ui: dashboard::UiState::default(),
                 gesture_editor: None,
+                gesture_settings: None,
                 gesture_popup: None,
+                gesture_settings_popup: None,
+                gesture_settings_retiring: Vec::new(),
                 gesture_retiring: Vec::new(),
                 gesture_owner: gesture_owner_for_run.clone(),
                 gesture_wake: gesture_wake_for_run.clone(),
@@ -18899,6 +18983,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_quick_notes_geometry(cx, true);
                         root.drain_timer_geometry(cx, true);
                         root.drain_gesture_geometry(cx, true);
+                        root.drain_gesture_settings_geometry(cx, true);
                     });
                     hash_wake_signal_for_root_close.close();
                     hash_window_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
@@ -19472,8 +19557,10 @@ pub(crate) fn run_foundation_window(
                                 let timer_view = timer_receipt.as_ref().and_then(|_| root.timer_view.as_ref()).cloned();
                                 let gesture_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestures).map(|(mount, _)| mount.clone());
                                 let gesture_view = gesture_receipt.as_ref().and_then(|_| root.gesture_editor.as_ref()).cloned();
+                                let gesture_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestureSettings).map(|(mount, _)| mount.clone());
+                                let gesture_settings_view = gesture_settings_receipt.as_ref().and_then(|_| root.gesture_settings.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
+                                search_focus_selected = snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested && !settings_dashboard_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19525,6 +19612,21 @@ pub(crate) fn run_foundation_window(
                                                 && receipt.is_current()
                                                 && root.floating_workspace.is_mounted(key, mount)
                                                 && root.floating_workspace.focused_window() == Some(key);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (gesture_settings_view, gesture_settings_receipt) {
+                                    let kind = utility_mount::UtilityKind::MouseGestureSettings;
+                                    if root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx) {
+                                        let mount = view.read(cx).floating_mount();
+                                        let key = gesture_settings::FLOATING_KEY;
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_frame(window, cx))
+                                                && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key)
+                                                && root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx);
                                             cx.notify();
                                         }
                                     }

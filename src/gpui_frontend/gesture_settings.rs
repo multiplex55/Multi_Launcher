@@ -1,0 +1,862 @@
+//! Retained Mouse Gesture Settings form and checked work coordination.
+use super::*;
+use fields::{Edit, EditHandler, Fields};
+use multi_launcher::plugins::mouse_gestures::{
+    GpuiGestureCapture, GpuiGestureOwner, MouseGestureSettings,
+};
+use multi_launcher::settings::Settings;
+use session::{LiveEdit, Session};
+use std::{collections::VecDeque, rc::Rc};
+
+mod fields;
+pub(super) mod host;
+mod session;
+
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::MouseGestureSettings;
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 520.0,
+    height: 480.0,
+};
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 360.0,
+    height: 260.0,
+};
+pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1200.0,
+    height: 1000.0,
+};
+
+enum Work {
+    Reload,
+    Live(Box<LiveEdit>, Option<String>),
+    Save {
+        baseline: Box<MouseGestureSettings>,
+        desired: Box<MouseGestureSettings>,
+    },
+}
+
+enum Outcome {
+    Loaded(MouseGestureSettings, MouseGestureSettings),
+    Edited(
+        Box<LiveEdit>,
+        MouseGestureSettings,
+        GpuiGestureCapture,
+        Option<String>,
+    ),
+    Saved,
+}
+
+impl Work {
+    fn run(
+        self,
+        path: &str,
+        owner: &GpuiGestureOwner,
+        current: impl Fn() -> bool,
+    ) -> Result<Outcome, String> {
+        if !current() {
+            return Err("Mouse Gesture Settings window is no longer current.".into());
+        }
+        match self {
+            Self::Reload => {
+                let durable = Settings::read_mouse_gesture_settings(path)
+                    .map_err(|error| format!("Could not load settings: {error}"))?;
+                let live = owner.live_settings(current)?;
+                Ok(Outcome::Loaded(durable, live))
+            }
+            Self::Live(edit, submitted_title) => {
+                let (live, capture) =
+                    owner.apply_live_settings(&edit.baseline, &edit.desired, current)?;
+                Ok(Outcome::Edited(edit, live, capture, submitted_title))
+            }
+            Self::Save { baseline, desired } => {
+                // Confirm the retained runtime owner before issuing the write. The
+                // restart permit and busy host keep this issued write owned until settled.
+                owner.live_settings(&current)?;
+                if !current() {
+                    return Err("Mouse Gesture Settings window is no longer current.".into());
+                }
+                Settings::save_mouse_gesture_settings_checked(path, &baseline, &desired)
+                    .map_err(|error| format!("Could not save settings: {error}"))?;
+                Ok(Outcome::Saved)
+            }
+        }
+    }
+}
+
+pub(super) struct GestureSettingsEditor {
+    pub(super) root: WeakEntity<RootWindow>,
+    owner: Arc<GpuiGestureOwner>,
+    mount_owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    open: bool,
+    transition_generation: u64,
+    transition: Option<host::Transition>,
+    transfer_focus: Option<host::FocusTarget>,
+    fields: Fields,
+    subscriptions: Vec<Subscription>,
+    session: Option<Session>,
+    focus: FocusHandle,
+    resize_focus: FocusHandle,
+    scroll: ScrollHandle,
+    busy: bool,
+    applying_live: bool,
+    queued_edits: VecDeque<Edit>,
+    sync_fields: bool,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+impl GestureSettingsEditor {
+    pub(super) fn new(
+        root: WeakEntity<RootWindow>,
+        owner: Arc<GpuiGestureOwner>,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let fields = Fields::new(&MouseGestureSettings::default(), window, cx);
+        let subscriptions = fields.subscribe(window, cx, Self::edit);
+        let mount_owner = utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
+        Self {
+            root,
+            owner,
+            mount_owner,
+            mount,
+            host,
+            native,
+            popout: false,
+            rehosting: false,
+            open: true,
+            transition_generation: 0,
+            transition: None,
+            transfer_focus: None,
+            fields,
+            subscriptions,
+            session: None,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            busy: false,
+            applying_live: false,
+            queued_edits: VecDeque::new(),
+            sync_fields: false,
+            message: None,
+            error: None,
+        }
+    }
+
+    pub(super) fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            self.run(Work::Reload, window, cx);
+        }
+    }
+
+    pub(super) fn inputs(&self) -> [&Entity<InputState>; 7] {
+        self.fields.inputs()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.busy || !self.queued_edits.is_empty()
+    }
+
+    pub(super) fn open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn popout(&self) -> bool {
+        self.popout
+    }
+
+    pub(super) fn rehosting(&self) -> bool {
+        self.rehosting
+    }
+
+    pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value {
+            self.transition = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_popout(&mut self, value: bool) {
+        self.popout = value;
+    }
+
+    pub(super) fn mount(&self) -> utility_mount::MountReceipt {
+        self.mount.clone()
+    }
+
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host.window_id() == id && self.popout == popout
+    }
+
+    pub(super) fn replace_host(
+        &mut self,
+        mount: utility_mount::MountReceipt,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        inputs: [Entity<InputState>; 7],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount = mount;
+        self.host = host;
+        self.native = native;
+        self.subscriptions.clear();
+        self.fields.replace_inputs(inputs);
+        self.subscriptions = self.fields.subscribe(window, cx, Self::edit);
+        cx.notify();
+    }
+
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.mount_owner.retire();
+        self.transition = None;
+        self.subscriptions.clear();
+        self.queued_edits.clear();
+        cx.notify();
+    }
+
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open
+            && !self.popout
+            && !self.rehosting
+            && self.mount.is_current()
+            && self.floating_mount() == mount
+    }
+
+    pub(super) fn floating_mount(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+
+    pub(super) fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn focus_pointer(
+        &self,
+        kind: floating_workspace::PointerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            floating_workspace::PointerKind::Move => self.focus.focus(window, cx),
+            floating_workspace::PointerKind::Resize => self.resize_focus.focus(window, cx),
+        }
+    }
+
+    pub(super) fn resize_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+
+    fn close_attached(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !self.current_window(window) || window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let mount = self.floating_mount();
+        self.close(cx);
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if root.gesture_settings.as_ref().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.open() && view.floating_mount() == mount
+                }) {
+                    root.gesture_settings = None;
+                    root.floating_workspace.unmount(FLOATING_KEY);
+                    root.focus_focused_floating_window(window, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub(super) fn set_host_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.set_error_from_host(error);
+        cx.notify();
+    }
+
+    pub(super) fn set_error_from_host(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+
+    fn current_window(&self, window: &Window) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && !self.rehosting
+            && self.native.is_some()
+            && checked_native_window(window).ok().flatten() == self.native
+    }
+
+    fn edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current_window(window) {
+            return;
+        }
+        if self.busy {
+            if self.applying_live && edit.is_text_change() {
+                self.queued_edits.push_back(edit);
+            }
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        let Some(staged) = session.stage_live_edit(|settings| {
+            edit.clone().apply(settings);
+        }) else {
+            return;
+        };
+        let submitted_title = match edit {
+            Edit::AddTitle(title) => Some(title),
+            _ => None,
+        };
+        self.run(Work::Live(Box::new(staged), submitted_title), window, cx);
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        if self.busy() || self.fields.has_unapplied_draft(session.shown(), cx) {
+            return;
+        }
+        let Some((baseline, desired)) = session.pending_save() else {
+            return;
+        };
+        self.run(
+            Work::Save {
+                baseline: Box::new(baseline.clone()),
+                desired: Box::new(desired.clone()),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn run(&mut self, work: Work, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy
+            || !self.current_window(window)
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        let (Some(root), Some(native)) = (self.root.upgrade(), self.native) else {
+            return false;
+        };
+        let root = root.read(cx);
+        if !self.tracked_host(root, self.host.window_id(), native, self.popout) {
+            return false;
+        }
+        let Some(permit) = root.restart_admission.admit() else {
+            return false;
+        };
+        let path = root.settings_path.clone();
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let mount = self.mount.clone();
+        let host = self.host;
+        let popout = self.popout;
+        let owner = self.owner.clone();
+        self.applying_live = matches!(work, Work::Live(..));
+        self.busy = true;
+        self.error = None;
+        self.message = None;
+        let task = cx.background_executor().spawn(async move {
+            let current = || {
+                mount.is_current()
+                    && current_foreground_identity() == Some(native.identity)
+                    && if popout {
+                        checked_hash_popup_visible(native)
+                    } else {
+                        #[cfg(windows)]
+                        {
+                            visibility.is_current_visible_revision(revision, native)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = (&visibility, revision);
+                            false
+                        }
+                    }
+            };
+            work.run(&path, &owner, current)
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let submitted_title = weak
+                .update(cx, |view, cx| view.finish(result, cx))
+                .ok()
+                .flatten();
+            if let Some(view) = weak.upgrade() {
+                let delivered = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    if !view.current_window(window) {
+                        view.queued_edits.clear();
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(title) = submitted_title {
+                        view.fields.clear_submitted_title(&title, window, cx);
+                    }
+                    while !view.busy
+                        && let Some(edit) = view.queued_edits.pop_front()
+                    {
+                        view.edit(edit, window, cx);
+                    }
+                    cx.notify();
+                });
+                if delivered.is_err() {
+                    let root = cx.update(|app| view.read(app).root.clone());
+                    let _ = root.update(cx, |root, cx| root.recover_gesture_settings_popup(cx));
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<Outcome, String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.busy = false;
+        self.applying_live = false;
+        match result {
+            Ok(Outcome::Loaded(durable, live)) => {
+                if let Some(session) = &mut self.session {
+                    session.reload(durable, live);
+                } else {
+                    self.session = Some(Session::new(durable, live));
+                }
+                self.sync_fields = true;
+            }
+            Ok(Outcome::Edited(edit, live, capture, submitted_title)) => {
+                if let Some(session) = &mut self.session {
+                    session.finish_live_edit(*edit, live);
+                }
+                if let GpuiGestureCapture::Failed(error) = capture {
+                    self.error = Some(format!("Settings applied, but capture failed: {error}"));
+                }
+                cx.notify();
+                return submitted_title;
+            }
+            Ok(Outcome::Saved) => {
+                if let Some(session) = &mut self.session {
+                    session.finish_save();
+                }
+                self.message = Some("Mouse Gesture Settings saved.".into());
+            }
+            Err(error) => {
+                self.queued_edits.clear();
+                self.error = Some(error);
+            }
+        }
+        cx.notify();
+        None
+    }
+}
+
+impl Render for GestureSettingsEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.session.as_ref().map(Session::shown);
+        if self.sync_fields
+            && self.current_window(window)
+            && let Some(shown) = shown
+        {
+            self.fields.reload(shown, window, cx);
+            self.sync_fields = false;
+        }
+        let disabled = self.rehosting || self.busy();
+        let unapplied_draft = shown.is_some_and(|shown| self.fields.has_unapplied_draft(shown, cx));
+        let can_save = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.pending_save().is_some())
+            && !disabled
+            && !unapplied_draft;
+        let handle = cx.weak_entity();
+        let on_edit: EditHandler = Rc::new(move |edit, window, app| {
+            let _ = handle.update(app, |view, cx| view.edit(edit, window, cx));
+        });
+        let palette = appearance::current(cx).palette;
+        let border = appearance::to_hsla(palette.control_border);
+        let footer = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(border)
+            .child(
+                Button::new("mouse-gesture-settings-reload")
+                    .label("Reload")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.run(Work::Reload, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("mouse-gesture-settings-save")
+                    .label("Save")
+                    .disabled(!can_save)
+                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+            )
+            .child(
+                Button::new("mouse-gesture-settings-close")
+                    .label("Close")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|view, _, window, cx| view.request_close(window, cx))),
+            )
+            .child(
+                Button::new("mouse-gesture-settings-rehost")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(disabled)
+                    .on_click(cx.listener(|view, _, window, cx| view.native_rehost(window, cx))),
+            );
+        div()
+            .id("mouse-gesture-settings")
+            .role(Role::Group)
+            .aria_label("Mouse Gesture Settings")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if view.popout
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && event.keystroke.key == "escape"
+                    && !window.has_active_dialog(cx)
+                {
+                    view.request_close(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.0))
+            .gap_1()
+            .p_2()
+            .child(Label::new("Gesture behavior"))
+            .child(Label::new(
+                "Changes apply immediately. Save persists them. Close keeps live changes.",
+            ))
+            .child(
+                div()
+                    .id("mouse-gesture-settings-body")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .when(shown.is_none() && disabled, |body| {
+                        body.child(Label::new("Loading gesture settings…"))
+                    })
+                    .when_some(shown, |body, shown| {
+                        body.child(self.fields.render(
+                            shown,
+                            disabled,
+                            disabled && !self.applying_live,
+                            on_edit,
+                            cx,
+                        ))
+                    }),
+            )
+            .when(unapplied_draft && !self.busy(), |form| {
+                form.child(Label::new("Finish editing or reload before saving."))
+            })
+            .when_some(
+                self.error.clone().or_else(|| self.message.clone()),
+                |form, message| form.child(Label::new(message)),
+            )
+            .child(footer)
+    }
+}
+
+impl RootWindow {
+    pub(super) fn open_gesture_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
+            return;
+        }
+        let Some(native) = self.native_window.filter(|native| {
+            checked_native_window(window).ok().flatten() == Some(*native)
+                && current_foreground_identity() == Some(native.identity)
+        }) else {
+            return;
+        };
+        let Some(owner) = self.gesture_owner.clone() else {
+            self.gesture_status = Some("Mouse Gestures is unavailable.".into());
+            cx.notify();
+            return;
+        };
+        if let Some(view) = &self.gesture_settings {
+            let state = view.read(cx);
+            if state.open() {
+                if state.popout() {
+                    if self.gesture_settings_popup.is_some() {
+                        self.reveal_gesture_settings_popup(window, cx);
+                    } else {
+                        self.recover_gesture_settings_popup(cx);
+                    }
+                    return;
+                }
+                let mount = state.floating_mount();
+                self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+                return;
+            }
+        }
+        self.gesture_settings_retiring
+            .retain(|popup| popup.native_window.is_none_or(native_window_is_valid));
+        if self.gesture_settings_popup.is_some() || !self.gesture_settings_retiring.is_empty() {
+            return;
+        }
+        let root = cx.weak_entity();
+        let host = window.window_handle();
+        let view =
+            cx.new(|cx| GestureSettingsEditor::new(root, owner, host, Some(native), window, cx));
+        let mount = view.read(cx).floating_mount();
+        self.gesture_settings = Some(view.clone());
+        self.floating_workspace.mount(FLOATING_KEY, mount);
+        self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        let key = multi_launcher::settings::UtilityToolKey::parse(host::KEY).ok();
+        let prefers_popup = key.is_some_and(|key| {
+            self.utility_presentations.preference(key)
+                == Some(multi_launcher::settings::RememberedPresentation::Popout)
+        });
+        if let Some(key) = key {
+            let preferred = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preference(key);
+            if let multi_launcher::settings::UtilitySizePreference::Preferred(size) = preferred {
+                self.floating_workspace
+                    .set_preferred_size(FLOATING_KEY, size);
+            }
+        }
+        let view = view.downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = view.update(app, |view, cx| {
+                if !prefers_popup || !view.request_rehost(true, window, cx) {
+                    view.start(window, cx);
+                }
+            });
+        });
+        cx.notify();
+    }
+}
+
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.gesture_settings.as_ref()?.clone();
+    let mount = view.read(cx).floating_mount();
+    if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
+        return None;
+    }
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let preferred = root
+        .floating_workspace
+        .preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE);
+    let fitted = root
+        .floating_workspace
+        .fitted_rect(FLOATING_KEY, preferred, available)?;
+    let movement = root.floating_workspace.reserve_capture(
+        FLOATING_KEY,
+        mount,
+        floating_workspace::PointerKind::Move,
+    )?;
+    let resize = root.floating_workspace.reserve_capture(
+        FLOATING_KEY,
+        mount,
+        floating_workspace::PointerKind::Resize,
+    )?;
+    Some(
+        FloatingSettings {
+            root: cx.weak_entity(),
+            view,
+            mount,
+            fitted,
+            movement,
+            resize,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct FloatingSettings {
+    root: WeakEntity<RootWindow>,
+    view: Entity<GestureSettingsEditor>,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    movement: floating_workspace::PointerCapturePayload,
+    resize: floating_workspace::PointerCapturePayload,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for FloatingSettings {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .clone()
+            .update(app, |root, cx| {
+                root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
+                    .then(|| self.frame(cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl FloatingSettings {
+    #[inline(never)]
+    fn frame(self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let Self {
+            view,
+            mount,
+            fitted,
+            movement,
+            resize,
+            metrics,
+            palette,
+            ..
+        } = self;
+        let resize_focus = view.read(cx).resize_focus.clone();
+        let title = div()
+            .id("gesture-settings-title")
+            .role(Role::Group)
+            .aria_label("Mouse Gesture Settings title bar drag region")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(px(34.0))
+            .px(px(metrics.panel_padding))
+            .child(Label::new("Mouse Gesture Settings").text_size(px(metrics.heading_text_size)));
+        let title = pointer_region(title, movement, fitted, cx);
+        let grip = div()
+            .id("gesture-settings-resize")
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(20.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Mouse Gesture Settings")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(
+                        FLOATING_KEY,
+                        mount,
+                        event.keystroke.key.as_str(),
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘"));
+        let grip = pointer_region(grip, resize, fitted, cx);
+        let close_view = view.clone();
+        floating_workspace::floating_frame(
+            "gesture-settings-frame".into(),
+            "Mouse Gesture Settings",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(view)
+                .child(grip),
+        )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(FLOATING_KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    FLOATING_KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && event.keystroke.key == "escape"
+                && root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+                && !window.has_active_dialog(cx)
+            {
+                close_view.update(cx, |view, cx| view.close_attached(window, cx));
+                cx.stop_propagation();
+            }
+        }))
+        .into_any_element()
+    }
+}
+
+fn pointer_region(
+    region: Stateful<Div>,
+    capture: floating_workspace::PointerCapturePayload,
+    geometry: floating_workspace::FittedFloatingRect,
+    cx: &mut Context<RootWindow>,
+) -> Stateful<Div> {
+    let mouse = FloatingWorkspacePointerPayload {
+        capture,
+        resize: None,
+        geometry,
+    };
+    let drag = mouse.clone();
+    region
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(&mouse, event.position, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
+}
