@@ -1168,3 +1168,7 @@ Locked fast-dev launcher build passed in 3 min 42 s. Windows executable SHA-256 
 ## P0.11 Windows Calculation Pad keyboard history
 
 The locked Windows candidate from the MultiManager preference change opened an unsaved pad with a selected source value of `1`. Typing `2` immediately after Pop Out replaced that selection. Ctrl+Z and Ctrl+Y restored `1` and `2` in the native host and again after Dock without refocusing Source. The settled result showed `2`. Discard closed the unsaved pad, and the launcher exited.
+
+## P0.11 Windows Calculation Pad result copy
+
+The attached Pad on the locked Windows launcher evaluated `12345 * 810` and Copy Result published the exact text `9999450`. Group digits and Apply format persisted the display preference and redrew the result as `9,999,450`. Copy Formatted Result published that exact grouped text. The original clipboard text was restored and Discard closed the unsaved pad. In combination with the paired structural captures, saved document readback, manual and automatic evaluation, and checked editor transfer, this establishes the ordinary Stage 3 workflow.
