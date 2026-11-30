@@ -1054,3 +1054,7 @@ The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86
 ## P0.06 Windows Omni Note Open
 
 The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the exact Note under `o OmniNoteReplay target`. Down then Enter opened the attached Note Editor with the target title. Edit exposed the target Markdown and its distinctive body. Both the target and neighboring Markdown files retained their original SHA-256 hashes, and the disposable profile was restored.
+
+## P0.06 Windows Omni mixed indexed execution
+
+The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the saved app, indexed executable, folder and bookmark together under `o OmniMixReplay`. Clicking the indexed result produced the local fixture's launch marker. History recorded one click with the unchanged query and exact verbatim Windows path. Usage recorded one count for that same path. All three source catalogs and the indexed executable retained their original SHA-256 hashes.
