@@ -231,11 +231,17 @@ struct RestoreIntent {
     validated: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Review {
     Delete {
         index: usize,
         expected: MmWorkspace,
+        revision: u64,
+    },
+    DeleteMember {
+        index: usize,
+        member: usize,
+        expected: Arc<MmWorkspace>,
         revision: u64,
     },
     Reload,
@@ -2150,10 +2156,13 @@ impl MultiManagerView {
         let review_epoch = self.review_epoch;
         let label = match &review {
             Review::Delete { expected, .. } => format!("Delete workspace ‘{}’?", expected.name),
+            Review::DeleteMember { expected, member, .. } => {
+                format!("Delete window ‘{}’ from ‘{}’?", expected.windows[*member].display_label(), expected.name)
+            }
             Review::Reload => "Discard the draft and reload?".into(),
             Review::Close => "Discard the draft and close?".into(),
         };
-        let confirm_label = if matches!(&review, Review::Delete { .. }) {
+        let confirm_label = if matches!(&review, Review::Delete { .. } | Review::DeleteMember { .. }) {
             "Delete"
         } else {
             "Discard"
@@ -2186,60 +2195,63 @@ impl MultiManagerView {
                         .label(confirm_label)
                         .disabled(self.pending)
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.review_epoch != review_epoch
-                                || !view.current(window, cx)
-                                || view.pending
-                            {
-                                return;
-                            }
-                            match (&review, &view.review) {
-                                (
-                                    Review::Delete {
-                                        index,
-                                        expected,
-                                        revision,
-                                    },
-                                    Some(Review::Delete {
-                                        index: current,
-                                        expected: current_note,
-                                        revision: current_rev,
-                                    }),
-                                ) if index == current
-                                    && expected == current_note
-                                    && revision == current_rev
-                                    && row_current(
-                                        &view.rows,
-                                        *index,
-                                        expected,
-                                        *revision,
-                                        view.revision,
-                                    ) =>
-                                {
-                                    view.rows.remove(*index);
-                                    view.overlays.clear();
-                                    view.revision = view.revision.wrapping_add(1);
-                                    view.expansion_overrides.clear();
-                                    view.review = None;
-                                    if view.focus.contains_focused(window, cx) {
-                                        view.focus.focus(window, cx);
-                                    }
-                                }
-                                (Review::Reload, Some(Review::Reload)) => {
-                                    view.review = None;
-                                    view.review_epoch = view.review_epoch.wrapping_add(1);
-                                    if view.focus.contains_focused(window, cx) {
-                                        view.focus.focus(window, cx);
-                                    }
-                                    view.reload(cx);
-                                }
-                                (Review::Close, Some(Review::Close)) => view.retire(window, cx),
-                                _ => {}
-                            }
-                            cx.notify();
+                            view.confirm_review(&review, review_epoch, window, cx);
                         })),
                 ),
         );
         panel
+    }
+
+    fn confirm_review(
+        &mut self,
+        review: &Review,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review_epoch != epoch || self.review.as_ref() != Some(review)
+            || self.pending || !self.current(window, cx)
+        {
+            return;
+        }
+        match review {
+            Review::Delete { index, expected, revision }
+                if row_current(&self.rows, *index, expected, *revision, self.revision) =>
+            {
+                self.rows.remove(*index);
+                self.expansion_overrides.clear();
+            }
+            Review::DeleteMember { index, member, expected, revision }
+                if row_current(&self.rows, *index, expected, *revision, self.revision) =>
+            {
+                self.retire_auto_reconnect();
+                let removed = self.rows[*index].windows.remove(*member);
+                self.capture_identities.retain(|identity| identity.hwnd != removed.hwnd);
+            }
+            Review::Reload => {
+                self.review = None;
+                self.review_epoch = self.review_epoch.wrapping_add(1);
+                if self.focus.contains_focused(window, cx) {
+                    self.focus.focus(window, cx);
+                }
+                self.reload(cx);
+                return;
+            }
+            Review::Close => {
+                self.retire(window, cx);
+                return;
+            }
+            _ => return,
+        }
+        self.overlays.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.review = None;
+        self.review_epoch = self.review_epoch.wrapping_add(1);
+        if self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        self.settle_wait(cx);
+        cx.notify();
     }
 
     #[inline(never)]
@@ -2617,6 +2629,36 @@ impl MultiManagerView {
     }
 
     #[inline(never)]
+    fn render_delete_member(
+        &self,
+        index: usize,
+        expected: Arc<MmWorkspace>,
+        member: usize,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        Button::new(SharedString::from(format!("mm-member-delete-{index}-{member}")))
+            .label(format!("Delete window {}", member + 1))
+            .small()
+            .disabled(self.pending || self.capture_slot.is_some())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.pending || view.capture_slot.is_some() || view.review.is_some() || view.editing()
+                    || !mount.is_current() || !mount.matches(&view.mount) || !view.current(window, cx)
+                    || !row_current(&view.rows, index, &expected, revision, view.revision)
+                {
+                    return;
+                }
+                view.review_epoch = view.review_epoch.wrapping_add(1);
+                view.review = Some(Review::DeleteMember {
+                    index, member, expected: expected.clone(), revision,
+                });
+                view.review_cancel.focus(window, cx);
+                cx.notify();
+            }))
+    }
+
+    #[inline(never)]
     fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let issued_revision = self.revision;
         let mount = self.mount.clone();
@@ -2725,7 +2767,12 @@ impl MultiManagerView {
                     let expected_row = shared_row.clone();
                     let expected_member = entry.clone();
                     let receipt = mount.clone();
-                    card = card.child(Button::new(SharedString::from(format!("mm-member-edit-{index}-{window_index}")))
+                    let member = div()
+                        .id(SharedString::from(format!("mm-member-{window_index}")))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Button::new(SharedString::from(format!("mm-member-edit-{index}-{window_index}")))
                         .label(format!("Edit window {}", window_index + 1))
                         .disabled(self.pending || self.capture_slot.is_some())
                         .on_click(cx.listener(move |view, _, window, cx| {
@@ -2741,8 +2788,11 @@ impl MultiManagerView {
                             view.member_edit_epoch = view.member_edit_epoch.wrapping_add(1);
                             view.member_edit = Some(draft); view.message = None; cx.notify();
                         })));
-                    card = card.child(self.render_recapture_member(index, row, window_index, cx));
-                    card = card.child(Label::new(format!(
+                    let member = member.child(
+                        div().flex().flex_wrap().gap_1()
+                            .child(self.render_recapture_member(index, row, window_index, cx))
+                            .child(self.render_delete_member(index, shared_row.clone(), window_index, cx)),
+                    ).child(Label::new(format!(
                         "{}: {} · {} · home {:?} · target {:?}",
                         window_index + 1,
                         self.member_title(index, row, window_index, entry),
@@ -2750,6 +2800,7 @@ impl MultiManagerView {
                         entry.home_rect,
                         entry.target_rect
                     )));
+                    card = card.child(member);
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
                     for binding in bindings.iter().filter(|binding| {
