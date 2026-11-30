@@ -576,14 +576,22 @@ impl GestureEditor {
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
+            let show_checked = *show.read(app);
+            let palette = appearance::current(app).palette;
             alert.title(Label::new("Bind action"))
                 .description(div().flex().flex_col().gap_2()
                     .child(Label::new("Set Query"))
                     .child(Input::new(&label).aria_label("Binding name"))
                     .child(Input::new(&query).aria_label("Search query"))
                     .child(Checkbox::new("gesture-bind-show-launcher")
-                        .checked(*show.read(app))
-                        .child(Label::new("Show launcher"))
+                        .checked(show_checked)
+                        .accessibility_label("Show launcher")
+                        .child(div().flex().items_center().gap_2()
+                            .child(CheckboxIndicator::new().checked(show_checked).size(px(18.0)).rounded(px(3.0)).border_1()
+                                .border_color(appearance::to_hsla(palette.control_border))
+                                .when(show_checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent)).text_color(appearance::to_hsla(palette.primary_text)))
+                                .items_center().justify_center().child(if show_checked { "✓" } else { "" }))
+                            .child(Label::new("Show launcher")))
                         .on_change(move |state, _, _, app| {
                             show_control.update(app, |show, cx| {
                                 *show = state == CheckboxState::Checked;
