@@ -2294,6 +2294,747 @@ impl ClipboardModifyView {
         }
     }
 }
+pub(super) fn attached_frame(
+    root: WeakEntity<RootWindow>,
+    view: Entity<ClipboardModifyView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> AnyElement {
+    AttachedFrame { root, view, key, mount, metrics, palette }.into_any_element()
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<ClipboardModifyView>,
+    key: floating_workspace::FloatingWindowKey,
+    mount: floating_workspace::MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone()
+            .update(app, |root, cx| self.frame(root, window, cx))
+            .ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(
+        self,
+        root: &mut RootWindow,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> Option<AnyElement> {
+        let Self { ref view, ref key, ref mount, metrics, palette, .. } = self;
+        if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
+            return None;
+        }
+        let window_key = *key;
+        let mount_identity = *mount;
+        let available = root
+            .root_body_viewport
+            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+        let fitted = root.floating_workspace.fitted_rect(
+            *key,
+            root.floating_workspace.preferred_size(
+                *key,
+                clipboard_modify_view::FLOATING_DEFAULT_SIZE,
+            ),
+            available,
+        )?;
+        let resize_focus = view.read(cx).floating_resize_focus_handle();
+        let body_scroll = view.read(cx).floating_body_scroll_handle();
+        let Some(title_capture) = root.floating_workspace.reserve_capture(
+            window_key,
+            mount_identity,
+            floating_workspace::PointerKind::Move,
+        ) else {
+            return None;
+        };
+        let title_payload = FloatingWorkspacePointerPayload {
+            capture: title_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let title_mouse_down = title_payload.clone();
+        let title_drag = title_payload;
+        let Some(resize_capture) = root.floating_workspace.reserve_capture(
+            window_key,
+            mount_identity,
+            floating_workspace::PointerKind::Resize,
+        ) else {
+            return None;
+        };
+        let resize_payload = FloatingWorkspacePointerPayload {
+            capture: resize_capture,
+            resize: None,
+            geometry: fitted,
+        };
+        let resize_mouse_down = resize_payload.clone();
+        let resize_drag = resize_payload;
+        let title_bar = div()
+            .id("clipboard-modify-floating-titlebar")
+            .role(Role::Group)
+            .aria_label("Clipboard Modify title bar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .w_full()
+            .h(px(36.0))
+            .px(px(metrics.panel_padding))
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.primary_text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &title_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .child(Label::new("Clipboard Modify").text_size(px(metrics.heading_text_size)));
+        let resize_handle = div()
+            .id("clipboard-modify-floating-resize-handle")
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(26.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Clipboard Modify window")
+            .key_context("ClipboardModifyWindow")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(
+                        &resize_mouse_down,
+                        event.position,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(
+                        window_key,
+                        mount_identity,
+                        event.keystroke.key.as_str(),
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+        let focused = view.read(cx).contains_focus(window, cx)
+            || resize_focus.is_focused(window);
+        Some(
+            floating_workspace::floating_frame(
+                SharedString::from("clipboard-modify-floating-frame"),
+                "Clipboard Modify floating window",
+                fitted,
+                appearance::to_hsla(palette.panel_surface),
+                appearance::to_hsla(if focused {
+                    palette.focus
+                } else {
+                    palette.control_border
+                }),
+                metrics.corner_radius,
+                title_bar,
+                div()
+                    .id("clipboard-modify-floating-content")
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("clipboard-modify-floating-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .min_w(px(0.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&body_scroll)
+                            .child(view.clone()),
+                    )
+                    .child(resize_handle),
+            )
+            .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
+                root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx)
+            }))
+            .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
+                root.capture_root_pointer_down(cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, _, window, cx| {
+                    root.raise_floating_utility_preserving_child_focus(
+                        window_key,
+                        mount_identity,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_drag_move(cx.listener(
+                move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                    let payload = event.drag(cx).clone();
+                    root.update_floating_workspace_pointer_drag(
+                        window_key,
+                        &payload,
+                        event.event.position,
+                        cx,
+                    );
+                },
+            ))
+            .into_any_element(),
+        )
+    }
+}
+
+impl ClipboardModifyView {
+    #[inline(never)]
+    fn render_stage_row(
+        &self,
+        index: usize,
+        stage: &StageEditor,
+        mount: &utility_mount::MountReceipt,
+        revision: u64,
+        section_revision: u64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = stage.id;
+        let info = catalog::operation_by_id(stage.spec.operation);
+        let label = info.map_or("Unknown operation", |info| info.label);
+        let choose = mount.clone();
+        let up = mount.clone();
+        let down = mount.clone();
+        let remove = mount.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("cm-stage-{id}")))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Label::new(format!("{}: {label}", index + 1)))
+                    .child(
+                        Button::new(SharedString::from(format!("cm-change-{id}")))
+                            .label("Change operation")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if choose.is_current()
+                                    && choose.matches(&view.mount)
+                                    && view.stage_revision == revision
+                                {
+                                    view.picker = if view.picker == Some(id) {
+                                        None
+                                    } else {
+                                        Some(id)
+                                    };
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cm-up-{id}")))
+                            .label("Move up")
+                            .disabled(index == 0)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if up.is_current()
+                                    && up.matches(&view.mount)
+                                    && view.stage_revision == revision
+                                {
+                                    if let Some(index) =
+                                        view.stages.iter().position(|stage| stage.id == id)
+                                    {
+                                        if index > 0 {
+                                            view.stages.swap(index, index - 1);
+                                            view.changed(cx);
+                                        }
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cm-down-{id}")))
+                            .label("Move down")
+                            .disabled(index + 1 == self.stages.len())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if down.is_current()
+                                    && down.matches(&view.mount)
+                                    && view.stage_revision == revision
+                                {
+                                    if let Some(index) =
+                                        view.stages.iter().position(|stage| stage.id == id)
+                                    {
+                                        if index + 1 < view.stages.len() {
+                                            view.stages.swap(index, index + 1);
+                                            view.changed(cx);
+                                        }
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("cm-remove-{id}")))
+                            .label("Remove stage")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if remove.is_current()
+                                    && remove.matches(&view.mount)
+                                    && view.stage_revision == revision
+                                {
+                                    if let Some(index) =
+                                        view.stages.iter().position(|stage| stage.id == id)
+                                    {
+                                        view.stages.remove(index);
+                                        view.picker = None;
+                                        view.changed(cx);
+                                    }
+                                }
+                            })),
+                    ),
+            );
+        if let Some(info) = info {
+            row = match info.argument_requirements {
+                ArgumentRequirements::CustomWrap => row
+                    .child(Textarea::new(&stage.prefix).aria_label("Prefix"))
+                    .child(Textarea::new(&stage.suffix).aria_label("Suffix")),
+                ArgumentRequirements::NamedWrap | ArgumentRequirements::Template => {
+                    row.child(Textarea::new(&stage.name).aria_label("Template or wrapper"))
+                }
+                ArgumentRequirements::CodeBlock => {
+                    row.child(Textarea::new(&stage.language).aria_label("Language"))
+                }
+                ArgumentRequirements::OptionalSeparator => {
+                    let receipt = mount.clone();
+                    let present = stage.spec.arguments.separator.is_some();
+                    let row =
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "cm-separator-presence-{id}"
+                            )))
+                            .label(if present {
+                                "Use default separator"
+                            } else {
+                                "Set separator"
+                            })
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if !receipt.is_current()
+                                    || !receipt.matches(&view.mount)
+                                    || view.stage_revision != revision
+                                {
+                                    return;
+                                }
+                                let Some(stage) =
+                                    view.stages.iter_mut().find(|stage| stage.id == id)
+                                else {
+                                    return;
+                                };
+                                stage.spec.arguments.separator =
+                                    if present { None } else { Some(String::new()) };
+                                stage.separator.update(cx, |input, cx| {
+                                    input.set_value("", window, cx)
+                                });
+                                view.changed(cx);
+                            })),
+                        );
+                    if present {
+                        row.child(Textarea::new(&stage.separator).aria_label("Separator"))
+                    } else {
+                        row
+                    }
+                }
+                ArgumentRequirements::RequiredSeparator => {
+                    row.child(Textarea::new(&stage.separator).aria_label("Separator"))
+                }
+                ArgumentRequirements::None => row,
+            };
+        }
+        if self.picker == Some(id) {
+            let mut list = div()
+                .id(SharedString::from(format!("cm-operations-{id}")))
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .max_h(px(170.))
+                .overflow_y_scroll();
+            for operation in catalog::operations()
+                .iter()
+                .filter(|op| op.pipeline_available)
+            {
+                let receipt = mount.clone();
+                let op = operation.id;
+                list = list.child(
+                    Button::new(SharedString::from(format!("cm-operation-{id}-{op:?}")))
+                        .label(operation.label)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.blocked()
+                                || view.section != Section::Modify
+                                || view.section_revision != section_revision
+                            {
+                                return;
+                            }
+                            if !receipt.is_current()
+                                || !receipt.matches(&view.mount)
+                                || view.stage_revision != revision
+                                || view.picker != Some(id)
+                            {
+                                return;
+                            }
+                            let Some(index) =
+                                view.stages.iter().position(|stage| stage.id == id)
+                            else {
+                                return;
+                            };
+                            if view.stages[index].spec.operation == op {
+                                view.picker = None;
+                                cx.notify();
+                                return;
+                            }
+                            let stage = view.build_stage(id, op, window, cx);
+                            view.stages[index] = stage;
+                            view.picker = None;
+                            view.changed(cx);
+                        })),
+                );
+            }
+            row = row.child(list);
+        }
+        row
+    }
+
+    #[inline(never)]
+    fn render_section(
+        &mut self,
+        mut panel: Stateful<Div>,
+        mount: &utility_mount::MountReceipt,
+        revision: u64,
+        section_revision: u64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.section == Section::Modify {
+            for (index, stage) in self.stages.iter().enumerate() {
+                panel = panel.child(ClipboardModifyStageRow {
+                    view: cx.entity(),
+                    mount: mount.clone(),
+                    index,
+                    id: stage.id,
+                    revision,
+                    section_revision,
+                });
+            }
+            let add = mount.clone();
+            let wrap = mount.clone();
+            let allow = mount.clone();
+            let consent_revision = self.source_revision;
+            let cancel_preview = mount.clone();
+            let preview_operation = self.preview.current_operation();
+            let close = mount.clone();
+            panel =
+                panel.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(Button::new("cm-add-stage").label("Add stage").on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if add.is_current() && add.matches(&view.mount) && view.open {
+                                    view.add_stage(window, cx);
+                                }
+                            }),
+                        ))
+                        .child(
+                            Button::new("cm-wrap-preview")
+                                .label(if self.wrap {
+                                    "Wrap preview: On"
+                                } else {
+                                    "Wrap preview: Off"
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if view.blocked()
+                                        || view.section != Section::Modify
+                                        || view.section_revision != section_revision
+                                    {
+                                        return;
+                                    }
+                                    if wrap.is_current() && wrap.matches(&view.mount) {
+                                        view.wrap = !view.wrap;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("cm-cancel-preview")
+                                .label("Cancel Preview")
+                                .disabled(!self.preview.is_active())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    if view.blocked()
+                                        || view.section != Section::Modify
+                                        || view.section_revision != section_revision
+                                    {
+                                        return;
+                                    }
+                                    if cancel_preview.is_current()
+                                        && cancel_preview.matches(&view.mount)
+                                        && preview_operation
+                                            .is_some_and(|id| view.preview.cancel_if_current(id))
+                                    {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("cm-close")
+                                .label("Close")
+                                .disabled(self.blocked())
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.blocked()
+                                        || view.section != Section::Modify
+                                        || view.section_revision != section_revision
+                                    {
+                                        return;
+                                    }
+                                    if close.is_current() && close.matches(&view.mount) {
+                                        view.close(window, cx);
+                                    }
+                                })),
+                        ),
+                );
+            if self.section != Section::Help
+                && self.source.read(cx).value().len() > LARGE_SOURCE
+                && !self.large_allowed
+            {
+                panel = panel
+                    .child(Label::new("Source exceeds 5 MiB. Preview may take longer."))
+                    .child(
+                        Button::new("cm-allow-large")
+                            .label("Preview large source")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if view.blocked()
+                                    || view.section != Section::Modify
+                                    || view.section_revision != section_revision
+                                {
+                                    return;
+                                }
+                                if allow.is_current()
+                                    && allow.matches(&view.mount)
+                                    && consent_is_current(
+                                        consent_revision,
+                                        view.source_revision,
+                                        view.source.read(cx).value().len(),
+                                    )
+                                {
+                                    view.large_allowed = true;
+                                    view.schedule(cx);
+                                }
+                            })),
+                    );
+            }
+        } else if self.section == Section::ManageTemplates {
+            panel = manage::render_templates(self, panel, cx);
+        } else if self.section == Section::ManagePipelines {
+            panel = pipelines::render(self, panel, cx);
+        } else {
+            panel = sections::render(self, panel, cx);
+            let close = mount.clone();
+            let section = self.section;
+            panel = panel.child(
+                Button::new("cm-close-other")
+                    .label("Close")
+                    .disabled(self.blocked())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !view.blocked()
+                            && view.section == section
+                            && view.section_revision == section_revision
+                            && close.is_current()
+                            && close.matches(&view.mount)
+                        {
+                            view.close(window, cx);
+                        }
+                    })),
+            );
+            if self.section != Section::Help
+                && self.source.read(cx).value().len() > LARGE_SOURCE
+                && !self.large_allowed
+            {
+                let allow = mount.clone();
+                let consent_revision = self.source_revision;
+                panel = panel
+                    .child(Label::new("Source exceeds 5 MiB. Preview may take longer."))
+                    .child(
+                        Button::new("cm-allow-large-other")
+                            .label("Preview large source")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if !view.blocked()
+                                    && view.section == section
+                                    && view.section_revision == section_revision
+                                    && allow.is_current()
+                                    && allow.matches(&view.mount)
+                                    && consent_is_current(
+                                        consent_revision,
+                                        view.source_revision,
+                                        view.source.read(cx).value().len(),
+                                    )
+                                {
+                                    view.large_allowed = true;
+                                    view.schedule(cx);
+                                }
+                            })),
+                    );
+            }
+        }
+        panel
+    }
+
+    #[inline(never)]
+    fn render_preview_and_effects(
+        &self,
+        mut panel: Stateful<Div>,
+        mount: &utility_mount::MountReceipt,
+        launcher_effect_pending: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if matches!(self.section, Section::Help | Section::ManageTemplates) {
+            return panel;
+        }
+        let (text, summary) = match self.preview.state() {
+            PreviewState::IdleMissing => ("Preview unavailable.".to_owned(), None),
+            PreviewState::PendingDebounce { .. } => ("Preview pending…".into(), None),
+            PreviewState::Running { .. } => ("Preview running…".into(), None),
+            PreviewState::Completed { display, .. } => (
+                display.text.clone(),
+                Some(format!(
+                    "{} characters · {} lines · {} bytes{}",
+                    display.metadata.chars,
+                    display.metadata.lines,
+                    display.metadata.bytes,
+                    if display.truncated {
+                        " · truncated"
+                    } else {
+                        ""
+                    }
+                )),
+            ),
+            PreviewState::Cancelled { .. } => ("Preview cancelled.".into(), None),
+            PreviewState::Failed { error, .. } => (format!("Preview failed: {error}"), None),
+        };
+        if let Some(summary) = summary {
+            panel = panel.child(Label::new(summary));
+        }
+        let output = Label::new(text).id("cm-preview");
+        panel = panel.child(if self.wrap {
+            div()
+                .id("cm-preview-scroll")
+                .h(px(200.))
+                .overflow_y_scroll()
+                .child(output.whitespace_normal())
+        } else {
+            div()
+                .id("cm-preview-scroll")
+                .h(px(200.))
+                .overflow_y_scroll()
+                .overflow_x_scroll()
+                .child(output.whitespace_nowrap())
+        });
+        let effect_receipt = self.effect_receipt();
+        let available = effect_receipt.is_some() && self.picker.is_none() && !launcher_effect_pending;
+        let apply_label = match self.section {
+            Section::Templates => "Apply Template",
+            Section::SavedPipelines => "Execute",
+            _ => "Apply",
+        };
+        for (id, label, kind) in [
+            ("cm-apply", apply_label, EffectKind::Apply),
+            ("cm-apply-close", "Apply and Close", EffectKind::ApplyClose),
+            ("cm-copy-result", "Copy Result", EffectKind::Copy),
+        ] {
+            if self.section != Section::Modify {
+                continue;
+            }
+            let receipt = mount.clone();
+            let focus = match kind {
+                EffectKind::Apply => &self.apply_focus,
+                EffectKind::ApplyClose => &self.apply_close_focus,
+                EffectKind::Copy => &self.copy_focus,
+            };
+            panel = panel.child(
+                Button::new(id)
+                    .label(label)
+                    .track_focus(focus)
+                    .disabled(!available)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if receipt.is_current() && receipt.matches(&view.mount) {
+                            if let Some(expected) = effect_receipt {
+                                view.effect(kind, expected, None, window, cx);
+                            }
+                        }
+                    })),
+            );
+        }
+        panel
+    }
+}
+
 impl Render for ClipboardModifyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.rehosting
@@ -2314,7 +3055,8 @@ impl Render for ClipboardModifyView {
         if self.rehost_readonly && !self.rehosting {
             self.rehost_readonly = false;
             self.sync_editor_readonly(cx);
-            let mount = self.mount.clone();
+            eprintln!("cm focus");
+        let mount = self.mount.clone();
             let weak = cx.entity().downgrade();
             window.defer(cx, move |window, app| {
                 let _ = weak.update(app, |view, cx| {
@@ -2330,7 +3072,6 @@ impl Render for ClipboardModifyView {
             .root
             .upgrade()
             .is_some_and(|root| root.read(cx).external_launch.clipboard_effect_pending());
-        let revision = self.stage_revision;
         let section_revision = self.section_revision;
         let key_mount = mount.clone();
         let mut panel = div()
@@ -2638,484 +3379,74 @@ impl Render for ClipboardModifyView {
         if let Some(feedback) = &self.feedback {
             panel = panel.child(Label::new(feedback.clone()));
         }
-        if self.section == Section::Modify {
-            for (index, stage) in self.stages.iter().enumerate() {
-                let id = stage.id;
-                let info = catalog::operation_by_id(stage.spec.operation);
-                let label = info.map_or("Unknown operation", |info| info.label);
-                let choose = mount.clone();
-                let up = mount.clone();
-                let down = mount.clone();
-                let remove = mount.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("cm-stage-{id}")))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(Label::new(format!("{}: {label}", index + 1)))
-                            .child(
-                                Button::new(SharedString::from(format!("cm-change-{id}")))
-                                    .label("Change operation")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if view.blocked()
-                                            || view.section != Section::Modify
-                                            || view.section_revision != section_revision
-                                        {
-                                            return;
-                                        }
-                                        if choose.is_current()
-                                            && choose.matches(&view.mount)
-                                            && view.stage_revision == revision
-                                        {
-                                            view.picker = if view.picker == Some(id) {
-                                                None
-                                            } else {
-                                                Some(id)
-                                            };
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("cm-up-{id}")))
-                                    .label("Move up")
-                                    .disabled(index == 0)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if view.blocked()
-                                            || view.section != Section::Modify
-                                            || view.section_revision != section_revision
-                                        {
-                                            return;
-                                        }
-                                        if up.is_current()
-                                            && up.matches(&view.mount)
-                                            && view.stage_revision == revision
-                                        {
-                                            if let Some(index) =
-                                                view.stages.iter().position(|stage| stage.id == id)
-                                            {
-                                                if index > 0 {
-                                                    view.stages.swap(index, index - 1);
-                                                    view.changed(cx);
-                                                }
-                                            }
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("cm-down-{id}")))
-                                    .label("Move down")
-                                    .disabled(index + 1 == self.stages.len())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if view.blocked()
-                                            || view.section != Section::Modify
-                                            || view.section_revision != section_revision
-                                        {
-                                            return;
-                                        }
-                                        if down.is_current()
-                                            && down.matches(&view.mount)
-                                            && view.stage_revision == revision
-                                        {
-                                            if let Some(index) =
-                                                view.stages.iter().position(|stage| stage.id == id)
-                                            {
-                                                if index + 1 < view.stages.len() {
-                                                    view.stages.swap(index, index + 1);
-                                                    view.changed(cx);
-                                                }
-                                            }
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("cm-remove-{id}")))
-                                    .label("Remove stage")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if view.blocked()
-                                            || view.section != Section::Modify
-                                            || view.section_revision != section_revision
-                                        {
-                                            return;
-                                        }
-                                        if remove.is_current()
-                                            && remove.matches(&view.mount)
-                                            && view.stage_revision == revision
-                                        {
-                                            if let Some(index) =
-                                                view.stages.iter().position(|stage| stage.id == id)
-                                            {
-                                                view.stages.remove(index);
-                                                view.picker = None;
-                                                view.changed(cx);
-                                            }
-                                        }
-                                    })),
-                            ),
-                    );
-                if let Some(info) = info {
-                    row = match info.argument_requirements {
-                        ArgumentRequirements::CustomWrap => row
-                            .child(Textarea::new(&stage.prefix).aria_label("Prefix"))
-                            .child(Textarea::new(&stage.suffix).aria_label("Suffix")),
-                        ArgumentRequirements::NamedWrap | ArgumentRequirements::Template => {
-                            row.child(Textarea::new(&stage.name).aria_label("Template or wrapper"))
-                        }
-                        ArgumentRequirements::CodeBlock => {
-                            row.child(Textarea::new(&stage.language).aria_label("Language"))
-                        }
-                        ArgumentRequirements::OptionalSeparator => {
-                            let receipt = mount.clone();
-                            let present = stage.spec.arguments.separator.is_some();
-                            let row =
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "cm-separator-presence-{id}"
-                                    )))
-                                    .label(if present {
-                                        "Use default separator"
-                                    } else {
-                                        "Set separator"
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        if view.blocked()
-                                            || view.section != Section::Modify
-                                            || view.section_revision != section_revision
-                                        {
-                                            return;
-                                        }
-                                        if !receipt.is_current()
-                                            || !receipt.matches(&view.mount)
-                                            || view.stage_revision != revision
-                                        {
-                                            return;
-                                        }
-                                        let Some(stage) =
-                                            view.stages.iter_mut().find(|stage| stage.id == id)
-                                        else {
-                                            return;
-                                        };
-                                        stage.spec.arguments.separator =
-                                            if present { None } else { Some(String::new()) };
-                                        stage.separator.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                        view.changed(cx);
-                                    })),
-                                );
-                            if present {
-                                row.child(Textarea::new(&stage.separator).aria_label("Separator"))
-                            } else {
-                                row
-                            }
-                        }
-                        ArgumentRequirements::RequiredSeparator => {
-                            row.child(Textarea::new(&stage.separator).aria_label("Separator"))
-                        }
-                        ArgumentRequirements::None => row,
-                    };
-                }
-                if self.picker == Some(id) {
-                    let mut list = div()
-                        .id(SharedString::from(format!("cm-operations-{id}")))
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .max_h(px(170.))
-                        .overflow_y_scroll();
-                    for operation in catalog::operations()
-                        .iter()
-                        .filter(|op| op.pipeline_available)
-                    {
-                        let receipt = mount.clone();
-                        let op = operation.id;
-                        list = list.child(
-                            Button::new(SharedString::from(format!("cm-operation-{id}-{op:?}")))
-                                .label(operation.label)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if !receipt.is_current()
-                                        || !receipt.matches(&view.mount)
-                                        || view.stage_revision != revision
-                                        || view.picker != Some(id)
-                                    {
-                                        return;
-                                    }
-                                    let Some(index) =
-                                        view.stages.iter().position(|stage| stage.id == id)
-                                    else {
-                                        return;
-                                    };
-                                    if view.stages[index].spec.operation == op {
-                                        view.picker = None;
-                                        cx.notify();
-                                        return;
-                                    }
-                                    let stage = view.build_stage(id, op, window, cx);
-                                    view.stages[index] = stage;
-                                    view.picker = None;
-                                    view.changed(cx);
-                                })),
-                        );
-                    }
-                    row = row.child(list);
-                }
-                panel = panel.child(row);
-            }
-            let add = mount.clone();
-            let wrap = mount.clone();
-            let allow = mount.clone();
-            let consent_revision = self.source_revision;
-            let cancel_preview = mount.clone();
-            let preview_operation = self.preview.current_operation();
-            let close = mount.clone();
-            panel =
-                panel.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("cm-add-stage").label("Add stage").on_click(
-                            cx.listener(move |view, _, window, cx| {
-                                if view.blocked()
-                                    || view.section != Section::Modify
-                                    || view.section_revision != section_revision
-                                {
-                                    return;
-                                }
-                                if add.is_current() && add.matches(&view.mount) && view.open {
-                                    view.add_stage(window, cx);
-                                }
-                            }),
-                        ))
-                        .child(
-                            Button::new("cm-wrap-preview")
-                                .label(if self.wrap {
-                                    "Wrap preview: On"
-                                } else {
-                                    "Wrap preview: Off"
-                                })
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if wrap.is_current() && wrap.matches(&view.mount) {
-                                        view.wrap = !view.wrap;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("cm-cancel-preview")
-                                .label("Cancel Preview")
-                                .disabled(!self.preview.is_active())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if cancel_preview.is_current()
-                                        && cancel_preview.matches(&view.mount)
-                                        && preview_operation
-                                            .is_some_and(|id| view.preview.cancel_if_current(id))
-                                    {
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("cm-close")
-                                .label("Close")
-                                .disabled(self.blocked())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if close.is_current() && close.matches(&view.mount) {
-                                        view.close(window, cx);
-                                    }
-                                })),
-                        ),
-                );
-            if self.section != Section::Help
-                && self.source.read(cx).value().len() > LARGE_SOURCE
-                && !self.large_allowed
-            {
-                panel = panel
-                    .child(Label::new("Source exceeds 5 MiB. Preview may take longer."))
-                    .child(
-                        Button::new("cm-allow-large")
-                            .label("Preview large source")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if view.blocked()
-                                    || view.section != Section::Modify
-                                    || view.section_revision != section_revision
-                                {
-                                    return;
-                                }
-                                if allow.is_current()
-                                    && allow.matches(&view.mount)
-                                    && consent_is_current(
-                                        consent_revision,
-                                        view.source_revision,
-                                        view.source.read(cx).value().len(),
-                                    )
-                                {
-                                    view.large_allowed = true;
-                                    view.schedule(cx);
-                                }
-                            })),
-                    );
-            }
-        } else if self.section == Section::ManageTemplates {
-            panel = manage::render_templates(self, panel, cx);
-        } else if self.section == Section::ManagePipelines {
-            panel = pipelines::render(self, panel, cx);
-        } else {
-            panel = sections::render(self, panel, cx);
-            let close = mount.clone();
-            let section = self.section;
-            panel = panel.child(
-                Button::new("cm-close-other")
-                    .label("Close")
-                    .disabled(self.blocked())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !view.blocked()
-                            && view.section == section
-                            && view.section_revision == section_revision
-                            && close.is_current()
-                            && close.matches(&view.mount)
-                        {
-                            view.close(window, cx);
-                        }
-                    })),
-            );
-            if self.section != Section::Help
-                && self.source.read(cx).value().len() > LARGE_SOURCE
-                && !self.large_allowed
-            {
-                let allow = mount.clone();
-                let consent_revision = self.source_revision;
-                panel = panel
-                    .child(Label::new("Source exceeds 5 MiB. Preview may take longer."))
-                    .child(
-                        Button::new("cm-allow-large-other")
-                            .label("Preview large source")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if !view.blocked()
-                                    && view.section == section
-                                    && view.section_revision == section_revision
-                                    && allow.is_current()
-                                    && allow.matches(&view.mount)
-                                    && consent_is_current(
-                                        consent_revision,
-                                        view.source_revision,
-                                        view.source.read(cx).value().len(),
-                                    )
-                                {
-                                    view.large_allowed = true;
-                                    view.schedule(cx);
-                                }
-                            })),
-                    );
-            }
-        }
-        if matches!(self.section, Section::Help | Section::ManageTemplates) {
-            return panel;
-        }
-        let (text, summary) = match self.preview.state() {
-            PreviewState::IdleMissing => ("Preview unavailable.".to_owned(), None),
-            PreviewState::PendingDebounce { .. } => ("Preview pending…".into(), None),
-            PreviewState::Running { .. } => ("Preview running…".into(), None),
-            PreviewState::Completed { display, .. } => (
-                display.text.clone(),
-                Some(format!(
-                    "{} characters · {} lines · {} bytes{}",
-                    display.metadata.chars,
-                    display.metadata.lines,
-                    display.metadata.bytes,
-                    if display.truncated {
-                        " · truncated"
-                    } else {
-                        ""
-                    }
-                )),
-            ),
-            PreviewState::Cancelled { .. } => ("Preview cancelled.".into(), None),
-            PreviewState::Failed { error, .. } => (format!("Preview failed: {error}"), None),
-        };
-        if let Some(summary) = summary {
-            panel = panel.child(Label::new(summary));
-        }
-        let output = Label::new(text).id("cm-preview");
-        panel = panel.child(if self.wrap {
-            div()
-                .id("cm-preview-scroll")
-                .h(px(200.))
-                .overflow_y_scroll()
-                .child(output.whitespace_normal())
-        } else {
-            div()
-                .id("cm-preview-scroll")
-                .h(px(200.))
-                .overflow_y_scroll()
-                .overflow_x_scroll()
-                .child(output.whitespace_nowrap())
+        let panel = panel.child(ClipboardModifySection {
+            view: cx.entity(),
+            mount: mount.clone(),
         });
-        let effect_receipt = self.effect_receipt();
-        let available = effect_receipt.is_some() && self.picker.is_none() && !launcher_effect_pending;
-        let apply_label = match self.section {
-            Section::Templates => "Apply Template",
-            Section::SavedPipelines => "Execute",
-            _ => "Apply",
-        };
-        for (id, label, kind) in [
-            ("cm-apply", apply_label, EffectKind::Apply),
-            ("cm-apply-close", "Apply and Close", EffectKind::ApplyClose),
-            ("cm-copy-result", "Copy Result", EffectKind::Copy),
-        ] {
-            if self.section != Section::Modify {
-                continue;
-            }
-            let receipt = mount.clone();
-            let focus = match kind {
-                EffectKind::Apply => &self.apply_focus,
-                EffectKind::ApplyClose => &self.apply_close_focus,
-                EffectKind::Copy => &self.copy_focus,
-            };
-            panel = panel.child(
-                Button::new(id)
-                    .label(label)
-                    .track_focus(focus)
-                    .disabled(!available)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if receipt.is_current() && receipt.matches(&view.mount) {
-                            if let Some(expected) = effect_receipt {
-                                view.effect(kind, expected, None, window, cx);
-                            }
-                        }
-                    })),
-            );
-        }
-        panel
+        self.render_preview_and_effects(panel, &mount, launcher_effect_pending, cx)
     }
 }
+#[derive(IntoElement)]
+struct ClipboardModifyStageRow {
+    view: Entity<ClipboardModifyView>,
+    mount: utility_mount::MountReceipt,
+    index: usize,
+    id: u64,
+    revision: u64,
+    section_revision: u64,
+}
+
+impl RenderOnce for ClipboardModifyStageRow {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view.update(app, |view, cx| {
+            if !self.mount.is_current()
+                || !self.mount.matches(&view.mount)
+                || view.stage_revision != self.revision
+                || view.section_revision != self.section_revision
+            {
+                return div().into_any_element();
+            }
+            let Some(stage) = view.stages.get(self.index).filter(|stage| stage.id == self.id)
+            else {
+                return div().into_any_element();
+            };
+            view.render_stage_row(
+                self.index,
+                stage,
+                &self.mount,
+                self.revision,
+                self.section_revision,
+                cx,
+            ).into_any_element()
+        })
+    }
+}
+
+// Build this content after constructing the shared controls.
+#[derive(IntoElement)]
+struct ClipboardModifySection {
+    view: Entity<ClipboardModifyView>,
+    mount: utility_mount::MountReceipt,
+}
+
+impl RenderOnce for ClipboardModifySection {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view.update(app, |view, cx| {
+            let panel = div().id("cm-section").flex().flex_col().gap_2();
+            if !self.mount.is_current() || !self.mount.matches(&view.mount) {
+                return panel;
+            }
+            view.render_section(
+                panel,
+                &self.mount,
+                view.stage_revision,
+                view.section_revision,
+                cx,
+            )
+        })
+    }
+}
+
 impl RootWindow {
     pub(super) fn open_clipboard_modify(
         &mut self,

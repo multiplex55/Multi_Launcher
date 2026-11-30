@@ -2916,3 +2916,7 @@ The locked launcher build passed in 66 seconds. A fresh Windows process with Set
 ### P0.14 Settings Search locates Customize Dashboard
 
 The stock Customize dashboard catalog entry now resolves to the existing Settings action. Navigation focuses that control through the current Settings operation receipt and rechecks that the action is available. The locked Windows build passed in 46.73 seconds. In the disposable native Settings window, typing dashboard showed the match, the first Enter focused Customize Dashboard, and the next Enter opened the separate native Dashboard Editor. The original Settings window remained open. Both windows and the launcher closed cleanly. Focused Nextest run a70bd1fc-7218-4eae-a606-d23648aac43a passed the catalog mapping test.
+
+## P0.07 Clipboard Modify attached render recovery
+
+The Windows `cm` Search route reached the attached view but overflowed the main stack while rendering section content. A second overflow appeared after adding the first stage. Frame construction, section content and checked stage rows now run at separate GPUI render boundaries. The retained editor and original Search dispatch are used. The locked launcher build passed in 47.20 seconds. The owned Windows replay opened the attached tool, entered two synthetic lines, added Uppercase, displayed the correct preview and closed. Compact toolbar and footer placement and native Dock/Pop Out remain open. [Paired Windows evidence](evidence/visual/clipboard-modify/README.md)

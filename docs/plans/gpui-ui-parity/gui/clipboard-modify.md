@@ -60,4 +60,4 @@ Checked editor transfer has focused evidence. Native caret, Undo and Redo, scrol
 
 ## Visual reference
 
-The [stock Windows Uppercase scenario](../evidence/visual/clipboard-modify/README.md) records the attached layout, synthetic source and result. The paired GPUI replay remains open.
+The [stock Windows Uppercase scenario](../evidence/visual/clipboard-modify/README.md) records the attached layout, synthetic source and result. The paired GPUI replay reproduced the uppercase result after the render fix and records the remaining structural differences.

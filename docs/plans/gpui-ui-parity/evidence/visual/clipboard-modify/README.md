@@ -9,4 +9,8 @@ In Launcher Search, type `cm` and select **Open Clipboard Modify**. In the attac
 
 The reference uses a compact horizontal tab and stage toolbar, followed by Source, Stages and Result in reading order. The attached frame has Pop Out in its title area and a fixed horizontal footer with Apply, Apply and Close, Copy Result and Cancel.
 
-The paired GPUI replay remains open. The GPUI candidate terminated with a main-thread stack overflow after the Search result was activated.
+The GPUI Windows candidate was built over `0076b43f3` with the attached frame, section and stage row render changes in this checkpoint. Its executable SHA-256 was `75917C325DE53DC3AEF2C65962EE7FC309386302B65B84744C707C9569EAB5D5`. It used the same date, display, dark theme, route and synthetic fixture.
+
+- [GPUI Uppercase result](gpui/uppercase-result.jpg)
+
+The corrected candidate opened through Search, accepted both lines and displayed the correct uppercase preview. Its remaining structural differences are a full-width Pop Out control beneath a duplicate title, scattered stage and reset controls, and stacked effect buttons below the visible portion of the attached frame. Compact layout and native Dock/Pop Out acceptance remain open.
