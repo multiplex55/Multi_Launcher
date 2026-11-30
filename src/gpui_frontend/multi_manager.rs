@@ -2129,7 +2129,10 @@ impl MultiManagerView {
                 view.activation_guard = None;
                 let outcome = match result {
                     Ok(snapshot) => {
-                        view.reconnected_bindings.clear();
+                        view.reconnected_bindings = std::mem::take(&mut view.reconnected_bindings)
+                            .into_values()
+                            .filter_map(|binding| binding.rebase_reconnect(&snapshot))
+                            .collect();
                         view.rows = snapshot.workspaces().to_vec();
                         view.snapshot = Some(snapshot);
                         view.message = Some("Workspaces saved.".into());

@@ -122,6 +122,29 @@ fn reconnect_row_matches_source(expected: &MmWorkspace, observed: &MmWorkspace) 
 }
 
 impl BindingRowReceipt {
+    /// Carry checked reconnect evidence across a committed catalog edit when
+    /// the identified workspace is unchanged, even if its position moved.
+    pub fn rebase_reconnect(mut self, source: &CheckedWorkspaceSnapshot) -> Option<(usize, Self)> {
+        if self.restore_binding.is_some() || self.source.path() != source.path() {
+            return None;
+        }
+        let previous = self.source.workspaces().get(self.index)?;
+        if previous.id.trim().is_empty()
+            || self.source.workspaces().iter().filter(|row| row.id == previous.id).count() != 1
+        {
+            return None;
+        }
+        let mut matches = source.workspaces().iter().enumerate()
+            .filter(|(_, row)| row.id == previous.id);
+        let (index, workspace) = matches.next()?;
+        if matches.next().is_some() || workspace != previous {
+            return None;
+        }
+        self.source = source.clone();
+        self.index = index;
+        Some((index, self))
+    }
+
     pub fn from_reconnected(source: &CheckedWorkspaceSnapshot, index: usize, overlay: &ReconnectedWorkspace) -> Option<Self> {
         let expected = source.workspaces().get(index)?;
         if !reconnect_row_matches_source(expected, &overlay.workspace) { return None; }
@@ -1522,6 +1545,17 @@ mod tests {
         let merged = updated.source.summary().unwrap();
         assert_eq!(merged.len(), 2);
         assert!(merged.contains(&untouched));
+
+        let mut reordered = workspace_source.workspaces().to_vec();
+        reordered.swap(0, 1);
+        let reordered = store::save_checked_workspaces(&workspace_source, &reordered, || true).unwrap();
+        let (index, binding) = rows[0].clone().rebase_reconnect(&reordered).unwrap();
+        assert_eq!(index, 1);
+        let published = update_binding_snapshot_checked(
+            &settings, &paths, &reordered, &updated.source, &[binding],
+            || true, || true, &observer,
+        ).unwrap();
+        assert!(matches!(published, BindingSaveResult::Published(_)));
     }
 
     #[test]
