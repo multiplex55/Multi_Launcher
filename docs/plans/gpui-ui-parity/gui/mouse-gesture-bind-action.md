@@ -12,3 +12,5 @@ Select `every_dialog_variant_routes_through_the_typed_host`, `root_binding_on_em
 ## Checked GPUI bindings
 
 The retained gesture editor can save an exact Set Query binding while retaining other bindings and their enabled or unsupported state. The retained editor also supports creating or editing the ordinary local application Execute binding, with its path and Args. The exact released binding uses the shared launch worker. The separate child host, other binding kinds and native release and focus replay remain open. [Gesture Execute checkpoint](../CHECKPOINTS.md#p018-checked-local-application-gesture-execute) [Mouse Gestures checkpoint](../CHECKPOINTS.md#p018-checked-ordinary-mouse-gestures)
+
+Existing enabled Set Query and Show bindings with a nonempty single-line query can now use the checked GPUI reveal route. The action retains its stock persisted kind and passes its exact query to Search. Focused Nextest run `264f4aa8-d80e-4724-9159-f12fde61ff57` passed the exact Show outcome and the existing release-authority regression. Native stroke release and authoring this binding kind remain open.

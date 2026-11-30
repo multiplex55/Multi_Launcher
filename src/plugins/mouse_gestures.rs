@@ -516,7 +516,8 @@ pub fn gesture_executable(binding: &crate::mouse_gestures::db::BindingEntry) -> 
 }
 
 fn gpui_binding_supported(binding: &crate::mouse_gestures::db::BindingEntry) -> bool {
-    (binding.kind == crate::mouse_gestures::db::BindingKind::SetQuery
+    (matches!(binding.kind, crate::mouse_gestures::db::BindingKind::SetQuery
+        | crate::mouse_gestures::db::BindingKind::SetQueryAndShow)
         && !binding.action.trim().is_empty() && !binding.action.contains(['\r', '\n']))
         || gesture_executable(binding).is_some()
 }

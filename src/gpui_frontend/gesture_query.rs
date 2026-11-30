@@ -94,10 +94,15 @@ pub(super) fn owns_native_show(
 
 fn query_outcome(action: Action) -> Option<CommandOutcome> {
     let invocation = parse_command(action, None, ActivationSource::Gesture).ok()?;
-    let Command::Query(command @ QueryCommand::Set { .. }) = invocation.command else {
-        return None;
-    };
-    Some(handle_query(&command, ActivationSource::Gesture))
+    match invocation.command {
+        Command::Query(command @ QueryCommand::Set { .. }) => {
+            Some(handle_query(&command, ActivationSource::Gesture))
+        }
+        Command::Launcher(multi_launcher::commands::LauncherCommand::Show { query: Some(query) }) => {
+            Some(CommandOutcome::query(query))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -169,6 +174,14 @@ mod tests {
         assert_eq!(outcome.visibility, VisibilityPolicy::Show);
         assert!(outcome.restore && outcome.focus && outcome.move_cursor_end);
         assert!(query_set_outcome_text(&outcome).is_some());
+        let show = Action {
+            label: "show".into(),
+            desc: "Mouse gesture".into(),
+            action: "launcher:show".into(),
+            args: Some("  literal: 東京".into()),
+        };
+        let outcome = query_outcome(show).unwrap();
+        assert_eq!(query_set_outcome_text(&outcome), Some("  literal: 東京"));
         let other = Action {
             label: "other".into(),
             desc: "Mouse gesture".into(),
