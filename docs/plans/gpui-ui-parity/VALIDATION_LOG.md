@@ -1212,3 +1212,7 @@ The locked fast-dev build passed in 32.74 seconds. On Windows, Pop Out moved an 
 The Dock reveal previously called Timer field focus before the launcher became the foreground window. That focus path correctly refused, but the shared reveal required a positive focus check before activation. The staged Timer frame now receives GPUI focus before activation. The existing checked commit restores the retained field focus after Windows acknowledges the launcher.
 
 Locked fast-dev launcher build passed in 33.09 seconds. Windows replay transferred an unsaved `11m` duration and `Dock Transfer 155` from the attached form to the native Timer and back. The native window retired, the attached frame retained both values, and Cancel removed the exact alarm from the disposable alarm store.
+
+## P0.18 Windows Mouse Gestures native authoring and delete
+
+The locked Windows candidate opened the attached manager from `mg edit`. Add and Rename created a disposable row. An unsaved direction sequence survived Pop Out, where the editor rejected whitespace-separated tokens and accepted contiguous `LUR`. The exact row then appeared as saved. Canceling Delete kept it. Dock retired the native window and preserved the saved row and selection. Confirming Delete on that row removed it from the docked catalog and canonical gesture file.
