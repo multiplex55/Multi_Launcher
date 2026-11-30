@@ -322,6 +322,7 @@ pub(super) struct MultiManagerView {
     bindings_path: PathBuf,
     settings_path: PathBuf,
     settings_paths: multi_launcher::settings::MultiManagerPaths,
+    auto_save: bool,
     snapshot: Option<CheckedWorkspaceSnapshot>,
     workspace_ready: bool,
     rows: Vec<MmWorkspace>,
@@ -657,7 +658,7 @@ impl MultiManagerView {
                             view.capture_identities.retain(|old| old.hwnd != identity.hwnd);
                             view.capture_identities.push(identity);
                             view.overlays.clear();
-                            view.revision = view.revision.wrapping_add(1);
+                            view.workspace_edited(cx);
                             view.message = Some(if member.is_some() {
                                 "Window recaptured. Save to keep the workspace change."
                             } else {
@@ -1078,6 +1079,7 @@ impl MultiManagerView {
             workspace_path,
             bindings_path,
             settings_path: settings_path.to_owned(),
+            auto_save: settings.auto_save,
             settings_paths: multi_launcher::settings::MultiManagerPaths {
                 workspaces: settings.workspaces_path.clone(),
                 bindings: settings.bindings_path.clone(),
@@ -1917,13 +1919,53 @@ impl MultiManagerView {
         cx.notify();
     }
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_workspace(Some(window), cx);
+    }
+
+    fn workspace_edited(&mut self, cx: &mut Context<Self>) {
+        self.revision = self.revision.wrapping_add(1);
+        if !self.auto_save || !self.dirty() {
+            return;
+        }
+        let revision = self.revision;
+        let mount = self.mount.clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let retry = weak.update(cx, |view, cx| {
+                    if !view.open || !mount.is_current() || !mount.matches(&view.mount)
+                        || view.revision != revision || !view.dirty() || view.admission.is_fenced()
+                    {
+                        return false;
+                    }
+                    if view.pending || view.editing() || view.review.is_some() {
+                        return true;
+                    }
+                    view.save_workspace(None, cx);
+                    false
+                }).unwrap_or(false);
+                if !retry {
+                    break;
+                }
+            }
+        }).detach();
+    }
+
+    fn save_workspace(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.pending
             || self.editing()
             || self.review.is_some()
             || !self.dirty()
-            || !self.current(window, cx)
+            || !self.open
+            || !self.mount.is_current()
         {
             return;
+        }
+        let manual = window.is_some();
+        if let Some(window) = window.as_deref_mut() {
+            if !self.current(window, cx) {
+                return;
+            }
         }
         let Some(snapshot) = self.snapshot.clone() else {
             return;
@@ -1932,22 +1974,24 @@ impl MultiManagerView {
             return;
         };
         self.overlays.clear();
-        self.focus.focus(window, cx);
         self.pending = true;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
         let lease = Arc::new(AtomicBool::new(true));
         self.operation_lease = Some(lease.clone());
-        let blur = lease.clone();
-        self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
-            blur.store(false, Ordering::Release)
-        }));
-        let active = lease.clone();
-        self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
-            if !window.is_window_active() {
-                active.store(false, Ordering::Release);
-            }
-        }));
+        if let Some(window) = window {
+            self.focus.focus(window, cx);
+            let blur = lease.clone();
+            self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+                blur.store(false, Ordering::Release)
+            }));
+            let active = lease.clone();
+            self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    active.store(false, Ordering::Release);
+                }
+            }));
+        }
         let receipt = self.mount.clone();
         let worker_receipt = receipt.clone();
         let revision = self.revision;
@@ -1961,10 +2005,11 @@ impl MultiManagerView {
                 worker_receipt.is_current()
                     && !admission.is_fenced()
                     && lease.load(Ordering::Acquire)
-                    && json_utility::native_host_current(&visibility, host_revision, native, false)
-                    && native.is_some_and(|native| {
-                        current_foreground_identity() == Some(native.identity)
-                    })
+                    && (!manual
+                        || (json_utility::native_host_current(&visibility, host_revision, native, false)
+                            && native.is_some_and(|native| {
+                                current_foreground_identity() == Some(native.identity)
+                            })))
             });
             (permit, result)
         });
@@ -2183,23 +2228,23 @@ impl MultiManagerView {
             RowAction::Toggle => {
                 self.overlays.clear();
                 self.rows[index].disabled = !self.rows[index].disabled;
-                self.revision = self.revision.wrapping_add(1);
+                self.workspace_edited(cx);
             }
             RowAction::ToggleRotation => {
                 self.overlays.clear();
                 self.rows[index].rotate = !expected.rotate;
-                self.revision = self.revision.wrapping_add(1);
+                self.workspace_edited(cx);
             }
             RowAction::Up if index > 0 => {
                 self.overlays.clear();
                 self.rows.swap(index, index - 1);
-                self.revision = self.revision.wrapping_add(1);
+                self.workspace_edited(cx);
                 self.expansion_overrides.clear();
             }
             RowAction::Down if index + 1 < self.rows.len() => {
                 self.overlays.clear();
                 self.rows.swap(index, index + 1);
-                self.revision = self.revision.wrapping_add(1);
+                self.workspace_edited(cx);
                 self.expansion_overrides.clear();
             }
             RowAction::Delete => {
@@ -2389,7 +2434,7 @@ impl MultiManagerView {
             _ => return,
         }
         self.overlays.clear();
-        self.revision = self.revision.wrapping_add(1);
+        self.workspace_edited(cx);
         self.review = None;
         self.review_epoch = self.review_epoch.wrapping_add(1);
         if self.focus.contains_focused(window, cx) {
@@ -2435,7 +2480,7 @@ impl MultiManagerView {
                                     view.message = Some("Enter a workspace name.".into());
                                 } else {
                                     view.rows[index].name = name;
-                                    view.revision = view.revision.wrapping_add(1);
+                                    view.workspace_edited(cx);
                                     view.rename = None;
                                     view.rename_epoch = view.rename_epoch.wrapping_add(1);
                                     view.message = None;
@@ -2494,7 +2539,7 @@ impl MultiManagerView {
                     if draft.inputs.iter().any(|input| input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) { return; }
                     match draft.result(cx) {
                         Ok(updated) => {
-                            if updated != expected { view.retire_auto_reconnect(); view.overlays.clear(); view.rows[row].windows[member] = updated; view.revision = view.revision.wrapping_add(1); }
+                            if updated != expected { view.retire_auto_reconnect(); view.overlays.clear(); view.rows[row].windows[member] = updated; view.workspace_edited(cx); }
                             view.member_edit = None; view.message = None; view.adopt_pending_auto_after_edit(cx); view.settle_wait(cx); view.focus.focus(window, cx);
                         }
                         Err(error) => view.message = Some(error.into()),
@@ -2597,7 +2642,7 @@ impl MultiManagerView {
                                     ..Default::default()
                                 });
                                 view.overlays.clear();
-                                view.revision = view.revision.wrapping_add(1);
+                                view.workspace_edited(cx);
                                 cx.notify();
                             }
                         })
@@ -2800,7 +2845,7 @@ impl MultiManagerView {
                         view.retire_auto_reconnect();
                         view.overlays.clear();
                         view.rows[index].windows.swap(member, destination);
-                        view.revision = view.revision.wrapping_add(1);
+                        view.workspace_edited(cx);
                         cx.notify();
                     })),
             );

@@ -136,3 +136,7 @@ The locked Windows artifact from `f65302284` with collapse applied had SHA-256 `
 ## Attached Settings collapse
 
 The locked Windows artifact from `904ac8a7d` with Settings collapse applied had SHA-256 `8B5DC6534058A9A374CF5C468CDB85F3DB0B8912B7ED04B2FBE012F0AC2838CE`. In the disposable GPUI profile, changing the polling interval from 50 to 75 ms and collapsing the frame hid the form. Expand restored the field with the 75 ms draft. Collapsing again and selecting exact `mm settings` from Search expanded the same retained form. Cancel retired the form and the saved interval remained 50 ms. The frame's drag displacement was not measured.
+
+## Checked workspace Auto-save
+
+The locked Windows artifact from `83f6ebcd0` with workspace Auto-save applied had SHA-256 `5A03DC01653FB6005B7462D9FF8BDF87E30F7356753E70E78F260B89849C5628`. The disposable profile enabled the existing `auto_save` preference before launch. Add Workspace first showed Unsaved changes, then reported Workspaces saved without pressing Save. The canonical file gained one workspace and retained the original three members. Appending whitespace externally before another edit produced a reload-required conflict, retained the draft and preserved the external file's exact hash. The fixture was restored after exit. Binding Auto-save, GPUI preference authoring, and Save on launcher exit remain open.
