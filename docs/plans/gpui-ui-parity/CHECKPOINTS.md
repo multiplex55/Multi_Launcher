@@ -2427,6 +2427,8 @@ The scoped locked `fast-dev` shared check passed in 26.74s and the integrated ch
 
 Stage 2. Paired Windows replay at 1516 × 937 remains open with both Paste Sequences shortcuts disabled. In each owned Bookmark profile, save on, add an owned URL and check for `bm add `. Save off, add a second owned URL and check that the query clears. Read back both saved states and keep the profiles separate.
 
+Paired Windows replay completed on locked executable SHA-256 `4DAAEA8D295C561073258ADE7A82405C23BB3C3676C9FE7F6BEE5C45513DC78E` from `450349b74`. The correct route is typed `bm add <url>`. The separate Add Bookmark form refreshes Search and retains its query. Each frontend cleared Search with Preserve off, then saved Preserve on in the same process and retained the `bm add` prefix after a second typed command. Separate fixture stores held both expected HTTPS records and the saved on value. No URL was opened. GPUI used the native Actions and Feedback Save in an expanded viewport. Stock egui used its attached Settings form.
+
 Continue P0.11 Calculation Pad Go to line and result-to-source navigation.
 
 ### P0.11 Calculation Pad source navigation
