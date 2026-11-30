@@ -290,7 +290,7 @@ pub(super) struct MultiManagerView {
     activation_guard: Option<Subscription>,
     operation_lease: Option<Arc<AtomicBool>>,
     capture_slot: Option<multi_launcher::multi_manager::capture::CaptureCancel>,
-    recapture_queue: Option<std::collections::VecDeque<(usize, usize)>>,
+    recapture_queue: Option<capture_queue::RecaptureQueue>,
     capture_identities: Vec<multi_launcher::window_catalog::WindowNativeIdentity>,
     ignore_launcher_capture: bool,
     overlays: Vec<PlacementOverlay>,
@@ -391,7 +391,11 @@ impl MultiManagerView {
         if !continuing_session {
             self.focus.focus(window, cx);
         }
-        let queued = self.recapture_queue.is_some();
+        let queue_label = self.recapture_queue.as_ref().and_then(|queue| {
+            let entry = expected.windows.get(member?)?;
+            Some(queue.progress_label(&expected.name, entry.display_label()))
+        });
+        let queued = queue_label.is_some();
         self.pending = true;
         self.attempt = self.attempt.wrapping_add(1);
         let attempt = self.attempt;
@@ -432,7 +436,10 @@ impl MultiManagerView {
         let ignore_launcher = self.ignore_launcher_capture;
         let expected = expected.clone();
         let issued_lease = lease.clone();
-        self.message = Some("Preparing capture…".into());
+        self.message = Some(match &queue_label {
+            Some(label) => format!("{label}. Preparing capture…").into(),
+            None => "Preparing capture…".into(),
+        });
         let readiness = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let signal = Arc::new(HashWakeSignal::default());
         let ready_receipt = receipt.clone();
@@ -446,15 +453,19 @@ impl MultiManagerView {
                 if weak.update(cx, |view, cx| {
                     if attempt_current(&ready_receipt, &view.mount, attempt, view.attempt)
                         && view.capture_slot.is_some() && ready_lease.load(Ordering::Acquire) {
-                        view.message = Some(if state == 1 {
-                            if queued {
-                                "Focus a window and press Enter to recapture it. Press S to skip or Escape to stop."
-                            } else if multiple {
-                                "Focus each window and press Enter. Press Escape to finish."
-                            } else {
-                                "Focus a window and press Enter to capture it. Press Escape or Cancel to stop."
+                        view.message = Some(match (&queue_label, state) {
+                            (Some(label), 1) => format!(
+                                "{label}. Focus the replacement and press Enter. Press S to skip or Escape to stop."
+                            ).into(),
+                            (Some(label), _) => format!("{label}. Preparing capture…").into(),
+                            (None, 1) if multiple => {
+                                "Focus each window and press Enter. Press Escape to finish.".into()
                             }
-                        } else { "Preparing capture…" }.into());
+                            (None, 1) => {
+                                "Focus a window and press Enter to capture it. Press Escape or Cancel to stop.".into()
+                            }
+                            (None, _) => "Preparing capture…".into(),
+                        });
                         cx.notify();
                     }
                 }).is_err() { break; }

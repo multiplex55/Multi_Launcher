@@ -2,6 +2,23 @@
 use super::*;
 use multi_launcher::window_catalog::native_window_identity;
 
+use std::collections::VecDeque;
+
+pub(super) struct RecaptureQueue {
+    remaining: VecDeque<(usize, usize)>,
+    total: usize,
+}
+
+impl RecaptureQueue {
+    pub(super) fn progress_label(&self, workspace: &str, member: &str) -> String {
+        let position = self.total - self.remaining.len();
+        format!(
+            "Recapture {position} of {} · {workspace} · {member}",
+            self.total
+        )
+    }
+}
+
 impl MultiManagerView {
     #[inline(never)]
     pub(super) fn render_recapture_all(&self, cx: &mut Context<Self>) -> Button {
@@ -22,7 +39,7 @@ impl MultiManagerView {
         if self.pending || self.recapture_queue.is_some() || !self.current(window, cx) {
             return;
         }
-        let mut queue = std::collections::VecDeque::new();
+        let mut queue = VecDeque::new();
         for (index, row) in self.rows.iter().enumerate() {
             if row.disabled
                 || !row.valid
@@ -47,7 +64,10 @@ impl MultiManagerView {
             return;
         }
         self.focus.focus(window, cx);
-        self.recapture_queue = Some(queue);
+        self.recapture_queue = Some(RecaptureQueue {
+            total: queue.len(),
+            remaining: queue,
+        });
         self.advance_recapture_queue(window, cx);
     }
 
@@ -55,7 +75,7 @@ impl MultiManagerView {
         let next = self
             .recapture_queue
             .as_mut()
-            .and_then(|queue| queue.pop_front());
+            .and_then(|queue| queue.remaining.pop_front());
         if let Some((index, member)) = next
             && let Some(row) = self.rows.get(index).cloned()
         {
