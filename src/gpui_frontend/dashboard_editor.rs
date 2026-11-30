@@ -20,6 +20,8 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 1000.0,
 };
 
+pub(super) const HOST_KEY: &str = "dashboard-editor";
+
 pub(super) const WAIT: &str = "Save or discard the Dashboard draft before closing.";
 
 #[derive(Clone)]
@@ -114,6 +116,7 @@ pub(super) struct Editor {
     pub(super) host_native: Option<NativeWindow>,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
+    load_after_rehost: bool,
     pub(super) transfer_source: Option<HostAuthority>,
     focus: FocusHandle,
     resize_focus: FocusHandle,
@@ -151,6 +154,7 @@ impl Editor {
             host_native: checked_native_window(window).ok().flatten(),
             popout: false,
             rehosting: false,
+            load_after_rehost: false,
             transfer_source: None,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
@@ -283,12 +287,12 @@ impl Editor {
         self.open && self.mount.is_current() && self.host.window_id() == id && self.popout == popout
     }
 
-    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
-            return;
+            return false;
         }
         let Some(authority) = self.host_authority(cx) else {
-            return;
+            return false;
         };
         let gesture = hash_dock::Gesture {
             source: authority.native,
@@ -305,6 +309,27 @@ impl Editor {
                 root.start_dashboard_editor_rehost(target, gesture, source, cx)
             });
         });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value {
+            self.transfer_source = None;
+            if std::mem::take(&mut self.load_after_rehost) {
+                let mount = self.mount.clone();
+                cx.spawn(async move |weak, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.mount_is_current(&mount) && !view.rehosting && view.draft.is_none()
+                        {
+                            view.begin_load(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
         cx.notify();
     }
 
@@ -1380,9 +1405,9 @@ impl Render for Editor {
                             .small()
                             .label(if self.popout { "Dock" } else { "Pop Out" })
                             .disabled(self.busy || self.rehosting)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.request_rehost(window, cx)),
-                            ),
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.request_rehost(window, cx);
+                            })),
                     )
                     .child(
                         Button::new("dashboard-editor-close")
@@ -1639,9 +1664,30 @@ impl RootWindow {
         let mount = view.read(cx).floating_mount_identity();
         self.floating_workspace.mount(FLOATING_KEY, mount);
         self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        let key = UtilityToolKey::parse(HOST_KEY).ok();
+        let prefers_popup = key.is_some_and(|key| {
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
+        });
+        if let Some(key) = key {
+            let preferred = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preference(key);
+            if let multi_launcher::settings::UtilitySizePreference::Preferred(size) = preferred {
+                self.floating_workspace
+                    .set_preferred_size(FLOATING_KEY, size);
+            }
+        }
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |view, cx| view.load(window, cx));
+            let _ = weak.update(cx, |view, cx| {
+                if prefers_popup && view.request_rehost(window, cx) {
+                    view.load_after_rehost = true;
+                } else {
+                    view.load(window, cx);
+                }
+            });
         });
         cx.notify();
     }

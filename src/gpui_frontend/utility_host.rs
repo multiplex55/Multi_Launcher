@@ -1122,7 +1122,7 @@ impl HostedUtility for super::gesture_editor::GestureEditor {
 impl HostedUtility for dashboard_editor::Editor {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DashboardEditor;
     const PANEL: Option<Panel> = None;
-    const KEY: &'static str = "dashboard-editor";
+    const KEY: &'static str = dashboard_editor::HOST_KEY;
     const TITLE: &'static str = "Dashboard Editor";
     const INITIAL: (f32, f32) = (dashboard_editor::DEFAULT_SIZE.width, dashboard_editor::DEFAULT_SIZE.height);
     const MINIMUM: (f32, f32) = (dashboard_editor::MIN_SIZE.width, dashboard_editor::MIN_SIZE.height);
@@ -1198,9 +1198,7 @@ impl HostedUtility for dashboard_editor::Editor {
     }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
-        self.rehosting = value;
-        if !value { self.transfer_source = None; }
-        cx.notify();
+        self.set_host_rehosting(value, cx);
     }
     fn set_error(&mut self, value: Option<String>) { self.status = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { if value.is_some() { self.status = value; } }
