@@ -1068,6 +1068,7 @@ impl RenderOnce for LauncherMenuBar {
 
         let settings_action_context = self.action_context.clone();
         let settings_root = self.root.clone();
+        let gesture_settings_root = self.root.clone();
         let settings_menu = Button::new("launcher-settings-menu")
             .max_w_full()
             .min_w(px(0.0))
@@ -1077,6 +1078,7 @@ impl RenderOnce for LauncherMenuBar {
             .track_focus(&self.settings_menu_focus_handle)
             .dropdown_menu(move |menu, _, _| {
                 let action_context = settings_action_context.clone();
+                let gesture_settings_root = gesture_settings_root.clone();
                 menu.item(
                     PopupMenuItem::new("Edit Settings")
                         .action(Box::new(ToggleSettings))
@@ -1084,6 +1086,11 @@ impl RenderOnce for LauncherMenuBar {
                             action_context.dispatch_action(&ToggleSettings, window, app);
                         }),
                 )
+                .item(PopupMenuItem::new("Mouse Gesture Settings").on_click(move |_, window, app| {
+                    let _ = gesture_settings_root.update(app, |root, cx| {
+                        root.open_gesture_settings_from_menu(window, cx);
+                    });
+                }))
             })
             .on_open_change(move |open, window, app| {
                 root_menu_open_change(&settings_root, RootMenuKind::Settings, *open, window, app);

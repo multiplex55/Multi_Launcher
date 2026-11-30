@@ -591,10 +591,22 @@ impl Render for GestureSettingsEditor {
 
 impl RootWindow {
     pub(super) fn open_gesture_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_gesture_settings_for_origin(SettingsOpenOrigin::Search, window, cx);
+    }
+
+    pub(super) fn open_gesture_settings_from_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_gesture_settings_for_origin(SettingsOpenOrigin::Menu, window, cx);
+    }
+
+    fn open_gesture_settings_for_origin(&mut self, origin: SettingsOpenOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        let origin_current = match origin {
+            SettingsOpenOrigin::Search => self.external_owner_is_current(window.focused(cx).as_ref(), window, cx),
+            SettingsOpenOrigin::Menu => self.settings_menu_open,
+        };
         if self.restart_admission.is_fenced()
             || !window.is_window_active()
             || window.has_active_dialog(cx)
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !origin_current
         {
             return;
         }
@@ -609,6 +621,9 @@ impl RootWindow {
             cx.notify();
             return;
         };
+        if origin == SettingsOpenOrigin::Menu {
+            self.root_menu_action_routed_focus = true;
+        }
         if let Some(view) = &self.gesture_settings {
             let state = view.read(cx);
             if state.open() {
