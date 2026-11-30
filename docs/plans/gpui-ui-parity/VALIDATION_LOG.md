@@ -1130,3 +1130,7 @@ On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6
 ## P0.09 Windows concurrent Note Editor ownership
 
 On the locked Windows executable, two different Notes opened in separate native hosts. Dock returned only Neighbor to the launcher while Target stayed native. Each editor received a different unsaved draft. Closing Target opened its own dirty review. Keep Editing retained both drafts. Discard retired only Target, and Neighbor kept its attached draft until a separate dirty review discarded it. Both Markdown files retained their original SHA-256 hashes and the launcher exited.
+
+## P0.09 Windows Note Editor Find, Replace and Undo
+
+On the locked Windows executable, Find reported one match for `Markdown` in the attached editor. Replace Current changed only that text to `Ω replacement`. Ctrl+Z restored the original draft and Ctrl+Y reapplied the exact replacement. Discard closed the dirty editor, and the canonical file retained its SHA-256.
