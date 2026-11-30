@@ -4,12 +4,12 @@
 //! only the window's body-relative presentation state and guards input against
 //! stale mounts.
 
-use super::{AppliedWindowSize, PreferredWindowSize, RootWindow};
+use super::{AppliedWindowSize, FloatingWorkspacePointerPayload, PreferredWindowSize, RootWindow};
 use super::gpui::{
-    DispatchPhase, Div, Hsla, IntoElement, MouseButton, MouseUpEvent, Role, SharedString, Stateful,
+    Context, DispatchPhase, Div, Empty, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, Role, SharedString, Stateful,
     WeakEntity, canvas, div, px,
 };
-use gpui_kit::{InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
+use gpui_kit::{AppContext, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled};
 
 // Matches the pinned GPUI drag threshold for release before its next move event.
 const POINTER_DRAG_THRESHOLD: f32 = 2.0;
@@ -33,6 +33,7 @@ pub(super) enum FloatingWindowKey {
     Timer,
     MouseGestures,
     MouseGestureSettings,
+    DashboardEditor,
     TimerFinished,
 }
 
@@ -573,6 +574,29 @@ impl FloatingWorkspace {
             self.reserved_captures.push(payload);
         }
     }
+}
+
+pub(super) fn pointer_region(
+    region: Stateful<Div>,
+    capture: PointerCapturePayload,
+    geometry: FittedFloatingRect,
+    cx: &mut Context<RootWindow>,
+) -> Stateful<Div> {
+    let mouse = FloatingWorkspacePointerPayload {
+        capture,
+        resize: None,
+        geometry,
+    };
+    let drag = mouse.clone();
+    region
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(&mouse, event.position, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
 }
 
 /// Shared visual and hit-test boundary for attached utility windows.

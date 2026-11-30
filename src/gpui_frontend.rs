@@ -5663,6 +5663,8 @@ impl RootWindow {
                     .gesture_editor
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::DashboardEditor => self
+                    .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
@@ -5963,6 +5965,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::DashboardEditor => {
+                    if let Some(view) = &self.dashboard_editor {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -5998,6 +6005,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
+                | floating_workspace::FloatingWindowKey::DashboardEditor
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -6085,6 +6093,11 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::MouseGestures => {
                 if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::DashboardEditor => {
+                if let Some(view) = &self.dashboard_editor {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
@@ -6300,6 +6313,11 @@ impl RootWindow {
                     });
                 }
             }
+            floating_workspace::FloatingWindowKey::DashboardEditor => {
+                if let Some(view) = &self.dashboard_editor {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -6462,6 +6480,11 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, gesture_editor::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::DashboardEditor => Some((
+                dashboard_editor::MIN_SIZE,
+                dashboard_editor::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, dashboard_editor::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => Some((
                 gesture_settings::FLOATING_MIN_SIZE,
                 gesture_settings::FLOATING_MAX_SIZE,
@@ -6543,6 +6566,8 @@ impl RootWindow {
                 .gesture_editor
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::DashboardEditor => self
+                .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
@@ -6665,6 +6690,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
+            | floating_workspace::FloatingWindowKey::DashboardEditor
             | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
@@ -6753,6 +6779,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::MouseGestures) => {
                 if let Some(view) = &self.gesture_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::DashboardEditor) => {
+                if let Some(view) = &self.dashboard_editor {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
             Some(floating_workspace::FloatingWindowKey::MouseGestureSettings) => {
@@ -15017,6 +15048,7 @@ impl Render for RootWindow {
             timer_finished::render_current_frame(self, window, cx, metrics, palette);
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
+        let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
@@ -15478,9 +15510,6 @@ impl Render for RootWindow {
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.dashboard_editor.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         // ScrollHandle bounds update during prepaint. Re-render either tool
         // when that measured body viewport changes, including native resizes.
         if docked_hash.is_some()
@@ -15499,6 +15528,7 @@ impl Render for RootWindow {
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
             || floating_gesture_settings_frame.is_some()
+            || floating_dashboard_editor_frame.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15584,6 +15614,7 @@ impl Render for RootWindow {
         let mut floating_timer_frame = floating_timer_frame;
         let mut floating_timer_finished_frame = floating_timer_finished_frame;
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
+        let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
@@ -15648,6 +15679,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == gesture_editor::FLOATING_KEY
                 && let Some(frame) = floating_gesture_editor_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == dashboard_editor::FLOATING_KEY
+                && let Some(frame) = floating_dashboard_editor_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == gesture_settings::FLOATING_KEY

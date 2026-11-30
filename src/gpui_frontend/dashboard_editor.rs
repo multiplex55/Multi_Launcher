@@ -1,9 +1,24 @@
-//! Docked editor for the canonical checked Dashboard draft.
+//! Attached editor for the canonical checked Dashboard draft.
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotToken};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
+
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::DashboardEditor;
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 510.0,
+    height: 420.0,
+};
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 360.0,
+    height: 260.0,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1200.0,
+    height: 1000.0,
+};
 
 pub(super) const WAIT: &str = "Save or discard the Dashboard draft before closing.";
 
@@ -46,6 +61,7 @@ pub(super) struct Editor {
     mount: utility_mount::MountReceipt,
     host: AnyWindowHandle,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
     draft: Option<Arc<Mutex<DashboardDraft>>>,
     painted: Option<(
         multi_launcher::dashboard::config::GridConfig,
@@ -76,6 +92,7 @@ impl Editor {
             mount,
             host: window.window_handle(),
             focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
             draft: None,
             painted: None,
             selected: None,
@@ -90,6 +107,40 @@ impl Editor {
             activation: None,
             last_closed_mount: None,
             last_close_owned_focus: false,
+        }
+    }
+    fn floating_mount_identity(&self) -> floating_workspace::MountIdentity {
+        floating_workspace::MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        }
+    }
+    pub(super) fn floating_mount_is_current(
+        &self,
+        mount: floating_workspace::MountIdentity,
+    ) -> bool {
+        self.open && self.mount.is_current() && self.floating_mount_identity() == mount
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+    pub(super) fn resize_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
+    }
+    pub(super) fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+    pub(super) fn focus_pointer(
+        &self,
+        kind: floating_workspace::PointerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            floating_workspace::PointerKind::Move => self.focus_host(window, cx),
+            floating_workspace::PointerKind::Resize => self.resize_focus.focus(window, cx),
         }
     }
     pub(super) fn blocks_close(&self) -> bool {
@@ -109,7 +160,8 @@ impl Editor {
     pub(super) fn closed_mount_owned_focus(&self, receipt: &utility_mount::MountReceipt) -> bool {
         !self.open
             && self.last_close_owned_focus
-            && self.last_closed_mount
+            && self
+                .last_closed_mount
                 .as_ref()
                 .is_some_and(|closed| closed.matches(receipt))
     }
@@ -460,7 +512,7 @@ impl Editor {
         });
     }
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.focus.contains_focused(window, cx);
+        let focused = self.owns_focus(window, cx);
         self.last_closed_mount = Some(self.mount.clone());
         self.last_close_owned_focus = focused;
         self.open = false;
@@ -469,6 +521,7 @@ impl Editor {
         self.dirty = false;
         self.unverified = false;
         let _ = self.root.update(cx, |root, _| {
+            root.floating_workspace.unmount(FLOATING_KEY);
             if root.restart_status.as_deref() == Some(WAIT) {
                 root.restart_status = None;
             }
@@ -591,16 +644,269 @@ impl Editor {
     }
 }
 
-impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = div()
-            .id("dashboard-editor")
-            .track_focus(&self.focus)
+impl Editor {
+    #[inline(never)]
+    fn grid_controls(&self, disabled: bool, cx: &mut Context<Self>) -> Div {
+        let mut controls = div().flex().flex_wrap().gap_2();
+        for (id, label, rows, delta) in [
+            ("rows-less", "Rows −", true, -1i16),
+            ("rows-more", "Rows +", true, 1),
+            ("cols-less", "Columns −", false, -1),
+            ("cols-more", "Columns +", false, 1),
+        ] {
+            let receipt = self.mount.clone();
+            let epoch = self.revision;
+            controls = controls.child(
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !receipt.is_current()
+                            || !receipt.matches(&view.mount)
+                            || view.revision != epoch
+                        {
+                            return;
+                        }
+                        view.edit(window, cx, |draft| {
+                            let mut grid = draft.grid().clone();
+                            let old = if rows { grid.rows } else { grid.cols };
+                            let value = (i16::from(old) + delta).clamp(1, 255) as u8;
+                            if rows {
+                                grid.rows = value;
+                            } else {
+                                grid.cols = value;
+                            }
+                            draft.set_grid(grid);
+                            Ok(())
+                        });
+                    })),
+            );
+        }
+        controls
+    }
+
+    #[inline(never)]
+    fn slot_list(
+        &self,
+        slots: &[PaintedSlot],
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut list = div()
+            .id("dashboard-editor-slots")
             .flex()
             .flex_col()
             .gap_2()
-            .p_3()
-            .child(Label::new("Customize Dashboard"));
+            .max_h(px(220.0))
+            .overflow_y_scroll();
+        for slot in slots {
+            let token = slot.token;
+            let receipt = self.mount.clone();
+            let epoch = self.revision;
+            list = list.child(
+                Button::new(SharedString::from(format!(
+                    "dashboard-editor-slot-{token:?}"
+                )))
+                .label(format!(
+                    "{} · ({}, {}) · {}×{}",
+                    slot.widget, slot.row, slot.col, slot.row_span, slot.col_span
+                ))
+                .small()
+                .disabled(disabled)
+                .selected(self.selected == Some(token))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current()
+                        && receipt.matches(&view.mount)
+                        && view.revision == epoch
+                        && !view.busy
+                        && view.current(window, cx)
+                        && !window.has_active_dialog(cx)
+                    {
+                        view.selected = Some(token);
+                        cx.notify();
+                    }
+                })),
+            );
+        }
+        list
+    }
+
+    #[inline(never)]
+    fn slot_controls(&self, item: &PaintedSlot, disabled: bool, cx: &mut Context<Self>) -> Div {
+        let mut panel = div().flex().flex_col().gap_1();
+        let token = item.token;
+        let mut placement = div().flex().flex_wrap().gap_2();
+        for (id, label, field, delta) in [
+            ("up", "Up", 0, -1i32),
+            ("down", "Down", 0, 1),
+            ("left", "Left", 1, -1),
+            ("right", "Right", 1, 1),
+            ("shorter", "Height −", 2, -1),
+            ("taller", "Height +", 2, 1),
+            ("narrower", "Width −", 3, -1),
+            ("wider", "Width +", 3, 1),
+        ] {
+            let receipt = self.mount.clone();
+            let epoch = self.revision;
+            placement = placement.child(
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !receipt.is_current()
+                            || !receipt.matches(&view.mount)
+                            || view.revision != epoch
+                            || view.selected != Some(token)
+                        {
+                            return;
+                        }
+                        view.edit(window, cx, |draft| {
+                            let slot = draft
+                                .slots()
+                                .iter()
+                                .find(|row| row.token == token)
+                                .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?
+                                .slot
+                                .clone();
+                            let mut values = [
+                                slot.row,
+                                slot.col,
+                                i32::from(slot.row_span.max(1)),
+                                i32::from(slot.col_span.max(1)),
+                            ];
+                            values[field] = adjusted_coordinate(
+                                values[field],
+                                delta,
+                                if field < 2 { 0 } else { 1 },
+                            );
+                            draft.set_placement(
+                                token,
+                                values[0],
+                                values[1],
+                                values[2].min(255) as u8,
+                                values[3].min(255) as u8,
+                            )
+                        });
+                    })),
+            );
+        }
+        panel = panel.child(placement);
+        let receipt = self.mount.clone();
+        let epoch = self.revision;
+        panel = panel.child(
+            Button::new("dashboard-editor-remove")
+                .label("Remove…")
+                .disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current()
+                        && receipt.matches(&view.mount)
+                        && view.revision == epoch
+                        && view.selected == Some(token)
+                    {
+                        view.remove_review(token, window, cx);
+                    }
+                })),
+        );
+        let receipt = self.mount.clone();
+        let epoch = self.revision;
+        panel = panel.child(
+            Button::new("dashboard-editor-swap")
+                .label(if self.swap.is_some() {
+                    "Swap with selected"
+                } else {
+                    "Choose for swap"
+                })
+                .disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !receipt.is_current()
+                        || !receipt.matches(&view.mount)
+                        || view.revision != epoch
+                        || view.selected != Some(token)
+                        || !view.current(window, cx)
+                    {
+                        return;
+                    }
+                    if let Some(first) = view.swap.take() {
+                        if first != token {
+                            view.edit(window, cx, |draft| draft.swap(first, token));
+                        }
+                    } else {
+                        view.swap = Some(token);
+                        cx.notify();
+                    }
+                })),
+        );
+        panel
+    }
+
+    #[inline(never)]
+    fn add_list(&self, disabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut add = div()
+            .id("dashboard-editor-add")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_h(px(150.0))
+            .overflow_y_scroll()
+            .child(Label::new("Add widget"));
+        for name in WidgetRegistry::with_defaults().names() {
+            let label = name.clone();
+            let receipt = self.mount.clone();
+            let epoch = self.revision;
+            add = add.child(
+                Button::new(SharedString::from(format!("dashboard-add-{name}")))
+                    .label(label)
+                    .small()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if !receipt.is_current()
+                            || !receipt.matches(&view.mount)
+                            || view.revision != epoch
+                        {
+                            return;
+                        }
+                        view.edit(window, cx, |draft| {
+                            let grid = draft.grid();
+                            let pos = (0..i32::from(grid.rows))
+                                .flat_map(|row| {
+                                    (0..i32::from(grid.cols)).map(move |col| (row, col))
+                                })
+                                .find(|(row, col)| {
+                                    !draft.slots().iter().any(|item| {
+                                        i64::from(*row) >= i64::from(item.slot.row)
+                                            && i64::from(*col) >= i64::from(item.slot.col)
+                                            && i64::from(*row)
+                                                < i64::from(item.slot.row)
+                                                    + i64::from(item.slot.row_span.max(1))
+                                            && i64::from(*col)
+                                                < i64::from(item.slot.col)
+                                                    + i64::from(item.slot.col_span.max(1))
+                                    })
+                                })
+                                .ok_or_else(|| anyhow::anyhow!("No free Dashboard cell"))?;
+                            draft.add(&name, pos.0, pos.1, &WidgetRegistry::with_defaults())?;
+                            Ok(())
+                        });
+                    })),
+            );
+        }
+        add
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = div()
+            .id("dashboard-editor-controls")
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .gap_2()
+            .p_2();
         if let Some(snapshot) = self.draft.as_ref().and_then(|draft| {
             draft.try_lock().ok().map(|draft| {
                 (
@@ -625,260 +931,229 @@ impl Render for Editor {
         let snapshot = self.painted.clone();
         let disabled = self.busy || self.unverified;
         if let Some((grid, slots)) = snapshot {
-            panel = panel.child(Label::new(format!(
-                "Grid: {} rows × {} columns",
-                grid.rows, grid.cols
-            )));
-            let mut controls = div().flex().flex_wrap().gap_2();
-            for (id, label, rows, delta) in [
-                ("rows-less", "Rows −", true, -1i16),
-                ("rows-more", "Rows +", true, 1),
-                ("cols-less", "Columns −", false, -1),
-                ("cols-more", "Columns +", false, 1),
-            ] {
-                let receipt = self.mount.clone();
-                let epoch = self.revision;
-                controls =
-                    controls.child(Button::new(id).label(label).disabled(disabled).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            if !receipt.is_current()
-                                || !receipt.matches(&view.mount)
-                                || view.revision != epoch
-                            {
-                                return;
-                            }
-                            view.edit(window, cx, |draft| {
-                                let mut grid = draft.grid().clone();
-                                let old = if rows { grid.rows } else { grid.cols };
-                                let value = (i16::from(old) + delta).clamp(1, 255) as u8;
-                                if rows {
-                                    grid.rows = value;
-                                } else {
-                                    grid.cols = value;
-                                }
-                                draft.set_grid(grid);
-                                Ok(())
-                            });
-                        }),
-                    ));
-            }
-            panel = panel.child(controls);
-            let mut list = div()
-                .id("dashboard-editor-slots")
-                .flex()
-                .flex_col()
-                .gap_2()
-                .max_h(px(220.0))
-                .overflow_y_scroll();
-            for slot in &slots {
-                let token = slot.token;
-                let receipt = self.mount.clone();
-                let epoch = self.revision;
-                list = list.child(
-                    Button::new(SharedString::from(format!(
-                        "dashboard-editor-slot-{token:?}"
-                    )))
-                    .label(format!(
-                        "{} · ({}, {}) · {}×{}",
-                        slot.widget, slot.row, slot.col, slot.row_span, slot.col_span
-                    ))
-                    .disabled(disabled)
-                    .selected(self.selected == Some(token))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if receipt.is_current()
-                            && receipt.matches(&view.mount)
-                            && view.revision == epoch
-                            && !view.busy
-                            && view.current(window, cx)
-                            && !window.has_active_dialog(cx)
-                        {
-                            view.selected = Some(token);
-                            cx.notify();
-                        }
-                    })),
-                );
-            }
-            panel = panel.child(list);
+            panel = panel
+                .child(Label::new(format!(
+                    "Grid: {} rows × {} columns",
+                    grid.rows, grid.cols
+                )))
+                .child(self.grid_controls(disabled, cx))
+                .child(self.slot_list(&slots, disabled, cx));
             if let Some(item) = slots.iter().find(|slot| Some(slot.token) == self.selected) {
-                let token = item.token;
-                let mut placement = div().flex().flex_wrap().gap_2();
-                for (id, label, field, delta) in [
-                    ("up", "Up", 0, -1i32),
-                    ("down", "Down", 0, 1),
-                    ("left", "Left", 1, -1),
-                    ("right", "Right", 1, 1),
-                    ("shorter", "Height −", 2, -1),
-                    ("taller", "Height +", 2, 1),
-                    ("narrower", "Width −", 3, -1),
-                    ("wider", "Width +", 3, 1),
-                ] {
-                    let receipt = self.mount.clone();
-                    let epoch = self.revision;
-                    placement =
-                        placement.child(Button::new(id).label(label).disabled(disabled).on_click(
-                            cx.listener(move |view, _, window, cx| {
-                                if !receipt.is_current()
-                                    || !receipt.matches(&view.mount)
-                                    || view.revision != epoch
-                                    || view.selected != Some(token)
-                                {
-                                    return;
-                                }
-                                view.edit(window, cx, |draft| {
-                                    let slot = draft
-                                        .slots()
-                                        .iter()
-                                        .find(|row| row.token == token)
-                                        .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?
-                                        .slot
-                                        .clone();
-                                    let mut values = [
-                                        slot.row,
-                                        slot.col,
-                                        i32::from(slot.row_span.max(1)),
-                                        i32::from(slot.col_span.max(1)),
-                                    ];
-                                    values[field] = adjusted_coordinate(
-                                        values[field],
-                                        delta,
-                                        if field < 2 { 0 } else { 1 },
-                                    );
-                                    draft.set_placement(
-                                        token,
-                                        values[0],
-                                        values[1],
-                                        values[2].min(255) as u8,
-                                        values[3].min(255) as u8,
-                                    )
-                                });
-                            }),
-                        ));
-                }
-                panel = panel.child(placement);
-                let receipt = self.mount.clone();
-                let epoch = self.revision;
-                panel = panel.child(
-                    Button::new("dashboard-editor-remove")
-                        .label("Remove…")
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if receipt.is_current()
-                                && receipt.matches(&view.mount)
-                                && view.revision == epoch
-                                && view.selected == Some(token)
-                            {
-                                view.remove_review(token, window, cx);
-                            }
-                        })),
-                );
-                let receipt = self.mount.clone();
-                let epoch = self.revision;
-                panel = panel.child(
-                    Button::new("dashboard-editor-swap")
-                        .label(if self.swap.is_some() {
-                            "Swap with selected"
-                        } else {
-                            "Choose for swap"
-                        })
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !receipt.is_current()
-                                || !receipt.matches(&view.mount)
-                                || view.revision != epoch
-                                || view.selected != Some(token)
-                                || !view.current(window, cx)
-                            {
-                                return;
-                            }
-                            if let Some(first) = view.swap.take() {
-                                if first != token {
-                                    view.edit(window, cx, |draft| draft.swap(first, token));
-                                }
-                            } else {
-                                view.swap = Some(token);
-                                cx.notify();
-                            }
-                        })),
-                );
+                panel = panel.child(self.slot_controls(item, disabled, cx));
             }
-            let mut add = div()
-                .id("dashboard-editor-add")
-                .flex()
-                .flex_col()
-                .gap_2()
-                .max_h(px(150.0))
-                .overflow_y_scroll()
-                .child(Label::new("Add widget"));
-            for name in WidgetRegistry::with_defaults().names() {
-                let label = name.clone();
-                let receipt = self.mount.clone();
-                let epoch = self.revision;
-                add = add.child(
-                    Button::new(SharedString::from(format!("dashboard-add-{name}")))
-                        .label(label)
-                        .disabled(disabled)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if !receipt.is_current()
-                                || !receipt.matches(&view.mount)
-                                || view.revision != epoch
-                            {
-                                return;
-                            }
-                            view.edit(window, cx, |draft| {
-                                let grid = draft.grid();
-                                let pos = (0..i32::from(grid.rows))
-                                    .flat_map(|row| {
-                                        (0..i32::from(grid.cols)).map(move |col| (row, col))
-                                    })
-                                    .find(|(row, col)| {
-                                        !draft.slots().iter().any(|item| {
-                                            i64::from(*row) >= i64::from(item.slot.row)
-                                                && i64::from(*col) >= i64::from(item.slot.col)
-                                                && i64::from(*row)
-                                                    < i64::from(item.slot.row)
-                                                        + i64::from(item.slot.row_span.max(1))
-                                                && i64::from(*col)
-                                                    < i64::from(item.slot.col)
-                                                        + i64::from(item.slot.col_span.max(1))
-                                        })
-                                    })
-                                    .ok_or_else(|| anyhow::anyhow!("No free Dashboard cell"))?;
-                                draft.add(&name, pos.0, pos.1, &WidgetRegistry::with_defaults())?;
-                                Ok(())
-                            });
-                        })),
-                );
-            }
-            panel = panel.child(add);
+            panel = panel.child(self.add_list(disabled, cx));
         }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("dashboard-editor-status"));
         }
-        panel.child(
+        div()
+            .id("dashboard-editor")
+            .role(Role::Group)
+            .aria_label("Dashboard Editor")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.0))
+            .child(panel)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .p_2()
+                    .pr_6()
+                    .child(
+                        Button::new("dashboard-editor-save")
+                            .small()
+                            .label("Save")
+                            .disabled(disabled || !self.dirty)
+                            .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                    )
+                    .child(
+                        Button::new("dashboard-editor-reload")
+                            .small()
+                            .label("Reload")
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.request_reload(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("dashboard-editor-close")
+                            .small()
+                            .label("Cancel / Close")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
+                    ),
+            )
+    }
+}
+
+#[inline(never)]
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    window: &Window,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.dashboard_editor.clone()?;
+    let editor = view.read(cx);
+    let mount = editor.floating_mount_identity();
+    if editor.host.window_id() != window.window_handle().window_id()
+        || !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+    {
+        return None;
+    }
+    let workspace = &mut root.floating_workspace;
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let preferred = workspace.preferred_size(FLOATING_KEY, DEFAULT_SIZE);
+    let fitted = workspace.fitted_rect(FLOATING_KEY, preferred, available)?;
+    let movement =
+        workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Move)?;
+    let resize =
+        workspace.reserve_capture(FLOATING_KEY, mount, floating_workspace::PointerKind::Resize)?;
+    Some(
+        FloatingEditor {
+            root: cx.weak_entity(),
+            view,
+            mount,
+            fitted,
+            movement,
+            resize,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct FloatingEditor {
+    root: WeakEntity<RootWindow>,
+    view: Entity<Editor>,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    movement: floating_workspace::PointerCapturePayload,
+    resize: floating_workspace::PointerCapturePayload,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for FloatingEditor {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .clone()
+            .update(app, |root, cx| {
+                root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
+                    .then(|| self.frame(cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl FloatingEditor {
+    #[inline(never)]
+    fn frame(self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let Self {
+            view,
+            mount,
+            fitted,
+            movement,
+            resize,
+            metrics,
+            palette,
+            ..
+        } = self;
+        let title = div()
+            .id("dashboard-editor-title")
+            .role(Role::Group)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(px(34.0))
+            .px(px(metrics.panel_padding))
+            .child(Label::new("Dashboard Editor").text_size(px(metrics.heading_text_size)));
+        let title = floating_workspace::pointer_region(title, movement, fitted, cx);
+        let resize_focus = view.read(cx).resize_focus.clone();
+        let grip = div()
+            .id("dashboard-editor-resize")
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(px(20.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Dashboard Editor")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(
+                        FLOATING_KEY,
+                        mount,
+                        event.keystroke.key.as_str(),
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘"));
+        let grip = floating_workspace::pointer_region(grip, resize, fitted, cx);
+        let close_view = view.clone();
+        floating_workspace::floating_frame(
+            "dashboard-editor-frame".into(),
+            "Dashboard Editor",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
             div()
+                .relative()
                 .flex()
-                .gap_2()
-                .child(
-                    Button::new("dashboard-editor-save")
-                        .label("Save")
-                        .disabled(disabled || !self.dirty)
-                        .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
-                )
-                .child(
-                    Button::new("dashboard-editor-reload")
-                        .label("Reload")
-                        .disabled(self.busy)
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.request_reload(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("dashboard-editor-close")
-                        .label("Cancel / Close")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
-                ),
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(view)
+                .child(grip),
         )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(FLOATING_KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    FLOATING_KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && event.keystroke.key == "escape"
+                && root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+                && !window.has_active_dialog(cx)
+            {
+                close_view.update(cx, |view, cx| view.close(window, cx));
+                cx.stop_propagation();
+            }
+        }))
+        .into_any_element()
     }
 }
 
@@ -895,19 +1170,20 @@ impl RootWindow {
             .clone()
             .filter(|view| view.read(cx).open)
         {
-            view.update(cx, |view, cx| view.focus.focus(window, cx));
-            self.root_scroll.scroll_to_bottom();
+            let mount = view.read(cx).floating_mount_identity();
+            self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
             return;
         }
         let root = cx.entity().downgrade();
         let view = cx.new(|cx| Editor::new(root, window, cx));
         self.dashboard_editor = Some(view.clone());
-        view.update(cx, |view, cx| view.focus.focus(window, cx));
+        let mount = view.read(cx).floating_mount_identity();
+        self.floating_workspace.mount(FLOATING_KEY, mount);
+        self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |view, cx| view.load(window, cx));
         });
-        self.root_scroll.scroll_to_bottom();
         cx.notify();
     }
 }

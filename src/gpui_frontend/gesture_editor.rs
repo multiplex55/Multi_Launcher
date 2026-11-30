@@ -1472,6 +1472,7 @@ fn floating_owner_has_focus(
             .gesture_editor
             .as_ref()
             .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::DashboardEditor => root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::TimerFinished => {
             root.timer_finished.owns_focus(window, cx)

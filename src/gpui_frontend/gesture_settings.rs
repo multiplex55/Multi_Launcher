@@ -828,7 +828,7 @@ impl FloatingSettings {
             .h(px(34.0))
             .px(px(metrics.panel_padding))
             .child(Label::new("Mouse Gesture Settings").text_size(px(metrics.heading_text_size)));
-        let title = pointer_region(title, movement, fitted, cx);
+        let title = floating_workspace::pointer_region(title, movement, fitted, cx);
         let grip = div()
             .id("gesture-settings-resize")
             .absolute()
@@ -854,7 +854,7 @@ impl FloatingSettings {
                 }
             }))
             .child(Label::new("↘"));
-        let grip = pointer_region(grip, resize, fitted, cx);
+        let grip = floating_workspace::pointer_region(grip, resize, fitted, cx);
         let close_view = view.clone();
         floating_workspace::floating_frame(
             "gesture-settings-frame".into(),
@@ -903,27 +903,4 @@ impl FloatingSettings {
         }))
         .into_any_element()
     }
-}
-
-fn pointer_region(
-    region: Stateful<Div>,
-    capture: floating_workspace::PointerCapturePayload,
-    geometry: floating_workspace::FittedFloatingRect,
-    cx: &mut Context<RootWindow>,
-) -> Stateful<Div> {
-    let mouse = FloatingWorkspacePointerPayload {
-        capture,
-        resize: None,
-        geometry,
-    };
-    let drag = mouse.clone();
-    region
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
-                root.begin_floating_workspace_pointer_capture(&mouse, event.position, window, cx);
-                cx.stop_propagation();
-            }),
-        )
-        .on_drag(drag, |_, _, _, cx| cx.new(|_| Empty))
 }
