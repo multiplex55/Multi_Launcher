@@ -11,3 +11,12 @@ The locked GPUI build passed in 37.00 seconds. New App opened and canceled. Edit
 
 - [Compact filtered catalog](gpui/saved-apps-compact.jpg)
 - [Compact Edit App scrolled to Args](gpui/edit-saved-app-compact.jpg)
+
+## Saved App Repair
+
+November 30, 2026, Windows dark mode at a 1516 × 937 physical-pixel launcher and 100% scaling. Both Paste Sequence shortcuts were disabled. File → Apps → Edit Apps → Repair target opened the exact disposable saved app with its original description, arguments and missing path. The stock form was about 340 × 420 below its catalog. GPUI used a 620 × 460 attached form over its catalog and kept Choose file and the confirmation footer visible together at default size.
+
+- [Stock App Repair](egui/repair-saved-app.jpg), source 0e806e52d, executable SHA-256 AD1A00539F8F123F6BCD4AE40571B416BAEFF526402F03BDF84DB06746C91D75.
+- [GPUI App Repair](gpui/repair-saved-app.jpg), source in this checkpoint, executable SHA-256 DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175.
+
+GPUI Cancel closed the Windows file picker and retained the repair form. A second picker selection filled the draft without writing the store. Explicit Confirm repair persisted the selected path and preserved the label, description and arguments. Stock typed confirmation produced byte-identical Actions. The fixture executable was never opened.
