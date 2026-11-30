@@ -1186,3 +1186,7 @@ GPUI and egui ran sequentially on the same locked Windows executable and isolate
 The previous locked executable overflowed the main-thread stack when the Search action sheet opened Set Alias. The two Temporary File forms now build their frames through deferred components in the existing floating stack order.
 
 The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B32618D4A925203AEE87654A259A938F2C83298356AE627EA2B3D`, Set Alias opened with the exact Unicode file path and original alias. Save renamed only the selected file and retained its 32-byte contents. Bare `tmp` opened the attached Create form and Cancel retired it. Typed `tmp rm Café Renamed 119` removed only the renamed file on this profile. The numbered sibling stayed empty and the unrelated witness retained its SHA-256.
+
+## P0.16 Windows Temporary Files directory and Clear review
+
+The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp open`. Explorer displayed that path in its address toolbar and showed the fixture files. `tmp clear` reviewed three direct files in the same directory and described preserving nested folders and reparse entries. Cancel dismissed the review and left all three files present and the witness hash unchanged. The prior matched Create and List captures, editor association, aliasing and exact removal cover the ordinary Stage 3 workflow. Confirmed bulk Clear on Windows and additional file types remain open.
