@@ -1775,7 +1775,6 @@ impl Render for SnippetsView {
                     })));
         }
         if self.rehosting { return div().id("snippets-rehosting").track_focus(&self.focus).child(Label::new("Moving Snippets…")); }
-        let discovered = self.discover_fields(window, cx);
         let mount = self.mount.clone();
         let key_mount = mount.clone();
         let mut tags = Vec::<String>::new();
@@ -1888,7 +1887,7 @@ impl Render for SnippetsView {
                             }
                         })))));
         } else {
-            panel = panel.child(SnippetsBody { view: cx.entity(), mount: mount.clone(), discovered });
+            panel = panel.child(SnippetsBody { view: cx.entity(), mount: mount.clone() });
         }
         if self.edit.is_some() {
             return panel;
@@ -1907,20 +1906,43 @@ impl Render for SnippetsView {
 struct SnippetsBody {
     view: Entity<SnippetsView>,
     mount: utility_mount::MountReceipt,
-    discovered: Vec<String>,
 }
 
 impl RenderOnce for SnippetsBody {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.view.update(app, |view, cx| {
             let panel = div().id("snippets-body").flex().flex_col().gap_2();
             if !self.mount.is_current() || !self.mount.matches(&view.mount) || !view.open {
                 return panel;
             }
+            let discovered = view.discover_fields(window, cx);
             if let Some(edit) = &view.edit {
-                view.render_editor(panel, edit, &self.mount, &self.discovered, cx)
+                view.render_editor(panel, edit, &self.mount, discovered, cx)
             } else {
                 view.render_list(panel, &self.mount, cx)
+            }
+        })
+    }
+}
+
+#[derive(IntoElement)]
+struct SnippetPromptFields {
+    view: Entity<SnippetsView>,
+    mount: utility_mount::MountReceipt,
+    instance: u64,
+    discovered: Vec<String>,
+}
+
+impl RenderOnce for SnippetPromptFields {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view.update(app, |view, cx| {
+            if self.mount.is_current()
+                && self.mount.matches(&view.mount)
+                && let Some(edit) = view.edit.as_ref().filter(|edit| edit.instance == self.instance)
+            {
+                view.render_prompt_fields(edit, &self.mount, &self.discovered, cx)
+            } else {
+                div()
             }
         })
     }
@@ -1933,7 +1955,7 @@ impl SnippetsView {
         mut panel: Stateful<Div>,
         edit: &EditDraft,
         mount: &utility_mount::MountReceipt,
-        discovered: &[String],
+        discovered: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let instance = edit.instance;
@@ -2010,7 +2032,12 @@ impl SnippetsView {
         if let Some(body) = &edit.body { panel = panel.child(Textarea::new(body).aria_label("Snippet text")); }
         else { panel = panel.child(Label::new("Contents hidden")); }
         if revealed && prompted {
-            panel = panel.child(self.render_prompt_fields(edit, mount, discovered, cx));
+            panel = panel.child(SnippetPromptFields {
+                view: cx.entity(),
+                mount: mount.clone(),
+                instance,
+                discovered,
+            });
         }
         panel = panel.child(div().flex().flex_wrap().gap_2()
             .child(Button::new("snippet-save").label("Save").track_focus(&self.save_focus).disabled(self.pending || self.preview_pending || self.diagnostic.is_some())
