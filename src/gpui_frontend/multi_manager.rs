@@ -2,6 +2,7 @@
 use super::*;
 mod capture_queue;
 mod desktops;
+mod hotkey_edit;
 mod member_edit;
 mod titles;
 use multi_launcher::multi_manager::checked;
@@ -280,6 +281,8 @@ pub(super) struct MultiManagerView {
     restore_intent: Option<RestoreIntent>,
     restore_lease: Option<Arc<AtomicBool>>,
     rename: Option<(usize, MmWorkspace, u64)>,
+    hotkey_edit: Option<hotkey_edit::Draft>,
+    hotkey_edit_epoch: u64,
     member_edit: Option<member_edit::MemberDraft>,
     member_edit_epoch: u64,
     name: Entity<InputState>,
@@ -1031,6 +1034,8 @@ impl MultiManagerView {
             restore_intent: None,
             restore_lease: None,
             rename: None,
+            hotkey_edit: None,
+            hotkey_edit_epoch: 0,
             member_edit: None,
             member_edit_epoch: 0,
             name,
@@ -1057,7 +1062,7 @@ impl MultiManagerView {
         view.reload(cx);
         view
     }
-    fn editing(&self) -> bool { self.rename.is_some() || self.member_edit.is_some() }
+    fn editing(&self) -> bool { self.rename.is_some() || self.member_edit.is_some() || self.hotkey_edit.is_some() }
     fn dirty(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -1142,6 +1147,8 @@ impl MultiManagerView {
             self.review_cancel.focus(window, cx);
         } else if let Some(draft) = &self.member_edit {
             draft.inputs[0].focus_handle(cx).focus(window, cx);
+        } else if let Some(draft) = &self.hotkey_edit {
+            draft.focus(window, cx);
         } else if self.rename.is_some() {
             self.name.focus_handle(cx).focus(window, cx);
         } else {
@@ -1889,6 +1896,7 @@ impl MultiManagerView {
         self.name
             .update(cx, |name, cx| name.set_value(String::new(), window, cx));
         self.rename = None;
+        self.hotkey_edit = None;
         self.review = None;
         self.review_epoch = self.review_epoch.wrapping_add(1);
         self.rename_epoch = self.rename_epoch.wrapping_add(1);
@@ -1974,6 +1982,8 @@ impl MultiManagerView {
                 self.settle_wait(cx);
                 self.focus.focus(window, cx);
                 cx.notify();
+            } else if self.hotkey_edit.is_some() {
+                self.finish_hotkey_edit(window, cx);
             } else if self.rename.take().is_some() {
                 self.rename_epoch = self.rename_epoch.wrapping_add(1);
                 self.settle_wait(cx);
@@ -2145,6 +2155,9 @@ impl Render for MultiManagerView {
         }
         if let Some(draft) = &self.member_edit {
             return self.render_member_edit(panel, draft, cx);
+        }
+        if let Some(draft) = &self.hotkey_edit {
+            return panel.child(self.render_hotkey_edit(draft, cx));
         }
         self.render_workspaces(panel, cx)
     }
@@ -2761,6 +2774,7 @@ impl MultiManagerView {
                         hotkey.sequence().unwrap_or_default()
                     )));
                 }
+                card = card.child(self.render_edit_hotkey(index, row, cx));
                 card = card.child(self.render_desktop_binding(index, row, cx));
                 let shared_row = Arc::new(row.clone());
                 for (window_index, entry) in row.windows.iter().enumerate() {
@@ -2942,15 +2956,7 @@ impl RootWindow {
                     view.mount = view.owner.attach();
                     view.reload(cx);
                 }
-                if view.review.is_some() {
-                    view.review_cancel.focus(window, cx);
-                } else if let Some(draft) = &view.member_edit {
-                    draft.inputs[0].focus_handle(cx).focus(window, cx);
-                } else if view.rename.is_some() {
-                    view.name.focus_handle(cx).focus(window, cx);
-                } else {
-                    view.focus.focus(window, cx);
-                }
+                view.focus_content(window, cx);
             });
             view
         } else {

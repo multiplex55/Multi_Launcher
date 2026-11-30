@@ -57,3 +57,7 @@ The locked Windows build from `e02b6f579` with queue progress applied had SHA-25
 ## Checked member deletion
 
 The November 30 locked Windows build from `b70caa38d` with member deletion applied had SHA-256 `6A3C7A6907451F3CA21ABB7D043D13BC605B1A160871AEA96C9911D524D4EB37`. The four-member fixture expanded with four distinct accessibility actions. Delete window 2 named the second member and its workspace. Cancel preserved all four. Confirm removed only the named member in the draft. The isolated store still had four members until Save, which persisted exactly the other three in order.
+
+## Workspace hotkey authoring
+
+The locked Windows artifact built from `dd2dd5e93` with the workspace hotkey editor had SHA-256 `40E53B72286C4EDF8276302D341C0B262CA0DB69C2E22E8DD58B0FADF8A88D9B`. In the disposable workspace, Set remained disabled when the key field contained Ctrl+F10. Selecting the Ctrl modifier and entering F10 produced the valid Ctrl+F10 draft. Save persisted the typed hotkey. Reset and Save cleared it again. The workspace runtime was disabled for this authoring replay.
