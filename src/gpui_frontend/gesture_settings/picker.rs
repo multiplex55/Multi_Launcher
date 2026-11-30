@@ -85,6 +85,19 @@ impl Picker {
 }
 
 impl GestureSettingsEditor {
+    pub(super) fn visible_picker_for_parent(&self, root: &RootWindow) -> Option<NativeWindow> {
+        let picker = self.picker.as_ref()?;
+        let parent = self.native?;
+        let child = picker.native.as_ref()?;
+        (picker.owns(picker.epoch, &self.mount)
+            && self.mounted(self.host.window_id(), self.popout)
+            && !self.rehosting
+            && !root.restart_admission.is_fenced()
+            && self.tracked_host(root, self.host.window_id(), parent, self.popout)
+            && checked_hash_popup_visible(child.native))
+        .then_some(child.native)
+    }
+
     fn picker_parent_current(&self, epoch: u64, cx: &App) -> bool {
         let (Some(picker), Some(native), Some(root)) =
             (&self.picker, self.native, self.root.upgrade())

@@ -663,6 +663,22 @@ impl RootWindow {
         if let Some(view) = &self.gesture_settings {
             let state = view.read(cx);
             if state.open() {
+                if let Some(child) = state.visible_picker_for_parent(self) {
+                    let root = cx.weak_entity();
+                    window.defer(cx, move |_, app| {
+                        let valid = root.upgrade().is_some_and(|root| {
+                            let root = root.read(app);
+                            current_foreground_identity() == Some(native.identity)
+                                && root.gesture_settings.as_ref().is_some_and(|editor| {
+                                editor.read(app).visible_picker_for_parent(root) == Some(child)
+                            })
+                        });
+                        if valid {
+                            let _ = activate_native_window(child);
+                        }
+                    });
+                    return;
+                }
                 if state.popout() {
                     if self.gesture_settings_popup.is_some() {
                         self.reveal_gesture_settings_popup(window, cx);
