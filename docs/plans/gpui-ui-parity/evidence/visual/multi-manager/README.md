@@ -132,3 +132,7 @@ The locked build from `0acb606a8` with both Search routes applied had SHA-256 `D
 ## Attached workspace collapse
 
 The locked Windows artifact from `f65302284` with collapse applied had SHA-256 `6238D4BE7AD56A56D2171A1ED7B2AF6387E6EA0C772D1F03517DC77A4E707A0A`. MultiManager collapsed to a 352 × 36 title strip while retaining an unsaved workspace. Dragging the strip moved the frame from approximately (29,157) to (195,232). Expanding restored the 352 × 420 size at the new position and showed the same unsaved draft. Collapsing again and reopening through bare `mm` expanded the retained session. The normal Close and Discard flow retired it.
+
+## Attached Settings collapse
+
+The locked Windows artifact from `904ac8a7d` with Settings collapse applied had SHA-256 `8B5DC6534058A9A374CF5C468CDB85F3DB0B8912B7ED04B2FBE012F0AC2838CE`. In the disposable GPUI profile, changing the polling interval from 50 to 75 ms and collapsing the frame hid the form. Expand restored the field with the 75 ms draft. Collapsing again and selecting exact `mm settings` from Search expanded the same retained form. Cancel retired the form and the saved interval remained 50 ms. The frame's drag displacement was not measured.
