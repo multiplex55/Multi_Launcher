@@ -29,3 +29,9 @@ The November 30 locked Windows artifact built from `0e348d427` with the virtual 
 ## Compact workspace scrolling
 
 The locked Windows artifact built from `5b5d261b2` with the body sizing fix had SHA-256 `8F6248B4B9BAEB9472C3A6346A5ABC40123A6D23C652AB1AAE9B3CDBD67A1719`. At the default 352 × 420 attached size, the mouse wheel exposed the desktop choices, the Desktop 1 button updated the synthetic draft, and scrolling up returned to the toolbar. The fixed title bar opened the discard confirmation. The draft was discarded. [GPUI compact replay](gpui/compact-workspace-scroll.jpg)
+
+## Owned window capture, reconnect, restore and placement
+
+The November 30 Windows replay used the locked `194654e8f` artifact with SHA-256 `8F6248B4B9BAEB9472C3A6346A5ABC40123A6D23C652AB1AAE9B3CDBD67A1719` and the isolated workspace and binding stores. Capture Active Window reported readiness. A synthetic Enter was sent after verifying that the disposable Windows Forms target owned the foreground. GPUI added one draft member and the store remained empty of members until Save. Save persisted the fixture title and executable with 420 × 240 Home and Target rectangles.
+
+Reconnect Windows matched one window. Save HWND Snapshot wrote exactly the fixture HWND, and Restore HWND Snapshot reported one restored and zero skipped. The fixture was moved away from Home with the native window API. Send All Home returned it to the exact saved native rectangle. Both owned processes were closed. The replay used one window on the current desktop. Physical key timing, multi-window queues, cross-desktop placement and failure cases remain open.
