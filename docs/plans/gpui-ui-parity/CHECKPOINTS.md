@@ -2948,3 +2948,7 @@ The Quick Notes Open route reproduced a Windows main-thread stack overflow. Movi
 ## P0.11 Calculation Pad attached render recovery
 
 The Windows Search route reproduced a main-thread stack overflow after entering the Pad view render. The frame now builds in its own render pass. Result rows, controls and saved documents build in separate functions. The locked Windows build passed in 33.35 seconds. The owned replay opened the attached Pad, evaluated 12 and 36, and discarded the unsaved document. Source and Results placement and native transitions remain open. [Paired Windows evidence](evidence/visual/calculation-pad/README.md)
+
+## P0.10 MultiManager render recovery and compact toolbar
+
+The stock Windows Search route and Add Workspace each reproduced a main-thread stack overflow in intermediate GPUI candidates. The attached frame, editor panels and populated card list now build across separate render boundaries. The locked launcher build passed in 47.55 seconds. The Windows replay verified the compact 352 × 420 frame, Add Workspace and its scoped dirty Close and Discard decision. Remaining stock toolbar actions and native capture, reconnect and placement replay are open. [Paired Windows evidence](evidence/visual/multi-manager/README.md)

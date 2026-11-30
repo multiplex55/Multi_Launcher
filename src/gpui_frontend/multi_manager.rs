@@ -133,11 +133,11 @@ fn focus_out_revokes(started: bool, launcher_foreground: bool) -> bool {
 
 pub(super) const WAIT: &str = "Save or discard the MultiManager workspace or paths draft before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 760.0,
-    height: 560.0,
+    width: 352.0,
+    height: 420.0,
 };
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 420.0,
+    width: 352.0,
     height: 300.0,
 };
 
@@ -1932,8 +1932,7 @@ impl Render for MultiManagerView {
             .flex_col()
             .gap_2()
             .w_full()
-            .p_3()
-            .child(Label::new("MultiManager"));
+            .p_2();
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
@@ -2177,10 +2176,11 @@ impl MultiManagerView {
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .gap_1()
                 .child(
                     Button::new("mm-add")
-                        .label("Add workspace")
+                        .label("Add Workspace")
+                        .small()
                         .disabled(self.pending || self.snapshot.is_none())
                         .on_click({
                             let mount = mount.clone();
@@ -2210,6 +2210,7 @@ impl MultiManagerView {
                 .child(
                     Button::new("mm-save")
                         .label("Save")
+                        .small()
                         .disabled(self.pending || !self.dirty())
                         .on_click({
                             let mount = mount.clone();
@@ -2226,6 +2227,7 @@ impl MultiManagerView {
                 .child(
                     Button::new("mm-reload")
                         .label("Reload")
+                        .small()
                         .disabled(self.pending)
                         .on_click({
                             let mount = mount.clone();
@@ -2255,6 +2257,7 @@ impl MultiManagerView {
                 .child(
                     Button::new(SharedString::from(format!("mm-save-hwnd-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
                         .label("Save HWND Snapshot")
+                        .small()
                         .track_focus(&self.snapshot_focus)
                         .tab_stop(true)
                         .disabled(!snapshot_available)
@@ -2271,25 +2274,9 @@ impl MultiManagerView {
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
-                        .label("Send All Home")
-                        .track_focus(&self.all_home_focus)
-                        .tab_stop(true)
-                        .disabled(!all_home_available)
-                        .on_click({
-                            let mount = mount.clone();
-                            cx.listener(move |view, _, window, cx| {
-                                if mount.is_current() && mount.matches(&view.mount)
-                                    && view.revision == issued_revision && view.attempt == issued_attempt
-                                    && view.overlay_revision == issued_overlay_revision {
-                                    view.move_all_home(window, cx);
-                                }
-                            })
-                        }),
-                )
-                .child(
                     Button::new("mm-reconnect-windows")
                         .label("Reconnect Windows")
+                        .small()
                         .disabled(self.pending || self.dirty() || self.snapshot.is_none())
                         .on_click({
                             let mount = mount.clone();
@@ -2301,17 +2288,19 @@ impl MultiManagerView {
                         }),
                 )
                 .child(
-                    Button::new("mm-close")
-                        .label("Close")
-                        .disabled(self.pending)
+                    Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
+                        .label("Send All Home")
+                        .small()
+                        .track_focus(&self.all_home_focus)
+                        .tab_stop(true)
+                        .disabled(!all_home_available)
                         .on_click({
                             let mount = mount.clone();
                             cx.listener(move |view, _, window, cx| {
-                                if mount.is_current()
-                                    && mount.matches(&view.mount)
-                                    && view.revision == issued_revision
-                                {
-                                    view.close(window, cx);
+                                if mount.is_current() && mount.matches(&view.mount)
+                                    && view.revision == issued_revision && view.attempt == issued_attempt
+                                    && view.overlay_revision == issued_overlay_revision {
+                                    view.move_all_home(window, cx);
                                 }
                             })
                         }),
@@ -2339,10 +2328,11 @@ impl MultiManagerView {
                     })),
             );
         }
+        panel = panel.child(Label::new("Workspaces"));
         if self.rows.is_empty() && !self.pending {
             panel = panel.child(Label::new("No workspaces."));
         }
-        panel.child(self.render_cards(cx))
+        panel.child(WorkspaceCards { view: cx.weak_entity() })
     }
 
     #[inline(never)]
@@ -2501,6 +2491,19 @@ impl MultiManagerView {
             cards = cards.child(card);
         }
         cards
+    }
+}
+
+#[derive(IntoElement)]
+struct WorkspaceCards {
+    view: WeakEntity<MultiManagerView>,
+}
+
+impl RenderOnce for WorkspaceCards {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view
+            .update(app, |view, cx| view.render_cards(cx).into_any_element())
+            .unwrap_or_else(|_| Empty.into_any_element())
     }
 }
 
