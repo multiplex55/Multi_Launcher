@@ -1044,3 +1044,5 @@ The same locked Windows artifact opened a disposable two-event Calendar catalog.
 ## P0.05 Explorer drop receiver regression
 
 Locked `fast-dev` Nextest run `a826a299-32b5-42a3-a401-cfa8e032742f` passed four focused launcher tests. They covered mixed directory and file ordering, revocation after an earlier folder commit, duplicate or stale settlement, and rejecting delivery to a replaced draft. A cross-window Windows drop remains unverified because the desktop controller rejected an endpoint outside the Explorer source window.
+
+The locked candidate from `ded24d76d` with the generated result lifetime correction had SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`. Before the fix, pointer selection blurred the Search field, revoking the published result before the click could dispatch. Publication now releases the pending search input blur subscription and retains the window, query, and source checks. The pointer Jump and a separate Down → Enter activation both advanced Calendar's exact view timestamp and selected day. Neither changed the event file's SHA-256. The disposable Settings were restored.

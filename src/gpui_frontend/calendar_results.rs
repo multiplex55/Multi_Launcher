@@ -52,7 +52,6 @@ struct Replacement {
     actions: Vec<Action>,
     source: Source,
     authority: Arc<AtomicBool>,
-    _focus: Subscription,
     _activation: Subscription,
     visibility: RootVisibility,
     visible_revision: u64,
@@ -391,13 +390,16 @@ impl RootWindow {
                         root.search_catalog.page_jump,
                     );
                     root.reconcile_note_remove_results(&next);
+                    // After publication, clicking a generated row can legitimately
+                    // blur the input before the click handler claims the receipt.
+                    // The replacement still owns the activation and source checks.
+                    drop(pending._focus);
                     root.calendar_results.replacement = Some(Replacement {
                         serial,
                         query: next.clone(),
                         actions,
                         source,
                         authority,
-                        _focus: pending._focus,
                         _activation: pending._activation,
                         visibility: receipt_visibility,
                         visible_revision,
