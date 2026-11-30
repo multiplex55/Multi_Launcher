@@ -8,3 +8,5 @@ G21 owns `mouse-gesture-window-picker`, the dedicated Settings child for Ignore 
 | GESTURE-WINDOW-02 | Preserve unavailable, failed and empty enumeration states, and block competing parent Jump Mode while this owner is active. Selecting a title performs no window activation or capture. Use synthetic titles in isolated tests. |
 
 Select `hosted_picker_checks_session_epoch_and_current_ignore_basis`, `hosted_picker_adds_current_title_once_without_replacing_other_settings`, `native_gesture_window_picker_inherits_and_adds_accepted_title` and `add_ignore_window_title_avoids_case_insensitive_duplicates`. Native and GPUI remain pending.
+
+The [stock attached capture](../evidence/visual/mouse-gesture-window-picker/README.md) shows the adjacent picker, compact Add rows, and dimmed Settings form.
