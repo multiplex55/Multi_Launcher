@@ -3065,6 +3065,94 @@ mod tests {
     }
 
     #[test]
+    fn folder_repair_refuses_radial_and_hot_folder_references_without_writes() {
+        use crate::hotfolder::{ConfigurationFingerprint, HotFolderRule, RuleAction};
+        use crate::radial::model::{ActionBinding, RadialDocument};
+        use crate::universal_actions::{
+            PersistableActionTargetRef, PersistedUniversalActionRef, action_ids,
+        };
+
+        let _serial = ACTION_REPAIR_TEST_LOCK.lock().unwrap();
+        for expected in [
+            RepairFailureKind::ActiveRadialReference,
+            RepairFailureKind::HotFolderAuthorization,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let original = FolderEntry {
+                label: "Owned folder".into(),
+                path: root.join("missing").to_str().unwrap().into(),
+                alias: Some("Keep alias".into()),
+            };
+            write_documents(root, &[], std::slice::from_ref(&original), &[], &[], &[]);
+            let replacement = root.join("replacement");
+            fs::create_dir(&replacement).unwrap();
+            let app_root = AppDataRoot::from_path(root.to_path_buf());
+            let reference = PersistedUniversalActionRef {
+                target: Some(PersistableActionTargetRef::Folder {
+                    path: original.path.clone(),
+                }),
+                action_id: action_ids::RESULT_EXECUTE,
+            };
+            let hotfolder = HotFolderRulesStore::new(&app_root);
+            let mut radial_document = RadialDocument::starter();
+            match expected {
+                RepairFailureKind::ActiveRadialReference => {
+                    radial_document.menus[0].center_action =
+                        Some(ActionBinding::Persisted { action: reference });
+                    radial_document.menus[0].center_control = None;
+                }
+                RepairFailureKind::HotFolderAuthorization => {
+                    assert_eq!(
+                        hotfolder.load().status,
+                        crate::hotfolder::HotFolderLoadStatus::Missing
+                    );
+                    let configuration_fingerprint =
+                        ConfigurationFingerprint::of_serializable(&reference).unwrap();
+                    let rule = HotFolderRule::new(
+                        "Disabled authorization-bound fixture",
+                        root.join("watched"),
+                        RuleAction::RegisteredLauncherAction {
+                            reference,
+                            configuration_fingerprint,
+                        },
+                    );
+                    hotfolder.add_rule(0, rule).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let radial_path = root.join("radial.json");
+            let radial = Arc::new(RadialStore::at_path(&radial_path, radial_document).unwrap());
+            let hotfolder_path = hotfolder.path().to_path_buf();
+            let paths: Vec<_> = store_paths(root)
+                .into_iter()
+                .map(|(_, path)| path)
+                .chain([radial_path, hotfolder_path])
+                .collect();
+            let snapshot = || {
+                paths.iter().map(|path| match fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("could not read test store: {error}"),
+                }).collect::<Vec<_>>()
+            };
+            let before = snapshot();
+            let coordinator = TargetRepairCoordinator::new(root, radial, hotfolder);
+
+            let error = coordinator
+                .repair(RepairRequest::new(
+                    SelectedTarget::folder(original, 0),
+                    replacement,
+                ))
+                .unwrap_err();
+
+            assert_eq!(error.kind, expected);
+            assert_eq!(snapshot(), before);
+            assert!(!root.join(JOURNAL_FILE).exists());
+        }
+    }
+
+    #[test]
     fn target_repair_plan_rejects_malformed_related_store_without_mutating_bytes() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
