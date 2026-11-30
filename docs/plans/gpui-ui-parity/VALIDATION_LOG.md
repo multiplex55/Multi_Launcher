@@ -1114,3 +1114,7 @@ On the locked Windows executable, `cs replay-auto` expanded the saved automatic 
 ## P0.08 Windows foreground title probe
 
 The scoped Ctrl+Alt+F11 chord hid the locked GPUI launcher. The desktop controller did not reveal it when sending the chord from the owned Notepad document, including after focusing that document. No Snippet Run was dispatched, so this probe gives no evidence about title substitution. Reuse the previously verified measured-duration invocation when replaying the title path. The disposable processes were retired and the clipboard text was restored.
+
+## P0.08 Windows native Snippet Save and egui readback
+
+The locked GPUI executable opened the exact saved snippet via `cs edit replay-literal` and native Pop Out. Save persisted the replacement alias `replay-native-saved` and the exact body `Native saved Ω draft`. The prompted sibling retained its original fields. Search in the same GPUI process found the new alias. Explicit egui opened the same profile and found the exact renamed Edit result. Activating it opened the stock remembered native Snippets window, whose editor body was clipped in the capture. The saved catalog retained its post-Save SHA-256 through egui readback.
