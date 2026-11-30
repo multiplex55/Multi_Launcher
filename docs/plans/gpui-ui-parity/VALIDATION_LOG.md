@@ -1106,3 +1106,7 @@ On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6
 ## P0.08 Windows Snippets selection and history through rehosting
 
 On the same locked Windows executable, `cs edit replay-literal` opened the saved snippet. The attached editor replaced its text with `x` and selected it. Typing `y` directly after Pop Out replaced the selection. Ctrl+Z and Ctrl+Y restored `x` and `y` both before and after Dock without a source click. End and `z` appended to the retained draft after Dock. Cancel preserved the catalog SHA-256 and the disposable launcher exited.
+
+## P0.08 Windows Snippets automatic clipboard context
+
+On the locked Windows executable, `cs replay-auto` expanded the saved automatic clipboard placeholder into `Captured [Fixture Ω 97]` and published that exact Unicode text. History and Usage recorded one activation by alias without the captured text. The catalog SHA-256 remained unchanged and the original clipboard text was restored.
