@@ -14,3 +14,7 @@ The GPUI Windows candidate was built over `0076b43f3` with the attached frame, s
 - [GPUI Uppercase result](gpui/uppercase-result.jpg)
 
 The corrected candidate opened through Search, accepted both lines and displayed the correct uppercase preview. Its remaining structural differences are a full-width Pop Out control beneath a duplicate title, scattered stage and reset controls, and stacked effect buttons below the visible portion of the attached frame. Compact layout and native Dock/Pop Out acceptance remain open.
+
+The next candidate, built over `fb355b089`, moved the effect actions to a fixed horizontal footer and removed the duplicate heading. The locked Windows executable SHA-256 was `200FBF3C2CE46CA661E5189F5E21D80D8859548E1ADA9A315DC0B4229818A6DF`. The 1516 × 937 replay retained the two-line source, Uppercase stage and correct preview through native Pop Out and Dock. The stage controls still occupy separate rows, and compact sizing remains open.
+
+- [GPUI Uppercase result with fixed footer](gpui/uppercase-result-fixed-footer.jpg)

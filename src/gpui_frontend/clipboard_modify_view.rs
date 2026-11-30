@@ -416,12 +416,6 @@ impl ClipboardModifyView {
             session_epoch: self.mount.owner_identity(),
         }
     }
-    pub(super) fn floating_body_scroll_handle(&self) -> ScrollHandle {
-        self.floating_body_scroll.clone()
-    }
-    pub(super) fn popout_body_scroll_handle(&self) -> ScrollHandle {
-        self.popout_body_scroll.clone()
-    }
     fn active_body_scroll_handle(&self) -> ScrollHandle {
         if self.popout {
             self.popout_body_scroll.clone()
@@ -2349,7 +2343,6 @@ impl AttachedFrame {
             available,
         )?;
         let resize_focus = view.read(cx).floating_resize_focus_handle();
-        let body_scroll = view.read(cx).floating_body_scroll_handle();
         let Some(title_capture) = root.floating_workspace.reserve_capture(
             window_key,
             mount_identity,
@@ -2468,18 +2461,7 @@ impl AttachedFrame {
                     .min_h(px(0.0))
                     .min_w(px(0.0))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("clipboard-modify-floating-scroll")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .min_w(px(0.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&body_scroll)
-                            .child(view.clone()),
-                    )
+                    .child(view.clone())
                     .child(resize_handle),
             )
             .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
@@ -2784,7 +2766,6 @@ impl ClipboardModifyView {
             let consent_revision = self.source_revision;
             let cancel_preview = mount.clone();
             let preview_operation = self.preview.current_operation();
-            let close = mount.clone();
             panel =
                 panel.child(
                     div()
@@ -2840,22 +2821,6 @@ impl ClipboardModifyView {
                                             .is_some_and(|id| view.preview.cancel_if_current(id))
                                     {
                                         cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("cm-close")
-                                .label("Close")
-                                .disabled(self.blocked())
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if close.is_current() && close.matches(&view.mount) {
-                                        view.close(window, cx);
                                     }
                                 })),
                         ),
@@ -2947,13 +2912,7 @@ impl ClipboardModifyView {
     }
 
     #[inline(never)]
-    fn render_preview_and_effects(
-        &self,
-        mut panel: Stateful<Div>,
-        mount: &utility_mount::MountReceipt,
-        launcher_effect_pending: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_preview(&self, mut panel: Stateful<Div>) -> Stateful<Div> {
         if matches!(self.section, Section::Help | Section::ManageTemplates) {
             return panel;
         }
@@ -2996,28 +2955,31 @@ impl ClipboardModifyView {
                 .overflow_x_scroll()
                 .child(output.whitespace_nowrap())
         });
+        panel
+    }
+
+    #[inline(never)]
+    fn render_modify_footer(
+        &self,
+        mount: &utility_mount::MountReceipt,
+        launcher_effect_pending: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut footer = div().flex().flex_wrap().flex_shrink_0().gap_2().px_3().pb_3().pr_8();
         let effect_receipt = self.effect_receipt();
         let available = effect_receipt.is_some() && self.picker.is_none() && !launcher_effect_pending;
-        let apply_label = match self.section {
-            Section::Templates => "Apply Template",
-            Section::SavedPipelines => "Execute",
-            _ => "Apply",
-        };
         for (id, label, kind) in [
-            ("cm-apply", apply_label, EffectKind::Apply),
+            ("cm-apply", "Apply", EffectKind::Apply),
             ("cm-apply-close", "Apply and Close", EffectKind::ApplyClose),
             ("cm-copy-result", "Copy Result", EffectKind::Copy),
         ] {
-            if self.section != Section::Modify {
-                continue;
-            }
             let receipt = mount.clone();
             let focus = match kind {
                 EffectKind::Apply => &self.apply_focus,
                 EffectKind::ApplyClose => &self.apply_close_focus,
                 EffectKind::Copy => &self.copy_focus,
             };
-            panel = panel.child(
+            footer = footer.child(
                 Button::new(id)
                     .label(label)
                     .track_focus(focus)
@@ -3031,7 +2993,22 @@ impl ClipboardModifyView {
                     })),
             );
         }
-        panel
+        let close = mount.clone();
+        let section_revision = self.section_revision;
+        footer.child(
+            Button::new("cm-close")
+                .label("Cancel")
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if close.is_current()
+                        && close.matches(&view.mount)
+                        && view.section == Section::Modify
+                        && view.section_revision == section_revision
+                        && !view.blocked()
+                    {
+                        view.close(window, cx);
+                    }
+                })),
+        )
     }
 }
 
@@ -3074,7 +3051,7 @@ impl Render for ClipboardModifyView {
             .is_some_and(|root| root.read(cx).external_launch.clipboard_effect_pending());
         let section_revision = self.section_revision;
         let key_mount = mount.clone();
-        let mut panel = div()
+        let shell = div()
             .id("clipboard-modify")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -3182,28 +3159,32 @@ impl Render for ClipboardModifyView {
                     }
                 }
             }))
-            .w_full()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        let mut panel = div()
+            .id("cm-body-scroll")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.active_body_scroll_handle())
             .gap_2()
-            .p_3()
-            .child(Label::new(match self.section {
-                Section::Modify => "Clipboard Modify — Modify",
-                Section::Templates => "Clipboard Modify — Templates",
-                Section::SavedPipelines => "Clipboard Modify — Saved Pipelines",
-                Section::Help => "Clipboard Modify — Help",
-                Section::ManageTemplates => "Clipboard Modify — Manage Templates",
-                Section::ManagePipelines => "Clipboard Modify — Manage Pipelines",
-            }));
+            .p_3();
         let rehost_mount = mount.clone();
-        panel = panel.child(Button::new("cm-rehost")
+        panel = panel.child(div().flex().justify_end().child(Button::new("cm-rehost")
             .label(if self.popout { "Dock" } else { "Pop Out" })
             .disabled(self.rehosting || self.pending_editor_transfer.is_some() || self.reading || self.effect_pending.is_some() || self.management.pending.is_some())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if rehost_mount.is_current() && rehost_mount.matches(&view.mount) {
                     let _ = view.request_rehost(!view.popout, window, cx);
                 }
-            })));
+            }))));
         if self.lost_source_recovery_failed && self.pending_editor_transfer.is_some() {
             let retry_mount = mount.clone();
             panel = panel.child(
@@ -3280,9 +3261,9 @@ impl Render for ClipboardModifyView {
             if let Some(feedback) = &self.feedback {
                 panel = panel.child(Label::new(feedback.clone()));
             }
-            return panel;
+            return shell.child(panel);
         }
-        let mut tabs = div().flex().gap_2();
+        let mut tabs = div().flex().flex_wrap().gap_2();
         for (id, label, section) in [
             ("cm-tab-modify", "Modify", Section::Modify),
             ("cm-tab-template", "Templates", Section::Templates),
@@ -3323,7 +3304,9 @@ impl Render for ClipboardModifyView {
             panel = panel.child(Label::new(LAUNCHER_EFFECT_WAIT));
         }
         if self.section == Section::Modify {
-            panel = panel.child(Textarea::new(&self.source).aria_label("Clipboard Modify source"));
+            panel = panel
+                .child(Label::new("Source"))
+                .child(Textarea::new(&self.source).aria_label("Clipboard Modify source"));
             let reload = mount.clone();
             let reset = mount.clone();
             panel = panel.child(
@@ -3383,7 +3366,14 @@ impl Render for ClipboardModifyView {
             view: cx.entity(),
             mount: mount.clone(),
         });
-        self.render_preview_and_effects(panel, &mount, launcher_effect_pending, cx)
+        if self.section == Section::Modify {
+            let body = self.render_preview(panel.child(Label::new("Result")));
+            shell
+                .child(body)
+                .child(self.render_modify_footer(&mount, launcher_effect_pending, cx))
+        } else {
+            shell.child(self.render_preview(panel))
+        }
     }
 }
 #[derive(IntoElement)]

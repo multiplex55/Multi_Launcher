@@ -2920,3 +2920,7 @@ The stock Customize dashboard catalog entry now resolves to the existing Setting
 ## P0.07 Clipboard Modify attached render recovery
 
 The Windows `cm` Search route reached the attached view but overflowed the main stack while rendering section content. A second overflow appeared after adding the first stage. Frame construction, section content and checked stage rows now run at separate GPUI render boundaries. The retained editor and original Search dispatch are used. The locked launcher build passed in 47.20 seconds. The owned Windows replay opened the attached tool, entered two synthetic lines, added Uppercase, displayed the correct preview and closed. Compact toolbar and footer placement and native Dock/Pop Out remain open. [Paired Windows evidence](evidence/visual/clipboard-modify/README.md)
+
+## P0.07 Clipboard Modify fixed footer
+
+Clipboard Modify now owns the body scroll handles in both presentations so its four primary actions stay visible below the body. The locked build passed in 31.98 seconds. Windows replay verified the uppercase preview and retention of the source, stage and result through Pop Out and Dock. Toolbar grouping, compact resizing and clipboard write acceptance remain open. [Paired Windows evidence](evidence/visual/clipboard-modify/README.md)

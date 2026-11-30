@@ -527,7 +527,6 @@ impl HostedUtility for super::clipboard_modify_view::ClipboardModifyView {
         )
     }
     fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { let _ = super::clipboard_modify_view::ClipboardModifyView::cancel_editor_transfer(self, ticket, source); }
-    fn outer_scroll(&self) -> Option<ScrollHandle> { Some(self.popout_body_scroll_handle()) }
     fn close_blocked(&self, _: &App) -> bool { self.blocks_close() }
     fn popout(&self) -> bool { self.popout }
     fn fenced(&self) -> bool { self.admission.is_fenced() }
