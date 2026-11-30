@@ -1220,3 +1220,7 @@ The locked Windows candidate opened the attached manager from `mg edit`. Add and
 ## P0 Windows three-tool floating workspace
 
 The Windows launcher at 1516 × 937 opened Hash Generator, an exact Markdown Note and Timer in succession through Search. The accessibility tree exposed all three attached frames in the same root. Popping out Timer created a separate native window while the Hash and Note frames stayed mounted. Dock retired the native Timer and returned the third attached frame. The launcher exited after the replay. Concurrent movement, geometry and focus arbitration were outside this replay.
+
+## G04 Windows Hash editor history through rehosting
+
+On the locked Windows executable used for the three-tool workspace, Hash opened attached with focus in Text. A selected `x` survived Pop Out and direct typing replaced it with `y`. Ctrl+Z and Ctrl+Y restored the exact values before and after Dock without clicking the editor. End followed by `z` appended to the docked draft. Dock retired the native window and the disposable launcher exited after closing the tool.
