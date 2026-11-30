@@ -1066,3 +1066,7 @@ On the same locked Windows artifact and mixed fixture, Save Omni Search in the n
 ## P0.06 Windows Omni Note, Todo and Calendar visibility
 
 The locked Windows artifact with SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0` returned the Note, Todo and Calendar Search rows together under `o OmniToggleReplay`. Native Settings Save independently omitted each category while keeping the other two rows and query intact. Restoring each option returned its row without restarting. The Calendar restoration also survived a restart. The saved options finished enabled, all three source files retained their original SHA-256 hashes, and both replay processes exited.
+
+## P0.07 Windows Clipboard Modify Load, Apply and Undo
+
+On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, `cm` opened the attached Modify pane with the known Windows clipboard text `Gpui cLip 17` in Source. Adding Uppercase yielded the exact preview `GPUI CLIP 17`. Apply published that preview to the system clipboard. After closing the pane, the stock `cm undo` Search result restored the exact mixed-case source. The previous Windows clipboard text was restored after the replay.
