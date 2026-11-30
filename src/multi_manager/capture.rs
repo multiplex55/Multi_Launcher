@@ -97,6 +97,7 @@ pub enum CaptureStartError {
 #[derive(Clone, Copy)]
 pub enum CaptureMode {
     HookRequired,
+    HookRequiredWithSkip,
     HookOrPolling,
 }
 
@@ -319,7 +320,7 @@ pub fn start_capture_session_with_wake(
                 if control.cancel.load(Ordering::Acquire) {
                     return Err(CaptureStartError::Cancelled);
                 }
-                if matches!(mode, CaptureMode::HookRequired) {
+                if !matches!(mode, CaptureMode::HookOrPolling) {
                     return Err(CaptureStartError::NativeUnavailable);
                 }
                 warn!(error = %err, "capture hook install failed; falling back to polling");
@@ -327,7 +328,7 @@ pub fn start_capture_session_with_wake(
         }
     }
     #[cfg(any(not(windows), test))]
-    if matches!(mode, CaptureMode::HookRequired) {
+    if !matches!(mode, CaptureMode::HookOrPolling) {
         return Err(CaptureStartError::NativeUnavailable);
     }
     let mut session = start_polling_capture_session(wake, control);
@@ -569,7 +570,7 @@ mod windows_backend {
                                 current_snapshot(),
                             )))),
                             ready: Arc::new(AtomicBool::new(false)),
-                            allow_skip: matches!(mode, CaptureMode::HookOrPolling),
+                            allow_skip: !matches!(mode, CaptureMode::HookRequired),
                         },
                         lifecycle,
                     });

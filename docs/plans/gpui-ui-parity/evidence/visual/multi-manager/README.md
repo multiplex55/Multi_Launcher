@@ -43,3 +43,7 @@ The November 30 locked Windows artifact built from `bc26e4373` with Refresh Titl
 ## Per-member recapture
 
 The November 30 locked Windows artifact built from `35ccb7be7` with the per-member recapture change had SHA-256 `9D4703D6BB034C9DE89C6C8AEDC5E9FB0755D70F81564B49872387D3E3E1732C`. In the compact attached frame, Recapture window 1 armed the checked hook. Synthetic Enter was sent only after confirming the owned replacement window was foreground. The draft still contained exactly one member and the store retained the original title until Save. Save persisted the replacement title and preserved the original alias and Home and Target rectangles. Recapture All and queue skip and cancellation remain open.
+
+## Recapture All queue
+
+The November 30 locked Windows artifact built from `afb63f34b` with Recapture All applied had SHA-256 `637E9E31A5377C86935D85151183A571826EEA029A06D6179596BEA4308B5E9C`. The disposable workspace contained two missing members. With the owned replacement window in the foreground, synthetic S skipped the first member and synthetic Enter recaptured the second. Saving persisted exactly two members. The first retained its original title, and the second kept its alias and gained the replacement title. A second queue ended on synthetic Escape and the workspace remained Saved. The queue displays the capture controls and key guidance. A per-member progress label and Capture Multiple Windows remain open.

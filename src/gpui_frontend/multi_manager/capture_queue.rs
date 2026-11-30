@@ -1,0 +1,72 @@
+//! Ordered recapture of enabled workspace members without current native bindings.
+use super::*;
+use multi_launcher::window_catalog::native_window_identity;
+
+impl MultiManagerView {
+    #[inline(never)]
+    pub(super) fn render_recapture_all(&self, cx: &mut Context<Self>) -> Button {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        Button::new("mm-recapture-all")
+            .label("Recapture All")
+            .small()
+            .disabled(self.pending || self.snapshot.is_none() || !self.capture_available(cx))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount) && revision == view.revision {
+                    view.start_recapture_queue(window, cx);
+                }
+            }))
+    }
+
+    fn start_recapture_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending || self.recapture_queue.is_some() || !self.current(window, cx) {
+            return;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.disabled
+                || !row.valid
+                || row.id.is_empty()
+                || self.rows.iter().filter(|other| other.id == row.id).count() != 1
+            {
+                continue;
+            }
+            for (member, entry) in row.windows.iter().enumerate() {
+                if !entry.disabled
+                    && !self
+                        .member_native(index, row, member)
+                        .is_some_and(|native| native_window_identity(native.hwnd) == Some(native))
+                {
+                    queue.push_back((index, member));
+                }
+            }
+        }
+        if queue.is_empty() {
+            self.message = Some("No invalid or missing window bindings to recapture.".into());
+            cx.notify();
+            return;
+        }
+        self.focus.focus(window, cx);
+        self.recapture_queue = Some(queue);
+        self.advance_recapture_queue(window, cx);
+    }
+
+    pub(super) fn advance_recapture_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self
+            .recapture_queue
+            .as_mut()
+            .and_then(|queue| queue.pop_front());
+        if let Some((index, member)) = next
+            && let Some(row) = self.rows.get(index).cloned()
+        {
+            self.capture_window(index, &row, self.revision, Some(member), true, window, cx);
+            if self.pending {
+                return;
+            }
+            self.message = Some("Recapture queue stopped before its next member.".into());
+        }
+        self.recapture_queue = None;
+        self.settle_wait(cx);
+        cx.notify();
+    }
+}
