@@ -38,3 +38,7 @@ The compact browse candidate built over `1ce2a31b5` used SHA-256 `EEA33462F8E43B
 On the same compact candidate, Edit opened at approximately 466 × 388 physical pixels. Scrolling exposed the multiline Text editor and Save, Test / Preview and Cancel. A synthetic replacement entered in Text was discarded with Cancel. The original saved row returned to Browse and the fixture store stayed byte-exact.
 
 - [GPUI compact editor and actions](gpui/edit-snippet-compact.jpg)
+
+With 18 synthetic rows on the same compact candidate, the list scrolled to `demo-18` inside the approximately 466 × 388 frame. Filter and the bottom browse actions were visible alongside the last rows. Filtering by `demo-18` excluded neighboring rows and Edit opened the exact alias and body. The fixture stayed byte-exact.
+
+- [GPUI compact long list after scrolling](gpui/saved-list-long-compact.jpg)
