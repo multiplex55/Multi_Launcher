@@ -7442,6 +7442,7 @@ impl RootWindow {
 
     fn capture_restart_snapshot(
         &mut self,
+        allow_multi_manager_save: bool,
         cx: &mut Context<Self>,
     ) -> Result<RestartSnapshot, String> {
         if self.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(dashboard_editor::WAIT.into()); }
@@ -7463,7 +7464,11 @@ impl RootWindow {
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(quick_notes::WAIT.into()); }
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
         if !self.note_retiring_windows.is_empty() { return Err("A Note Editor native window has not retired.".into()); }
-        if self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(multi_manager::WAIT.into()); }
+        if !allow_multi_manager_save
+            && self.multi_manager_view.as_ref().is_some_and(|view| view.read(cx).blocks_close())
+        {
+            return Err(multi_manager::WAIT.into());
+        }
         if self.multi_manager_paths.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(multi_manager_paths::WAIT.into()); }
         if self.multi_manager_paths_uncertain { return Err("Cancel MultiManager paths, close and manually relaunch to reconcile.".into()); }
         if self.calculation_pad_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()) { return Err(calculation_pad::WAIT.into()); }
@@ -7962,7 +7967,8 @@ impl RootWindow {
             return false;
         }
 
-        let snapshot = match self.capture_restart_snapshot(cx) {
+        let workspace_draft = self.multi_manager_restart_draft(cx);
+        let snapshot = match self.capture_restart_snapshot(workspace_draft.is_some(), cx) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.restart_admission.cancel_confirmation();
@@ -7989,7 +7995,10 @@ impl RootWindow {
             return false;
         }
 
-        let description = describe_restart_drafts(&snapshot.drafts);
+        let mut description = describe_restart_drafts(&snapshot.drafts);
+        if workspace_draft.is_some() {
+            description.push_str(" MultiManager workspace changes will be saved before restarting.");
+        }
         let expected_drafts = snapshot.drafts;
         let root = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -8020,6 +8029,20 @@ impl RootWindow {
                 })
                 .on_ok(move |_, _, app| {
                     let _ = root_for_accept.update(app, |root, cx| {
+                        if let Some(draft) = workspace_draft {
+                            if root.multi_manager_restart_draft(cx) == Some(draft) {
+                                root.defer_restart_for_multi_manager_workspace(
+                                    context_for_accept.clone(),
+                                    expected_drafts_for_accept.clone(),
+                                    cx,
+                                );
+                            } else {
+                                root.restart_admission.cancel_confirmation();
+                                root.restart_status = Some("The MultiManager workspace changed after confirmation opened. Review it and confirm restart again.".into());
+                                cx.notify();
+                            }
+                            return;
+                        }
                         if !root.defer_restart_for_multi_manager_bindings(
                             context_for_accept.clone(),
                             expected_drafts_for_accept.clone(),
@@ -8065,7 +8088,7 @@ impl RootWindow {
         expected_drafts: &RestartDrafts,
         cx: &mut Context<Self>,
     ) -> Result<AcceptedRestart, String> {
-        let snapshot = self.capture_restart_snapshot(cx)?;
+        let snapshot = self.capture_restart_snapshot(false, cx)?;
         if &snapshot.drafts != expected_drafts {
             return Err(
                 "A GPUI editor changed after the confirmation opened. Review its current draft and confirm the egui restart again."
