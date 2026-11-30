@@ -9,3 +9,7 @@ Settings → Edit Settings → Pop Out opened Settings at 642 × 485 physical pi
 On November 30, 2026, the dark 642 × 485 native Settings window opened from `settings preserve command` in the 1516 × 937 launcher. Both Paste Sequence shortcuts were disabled. After selecting the Search settings result, the Actions and Feedback section and its scoped Save control were reachable without maximizing. Toggling Preserve and saving persisted the exact Boolean. Dock retained the controls in the attached editor. The source is in this checkpoint and the locked artifact SHA-256 is `2B45EA313FC5E3953BEEC570CC28472558BA9366E5CE9B66A35ECACDE68AB4C0`.
 
 - [Compact native Actions and Feedback](gpui/compact-actions-feedback.jpg)
+
+The Search & Results section uses the same bounded-scroll layout. On November 30, 2026, `settings autocomplete` opened the attached editor, then Pop Out transferred it to the 642 × 485 native window. Selecting Query autocomplete revealed Search & Results, where the option could be changed. Scrolling the section exposed Save Search Settings without maximizing, and Save persisted `query_autocomplete: false`. The locked artifact built in 25.43 seconds from this checkpoint with SHA-256 `AD1A00539F8F123F6BCD4AE40571B416BAEFF526402F03BDF84DB06746C91D75`. The disposable profile used the same dark launcher and had both Paste Sequence shortcuts disabled.
+
+- [Search Settings Save at compact native size](gpui/compact-search-save.jpg)

@@ -991,6 +991,7 @@ impl Render for SearchSettings {
             .when(self.draft.is_none(), |panel| panel.track_focus(&self.focus))
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .max_h(px(350.0))
             .overflow_y_scroll()
