@@ -4,6 +4,7 @@ use multi_launcher::settings_editor::catalog::{SettingsCatalog, ids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
+    DashboardEditor,
     LauncherHotkey,
     OmniCategories,
     Autocomplete,
@@ -33,6 +34,7 @@ pub(super) enum Target {
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
         Some(match id {
+            ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
             "plugin.omni_search.included_categories" => Self::OmniCategories,
             ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
@@ -352,7 +354,9 @@ impl SettingsNavigation {
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
-                let available = if target == Target::OmniCategories {
+                let available = if target == Target::DashboardEditor {
+                    root.settings_dashboard_action_available(cx)
+                } else if target == Target::OmniCategories {
                     root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus())
                 } else if target == Target::LauncherHotkey {
                     root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus())
@@ -413,7 +417,9 @@ fn navigate(
         return;
     }
     let state = root_entity.read(app);
-    let target_live = if target == Target::OmniCategories {
+    let target_live = if target == Target::DashboardEditor {
+        state.settings_dashboard_action_available(app)
+    } else if target == Target::OmniCategories {
         state.settings_omni.as_ref().is_some_and(|view| view.read(app).can_focus())
     } else if target == Target::LauncherHotkey {
         state.settings_hotkey.as_ref().is_some_and(|view| view.read(app).can_focus())
@@ -497,6 +503,12 @@ fn navigate(
                 .iter()
                 .any(|entry| Target::from_id(entry.id.as_str()) == Some(target))
             {
+                return;
+            }
+            if target == Target::DashboardEditor {
+                if root.settings_dashboard_action_available(cx) {
+                    root.settings_dashboard_focus_handle.focus(window, cx);
+                }
                 return;
             }
             let focused = if target == Target::OmniCategories {
@@ -713,6 +725,13 @@ mod tests {
         for (query, expected) in [("follow mouse", Target::FollowMouse), ("use static position", Target::StaticPosition), ("static position x", Target::StaticX), ("static window height", Target::StaticHeight)] {
             assert!(catalog.search(query).iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(expected)));
         }
+    }
+
+    #[test]
+    fn dashboard_search_routes_to_customize_action() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        assert!(catalog.search("dashboard").into_iter()
+            .any(|entry| super::Target::from_id(entry.id.as_str()) == Some(super::Target::DashboardEditor)));
     }
 
     #[test]

@@ -2912,3 +2912,7 @@ The checked native Settings show path now applies factory bounds when the profil
 Diagnostics isolated the cold Pop Out rejection to the initial filter focus. The launcher had raised the attached frame after focusing the filter, replacing that focus before the remembered transition could validate it. Opening now raises the frame first and expressly focuses the filter last. The exact mount, native foreground and focus checks stay in force.
 
 The locked launcher build passed in 66 seconds. A fresh Windows process with Settings Pop Out recorded opened native Settings directly from Edit Settings, restored the 642 × 485 window at its saved origin (805, 610), and accepted immediate typing into Search settings. The Settings window and launcher closed cleanly. Named Search entry, mixed-DPI and hidden-launcher scenarios retain their separate verification.
+
+### P0.14 Settings Search locates Customize Dashboard
+
+The stock Customize dashboard catalog entry now resolves to the existing Settings action. Navigation focuses that control through the current Settings operation receipt and rechecks that the action is available. The locked Windows build passed in 46.73 seconds. In the disposable native Settings window, typing dashboard showed the match, the first Enter focused Customize Dashboard, and the next Enter opened the separate native Dashboard Editor. The original Settings window remained open. Both windows and the launcher closed cleanly. Focused Nextest run a70bd1fc-7218-4eae-a606-d23648aac43a passed the catalog mapping test.

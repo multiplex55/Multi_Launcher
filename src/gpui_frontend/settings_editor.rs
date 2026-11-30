@@ -545,6 +545,7 @@ impl RootWindow {
             metrics,
             palette,
             settings_owner_focus_handle: self.settings_owner_focus_handle.clone(),
+            dashboard_focus: self.settings_dashboard_focus_handle.clone(),
             visibility_revision: self.root_visibility.request_revision.load(Ordering::Acquire),
         })
     }
@@ -597,6 +598,7 @@ pub(super) struct SettingsEditorPanel {
     pub metrics: multi_launcher::gui::theme::ThemeMetrics,
     pub palette: multi_launcher::gui::theme::SemanticPalette,
     pub settings_owner_focus_handle: FocusHandle,
+    pub dashboard_focus: FocusHandle,
     pub visibility_revision: u64,
 }
 
@@ -654,6 +656,7 @@ impl RenderOnce for SettingsEditorPanel {
             .child(
                 Button::new("settings-customize-dashboard")
                     .label("Customize Dashboard")
+                    .track_focus(&self.dashboard_focus)
                     .disabled(self.busy)
                     .on_click(move |_, window, app| {
                         let _ = dashboard_root.update(app, |root, cx| {

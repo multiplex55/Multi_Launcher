@@ -2378,6 +2378,10 @@ impl RootWindow {
         Ok(())
     }
 
+    pub(super) fn settings_dashboard_action_available(&self, cx: &App) -> bool {
+        !self.settings_transition_busy(cx) && !self.restart_admission.is_fenced()
+    }
+
     fn settings_transition_busy(&self, cx: &App) -> bool {
         self.settings_host.transition_pending()
             || self.settings_host.recovery_pending()
