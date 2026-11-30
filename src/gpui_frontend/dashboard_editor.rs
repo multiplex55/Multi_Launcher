@@ -689,6 +689,26 @@ impl Editor {
         controls
     }
 
+    fn select_slot(
+        &mut self,
+        token: SlotToken,
+        receipt: &utility_mount::MountReceipt,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mount_is_current(receipt)
+            && self.revision == revision
+            && !self.busy
+            && !self.unverified
+            && self.current(window, cx)
+            && !window.has_active_dialog(cx)
+        {
+            self.selected = Some(token);
+            cx.notify();
+        }
+    }
+
     #[inline(never)]
     fn slot_list(
         &self,
@@ -719,16 +739,7 @@ impl Editor {
                 .disabled(disabled)
                 .selected(self.selected == Some(token))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current()
-                        && receipt.matches(&view.mount)
-                        && view.revision == epoch
-                        && !view.busy
-                        && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                    {
-                        view.selected = Some(token);
-                        cx.notify();
-                    }
+                    view.select_slot(token, &receipt, epoch, window, cx);
                 })),
             );
         }
@@ -889,6 +900,10 @@ impl Editor {
                 cols: draft.grid.cols,
                 slots: draft.slots.clone(),
                 selected: self.selected,
+                editor: cx.weak_entity(),
+                receipt: self.mount.clone(),
+                revision: self.revision,
+                disabled: self.busy || self.unverified,
             });
         }
         preview
@@ -980,6 +995,10 @@ struct PreviewGrid {
     cols: u8,
     slots: Vec<PaintedSlot>,
     selected: Option<SlotToken>,
+    editor: WeakEntity<Editor>,
+    receipt: utility_mount::MountReceipt,
+    revision: u64,
+    disabled: bool,
 }
 
 impl RenderOnce for PreviewGrid {
@@ -1015,31 +1034,47 @@ impl RenderOnce for PreviewGrid {
                     .bg(border),
             );
         }
-        for slot in self.slots {
-            let selected = self.selected == Some(slot.token);
-            preview = preview.child(
-                div()
-                    .absolute()
-                    .left(gpui::relative(slot.col as f32 / cols))
-                    .top(gpui::relative(slot.row as f32 / rows))
-                    .w(gpui::relative(f32::from(slot.col_span.max(1)) / cols))
-                    .h(gpui::relative(f32::from(slot.row_span.max(1)) / rows))
-                    .bg(appearance::to_hsla(palette.panel_surface))
-                    .border_1()
-                    .border_color(if selected {
-                        appearance::to_hsla(palette.focus)
-                    } else {
-                        border
-                    })
-                    .overflow_hidden()
-                    .px_1()
-                    .child(Label::new(slot.widget).id(SharedString::from(format!(
-                        "dashboard-preview-slot-{:?}",
-                        slot.token
-                    )))),
-            );
+        for slot in &self.slots {
+            preview = preview.child(self.tile(slot, rows, cols));
         }
         preview
+    }
+}
+
+impl PreviewGrid {
+    #[inline(never)]
+    fn tile(&self, slot: &PaintedSlot, rows: f32, cols: f32) -> Div {
+        let editor = self.editor.clone();
+        let receipt = self.receipt.clone();
+        let revision = self.revision;
+        let token = slot.token;
+        div()
+            .absolute()
+            .left(gpui::relative(slot.col as f32 / cols))
+            .top(gpui::relative(slot.row as f32 / rows))
+            .w(gpui::relative(f32::from(slot.col_span.max(1)) / cols))
+            .h(gpui::relative(f32::from(slot.row_span.max(1)) / rows))
+            .overflow_hidden()
+            .child(
+                Button::new(SharedString::from(format!(
+                    "dashboard-preview-slot-{token:?}"
+                )))
+                .label(slot.widget.clone())
+                .accessibility_label(format!(
+                    "Select {} at row {}, column {}",
+                    slot.widget, slot.row, slot.col
+                ))
+                .small()
+                .w_full()
+                .h_full()
+                .selected(self.selected == Some(token))
+                .disabled(self.disabled)
+                .on_click(move |_, window, app| {
+                    let _ = editor.update(app, |view, cx| {
+                        view.select_slot(token, &receipt, revision, window, cx);
+                    });
+                }),
+            )
     }
 }
 

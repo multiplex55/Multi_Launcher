@@ -2876,3 +2876,7 @@ The attached editor now shows the working grid, occupied cells, spans and select
 ### P1.02 Dashboard preview validation feedback
 
 The open preview uses the canonical draft validator to report placement errors before Save. The locked launcher build passed in 37.35 seconds. A Windows 1516 × 937 replay reduced a populated grid from three columns to two and showed “Dashboard slot exceeds the grid.” Restoring the column cleared the warning immediately. Discard and shutdown left the saved grid at 4 × 3. Collision-specific highlighting and drag editing remain open.
+
+### P1.02 Dashboard preview tile selection
+
+Preview tiles expose named buttons and use the same checked selection as the slot list, bound to the active host, mount and draft revision. The locked launcher build passed in 37.14 seconds. At 1516 × 937 on Windows, selecting Pinned Commands in the preview highlighted that tile and exposed its placement controls. Save stayed disabled and the editor closed cleanly without a discard prompt. Direct drag remains open.
