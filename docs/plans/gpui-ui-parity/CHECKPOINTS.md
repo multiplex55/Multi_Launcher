@@ -1801,6 +1801,8 @@ Independent review checked admission, canonical writes, partial success, owner c
 
 Stage 2. Live cross-window Explorer replay remains open at matched 1516 × 937, including visible background delivery, drag-away, protected draft, modal and changed owner, exact shortcut staging, and Folder/Alias readback from egui. The paired owned profiles and mixed-path fixtures are prepared. Continue P0.06 Omni Search.
 
+Windows controller recheck confirmed that both available native UI interfaces scope drag coordinates to one selected window or screenshot. Neither exposes a cross-window drag or independent mouse-down, move and mouse-up operations. The earlier Explorer controller rejected the out-of-window endpoint before delivery. A physical drag or a controller with desktop-wide drag support is needed for this replay. The transport and focused-test evidence above retains its original scope.
+
 ### P0.06 checked Omni Search
 
 The shared stock projection retains source identity before first-source deduplication. GPUI uses the same parser, app index and category order for saved and indexed apps, Folders and Bookmarks. Search carries exact source identity through ranking. The existing launch owners check the current target before the effect. A watched Folder or Bookmark update can refresh the active Omni query even when the previous results were empty. Notes, Todo and Calendar sources and the Omni category editor remain open.
