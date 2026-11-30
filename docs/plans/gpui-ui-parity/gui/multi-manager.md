@@ -18,7 +18,7 @@ Windows replay verified the desktop distinction in explicit placement. Send All 
 
 GPUI starts one launcher-lifetime hotkey poller from the configured workspace path. It loads the canonical catalog, reuses shared chord admission and Toggle behavior, and checks exact source bytes and native identities before movement. The capture reservation prevents concurrent activation and capture. Unsaved drafts have no effect. Saving a reset, disabling the provider, or changing the workspace source retires the corresponding runtime authority.
 
-Windows replay verified saved chord Home and Target movement, disabled runtime, capture suppression, and the transition from unsaved reset to saved removal. Live rotation exchanged two owned windows between saved slots. The toolbar shows the last workspace handled by the runtime. Cross-desktop activation remains open. [Native hotkey replay](../evidence/visual/multi-manager/README.md#live-workspace-hotkey)
+Windows replay verified saved chord Home and Target movement, disabled runtime, capture suppression, and the transition from unsaved reset to saved removal. Live rotation exchanged two owned windows between saved slots. The toolbar shows the last workspace handled by the runtime. A live chord also verified transfer and Target geometry on a bound desktop. [Native hotkey replay](../evidence/visual/multi-manager/README.md#live-workspace-hotkey) [Cross-desktop replay](../evidence/visual/multi-manager/README.md#cross-desktop-hotkey-activation)
 
 ## Settings and persistence
 

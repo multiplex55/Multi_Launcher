@@ -161,4 +161,8 @@ The locked Windows artifact from `654c870d7` with binding evidence carried acros
 
 ## Target bound to another desktop
 
-The same locked Windows artifact was replayed with Alpha on the current desktop and its workspace bound to a different existing desktop. Reconnect matched exactly one window. The stock `mm send all home` moved Alpha from (1070,600) to its current-desktop Home at (780,450), retaining its 420 × 240 size. The expanded workspace's Move to Target reported zero moved and one skipped. Native rectangle readback confirmed that Alpha stayed at Home. The fixture was restored. Cross-desktop hotkey activation remains open.
+The same locked Windows artifact was replayed with Alpha on the current desktop and its workspace bound to a different existing desktop. Reconnect matched exactly one window. The stock `mm send all home` moved Alpha from (1070,600) to its current-desktop Home at (780,450), retaining its 420 × 240 size. The expanded workspace's Move to Target reported zero moved and one skipped. Native rectangle readback confirmed that Alpha stayed at Home. The fixture was restored.
+
+## Cross-desktop hotkey activation
+
+The same locked Windows artifact replayed the owned Alpha window with a saved Ctrl+Alt+F10 chord and an adjacent desktop bound to the workspace. The first 120 ms chord moved Alpha to (780,450) on the original desktop. After refocusing the launcher, the second chord moved Alpha to the bound desktop, switched Windows to that desktop, and placed Alpha at (900,510). Native readback reported both rectangles at 420 × 240. The original desktop was made current again, both test processes closed, and the profile was restored.
