@@ -1102,3 +1102,7 @@ On the locked Windows artifact, the attached Modify pane loaded `Close mIx 83` a
 ## P0.08 Windows Snippets Run and Fill
 
 On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, Search Run copied both lines of the exact literal Unicode snippet. The separate prompted result opened Fill with a required Name field. Entering River rendered `Hello River`, and Copy published that exact text and retired the prompt. Each operation recorded one alias-only History entry and one Usage count. The source catalog retained its SHA-256, the disposable launcher exited, and the original clipboard text was restored.
+
+## P0.08 Windows Snippets selection and history through rehosting
+
+On the same locked Windows executable, `cs edit replay-literal` opened the saved snippet. The attached editor replaced its text with `x` and selected it. Typing `y` directly after Pop Out replaced the selection. Ctrl+Z and Ctrl+Y restored `x` and `y` both before and after Dock without a source click. End and `z` appended to the retained draft after Dock. Cancel preserved the catalog SHA-256 and the disposable launcher exited.
