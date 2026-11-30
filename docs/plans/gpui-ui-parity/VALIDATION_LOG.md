@@ -1074,3 +1074,7 @@ On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6
 ## P0.07 Windows Clipboard Modify changed-clipboard review
 
 On the same locked Windows executable, the attached Modify pane loaded `Review sOurce 29` and previewed `REVIEW SOURCE 29`. After a separate process replaced the clipboard with `External cHange 41`, Apply opened the changed-clipboard review. Cancel preserved the external text. Retrying Apply and explicitly selecting Overwrite clipboard published the exact preview. The stock `cm undo` Search action restored the external text displaced by the confirmed overwrite. The original Windows clipboard text was restored after the replay.
+
+## P0.07 Windows Clipboard Modify Copy Result
+
+On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, the attached pane loaded two mixed-case lines from the Windows clipboard. After an Uppercase stage, Copy Result published both complete transformed lines with their original CRLF separator. The pane remained open with the mixed-case Source and uppercase Preview intact. The disposable launcher exited and the original Windows clipboard text was restored.
