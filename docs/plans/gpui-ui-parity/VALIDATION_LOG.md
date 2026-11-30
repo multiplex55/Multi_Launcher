@@ -1172,3 +1172,7 @@ The locked Windows candidate from the MultiManager preference change opened an u
 ## P0.11 Windows Calculation Pad result copy
 
 The attached Pad on the locked Windows launcher evaluated `12345 * 810` and Copy Result published the exact text `9999450`. Group digits and Apply format persisted the display preference and redrew the result as `9,999,450`. Copy Formatted Result published that exact grouped text. The original clipboard text was restored and Discard closed the unsaved pad. In combination with the paired structural captures, saved document readback, manual and automatic evaluation, and checked editor transfer, this establishes the ordinary Stage 3 workflow.
+
+## P0.16 Windows Temporary File creation and Shell handoff
+
+The locked Windows GPUI candidate used an isolated `ML_TMP_DIR`. `tmp new Café Replay 119` published an empty `temp_Café Replay 119.txt` and the registered Windows editor opened that exact path. Saving a synthetic sentinel in the editor wrote to that file. `tmp create Café Replay 119` opened the separate empty `temp_Café Replay 119_1.txt`, preserving the first file and the unrelated witness hash. History recorded one click for each exact query and the same stock command action. Both disposable editor tabs and the launcher closed.
