@@ -57,3 +57,7 @@ All six sections move through the shared retained utility host. The current sour
 Clipboard Modify uses the canonical `clipboard-modify` presentation and native geometry key. A remembered Pop Out waits for the exact active host before starting its first protected Load. A docked fallback reveals the current pane when the launcher regains foreground. Repeated Search opens target the existing popup. Dock waits for the root focus acknowledgment before retiring the popup.
 
 Checked editor transfer has focused evidence. Native caret, Undo and Redo, scroll and focus replay remains open, along with matched clipboard behavior, Settings parent behavior, pins and full scoped Jump. [Editor rehosting checkpoint](../CHECKPOINTS.md#p007-and-p008-checked-native-editor-rehosting) [Retained host checkpoint](../CHECKPOINTS.md#g13-clipboard-modify-remembered-dock-and-pop-out)
+
+## Visual reference
+
+The [stock Windows Uppercase scenario](../evidence/visual/clipboard-modify/README.md) records the attached layout, synthetic source and result. The paired GPUI replay remains open.
