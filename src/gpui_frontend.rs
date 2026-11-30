@@ -8961,10 +8961,10 @@ impl RootWindow {
         let settings_host = self.settings_editor.host_owner();
         self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, settings_host, mount, search, actions, hotkey, omni, window, cx)));
         self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.raise_floating_workspace_window(settings_editor::FLOATING_KEY, mount, window, cx);
         if let Some(navigation) = self.settings_navigation.clone() {
             navigation.update(cx, |navigation, cx| navigation.focus_filter(window, cx));
         }
-        self.raise_floating_workspace_window(settings_editor::FLOATING_KEY, mount, window, cx);
         cx.notify();
         true
     }

@@ -2906,3 +2906,9 @@ The final locked build passed in 34.40 seconds. Windows PID 9400 opened attached
 ### P0.14 Settings native factory bounds
 
 The checked native Settings show path now applies factory bounds when the profile has no saved native rectangle. The locked launcher build passed in 31.97 seconds. The Windows replay opened Settings at 642 × 485 with a 1516 × 937 launcher, replacing the earlier 1906 × 1052 opening. Dock and Pop Out restored the moved origin (805, 610) at the same dimensions. Both windows closed cleanly. Remembered Settings presentation still opened attached in this replay. Mixed-DPI and full Settings visual and functional parity remain open. [Geometry evidence](evidence/visual/settings-main/README.md)
+
+### P0.14 Settings remembered Pop Out from the menu
+
+Diagnostics isolated the cold Pop Out rejection to the initial filter focus. The launcher had raised the attached frame after focusing the filter, replacing that focus before the remembered transition could validate it. Opening now raises the frame first and expressly focuses the filter last. The exact mount, native foreground and focus checks stay in force.
+
+The locked launcher build passed in 66 seconds. A fresh Windows process with Settings Pop Out recorded opened native Settings directly from Edit Settings, restored the 642 × 485 window at its saved origin (805, 610), and accepted immediate typing into Search settings. The Settings window and launcher closed cleanly. Named Search entry, mixed-DPI and hidden-launcher scenarios retain their separate verification.
