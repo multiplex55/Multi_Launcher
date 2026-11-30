@@ -2868,3 +2868,7 @@ Dashboard edits, saves and confirmation callbacks now use the same host authorit
 ### P1.02 Compact Dashboard Editor Add slot
 
 The widget catalog now opens on demand from Add slot above the slot list. Closing the catalog frees room for the configured slots and leaves the draft intact. The locked launcher build passed in 32.94 seconds. The 1516 × 937 Windows replay opened with the catalog collapsed, expanded it, added browser_tabs to the disposable draft, saved, collapsed the catalog and closed cleanly. The canonical file confirmed the new entry at row 2, column 2. This verifies editor insertion and does not exercise widget rendering.
+
+### P1.02 Dashboard draft grid preview
+
+The attached editor now shows the working grid, occupied cells, spans and selection when Show preview is enabled. Each label has a slot-scoped accessibility identity after diagnostics caught a duplicate node during the first replay. The locked build passed in 23.54 seconds. With Windows accessibility enabled, the corrected launcher showed nine configured slots and immediately previewed an unsaved fifth row. The editor discarded that change and the file stayed at four rows. Preview drag, collision presentation and native rehosting remain open. [Windows screenshot](evidence/visual/dashboard-editor/README.md#draft-preview-replay)

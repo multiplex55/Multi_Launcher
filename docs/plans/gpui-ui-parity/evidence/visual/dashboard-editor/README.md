@@ -14,3 +14,9 @@ The corrected candidate SHA-256 `9A3B4158F61AF9F2797BD5104A3A8EFBEBCBCEB0154D73B
 - [GPUI attached editor after reconciliation](gpui/default-attached-reconciled.jpg)
 
 The stock Preview and slot-control organization, native Pop Out and Dock, and Settings route comparison remain open.
+
+## Draft preview replay
+
+The corrected Windows candidate SHA-256 `B40776F53C729C810CD1DEFFC43C351128CEE6D411C82853F0ABDF3D6E8CFE8F` ran on the same display and launcher dimensions with Windows accessibility active. Customize Dashboard opened a saved four-row, three-column disposable layout with nine slots. Show preview displayed their positions. Rows + added a fifth row to the preview while the dashboard underneath kept its saved grid. Discard closed the editor and the file still held four rows. Dragging slots directly in the preview remains open.
+
+- [GPUI unsaved grid preview](gpui/unsaved-grid-preview.jpg)

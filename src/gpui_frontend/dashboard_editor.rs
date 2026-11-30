@@ -99,6 +99,7 @@ pub(super) struct Editor {
     )>,
     selected: Option<SlotToken>,
     add_expanded: bool,
+    show_preview: bool,
     swap: Option<SlotToken>,
     dirty: bool,
     busy: bool,
@@ -128,6 +129,7 @@ impl Editor {
             painted: None,
             selected: None,
             add_expanded: false,
+            show_preview: false,
             swap: None,
             dirty: false,
             busy: false,
@@ -838,6 +840,51 @@ impl Editor {
         panel
     }
 
+    #[inline(never)]
+    fn preview(
+        &self,
+        grid: &multi_launcher::dashboard::config::GridConfig,
+        slots: &[PaintedSlot],
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let receipt = self.mount.clone();
+        let toggle = Button::new("dashboard-editor-preview-toggle")
+            .label(if self.show_preview {
+                "Hide preview"
+            } else {
+                "Show preview"
+            })
+            .small()
+            .selected(self.show_preview)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&receipt)
+                    && !view.busy
+                    && view.current(window, cx)
+                    && !window.has_active_dialog(cx)
+                {
+                    view.show_preview = !view.show_preview;
+                    cx.notify();
+                }
+            }));
+        let mut preview = div()
+            .id("dashboard-editor-preview")
+            .role(Role::Group)
+            .aria_label("Dashboard layout preview")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().flex().child(toggle));
+        if self.show_preview {
+            preview = preview.child(PreviewGrid {
+                rows: grid.rows,
+                cols: grid.cols,
+                slots: slots.to_vec(),
+                selected: self.selected,
+            });
+        }
+        preview
+    }
+
     fn add_toggle(&self, disabled: bool, cx: &mut Context<Self>) -> Button {
         let receipt = self.mount.clone();
         Button::new("dashboard-editor-add-toggle")
@@ -918,6 +965,75 @@ impl Editor {
     }
 }
 
+#[derive(IntoElement)]
+struct PreviewGrid {
+    rows: u8,
+    cols: u8,
+    slots: Vec<PaintedSlot>,
+    selected: Option<SlotToken>,
+}
+
+impl RenderOnce for PreviewGrid {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let rows = f32::from(self.rows.max(1));
+        let cols = f32::from(self.cols.max(1));
+        let palette = appearance::current(cx).palette;
+        let border = appearance::to_hsla(palette.control_border);
+        let mut preview = div()
+            .relative()
+            .h(px(128.0))
+            .flex_shrink_0()
+            .border_1()
+            .border_color(border)
+            .overflow_hidden();
+        for row in 1..self.rows {
+            preview = preview.child(
+                div()
+                    .absolute()
+                    .top(gpui::relative(f32::from(row) / rows))
+                    .w_full()
+                    .h(px(1.0))
+                    .bg(border),
+            );
+        }
+        for col in 1..self.cols {
+            preview = preview.child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(f32::from(col) / cols))
+                    .h_full()
+                    .w(px(1.0))
+                    .bg(border),
+            );
+        }
+        for slot in self.slots {
+            let selected = self.selected == Some(slot.token);
+            preview = preview.child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(slot.col as f32 / cols))
+                    .top(gpui::relative(slot.row as f32 / rows))
+                    .w(gpui::relative(f32::from(slot.col_span.max(1)) / cols))
+                    .h(gpui::relative(f32::from(slot.row_span.max(1)) / rows))
+                    .bg(appearance::to_hsla(palette.panel_surface))
+                    .border_1()
+                    .border_color(if selected {
+                        appearance::to_hsla(palette.focus)
+                    } else {
+                        border
+                    })
+                    .overflow_hidden()
+                    .px_1()
+                    .child(Label::new(slot.widget).id(SharedString::from(format!(
+                        "dashboard-preview-slot-{:?}",
+                        slot.token
+                    )))),
+            );
+        }
+        preview
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
@@ -959,6 +1075,7 @@ impl Render for Editor {
                     grid.rows, grid.cols
                 )))
                 .child(self.grid_controls(disabled, cx))
+                .child(self.preview(&grid, &slots, cx))
                 .child(div().flex().child(self.add_toggle(disabled, cx)));
             if self.add_expanded {
                 panel = panel.child(self.add_list(disabled, cx));
