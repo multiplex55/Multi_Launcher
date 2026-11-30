@@ -1496,16 +1496,21 @@ impl RootWindow {
                 retire_settings_window(&root, candidate_window, Some(native), cx).await;
                 return;
             }
-            if geometry_key.is_some()
-                && let Some(target) = checked_geometry_target(native)
-                && let Err(error) = restore_native_window_geometry(
+            if geometry_key.is_some() && let Some(target) = checked_geometry_target(native) {
+                // Showing the HWND directly bypasses GPUI's queued hidden-window bounds.
+                let geometry = geometry.or_else(|| {
+                    native_window_metrics(target, 1.0).ok().flatten().and_then(|metrics| {
+                        utility_host::default_popup_geometry(metrics, (DEFAULT_WIDTH, initial_height))
+                    })
+                });
+                if let Err(error) = restore_native_window_geometry(
                     target,
                     geometry,
                     (MIN_WIDTH as i32, MIN_HEIGHT as i32),
                     1.0,
-                )
-            {
-                tracing::warn!(%error, "could not restore Settings native geometry");
+                ) {
+                    tracing::warn!(%error, "could not restore Settings native geometry");
+                }
             }
             let shown = root.update(cx, |root, cx| {
                 root.settings_transition_source_current(&receipt, source_window, cx)
