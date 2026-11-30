@@ -52,6 +52,7 @@ pub(super) struct PathsView {
     runtime_enabled: bool,
     auto_save: bool,
     save_on_exit: bool,
+    hide_launcher_before_toggle: bool,
     revision: u64,
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
@@ -113,6 +114,7 @@ impl PathsView {
             runtime_enabled: true,
             auto_save: true,
             save_on_exit: true,
+            hide_launcher_before_toggle: false,
             revision: 0,
             workspace,
             bindings,
@@ -140,6 +142,7 @@ impl PathsView {
                 || baseline.runtime_enabled != self.runtime_enabled
                 || baseline.auto_save != self.auto_save
                 || baseline.save_on_exit != self.save_on_exit
+                || baseline.hide_launcher_before_toggle != self.hide_launcher_before_toggle
                 || self.hotkey_poll_value(cx) != Some(baseline.hotkey_poll_ms)
         })
     }
@@ -334,6 +337,7 @@ impl PathsView {
                         view.runtime_enabled = snapshot.runtime_enabled;
                         view.auto_save = snapshot.auto_save;
                         view.save_on_exit = snapshot.save_on_exit;
+                        view.hide_launcher_before_toggle = snapshot.hide_launcher_before_toggle;
                         view.hotkey_poll.update(cx, |input, cx| {
                             input.set_value(snapshot.hotkey_poll_ms.to_string(), window, cx);
                         });
@@ -480,6 +484,7 @@ impl PathsView {
         let runtime_enabled = self.runtime_enabled;
         let auto_save = self.auto_save;
         let save_on_exit = self.save_on_exit;
+        let hide_launcher_before_toggle = self.hide_launcher_before_toggle;
         let Some(hotkey_poll_ms) = self.hotkey_poll_value(cx)
             .filter(|value| *value == baseline.hotkey_poll_ms || (10..=5000).contains(value))
         else {
@@ -539,11 +544,11 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.auto_save == auto_save && view.save_on_exit == save_on_exit && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && view.auto_save == auto_save && view.save_on_exit == save_on_exit && view.hide_launcher_before_toggle == hide_launcher_before_toggle && view.hotkey_poll_value(cx) == Some(hotkey_poll_ms) && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
-            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, auto_save, save_on_exit, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
+            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, hotkey_poll_ms, auto_save, save_on_exit, hide_launcher_before_toggle, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
             let task = cx.background_executor().spawn(async move { receiver.recv() });
             cx.spawn(async move |weak, cx| { let _permit = permit; let result = task.await; workers.acknowledge_boolean_preference_save(token.id()); let Some(entity) = weak.upgrade() else { return; };
                 let fallback = mount.clone();
@@ -551,7 +556,7 @@ impl PathsView {
                     if !mount.is_current() || !mount.matches(&view.mount) || !view.pending || view.attempt != attempt { return; }
                     view.pending = false; view.lease = None; view.blur = None; view.active = None;
                     match result {
-                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms && ack.snapshot.auto_save == auto_save && ack.snapshot.save_on_exit == save_on_exit => {
+                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled && ack.snapshot.hotkey_poll_ms == hotkey_poll_ms && ack.snapshot.auto_save == auto_save && ack.snapshot.save_on_exit == save_on_exit && ack.snapshot.hide_launcher_before_toggle == hide_launcher_before_toggle => {
                             let adopted = root.update(cx, |root, cx| {
                                 if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
                                 if paths_changed {
@@ -568,6 +573,7 @@ impl PathsView {
                                 root.search_catalog.multi_manager_settings.enabled = runtime_enabled;
                                 root.search_catalog.multi_manager_settings.auto_save = auto_save;
                                 root.search_catalog.multi_manager_settings.save_on_exit = save_on_exit;
+                                root.search_catalog.multi_manager_settings.hide_launcher_before_toggle = hide_launcher_before_toggle;
                                 root.search_catalog.multi_manager_settings.hotkey_poll_ms = hotkey_poll_ms;
                                 root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
@@ -761,6 +767,13 @@ impl PathsView {
                         .child(Label::new("Auto-reconnect windows on load"))),
             )
             .child(self.capture_preference(window, cx))
+            .child(self.save_preference(
+                "mm-hide-before-toggle",
+                "Hide launcher before toggle",
+                self.hide_launcher_before_toggle,
+                |view, checked| view.hide_launcher_before_toggle = checked,
+                cx,
+            ))
             .child(Label::new("Hotkey poll interval (ms)"))
             .child(Input::new(&self.hotkey_poll)
                 .aria_label("Hotkey poll interval in milliseconds")

@@ -1158,3 +1158,9 @@ The same candidate refused a stale Save after another process changed the interv
 An owned Notepad document stayed open across both launches of the locked Windows GPUI candidate. With Auto-reconnect on load enabled, the first workspace open reported one of one windows reconnected without invoking manual Reconnect, and the empty bindings file stayed byte-exact through exit. With the option disabled, the same workspace opened without a reconnect result. Explicit Reconnect then reported one match and zero missing, ambiguous or mismatched windows. The workspace catalog retained its original SHA-256 through both replays.
 
 GPUI Settings also enabled Auto-reconnect from the disabled baseline and persisted the canonical Boolean. The actual egui Settings form opened with that same checkbox checked and the saved 90 ms interval visible. The stock form also exposed Hide launcher before toggle, which is absent from the GPUI form and remains a separate parity gap.
+
+## P0.10 Windows MultiManager Hide launcher preference
+
+The attached GPUI Settings form now exposes the stock Hide launcher before toggle checkbox and saves it through the existing checked transaction. Source inspection found the stock preference in the saved model and egui form, with no runtime reader for workspace toggles.
+
+Locked fast-dev launcher build passed in 3 min 42 s. Windows executable SHA-256 `2018C086BDAECA2481E8931273CD6F709542F80A38A0056D7D026082527BCE47` saved the checkbox in both disposable settings formats. After expanding the compact frame and clicking the visible control, Save changed only the named Boolean in the object fixture and only slot 9 in the legacy positional fixture. Both sessions exited.
