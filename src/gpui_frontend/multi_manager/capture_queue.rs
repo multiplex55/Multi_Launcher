@@ -59,7 +59,15 @@ impl MultiManagerView {
         if let Some((index, member)) = next
             && let Some(row) = self.rows.get(index).cloned()
         {
-            self.capture_window(index, &row, self.revision, Some(member), true, window, cx);
+            self.capture_window(
+                index,
+                &row,
+                self.revision,
+                CaptureTarget::Member(member),
+                true,
+                window,
+                cx,
+            );
             if self.pending {
                 return;
             }

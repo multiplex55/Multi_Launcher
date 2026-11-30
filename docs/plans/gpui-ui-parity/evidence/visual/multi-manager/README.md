@@ -47,3 +47,7 @@ The November 30 locked Windows artifact built from `35ccb7be7` with the per-memb
 ## Recapture All queue
 
 The November 30 locked Windows artifact built from `afb63f34b` with Recapture All applied had SHA-256 `637E9E31A5377C86935D85151183A571826EEA029A06D6179596BEA4308B5E9C`. The disposable workspace contained two missing members. With the owned replacement window in the foreground, synthetic S skipped the first member and synthetic Enter recaptured the second. Saving persisted exactly two members. The first retained its original title, and the second kept its alias and gained the replacement title. A second queue ended on synthetic Escape and the workspace remained Saved. The queue displays the capture controls and key guidance. A per-member progress label and Capture Multiple Windows remain open.
+
+## Capture Multiple Windows
+
+The November 30 locked Windows artifact built from `ed243f97f` with multiple capture applied had SHA-256 `844428F10FD11B88AFA334D1B23E12CE751A16CAA7A5B92432C69230F49BA685`. The workspace card started a single multi-capture workflow. Synthetic Enter was delivered after verifying foreground ownership for each of two different disposable windows. Synthetic Escape finished the session and kept both accepted members in the draft. The on-disk store retained its original two members until Save. Save appended Alpha and Beta in capture order.

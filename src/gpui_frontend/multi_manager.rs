@@ -298,6 +298,22 @@ pub(super) struct MultiManagerView {
     auto: Arc<super::multi_manager_auto::Owner>,
 }
 
+#[derive(Clone, Copy)]
+enum CaptureTarget {
+    One,
+    Multiple,
+    Member(usize),
+}
+
+impl CaptureTarget {
+    fn member(self) -> Option<usize> {
+        match self {
+            Self::Member(index) => Some(index),
+            Self::One | Self::Multiple => None,
+        }
+    }
+}
+
 impl MultiManagerView {
     fn retire_auto_reconnect(&mut self) {
         self.auto.retire();
@@ -338,14 +354,16 @@ impl MultiManagerView {
         index: usize,
         expected: &MmWorkspace,
         revision: u64,
-        member: Option<usize>,
-        continuing_queue: bool,
+        target: CaptureTarget,
+        continuing_session: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let member = target.member();
+        let multiple = matches!(target, CaptureTarget::Multiple);
         if self.pending
             || !self.capture_available(cx)
-            || if continuing_queue {
+            || if continuing_session {
                 !self.open || !self.mount.is_current()
                     || self.host.window_id() != window.window_handle().window_id()
                     || window.has_active_dialog(cx)
@@ -370,7 +388,7 @@ impl MultiManagerView {
         let Some(permit) = self.admission.admit() else {
             return;
         };
-        if !continuing_queue {
+        if !continuing_session {
             self.focus.focus(window, cx);
         }
         let queued = self.recapture_queue.is_some();
@@ -431,6 +449,8 @@ impl MultiManagerView {
                         view.message = Some(if state == 1 {
                             if queued {
                                 "Focus a window and press Enter to recapture it. Press S to skip or Escape to stop."
+                            } else if multiple {
+                                "Focus each window and press Enter. Press Escape to finish."
                             } else {
                                 "Focus a window and press Enter to capture it. Press Escape or Cancel to stop."
                             }
@@ -493,6 +513,7 @@ impl MultiManagerView {
                     match event.action {
                         multi_launcher::multi_manager::win::CaptureKeyAction::Confirm => {}
                         multi_launcher::multi_manager::win::CaptureKeyAction::Skip if queued => return Ok(None),
+                        multi_launcher::multi_manager::win::CaptureKeyAction::Cancel if multiple => return Ok(None),
                         _ => return Err("Capture cancelled.".to_string()),
                     }
                     if let (Some(window), Some(identity)) = (event.captured, event.identity) {
@@ -528,7 +549,7 @@ impl MultiManagerView {
                     view.recapture_queue = None;
                     view.settle_wait(cx); cx.notify(); return false;
                 }
-                let mut continue_queue = queued;
+                let mut advance = queued || multiple;
                 match result {
                     Ok(Some((captured, identity))) if multi_launcher::window_catalog::native_window_identity(captured.hwnd).as_ref() == Some(&identity) => {
                         let mut shadow = view.rows.clone();
@@ -543,9 +564,10 @@ impl MultiManagerView {
                                 multi_launcher::window_catalog::native_window_identity(native.hwnd) == Some(native)
                             }));
                         let workspace_id = expected.id.clone();
-                        let action = match member {
-                            Some(window_index) => PendingCaptureAction::RecaptureWindow { workspace_id, window_index },
-                            None => PendingCaptureAction::CaptureOneWindow { workspace_id },
+                        let action = match target {
+                            CaptureTarget::Member(window_index) => PendingCaptureAction::RecaptureWindow { workspace_id, window_index },
+                            CaptureTarget::One => PendingCaptureAction::CaptureOneWindow { workspace_id },
+                            CaptureTarget::Multiple => PendingCaptureAction::CaptureMultipleWindows { workspace_id },
                         };
                         if !duplicate
                             && multi_launcher::multi_manager::apply_capture::apply_capture_to_workspaces(
@@ -571,22 +593,26 @@ impl MultiManagerView {
                             view.message = Some("That window is already captured.".into());
                         }
                     }
+                    Ok(None) if multiple => {
+                        advance = false;
+                        view.message = Some("Multi-capture finished.".into());
+                    }
                     Ok(None) => view.message = Some("Skipped window.".into()),
                     Ok(Some(_)) => {
-                        continue_queue = false;
+                        advance = false;
                         view.message = Some("The captured window changed before it could be added.".into());
                     }
                     Err(error) => {
-                        continue_queue = false;
+                        advance = false;
                         view.message = Some(error);
                     }
                 }
-                if !continue_queue {
+                if !advance {
                     view.recapture_queue = None;
                     view.settle_wait(cx);
                 }
                 cx.notify();
-                continue_queue
+                advance
             }).unwrap_or(false);
             drop(permit);
             if advance {
@@ -596,7 +622,18 @@ impl MultiManagerView {
                             && !view.admission.is_fenced()
                             && json_utility::native_host_current(&view.visibility, host_revision, Some(native), false)
                         {
-                            view.advance_recapture_queue(window, cx);
+                            if multiple {
+                                if let Some(row) = view.rows.get(index).cloned() {
+                                    view.capture_window(index, &row, view.revision, target, true, window, cx);
+                                }
+                                if !view.pending {
+                                    view.message = Some("Multi-capture stopped.".into());
+                                    view.settle_wait(cx);
+                                    cx.notify();
+                                }
+                            } else {
+                                view.advance_recapture_queue(window, cx);
+                            }
                         } else {
                             view.recapture_queue = None;
                             view.settle_wait(cx);
@@ -1950,6 +1987,7 @@ enum RowAction {
     Expand,
     Reconnect,
     Capture,
+    CaptureMultiple,
     Home,
     Target,
 }
@@ -1972,7 +2010,7 @@ impl MultiManagerView {
         {
             return;
         }
-        if matches!(action, RowAction::Rename | RowAction::Toggle | RowAction::Delete | RowAction::Capture)
+        if matches!(action, RowAction::Rename | RowAction::Toggle | RowAction::Delete | RowAction::Capture | RowAction::CaptureMultiple)
             || matches!(action, RowAction::Up) && index > 0
             || matches!(action, RowAction::Down) && index + 1 < self.rows.len()
         {
@@ -2020,7 +2058,8 @@ impl MultiManagerView {
                 }
             }
             RowAction::Reconnect => self.reconnect(index, expected, revision, window, cx),
-            RowAction::Capture => self.capture_window(index, expected, revision, None, false, window, cx),
+            RowAction::Capture => self.capture_window(index, expected, revision, CaptureTarget::One, false, window, cx),
+            RowAction::CaptureMultiple => self.capture_window(index, expected, revision, CaptureTarget::Multiple, false, window, cx),
             RowAction::Home => self.move_windows(
                 index,
                 expected,
@@ -2561,7 +2600,7 @@ impl MultiManagerView {
             .disabled(self.pending || row.disabled || !row.valid || !self.capture_available(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) {
-                    view.capture_window(index, &expected, revision, Some(member), false, window, cx);
+                    view.capture_window(index, &expected, revision, CaptureTarget::Member(member), false, window, cx);
                 }
             }))
     }
@@ -2593,6 +2632,7 @@ impl MultiManagerView {
                 ("Details", RowAction::Expand),
                 ("Reconnect", RowAction::Reconnect),
                 ("Capture Active Window", RowAction::Capture),
+                ("Capture Multiple Windows", RowAction::CaptureMultiple),
                 ("Move to Home", RowAction::Home),
                 ("Move to Target", RowAction::Target),
                 ("Rename", RowAction::Rename),
@@ -2610,7 +2650,7 @@ impl MultiManagerView {
                     select_overlay(&self.overlays, index, row, issued_revision).is_some();
                 let unavailable = self.pending
                     || match action {
-                        RowAction::Capture => {
+                        RowAction::Capture | RowAction::CaptureMultiple => {
                             !self.capture_available(cx)
                                 || self.snapshot.is_none()
                                 || row.disabled
