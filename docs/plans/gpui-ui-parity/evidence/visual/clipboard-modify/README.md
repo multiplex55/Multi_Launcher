@@ -18,3 +18,7 @@ The corrected candidate opened through Search, accepted both lines and displayed
 The next candidate, built over `fb355b089`, moved the effect actions to a fixed horizontal footer and removed the duplicate heading. The locked Windows executable SHA-256 was `200FBF3C2CE46CA661E5189F5E21D80D8859548E1ADA9A315DC0B4229818A6DF`. The 1516 × 937 replay retained the two-line source, Uppercase stage and correct preview through native Pop Out and Dock. The stage controls still occupy separate rows, and compact sizing remains open.
 
 - [GPUI Uppercase result with fixed footer](gpui/uppercase-result-fixed-footer.jpg)
+
+The grouped-toolbar candidate was built over `dd83592a5`. Its locked Windows executable SHA-256 was `F5EF98236956FCC61D0D6CFA5C689D13997730BA6C5074FF207798A512131740`. Add stage, Reload clipboard, Reset, Wrap preview and Cancel Preview share a wrapping toolbar above Source. In the same 1516 × 937 launcher, the attached frame was resized to approximately 620 × 460 physical pixels. Scrolling revealed both result lines and all four footer actions stayed visible.
+
+- [GPUI compact scrolled Uppercase result](gpui/uppercase-result-compact.jpg)

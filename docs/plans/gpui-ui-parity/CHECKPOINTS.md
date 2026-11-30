@@ -2924,3 +2924,7 @@ The Windows `cm` Search route reached the attached view but overflowed the main 
 ## P0.07 Clipboard Modify fixed footer
 
 Clipboard Modify now owns the body scroll handles in both presentations so its four primary actions stay visible below the body. The locked build passed in 31.98 seconds. Windows replay verified the uppercase preview and retention of the source, stage and result through Pop Out and Dock. Toolbar grouping, compact resizing and clipboard write acceptance remain open. [Paired Windows evidence](evidence/visual/clipboard-modify/README.md)
+
+## P0.07 Clipboard Modify grouped toolbar and compact scrolling
+
+The Modify tab groups stage, source and preview controls above Source. Stages and Result remain in reading order. The reserved preview height keeps the result reachable by scrolling at compact sizes. The locked Windows build passed in 30.17 seconds. The attached replay added Uppercase, resized the frame to approximately 620 × 460 physical pixels and scrolled to the correct two-line preview with the footer still visible. The stock operation chooser and Windows clipboard-write acceptance remain open. [Compact replay](evidence/visual/clipboard-modify/README.md)

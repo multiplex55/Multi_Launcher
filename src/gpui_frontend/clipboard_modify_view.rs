@@ -2750,6 +2750,7 @@ impl ClipboardModifyView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         if self.section == Section::Modify {
+            panel = panel.child(Label::new("Stages"));
             for (index, stage) in self.stages.iter().enumerate() {
                 panel = panel.child(ClipboardModifyStageRow {
                     view: cx.entity(),
@@ -2760,71 +2761,8 @@ impl ClipboardModifyView {
                     section_revision,
                 });
             }
-            let add = mount.clone();
-            let wrap = mount.clone();
             let allow = mount.clone();
             let consent_revision = self.source_revision;
-            let cancel_preview = mount.clone();
-            let preview_operation = self.preview.current_operation();
-            panel =
-                panel.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("cm-add-stage").label("Add stage").on_click(
-                            cx.listener(move |view, _, window, cx| {
-                                if view.blocked()
-                                    || view.section != Section::Modify
-                                    || view.section_revision != section_revision
-                                {
-                                    return;
-                                }
-                                if add.is_current() && add.matches(&view.mount) && view.open {
-                                    view.add_stage(window, cx);
-                                }
-                            }),
-                        ))
-                        .child(
-                            Button::new("cm-wrap-preview")
-                                .label(if self.wrap {
-                                    "Wrap preview: On"
-                                } else {
-                                    "Wrap preview: Off"
-                                })
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if wrap.is_current() && wrap.matches(&view.mount) {
-                                        view.wrap = !view.wrap;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("cm-cancel-preview")
-                                .label("Cancel Preview")
-                                .disabled(!self.preview.is_active())
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if view.blocked()
-                                        || view.section != Section::Modify
-                                        || view.section_revision != section_revision
-                                    {
-                                        return;
-                                    }
-                                    if cancel_preview.is_current()
-                                        && cancel_preview.matches(&view.mount)
-                                        && preview_operation
-                                            .is_some_and(|id| view.preview.cancel_if_current(id))
-                                    {
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
             if self.section != Section::Help
                 && self.source.read(cx).value().len() > LARGE_SOURCE
                 && !self.large_allowed
@@ -2944,12 +2882,14 @@ impl ClipboardModifyView {
         panel = panel.child(if self.wrap {
             div()
                 .id("cm-preview-scroll")
+                .flex_shrink_0()
                 .h(px(200.))
                 .overflow_y_scroll()
                 .child(output.whitespace_normal())
         } else {
             div()
                 .id("cm-preview-scroll")
+                .flex_shrink_0()
                 .h(px(200.))
                 .overflow_y_scroll()
                 .overflow_x_scroll()
@@ -3305,56 +3245,12 @@ impl Render for ClipboardModifyView {
         }
         if self.section == Section::Modify {
             panel = panel
+                .child(ClipboardModifyToolbar {
+                    view: cx.entity(),
+                    mount: mount.clone(),
+                })
                 .child(Label::new("Source"))
                 .child(Textarea::new(&self.source).aria_label("Clipboard Modify source"));
-            let reload = mount.clone();
-            let reset = mount.clone();
-            panel = panel.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("cm-reload")
-                            .label("Reload clipboard")
-                            .disabled(self.reading || launcher_effect_pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if view.blocked()
-                                    || view.section != Section::Modify
-                                    || view.section_revision != section_revision
-                                {
-                                    return;
-                                }
-                                if reload.is_current() && reload.matches(&view.mount) {
-                                    view.read_source(false, window, cx);
-                                }
-                            })),
-                    )
-                    .child(Button::new("cm-reset").label("Reset").on_click(cx.listener(
-                        move |view, _, window, cx| {
-                            if view.blocked()
-                                || view.section != Section::Modify
-                                || view.section_revision != section_revision
-                                || !reset.is_current()
-                                || !reset.matches(&view.mount)
-                                || !view.open
-                            {
-                                return;
-                            }
-                            view.read_revision = view.read_revision.wrapping_add(1);
-                            view.read_authority.fetch_add(1, Ordering::AcqRel);
-                            view.queued_read = None;
-                            view.resolved = view.reset_resolved;
-                            view.source_revision = view.source_revision.wrapping_add(1);
-                            view.source.update(cx, |input, cx| {
-                                input.set_value(view.reset_source.clone(), window, cx)
-                            });
-                            view.stages.clear();
-                            view.picker = None;
-                            view.large_allowed = false;
-                            view.changed(cx);
-                        },
-                    ))),
-            );
         }
         if let Some(feedback) = &self.catalog_feedback {
             panel = panel.child(Label::new(feedback.clone()));
@@ -3376,6 +3272,130 @@ impl Render for ClipboardModifyView {
         }
     }
 }
+#[derive(IntoElement)]
+struct ClipboardModifyToolbar {
+    view: Entity<ClipboardModifyView>,
+    mount: utility_mount::MountReceipt,
+}
+
+impl RenderOnce for ClipboardModifyToolbar {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view.update(app, |view, cx| {
+            let toolbar = div().flex().flex_wrap().gap_2();
+            let mount = self.mount;
+            if !mount.is_current() || !mount.matches(&view.mount) || view.section != Section::Modify {
+                return toolbar;
+            }
+            let section_revision = view.section_revision;
+            let launcher_effect_pending = view
+                .root
+                .upgrade()
+                .is_some_and(|root| root.read(cx).external_launch.clipboard_effect_pending());
+            let add = mount.clone();
+            let reset = mount.clone();
+            let reload = mount.clone();
+            let wrap = mount.clone();
+            let cancel_preview = mount;
+            let preview_operation = view.preview.current_operation();
+            toolbar
+                .child(Button::new("cm-add-stage").label("Add stage").on_click(
+                    cx.listener(move |view, _, window, cx| {
+                        if view.blocked()
+                            || view.section != Section::Modify
+                            || view.section_revision != section_revision
+                        {
+                            return;
+                        }
+                        if add.is_current() && add.matches(&view.mount) && view.open {
+                            view.add_stage(window, cx);
+                        }
+                    }),
+                ))
+                .child(
+                    Button::new("cm-reload")
+                        .label("Reload clipboard")
+                        .disabled(view.reading || launcher_effect_pending)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.blocked()
+                                || view.section != Section::Modify
+                                || view.section_revision != section_revision
+                            {
+                                return;
+                            }
+                            if reload.is_current() && reload.matches(&view.mount) {
+                                view.read_source(false, window, cx);
+                            }
+                        })),
+                )
+                .child(Button::new("cm-reset").label("Reset").on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        if view.blocked()
+                            || view.section != Section::Modify
+                            || view.section_revision != section_revision
+                            || !reset.is_current()
+                            || !reset.matches(&view.mount)
+                            || !view.open
+                        {
+                            return;
+                        }
+                        view.read_revision = view.read_revision.wrapping_add(1);
+                        view.read_authority.fetch_add(1, Ordering::AcqRel);
+                        view.queued_read = None;
+                        view.resolved = view.reset_resolved;
+                        view.source_revision = view.source_revision.wrapping_add(1);
+                        view.source.update(cx, |input, cx| {
+                            input.set_value(view.reset_source.clone(), window, cx)
+                        });
+                        view.stages.clear();
+                        view.picker = None;
+                        view.large_allowed = false;
+                        view.changed(cx);
+                    },
+                )))
+                .child(
+                    Button::new("cm-wrap-preview")
+                        .label(if view.wrap {
+                            "Wrap preview: On"
+                        } else {
+                            "Wrap preview: Off"
+                        })
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.blocked()
+                                || view.section != Section::Modify
+                                || view.section_revision != section_revision
+                            {
+                                return;
+                            }
+                            if wrap.is_current() && wrap.matches(&view.mount) {
+                                view.wrap = !view.wrap;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("cm-cancel-preview")
+                        .label("Cancel Preview")
+                        .disabled(!view.preview.is_active())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if view.blocked()
+                                || view.section != Section::Modify
+                                || view.section_revision != section_revision
+                            {
+                                return;
+                            }
+                            if cancel_preview.is_current()
+                                && cancel_preview.matches(&view.mount)
+                                && preview_operation
+                                    .is_some_and(|id| view.preview.cancel_if_current(id))
+                            {
+                                cx.notify();
+                            }
+                        })),
+                )
+        })
+    }
+}
+
 #[derive(IntoElement)]
 struct ClipboardModifyStageRow {
     view: Entity<ClipboardModifyView>,
