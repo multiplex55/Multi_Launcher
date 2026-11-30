@@ -1705,6 +1705,7 @@ fn floating_frame(
             div()
                 .id(("gesture-floating-scroll", mount.generation))
                 .flex()
+                .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
                 .min_w(px(0.0))

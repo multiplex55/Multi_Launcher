@@ -19,3 +19,5 @@ On November 29, 2026, GPUI candidate SHA-256 `C6FBA407FE6BFEAF74DEE1A9CC9D58966B
 The compact recorder build used SHA-256 `EB429D81B60DEF4BD0B429F88F388A8A4AB86E19DE9D3E7621A353B97781695D`. The attached manager had its default size in the same 1516 × 937 launcher. A rightward stroke saved `R` and its preview. Save directions and Bind Set Query were reachable without resizing or scrolling. Bind Set Query opened the exact row's child dialog, which saved the disposable `calc 2+2` binding. This exercises the editor canvas and authoring. Global gesture dispatch remains unverified.
 
 - [Compact recorder and binding area](gpui/manager-compact-recorder.jpg)
+
+The [compact binding scroll capture](gpui/compact-binding-scroll.jpg) shows the default 720 × 420 attached frame in the dark 1516 × 937 launcher. The locked artifact built over `bed1f0745` in 23.81 seconds, SHA-256 `E746C6ABD51643B0ABF05029C67F13BF6245D15A276B5A9B4F9B7C6276C669FD`. From `mg edit`, wheel scrolling the synthetic Set Query gesture reached Remove binding and Save Set Query while the title bar stayed fixed. Remove binding opened the exact review, and Cancel dismissed it without a resize.
