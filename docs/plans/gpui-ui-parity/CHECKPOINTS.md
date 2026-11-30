@@ -2872,3 +2872,7 @@ The widget catalog now opens on demand from Add slot above the slot list. Closin
 ### P1.02 Dashboard draft grid preview
 
 The attached editor now shows the working grid, occupied cells, spans and selection when Show preview is enabled. Each label has a slot-scoped accessibility identity after diagnostics caught a duplicate node during the first replay. The locked build passed in 23.54 seconds. With Windows accessibility enabled, the corrected launcher showed nine configured slots and immediately previewed an unsaved fifth row. The editor discarded that change and the file stayed at four rows. Preview drag, collision presentation and native rehosting remain open. [Windows screenshot](evidence/visual/dashboard-editor/README.md#draft-preview-replay)
+
+### P1.02 Dashboard preview validation feedback
+
+The open preview uses the canonical draft validator to report placement errors before Save. The locked launcher build passed in 37.35 seconds. A Windows 1516 × 937 replay reduced a populated grid from three columns to two and showed “Dashboard slot exceeds the grid.” Restoring the column cleared the warning immediately. Discard and shutdown left the saved grid at 4 × 3. Collision-specific highlighting and drag editing remain open.

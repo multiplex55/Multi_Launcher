@@ -32,6 +32,13 @@ struct PaintedSlot {
     col_span: u8,
 }
 
+#[derive(Clone)]
+struct PaintedDraft {
+    grid: multi_launcher::dashboard::config::GridConfig,
+    slots: Vec<PaintedSlot>,
+    preview_issue: Option<String>,
+}
+
 fn adjusted_coordinate(value: i32, delta: i32, minimum: i32) -> i32 {
     value.saturating_add(delta).max(minimum)
 }
@@ -93,10 +100,7 @@ pub(super) struct Editor {
     focus: FocusHandle,
     resize_focus: FocusHandle,
     draft: Option<Arc<Mutex<DashboardDraft>>>,
-    painted: Option<(
-        multi_launcher::dashboard::config::GridConfig,
-        Vec<PaintedSlot>,
-    )>,
+    painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
     add_expanded: bool,
     show_preview: bool,
@@ -582,7 +586,7 @@ impl Editor {
         let description = self
             .painted
             .as_ref()
-            .and_then(|(_, rows)| rows.iter().find(|row| row.token == token))
+            .and_then(|draft| draft.slots.iter().find(|row| row.token == token))
             .map(|row| {
                 format!(
                     "Remove {} at row {}, column {}?",
@@ -841,12 +845,7 @@ impl Editor {
     }
 
     #[inline(never)]
-    fn preview(
-        &self,
-        grid: &multi_launcher::dashboard::config::GridConfig,
-        slots: &[PaintedSlot],
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn preview(&self, draft: &PaintedDraft, cx: &mut Context<Self>) -> Stateful<Div> {
         let receipt = self.mount.clone();
         let toggle = Button::new("dashboard-editor-preview-toggle")
             .label(if self.show_preview {
@@ -875,10 +874,20 @@ impl Editor {
             .gap_1()
             .child(div().flex().child(toggle));
         if self.show_preview {
+            if let Some(issue) = &draft.preview_issue {
+                let color = appearance::to_hsla(appearance::current(cx).palette.error);
+                preview = preview.child(
+                    div()
+                        .id("dashboard-editor-preview-issue")
+                        .role(Role::Status)
+                        .text_color(color)
+                        .child(issue.clone()),
+                );
+            }
             preview = preview.child(PreviewGrid {
-                rows: grid.rows,
-                cols: grid.cols,
-                slots: slots.to_vec(),
+                rows: draft.grid.rows,
+                cols: draft.grid.cols,
+                slots: draft.slots.clone(),
                 selected: self.selected,
             });
         }
@@ -1046,41 +1055,46 @@ impl Render for Editor {
             .gap_2()
             .p_2();
         if let Some(snapshot) = self.draft.as_ref().and_then(|draft| {
-            draft.try_lock().ok().map(|draft| {
-                (
-                    draft.grid().clone(),
-                    draft
-                        .slots()
-                        .iter()
-                        .map(|item| PaintedSlot {
-                            token: item.token,
-                            widget: item.slot.widget.clone(),
-                            row: item.slot.row,
-                            col: item.slot.col,
-                            row_span: item.slot.row_span,
-                            col_span: item.slot.col_span,
-                        })
-                        .collect(),
-                )
+            draft.try_lock().ok().map(|draft| PaintedDraft {
+                grid: draft.grid().clone(),
+                slots: draft
+                    .slots()
+                    .iter()
+                    .map(|item| PaintedSlot {
+                        token: item.token,
+                        widget: item.slot.widget.clone(),
+                        row: item.slot.row,
+                        col: item.slot.col,
+                        row_span: item.slot.row_span,
+                        col_span: item.slot.col_span,
+                    })
+                    .collect(),
+                preview_issue: self
+                    .show_preview
+                    .then(|| draft.validate().err())
+                    .flatten()
+                    .map(|error| error.to_string()),
             })
         }) {
             self.painted = Some(snapshot);
         }
         let snapshot = self.painted.clone();
         let disabled = self.busy || self.unverified;
-        if let Some((grid, slots)) = snapshot {
+        if let Some(draft) = snapshot {
+            let grid = &draft.grid;
+            let slots = &draft.slots;
             panel = panel
                 .child(Label::new(format!(
                     "Grid: {} rows × {} columns",
                     grid.rows, grid.cols
                 )))
                 .child(self.grid_controls(disabled, cx))
-                .child(self.preview(&grid, &slots, cx))
+                .child(self.preview(&draft, cx))
                 .child(div().flex().child(self.add_toggle(disabled, cx)));
             if self.add_expanded {
                 panel = panel.child(self.add_list(disabled, cx));
             }
-            panel = panel.child(self.slot_list(&slots, disabled, cx));
+            panel = panel.child(self.slot_list(slots, disabled, cx));
             if let Some(item) = slots.iter().find(|slot| Some(slot.token) == self.selected) {
                 panel = panel.child(self.slot_controls(item, disabled, cx));
             }
