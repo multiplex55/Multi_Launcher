@@ -2420,7 +2420,8 @@ impl MultiManagerView {
         panel = panel.child(
             toolbar
                 .child(self.render_expand_button(cx))
-                .children(self.workspace_save_status()),
+                .children(self.workspace_save_status())
+                .child(self.last_hotkey_status(cx)),
         );
         if self.capture_slot.is_some() {
             let capture_mount = self.mount.clone();
@@ -2449,6 +2450,13 @@ impl MultiManagerView {
             panel = panel.child(Label::new("No workspaces."));
         }
         panel.child(WorkspaceCards { view: cx.weak_entity() })
+    }
+
+    #[inline(never)]
+    fn last_hotkey_status(&self, cx: &App) -> Label {
+        let name = self.root.upgrade()
+            .and_then(|root| root.read(cx).multi_manager_hotkeys.last_workspace());
+        Label::new(format!("Last hotkey: {}", name.as_deref().unwrap_or("none")))
     }
 
     fn workspace_save_status(&self) -> Option<Div> {
@@ -3002,6 +3010,18 @@ impl RootWindow {
     pub(super) fn start_auto_multi_manager(&mut self, cx: &mut Context<Self>) {
         self.configure_multi_manager_hotkeys();
         self.multi_manager_hotkeys.start(self.restart_admission.clone());
+        let hotkey_wake = self.multi_manager_hotkeys.wake.clone();
+        cx.spawn(async move |root, cx| {
+            while hotkey_wake.wait().await {
+                if root.update(cx, |root, cx| {
+                    if let Some(workspace) = &root.multi_manager_view {
+                        workspace.update(cx, |_, cx| cx.notify());
+                    }
+                }).is_err() {
+                    break;
+                }
+            }
+        }).detach();
         let settings = &self.search_catalog.multi_manager_settings;
         let base = self.search_catalog.multi_manager_settings_path.parent()
             .unwrap_or_else(|| std::path::Path::new("."));

@@ -100,3 +100,9 @@ The stock Windows capture uses the locked `753fd317a` launcher, SHA-256 `0A29B3C
 ## Live workspace hotkey
 
 The locked Windows artifact from `c57e5a809` with the hotkey poller applied had SHA-256 `51376DDCFE886910D7BA85673607E8E4822B0F51DDDC5BA373E7DC5167439467`. The owned profile enabled runtime with a 40 ms poll interval and a saved Ctrl+Alt+F10 chord. Two 120 ms synthetic chords with the workspace pane closed moved the owned window from 1070,600 to its saved Home at 780,450 and then Target at 900,510. With capture armed, the chord left the window in place. After cancelling capture, resetting the chord in an unsaved draft left the committed chord active. Save removed it and the next chord left the window in place. A new launcher process with runtime disabled also ignored the restored test chord. Both owned processes closed and the disposable workspace store was restored. Cross-desktop activation and live rotation remain unverified.
+
+## Live rotation and last hotkey
+
+With Rotate and the same timed chord saved, the `3a0e254eb` artifact rotated two owned windows between the exact 900,510 primary and 780,450 Home rectangles. The first chord placed Alpha in the primary slot and Beta at Home. The second exchanged them. Both remained 420 × 240.
+
+The locked build with last-hotkey status applied had SHA-256 `679013AF773AF0D9278785940B3A27CA1B63EDA53BF6743899D1E04423C16257`. The toolbar initially displayed Last hotkey: none. After the next timed chord moved both fixtures, returning to the launcher showed Last hotkey: New Workspace. The replay inspected the refreshed UI after activation returned the launcher to the foreground. Both owned windows were closed and the profile restored.

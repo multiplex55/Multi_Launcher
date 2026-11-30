@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{RestartAdmission, RootWindow};
+use super::{HashWakeSignal, RestartAdmission, RootWindow};
 use multi_launcher::multi_manager::{checked, runtime, state, store};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub(super) struct Owner {
     generation: AtomicU64,
     shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
+    last_workspace: Mutex<Option<(u64, String)>>,
+    pub(super) wake: Arc<HashWakeSignal>,
 }
 
 impl RootWindow {
@@ -70,6 +72,16 @@ impl Owner {
                 worker.thread().unpark();
             }
         }
+    }
+
+    pub(super) fn last_workspace(&self) -> Option<String> {
+        let last = self
+            .last_workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.as_ref()
+            .filter(|(generation, _)| *generation == self.generation.load(Ordering::Acquire))
+            .map(|(_, name)| name.clone())
     }
 
     pub(super) fn start(self: &Arc<Self>, admission: Arc<RestartAdmission>) {
@@ -188,6 +200,14 @@ impl Owner {
                     match result {
                         Ok((report, offset)) => {
                             rotation.insert(index, offset);
+                            if current() {
+                                *self
+                                    .last_workspace
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some((generation, workspace.name.clone()));
+                                self.wake.notify();
+                            }
                             if !report.movement_errors.is_empty() {
                                 tracing::warn!(errors = ?report.movement_errors, "MultiManager workspace hotkey placement failed");
                             }
