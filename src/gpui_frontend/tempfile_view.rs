@@ -258,8 +258,7 @@ impl Render for TempfileView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let save = self.mount.clone();
         let cancel = self.mount.clone();
-        let mut panel = div().id("tempfile-form").track_focus(&self.focus).w_full().max_w_full().flex().flex_col().gap_2().p_3()
-            .child(Label::new("Create Temp File"))
+        let mut panel = div().id("tempfile-form").track_focus(&self.focus).w_full().max_w_full().flex().flex_col().gap_1().p_2()
             .child(Label::new("Alias"))
             .child(Input::new(&self.alias).readonly(self.pending).aria_label("Alias"))
             .child(Label::new("Text"))
