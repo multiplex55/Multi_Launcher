@@ -1118,3 +1118,7 @@ The scoped Ctrl+Alt+F11 chord hid the locked GPUI launcher. The desktop controll
 ## P0.08 Windows native Snippet Save and egui readback
 
 The locked GPUI executable opened the exact saved snippet via `cs edit replay-literal` and native Pop Out. Save persisted the replacement alias `replay-native-saved` and the exact body `Native saved Ω draft`. The prompted sibling retained its original fields. Search in the same GPUI process found the new alias. Explicit egui opened the same profile and found the exact renamed Edit result. Activating it opened the stock remembered native Snippets window, whose editor body was clipped in the capture. The saved catalog retained its post-Save SHA-256 through egui readback.
+
+## P0.08 Windows native Snippet Add and Remove
+
+The remembered native Snippets editor opened from `cs` and Edit Snippets. Add Snippet saved the exact alias `replay-added` and Unicode body `Disposable Ω addition` to the canonical catalog. Removal review identified that exact record. Cancel retained it. A second review and confirmation removed it, returning the entire catalog to its pre-Add SHA-256. The removed alias was absent from Search in the same process. The paired structural captures, successful Run and Fill, and native authoring and rehosting establish the ordinary Stage 3 workflow. Foreground title substitution remains open.
