@@ -1191,7 +1191,13 @@ The previous locked executable overflowed the main-thread stack when the Search 
 
 The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B32618D4A925203AEE87654A259A938F2C83298356AE627EA2B3D`, Set Alias opened with the exact Unicode file path and original alias. Save renamed only the selected file and retained its 32-byte contents. Bare `tmp` opened the attached Create form and Cancel retired it. Typed `tmp rm Café Renamed 119` removed only the renamed file on this profile. The numbered sibling stayed empty and the unrelated witness retained its SHA-256.
 
+## P0.14 Windows Temporary Files membership
+
+The locked Windows launcher (SHA-256 `2FAFF7E48D6B78683F7732EEF3E02114FB7BF96B3763E9B85911B89C4F999890`) used an explicit four-provider profile, an isolated `ML_TMP_DIR`, and both Paste Sequence shortcuts disabled. With `tmp list` unchanged, File → Apps → Edit Plugins → `tempfile` Enabled removed the synthetic witness row and then restored it in the same GPUI process. Switching the independent Search capability off omitted the row while the provider still reported enabled. Restoring Search returned the row again. Stock egui opened separate copies of the GPUI-saved disabled and restored memberships and respectively omitted and returned the same file under `tmp list`. The witness hash stayed unchanged. This replay covers Temporary Files Search and membership readback.
+
 ## P0.16 Windows Temporary Files directory and Clear review
+
+The independent Settings membership replay is recorded under [P0.14 Windows Temporary Files membership](#p014-windows-temporary-files-membership).
 
 The locked Windows launcher opened the exact isolated `ML_TMP_DIR` through `tmp open`. Explorer displayed that path in its address toolbar and showed the fixture files. `tmp clear` reviewed three direct files in the same directory and described preserving nested folders and reparse entries. Cancel dismissed the review and left all three files present and the witness hash unchanged. The prior matched Create and List captures, editor association, aliasing and exact removal cover the ordinary Stage 3 workflow.
 

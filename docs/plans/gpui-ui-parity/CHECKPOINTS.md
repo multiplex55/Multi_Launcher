@@ -2313,7 +2313,7 @@ Search and command completion suppress a provider while its membership is pendin
 
 The locked `fast-dev` library check passed in 1m 13s and the integrated library and launcher check in 23.28s. Independent review checked stock provider identity, pending and uncertain projections, History admission, and Temporary Files scan and publication. The grouped link took 6m 33s. Nextest run `16846df7-3899-41d1-87fa-0b662c00e5d0` passed all 11 selected cases across two binaries in 3.392s with 9628 skipped.
 
-P0.14 remains Stage 2. Paired 1516 × 937 Windows replay remains open. Use the owned History, Temporary Files and silent timer profiles with both Paste Sequence shortcuts disabled. Toggle each provider, check Search and completion, and read back the settings in egui. Verify existing countdown completion and the History and temporary file witnesses. Exercise Search capability separately from Enabled.
+P0.14 remains Stage 2. The [paired Temporary Files Windows replay](VALIDATION_LOG.md#p014-windows-temporary-files-membership) verified in-place Search omission and restoration through Enabled and independent Search capability, plus stock readback of both membership states. History and the silent timer still need their paired toggles and runtime witness checks. Command completion and implicit-catalog conversion still need Windows evidence.
 
 Continue P0.01/P0.02 checked History replay of saved Open targets.
 
