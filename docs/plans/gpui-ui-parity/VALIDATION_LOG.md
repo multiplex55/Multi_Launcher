@@ -1098,3 +1098,7 @@ On the locked Windows executable, `cm apply apply-prompt-context` published the 
 ## P0.07 Windows Clipboard Modify Apply and Close
 
 On the locked Windows artifact, the attached Modify pane loaded `Close mIx 83` and previewed `CLOSE MIX 83` after Uppercase. Apply and Close published that exact text, removed the floating pane and returned focus to Search. Pressing End and typing immediately changed the retained Search query from `cm` to `cmx`. The launcher exited and the original Windows clipboard text was restored. Combined with the matched structural captures and the Windows evidence for copy, review, undo, named actions and native rehosting, this satisfies the ordinary P0.07 Stage 3 workflow.
+
+## P0.08 Windows Snippets Run and Fill
+
+On locked executable SHA-256 `B0056E952AD868A3D5F41E2E7636110AAFCA86A229A3784DD6FDFFD69C57FEA0`, Search Run copied both lines of the exact literal Unicode snippet. The separate prompted result opened Fill with a required Name field. Entering River rendered `Hello River`, and Copy published that exact text and retired the prompt. Each operation recorded one alias-only History entry and one Usage count. The source catalog retained its SHA-256, the disposable launcher exited, and the original clipboard text was restored.
