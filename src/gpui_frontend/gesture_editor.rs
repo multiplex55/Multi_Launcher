@@ -1279,6 +1279,7 @@ impl GestureEditor {
         let expected = row.clone();
         Button::new(("gesture-binding-remove", binding))
             .label("Remove binding")
+            .accessibility_label(format!("Remove binding: {}", row.bindings[binding].label))
             .disabled(busy || self.dirty(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount)
