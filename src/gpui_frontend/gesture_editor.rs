@@ -1,6 +1,7 @@
 //! Retained checked editor for the supported Mouse Gestures subset.
 use super::*;
 pub(super) mod host;
+mod query_picker;
 mod recorder;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::radio::RadioGroup;
@@ -582,6 +583,7 @@ impl GestureEditor {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search query"));
         let kind = cx.new(|_| BindingKind::SetQuery);
         let enabled = cx.new(|_| true);
+        let picker = query_picker::QueryPicker::new(self.root.clone(), window, cx);
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         window.open_alert_dialog(cx, move |alert, _, app| {
@@ -594,6 +596,9 @@ impl GestureEditor {
             let owner = owner.clone();
             let mount = mount.clone();
             let expected = expected.clone();
+            let picker_owner = owner.clone();
+            let picker_mount = mount.clone();
+            let picker_row = expected.clone();
             let types = [
                 (BindingKind::SetQuery, "Set query"),
                 (BindingKind::SetQueryAndShow, "Set query + show"),
@@ -630,7 +635,30 @@ impl GestureEditor {
                                 *enabled = state == CheckboxState::Checked;
                                 cx.notify();
                             });
-                        })))
+                        }))
+                    .when(selected != BindingKind::ToggleLauncher, |form| {
+                        form.child(picker.render(
+                            query_picker::QueryFields {
+                                label: label.clone(),
+                                query: query.clone(),
+                                kind: kind.clone(),
+                                enabled: enabled.clone(),
+                            },
+                            move |window, app| {
+                                if !window.has_active_dialog(app) { return false; }
+                                picker_owner.upgrade().is_some_and(|owner| {
+                                    let editor = owner.read(app);
+                                    picker_mount.is_current()
+                                        && picker_mount.matches(&editor.mount)
+                                        && editor.selected == Some(index)
+                                        && editor.selected_basis.as_ref() == Some(&picker_row)
+                                        && !editor.busy && !editor.dirty(app)
+                                        && editor.current(window, app)
+                                })
+                            },
+                            app,
+                        ))
+                    }))
                 .close_button(true).keyboard(false).confirm()
                 .on_ok(move |_, window, app| {
                     let label = label.read(app).value().to_string();

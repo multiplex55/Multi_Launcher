@@ -1,6 +1,19 @@
 use crate::mouse_gestures::engine::DirMode;
 use serde::{Deserialize, Serialize};
 
+/// Append extra picker arguments while preserving the command's query text.
+pub fn append_query_args(query: &str, add_args: &str) -> String {
+    let extra = add_args.trim();
+    if extra.is_empty() {
+        return query.to_string();
+    }
+    if query.ends_with(' ') {
+        format!("{query}{extra}")
+    } else {
+        format!("{query} {extra}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GestureFocusArgs {
     pub label: String,

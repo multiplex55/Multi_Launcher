@@ -109,18 +109,6 @@ fn resolve_action_source(plugin: &dyn Plugin, filter: &str) -> Vec<crate::action
     plugin.commands()
 }
 
-fn append_query_args(query: &str, add_args: &str) -> String {
-    let extra = add_args.trim();
-    if extra.is_empty() {
-        return query.to_string();
-    }
-    if query.ends_with(' ') {
-        format!("{query}{extra}")
-    } else {
-        format!("{query} {extra}")
-    }
-}
-
 fn apply_recording_to_entry(
     entry: &mut GestureEntry,
     token_buffer: &mut String,
@@ -138,7 +126,7 @@ fn apply_action_pick(editor: &mut BindingEditor, act: &crate::actions::Action, a
             BindingKind::SetQueryAndExecute => BindingKind::SetQueryAndExecute,
             _ => BindingKind::SetQuery,
         };
-        editor.action = append_query_args(query, add_args);
+        editor.action = crate::mouse_gestures::selection::append_query_args(query, add_args);
         editor.args.clear();
     } else if act.action == "launcher:toggle" {
         editor.kind = BindingKind::ToggleLauncher;

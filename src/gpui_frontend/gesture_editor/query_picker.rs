@@ -1,0 +1,160 @@
+//! Command-backed choices for the private Bind Action query draft.
+use super::*;
+use gpui_kit::component::select::{Select, SelectState};
+use multi_launcher::mouse_gestures::selection::append_query_args;
+
+#[derive(Clone)]
+pub(super) struct QueryPicker {
+    category: Entity<SelectState<Vec<String>>>,
+    filter: Entity<InputState>,
+    args: Entity<InputState>,
+    root: WeakEntity<RootWindow>,
+}
+
+fn query_from_command(action: &Action) -> Option<&str> {
+    action.action.strip_prefix("query:").filter(|query| {
+        !query.trim().is_empty() && !query.contains(['\r', '\n'])
+    })
+}
+
+fn matches_filter(action: &Action, filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    [&action.label, &action.desc, &action.action]
+        .iter()
+        .any(|value| value.to_lowercase().contains(&filter))
+}
+
+#[derive(PartialEq, Eq)]
+struct ChoiceState {
+    category: String,
+    filter: String,
+    args: String,
+    kind: BindingKind,
+    enabled: bool,
+    label: String,
+    query: String,
+}
+
+impl QueryPicker {
+    pub(super) fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut App) -> Self {
+        let categories = root.upgrade().map(|root| {
+            root.read(cx).search_catalog.command_help_providers.iter()
+                .filter(|provider| provider.commands.iter().any(|action| query_from_command(action).is_some()))
+                .map(|provider| provider.name.clone())
+                .collect::<Vec<_>>()
+        }).unwrap_or_default();
+        Self {
+            category: cx.new(|cx| SelectState::new(categories, None, window, cx)),
+            filter: cx.new(|cx| InputState::new(window, cx)),
+            args: cx.new(|cx| InputState::new(window, cx)),
+            root,
+        }
+    }
+
+    fn choices(&self, category: &str, cx: &App) -> Vec<Action> {
+        self.root.upgrade().and_then(|root| {
+            root.read(cx).search_catalog.command_help_providers.iter()
+                .find(|provider| provider.name == category)
+                .map(|provider| provider.commands.clone())
+        }).unwrap_or_default()
+    }
+
+    pub(super) fn render(
+        &self,
+        fields: QueryFields,
+        can_pick: impl Fn(&mut Window, &mut App) -> bool + Clone + 'static,
+        cx: &App,
+    ) -> Div {
+        let mut list = div().id("gesture-binding-query-choices")
+            .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll();
+        if let Some(state) = fields.state(self, cx) {
+            let state = Arc::new(state);
+            for (index, action) in self.choices(&state.category, cx).into_iter().enumerate() {
+                if query_from_command(&action).is_none() || !matches_filter(&action, &state.filter) {
+                    continue;
+                }
+                let caption = format!("{} - {}", action.label, action.desc);
+                let state = state.clone();
+                let fields = fields.clone();
+                let picker = self.clone();
+                let can_pick = can_pick.clone();
+                list = list.child(Button::new(("gesture-binding-query-choice", index))
+                    .label(caption)
+                    .on_click(move |_, window, app| {
+                        if !can_pick(window, app)
+                            || fields.state(&picker, app).as_ref() != Some(state.as_ref())
+                            || picker.choices(&state.category, app).get(index) != Some(&action)
+                        {
+                            return;
+                        }
+                        let Some(query) = query_from_command(&action) else { return; };
+                        let value = append_query_args(query, &state.args);
+                        if value.contains(['\r', '\n']) {
+                            return;
+                        }
+                        fields.label.update(app, |input, cx| input.set_value(&action.label, window, cx));
+                        fields.query.update(app, |input, cx| input.set_value(&value, window, cx));
+                        picker.args.update(app, |input, cx| input.set_value("", window, cx));
+                    }));
+            }
+        }
+        div().flex().flex_col().gap_2()
+            .child(Label::new("Pick a query"))
+            .child(div().flex().items_center().gap_2().child(Label::new("Category"))
+                .child(Select::new(&self.category).accessibility_label("Category").placeholder("Select")))
+            .child(div().flex().items_center().gap_2().child(Label::new("Filter"))
+                .child(Input::new(&self.filter).aria_label("Filter")))
+            .child(div().flex().items_center().gap_2().child(Label::new("Args"))
+                .child(Input::new(&self.args).aria_label("Args")))
+            .child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action, append_query_args, matches_filter, query_from_command};
+
+    #[test]
+    fn gesture_query_picker_admits_only_exact_single_line_queries() {
+        let mut action = Action {
+            label: "History".into(),
+            desc: "Calculator".into(),
+            action: "query:= history ".into(),
+            args: Some("unused wire args".into()),
+        };
+        assert!(matches_filter(&action, " HIST "));
+        assert!(matches_filter(&action, "calcu"));
+        assert!(!matches_filter(&action, "unused"));
+        assert_eq!(append_query_args(query_from_command(&action).unwrap(), " 2+2 "), "= history 2+2");
+        for invalid in ["launcher:show", "QUERY:abc", "query: ", "query:one\ntwo", "query:one\rtwo"] {
+            action.action = invalid.into();
+            assert!(query_from_command(&action).is_none(), "{invalid:?}");
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct QueryFields {
+    pub label: Entity<InputState>,
+    pub query: Entity<InputState>,
+    pub kind: Entity<BindingKind>,
+    pub enabled: Entity<bool>,
+}
+
+impl QueryFields {
+    fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
+        let kind = *self.kind.read(cx);
+        if !matches!(kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow) {
+            return None;
+        }
+        Some(ChoiceState {
+            category: picker.category.read(cx).selected_value()?.clone(),
+            filter: picker.filter.read(cx).value().to_string(),
+            args: picker.args.read(cx).value().to_string(),
+            kind,
+            enabled: *self.enabled.read(cx),
+            label: self.label.read(cx).value().to_string(),
+            query: self.query.read(cx).value().to_string(),
+        })
+    }
+}
