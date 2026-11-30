@@ -1944,87 +1944,8 @@ impl SnippetsView {
         let cancel_mount = mount.clone();
         let add_tag_mount = mount.clone();
         panel = panel.child(Label::new(if edit.kind == DraftKind::New { "Add snippet" } else { "Edit snippet" }))
-            .child(Input::new(&edit.alias).aria_label("Snippet alias"))
-            .child(Input::new(&edit.tag_input).aria_label("Add snippet tag"));
-        let mut tag_edit = div().flex().flex_wrap().gap_2();
-        for (index, tag) in edit.tags.iter().enumerate() {
-            let receipt = mount.clone();
-            let tag = tag.clone();
-            tag_edit = tag_edit.child(Button::new(SharedString::from(format!("snippet-remove-tag-{instance}-{index}")))
-                .label(format!("Remove {tag}"))
-                .disabled(self.pending || self.preview_pending)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if !receipt.is_current() || !receipt.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                    if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance)
-                        && edit.tags.get(index) == Some(&tag)
-                    { edit.tags.remove(index); cx.notify(); }
-                })));
-        }
-        panel = panel.child(tag_edit).child(Button::new("snippet-add-tag").label("Add tag").disabled(self.pending || self.preview_pending)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                if !add_tag_mount.is_current() || !add_tag_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
-                let value = edit.tag_input.read(cx).value().to_string();
-                let mut tags = edit.tags.clone();
-                tags.push(value);
-                match snippets::normalize_snippet_tags(tags) {
-                    Ok(tags) => { edit.tags = tags; edit.tag_input.update(cx, |input, cx| input.set_value("", window, cx)); view.feedback = None; }
-                    Err(message) => view.feedback = Some(message.into()),
-                }
-                cx.notify();
-            })));
-        if let Some(body) = &edit.body { panel = panel.child(Textarea::new(body).aria_label("Snippet text")); }
-        else { panel = panel.child(Label::new("Contents hidden")); }
-        if revealed {
-            let toggle_mount = mount.clone();
-            let prompted = edit.prompt_for_fields;
-            panel = panel.child(Button::new("snippet-prompt-fields")
-                .label(if prompted { "Prompt for Fields: On" } else { "Prompt for Fields: Off" })
-                .disabled(self.pending || self.preview_pending)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if toggle_mount.is_current() && toggle_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
-                        if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) {
-                            edit.prompt_for_fields = !edit.prompt_for_fields;
-                            cx.notify();
-                        }
-                    }
-                })));
-            if prompted {
-                for (order, key) in discovered.iter().enumerate() {
-                    let Some(field) = edit.fields.iter().find(|field| &field.definition.name == key) else { continue; };
-                    let (Some(label), Some(default)) = (&field.label, &field.default_value) else { continue; };
-                    let required = field.definition.required;
-                    let kind = field.definition.input_kind;
-                    let required_key = key.clone();
-                    let kind_key = key.clone();
-                    let required_mount = mount.clone();
-                    let kind_mount = mount.clone();
-                    panel = panel.child(div().id(SharedString::from(format!("snippet-field-{instance}-{order}"))).flex().flex_col().gap_1()
-                        .child(Label::new(format!("Field {key}")))
-                        .child(Input::new(label).aria_label(format!("Label for {key}")))
-                        .child(Textarea::new(default).aria_label(format!("Default for {key}")))
-                        .child(div().flex().gap_2()
-                            .child(Button::new(SharedString::from(format!("snippet-field-required-{instance}-{order}")))
-                                .label(if required { "Required" } else { "Optional" }).disabled(self.pending || self.preview_pending)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if !required_mount.is_current() || !required_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                                    if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
-                                        .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == required_key)) {
-                                        field.definition.required = !field.definition.required; cx.notify();
-                                    }
-                                })))
-                            .child(Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
-                                .label(if kind == snippets::SnippetInputKind::SingleLine { "Single line" } else { "Multiline" }).disabled(self.pending || self.preview_pending)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    if !kind_mount.is_current() || !kind_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
-                                    if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
-                                        .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == kind_key)) {
-                                        field.definition.input_kind = if field.definition.input_kind == snippets::SnippetInputKind::SingleLine { snippets::SnippetInputKind::Multiline } else { snippets::SnippetInputKind::SingleLine }; cx.notify();
-                                    }
-                                })))));
-                }
-            }
-        }
+            .child(Label::new("Alias"))
+            .child(Input::new(&edit.alias).aria_label("Snippet alias"));
         panel = panel.child(div().flex().gap_2()
             .child(Button::new("snippet-reveal").label(if revealed { "Hide" } else { "Reveal" }).disabled(self.pending || self.preview_pending)
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -2039,7 +1960,59 @@ impl SnippetsView {
                         if !hidden { view.set_revealed(instance, false, window, cx); }
                         cx.notify();
                     }
-                })))
+                }))));
+        let prompted = edit.prompt_for_fields;
+        if revealed {
+            let toggle_mount = mount.clone();
+            panel = panel.child(div().flex().child(Button::new("snippet-prompt-fields")
+                .label(if prompted { "Prompt for Fields: On" } else { "Prompt for Fields: Off" })
+                .disabled(self.pending || self.preview_pending)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if toggle_mount.is_current() && toggle_mount.matches(&view.mount) && !view.pending && !view.preview_pending && !view.preview_child.is_some() {
+                        if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) {
+                            edit.prompt_for_fields = !edit.prompt_for_fields;
+                            cx.notify();
+                        }
+                    }
+                }))));
+        }
+        panel = panel.child(Label::new("Tags"));
+        let mut tag_edit = div().flex().flex_wrap().gap_2();
+        for (index, tag) in edit.tags.iter().enumerate() {
+            let receipt = mount.clone();
+            let tag = tag.clone();
+            tag_edit = tag_edit.child(Button::new(SharedString::from(format!("snippet-remove-tag-{instance}-{index}")))
+                .label(format!("Remove {tag}"))
+                .disabled(self.pending || self.preview_pending)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if !receipt.is_current() || !receipt.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                    if let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance)
+                        && edit.tags.get(index) == Some(&tag)
+                    { edit.tags.remove(index); cx.notify(); }
+                })));
+        }
+        panel = panel.child(div().flex().items_center().gap_2()
+            .child(div().flex_1().min_w_0().child(Input::new(&edit.tag_input).aria_label("Add snippet tag")))
+            .child(Button::new("snippet-add-tag").label("Add tag").disabled(self.pending || self.preview_pending)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if !add_tag_mount.is_current() || !add_tag_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                let Some(edit) = view.edit.as_mut().filter(|edit| edit.instance == instance) else { return; };
+                let value = edit.tag_input.read(cx).value().to_string();
+                let mut tags = edit.tags.clone();
+                tags.push(value);
+                match snippets::normalize_snippet_tags(tags) {
+                    Ok(tags) => { edit.tags = tags; edit.tag_input.update(cx, |input, cx| input.set_value("", window, cx)); view.feedback = None; }
+                    Err(message) => view.feedback = Some(message.into()),
+                }
+                cx.notify();
+            })))).child(tag_edit);
+        panel = panel.child(Label::new("Text"));
+        if let Some(body) = &edit.body { panel = panel.child(Textarea::new(body).aria_label("Snippet text")); }
+        else { panel = panel.child(Label::new("Contents hidden")); }
+        if revealed && prompted {
+            panel = panel.child(self.render_prompt_fields(edit, mount, discovered, cx));
+        }
+        panel = panel.child(div().flex().flex_wrap().gap_2()
             .child(Button::new("snippet-save").label("Save").track_focus(&self.save_focus).disabled(self.pending || self.preview_pending || self.diagnostic.is_some())
                 .on_click(cx.listener(move |view, _, window, cx| view.save(instance, window, cx))))
             .child(Button::new("snippet-preview").label("Test / Preview").track_focus(&self.preview_focus).disabled(self.rehosting || self.pending || self.preview_pending || !revealed || self.diagnostic.is_some())
@@ -2053,6 +2026,52 @@ impl SnippetsView {
                         view.filter.focus_handle(cx).focus(window, cx); cx.notify();
                     }
                 }))));
+        panel
+    }
+
+    #[inline(never)]
+    fn render_prompt_fields(
+        &self,
+        edit: &EditDraft,
+        mount: &utility_mount::MountReceipt,
+        discovered: &[String],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let instance = edit.instance;
+        let mut panel = div().flex().flex_col().gap_2();
+        for (order, key) in discovered.iter().enumerate() {
+            let Some(field) = edit.fields.iter().find(|field| &field.definition.name == key) else { continue; };
+            let (Some(label), Some(default)) = (&field.label, &field.default_value) else { continue; };
+            let required = field.definition.required;
+            let kind = field.definition.input_kind;
+            let required_key = key.clone();
+            let kind_key = key.clone();
+            let required_mount = mount.clone();
+            let kind_mount = mount.clone();
+            panel = panel.child(div().id(SharedString::from(format!("snippet-field-{instance}-{order}"))).flex().flex_col().gap_1()
+                .child(Label::new(format!("Field {key}")))
+                .child(Input::new(label).aria_label(format!("Label for {key}")))
+                .child(Textarea::new(default).aria_label(format!("Default for {key}")))
+                .child(div().flex().gap_2()
+                    .child(Button::new(SharedString::from(format!("snippet-field-required-{instance}-{order}")))
+                        .label(if required { "Required" } else { "Optional" }).disabled(self.pending || self.preview_pending)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !required_mount.is_current() || !required_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                            if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
+                                .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == required_key)) {
+                                field.definition.required = !field.definition.required; cx.notify();
+                            }
+                        })))
+                    .child(Button::new(SharedString::from(format!("snippet-field-kind-{instance}-{order}")))
+                        .label(if kind == snippets::SnippetInputKind::SingleLine { "Single line" } else { "Multiline" }).disabled(self.pending || self.preview_pending)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !kind_mount.is_current() || !kind_mount.matches(&view.mount) || view.pending || view.preview_pending || view.preview_child.is_some() { return; }
+                            if let Some(field) = view.edit.as_mut().filter(|edit| edit.instance == instance)
+                                .and_then(|edit| edit.fields.iter_mut().find(|field| field.definition.name == kind_key)) {
+                                field.definition.input_kind = if field.definition.input_kind == snippets::SnippetInputKind::SingleLine { snippets::SnippetInputKind::Multiline } else { snippets::SnippetInputKind::SingleLine }; cx.notify();
+                            }
+                        })))));
+        }
         panel
     }
 

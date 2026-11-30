@@ -18,3 +18,7 @@ The grouped GPUI layout was verified on locked executable SHA-256 `6F6FF5864C6A2
 
 - [Grouped GPUI saved list](gpui/saved-list-grouped.jpg)
 - [Grouped GPUI authoring form](gpui/edit-snippet-grouped.jpg)
+
+The authoring-order candidate built over `7c2939c46` used executable SHA-256 `A1A633B51A8A21E4E022D862BB1876BC7ECB57EF8A0AF8DF4F4FFFB5959B451C`. Windows replay verified Alias, privacy, prompting, tags and Text in stock order, with Add tag alongside its field. The editor footer remained reachable by scrolling. Test / Preview on this plain snippet displayed the expected request to add a prompt field or automatic value. A prompted native Preview remains open.
+
+- [GPUI authoring control order](gpui/edit-snippet-controls.jpg)
