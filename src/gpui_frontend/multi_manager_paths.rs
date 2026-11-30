@@ -46,6 +46,7 @@ pub(super) struct PathsView {
     body_scroll: ScrollHandle,
     auto_reconnect_on_load: bool,
     ignore_launcher_capture: bool,
+    runtime_enabled: bool,
     revision: u64,
     workspace: Entity<InputState>,
     bindings: Entity<InputState>,
@@ -100,6 +101,7 @@ impl PathsView {
             body_scroll: ScrollHandle::new(),
             auto_reconnect_on_load: true,
             ignore_launcher_capture: true,
+            runtime_enabled: true,
             revision: 0,
             workspace,
             bindings,
@@ -123,6 +125,7 @@ impl PathsView {
             baseline.paths != self.draft(cx)
                 || baseline.auto_reconnect_on_load != self.auto_reconnect_on_load
                 || baseline.ignore_launcher_capture != self.ignore_launcher_capture
+                || baseline.runtime_enabled != self.runtime_enabled
         })
     }
     pub(super) fn blocks_close(&self, cx: &App) -> bool {
@@ -286,6 +289,7 @@ impl PathsView {
                         });
                         view.auto_reconnect_on_load = snapshot.auto_reconnect_on_load;
                         view.ignore_launcher_capture = snapshot.ignore_launcher_capture;
+                        view.runtime_enabled = snapshot.runtime_enabled;
                         view.revision = view.revision.wrapping_add(1);
                         view.baseline = Some(snapshot);
                         view.status = None;
@@ -418,6 +422,7 @@ impl PathsView {
         let desired = self.draft(cx);
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let ignore_launcher_capture = self.ignore_launcher_capture;
+        let runtime_enabled = self.runtime_enabled;
         let paths_changed = baseline.paths != desired;
         let Some(root) = self.root.upgrade() else {
             return;
@@ -470,11 +475,11 @@ impl PathsView {
         let host = self.host;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| {
-            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
+            let allowed = view.pending && view.attempt == attempt && mount.is_current() && mount.matches(&view.mount) && view.baseline.as_ref() == Some(&baseline) && view.draft(cx) == desired && view.auto_reconnect_on_load == auto_reconnect_on_load && view.ignore_launcher_capture == ignore_launcher_capture && view.runtime_enabled == runtime_enabled && lease.load(Ordering::Acquire) && focus.is_focused(window) && view.current(window, cx) && view.visibility.request_revision.load(Ordering::Acquire) == revision;
             if !allowed { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some("Save was superseded; try again.".into()); view.clear_wait(cx); cx.notify(); return; }
             let worker_mount = mount.clone(); let worker_lease = lease.clone(); let worker_visibility = visibility.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || worker_mount.is_current() && worker_lease.load(Ordering::Acquire) && !admission.is_fenced() && current_foreground_identity() == Some(native.identity) && json_utility::native_host_current(&worker_visibility, revision, Some(native), false));
-            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
+            let (receiver, token) = match workers.begin_multi_manager_settings_save(path.clone(), baseline.clone(), desired.clone(), auto_reconnect_on_load, ignore_launcher_capture, runtime_enabled, current) { Ok(v) => v, Err(error) => { view.pending = false; view.lease = None; view.blur = None; view.active = None; view.status = Some(error); view.clear_wait(cx); cx.notify(); return; } };
             let task = cx.background_executor().spawn(async move { receiver.recv() });
             cx.spawn(async move |weak, cx| { let _permit = permit; let result = task.await; workers.acknowledge_boolean_preference_save(token.id()); let Some(entity) = weak.upgrade() else { return; };
                 let fallback = mount.clone();
@@ -482,7 +487,7 @@ impl PathsView {
                     if !mount.is_current() || !mount.matches(&view.mount) || !view.pending || view.attempt != attempt { return; }
                     view.pending = false; view.lease = None; view.blur = None; view.active = None;
                     match result {
-                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture => {
+                        Ok(Ok(ack)) if ack.snapshot.paths == desired && ack.snapshot.auto_reconnect_on_load == auto_reconnect_on_load && ack.snapshot.ignore_launcher_capture == ignore_launcher_capture && ack.snapshot.runtime_enabled == runtime_enabled => {
                             let adopted = root.update(cx, |root, cx| {
                                 if root.settings_path != path || !root.multi_manager_paths.as_ref().is_some_and(|v| v.entity_id() == entity.entity_id()) || (paths_changed && root.multi_manager_view.as_ref().is_some_and(|v| v.read(cx).open || v.read(cx).blocks_close())) { return false; }
                                 if paths_changed {
@@ -496,6 +501,7 @@ impl PathsView {
                                 if let Some(workspace) = &root.multi_manager_view {
                                     workspace.update(cx, |view, _| view.ignore_launcher_capture = ignore_launcher_capture);
                                 }
+                                root.search_catalog.multi_manager_settings.enabled = runtime_enabled;
                                 root.configure_multi_manager_hotkeys();
                                 cx.notify(); true
                             }).unwrap_or(false);
@@ -544,6 +550,35 @@ impl PathsView {
                 .child(preference_indicator(checked, self.capture_focus.is_focused(window), appearance::current(cx).palette))
                 .child(Label::new(label)))
     }
+
+    #[inline(never)]
+    fn runtime_preference(&self, cx: &mut Context<Self>) -> Checkbox {
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let weak = cx.weak_entity();
+        let checked = self.runtime_enabled;
+        let label = "Enabled";
+        Checkbox::new("mm-runtime-enabled")
+            .checked(checked)
+            .disabled(self.pending || self.uncertain || self.baseline.is_none())
+            .accessibility_label(label)
+            .on_change(move |state, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if !mount.is_current() || !mount.matches(&view.mount)
+                        || view.revision != revision || view.pending || view.uncertain
+                        || view.baseline.is_none() || !view.current(window, cx)
+                    {
+                        return;
+                    }
+                    view.runtime_enabled = state == CheckboxState::Checked;
+                    view.revision = view.revision.wrapping_add(1);
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(preference_indicator(checked, false, appearance::current(cx).palette))
+                .child(Label::new(label)))
+    }
 }
 
 pub(super) fn preference_indicator(
@@ -577,6 +612,7 @@ impl Render for PathsView {
             .gap_2()
             .w_full()
             .p_3()
+            .child(self.runtime_preference(cx))
             .child(Label::new("Workspace file path"))
             .child(
                 Input::new(&self.workspace)

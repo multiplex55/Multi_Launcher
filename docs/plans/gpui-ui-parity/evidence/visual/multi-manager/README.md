@@ -106,3 +106,7 @@ The locked Windows artifact from `c57e5a809` with the hotkey poller applied had 
 With Rotate and the same timed chord saved, the `3a0e254eb` artifact rotated two owned windows between the exact 900,510 primary and 780,450 Home rectangles. The first chord placed Alpha in the primary slot and Beta at Home. The second exchanged them. Both remained 420 × 240.
 
 The locked build with last-hotkey status applied had SHA-256 `679013AF773AF0D9278785940B3A27CA1B63EDA53BF6743899D1E04423C16257`. The toolbar initially displayed Last hotkey: none. After the next timed chord moved both fixtures, returning to the launcher showed Last hotkey: New Workspace. The replay inspected the refreshed UI after activation returned the launcher to the foreground. Both owned windows were closed and the profile restored.
+
+## Live runtime enablement from Settings
+
+The locked Windows artifact built from `e7c428c6f` with Enabled authoring applied had SHA-256 `4F024C247907F0E220B04FC2E01D8F0F0D374D15B1848D67F1CE8D82F543CC18`. The disposable profile initially had runtime disabled and a saved Ctrl+Alt+F10 chord. A 120 ms chord did not move Alpha. Checking Enabled and saving in the attached form activated the next chord in the same process and moved Alpha to its exact Home rectangle. Unchecking Enabled and saving again stopped the chord immediately. Capture exclusion and startup reconnect retained their prior values. The profile was restored after exit.
