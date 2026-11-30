@@ -998,3 +998,7 @@ The same instrumented artifact was replayed with one owned launcher and the synt
 ## P0.09 Note Editor native selection and history probe
 
 Windows executable `38C09DB23A042CB35CF72B156FF4FDB82422162A05019C9905400ABF526E11A8` opened the owned synthetic note. In Split, the replay selected the complete unsaved `alpha beta` body with Ctrl+A. The first printable keystroke after Pop Out replaced the selection with `G` without clicking Markdown. Dock retained that value. The immediate Ctrl+Z probe did not change it, and the subsequent Ctrl+Y probe did not establish Redo. Selection and direct typing through Pop Out are verified. Keyboard history after Dock remains open.
+
+## G01 measured custom launcher invocation
+
+Windows replay used the locked `fast-dev` candidate from `6c55308f7` with the workspace restart change applied. SHA-256 `60D58E2206680958F32E87CB7C20A7FEFECDCCF1DC0A51AE123FE7A8FC51DFA9`. The isolated profile used Ctrl+Alt+F11 so the test did not compete for F2 with an existing launcher. With the candidate foreground, holding the synthetic chord for 120 ms hid the launcher. Native foreground readback identified the owned test window before the second chord. The second 120 ms chord revealed the same launcher HWND. Typing immediately after reveal sent the marker to Search. The fixture, settings and candidate were closed or restored after the replay. Default F2 hardware input, second-desktop reveal and mixed DPI remain separate checks.
