@@ -1156,3 +1156,5 @@ The same candidate refused a stale Save after another process changed the interv
 ## P0.10 Windows MultiManager startup reconnect
 
 An owned Notepad document stayed open across both launches of the locked Windows GPUI candidate. With Auto-reconnect on load enabled, the first workspace open reported one of one windows reconnected without invoking manual Reconnect, and the empty bindings file stayed byte-exact through exit. With the option disabled, the same workspace opened without a reconnect result. Explicit Reconnect then reported one match and zero missing, ambiguous or mismatched windows. The workspace catalog retained its original SHA-256 through both replays.
+
+GPUI Settings also enabled Auto-reconnect from the disabled baseline and persisted the canonical Boolean. The actual egui Settings form opened with that same checkbox checked and the saved 90 ms interval visible. The stock form also exposed Hide launcher before toggle, which is absent from the GPUI form and remains a separate parity gap.
