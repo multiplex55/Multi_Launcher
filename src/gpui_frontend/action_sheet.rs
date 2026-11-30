@@ -143,6 +143,10 @@ fn primary_allowed(
             || saved_shortcut
             || result.saved_document().is_some()
             || result.saved_url().is_some()
+            || matches!(
+                super::external_launch::provider_association(&result.origin, candidate),
+                Some((super::external_launch::AssociationKind::Folder | super::external_launch::AssociationKind::Bookmark, _))
+            )
             || (result.origin == LauncherResultOrigin::Saved
                 && verified_folders.contains(candidate)
                 && saved_folder::candidate(candidate).is_some())
@@ -945,6 +949,34 @@ mod tests {
             assert!(!super::child_authoring_choice(&choice.operation, &action, !folder, folder));
             let mut changed = action.clone(); changed.action.push('x');
             assert!(!super::child_authoring_choice(&choice.operation, &changed, folder, !folder));
+        }
+    }
+
+    #[test]
+    fn direct_folder_and_bookmark_primary_actions_require_exact_provider_targets() {
+        for (provider, target) in [
+            ("folders", r"C:\fixture"),
+            ("bookmarks", "https://example.test/fixture"),
+        ] {
+            let action = Action {
+                label: "Fixture".into(),
+                desc: target.into(),
+                action: target.into(),
+                args: None,
+            };
+            let result = LauncherSearchResult {
+                action: action.clone(),
+                origin: LauncherResultOrigin::Provider(provider.into()),
+                display_label: None,
+                hide_description: false,
+            };
+            assert!(primary_allowed(&result, &action, false, &[]));
+            let mut changed = action.clone();
+            changed.label.push_str(" changed");
+            assert!(!primary_allowed(&result, &changed, false, &[]));
+            let mut invalid = result;
+            invalid.action.args = Some("--fixture".into());
+            assert!(!primary_allowed(&invalid, &invalid.action, false, &[]));
         }
     }
 

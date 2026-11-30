@@ -2970,3 +2970,7 @@ P0.03 and P0.04 reach Stage 3 for ordinary use. Explorer drop remains its own P0
 ## P0.10 MultiManager Settings layout
 
 The paired stock and GPUI replay established the 420 px attached form height and placed the poll interval and units on one line at the stock point in the settings sequence. The locked Windows build passed in 27.37 seconds. Compact replay retained independent scroll and checked Save and Cancel. A 75 ms interval persisted without changes to unrelated Settings and a later 90 ms draft was discarded. The remaining MultiManager runtime criteria retain their existing scope. [Paired MultiManager Settings evidence](evidence/visual/multi-manager-settings/README.md)
+
+## P0.01 direct Folder and Bookmark Execute in the action sheet
+
+GPUI now admits the existing typed primary action for exact direct Folder and Bookmark results after their provider-current checks. Deferred dispatch uses the ordinary checked launcher owner. The locked Windows build passed in 34.81 seconds, and two focused Nextest cases passed in run `89b2f592-348a-4264-bd8d-d7e9bc246897`. Windows opened the exact disposable Folder and recorded one click in History. Bookmark Execute visibility and Escape passed without launching a URL. [Paired action sheet evidence](evidence/visual/universal-action-sheet/README.md)

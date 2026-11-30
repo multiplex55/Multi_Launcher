@@ -2,6 +2,8 @@
 
 The Folder Repair action checks the exact selected Folder result again after dismissing the sheet, then opens the attached repair form. The live Windows replay covered Ctrl+Enter on a missing direct Folder result and Search focus restoration. [Paired Folder Repair evidence](../evidence/visual/folder-repair/README.md)
 
+Execute on a direct Folder or Bookmark result uses the ordinary checked Search activation path. The Folder replay opened the exact Windows directory and wrote one History entry. The Bookmark replay verified Execute was available and Escape dismissed the sheet. [Paired Execute evidence](../evidence/visual/universal-action-sheet/README.md)
+
 G05 owns `universal-action-sheet`. Exact Ctrl+Enter from Search opens the current selected or sole result's action sheet when its input owner permits it.
 
 | Criterion | Source-backed behavior |
