@@ -69,3 +69,5 @@ The locked Windows artifact built from `1f14eecf0` with member ordering applied 
 ## Capture exclusion settings
 
 The locked Windows artifact built from `e72d1d018` with the capture exclusion checkbox and isolated frame render applied had SHA-256 `8FFE0C1D1E804F98F6790B9154D17BBF7A4DE894548256294EF29DC4A6526C8C`. The stock `mm settings` route opened the attached form. Unchecking Ignore launcher window on capture and saving persisted false while preserving the existing Auto-reconnect and runtime choices. Rechecking and saving persisted true. Bare `mm` opened the workspace from the settled form. This replay verified the setting and handoff. It did not arm a capture with the launcher as target.
+
+A second Windows replay on the same artifact verified the capture behavior in both modes. With exclusion enabled, synthetic Enter on the foreground launcher added no member. After changing the setting and saving in the same process, synthetic Enter on that same foreground launcher added exactly one draft member. Discard restored the original three-member workspace, and the exclusion preference was saved back to enabled.
