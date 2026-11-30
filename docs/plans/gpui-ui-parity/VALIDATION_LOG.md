@@ -1125,7 +1125,7 @@ The locked GPUI executable opened the exact saved snippet via `cs edit replay-li
 
 ## P0.08 Windows native Snippet Add and Remove
 
-The remembered native Snippets editor opened from `cs` and Edit Snippets. Add Snippet saved the exact alias `replay-added` and Unicode body `Disposable Ω addition` to the canonical catalog. Removal review identified that exact record. Cancel retained it. A second review and confirmation removed it, returning the entire catalog to its pre-Add SHA-256. The removed alias was absent from Search in the same process. The paired structural captures, successful Run and Fill, and native authoring and rehosting establish the ordinary Stage 3 workflow. Foreground title substitution remains open.
+The remembered native Snippets editor opened from `cs` and Edit Snippets. Add Snippet saved the exact alias `replay-added` and Unicode body `Disposable Ω addition` to the canonical catalog. Removal review identified that exact record. Cancel retained it. A second review and confirmation removed it, returning the entire catalog to its pre-Add SHA-256. The removed alias was absent from Search in the same process. The paired structural captures, successful Run and Fill, and native authoring and rehosting establish the ordinary Stage 3 workflow. The later Windows hotkey replay verified foreground title substitution in Fill preview. Automatic title publication remains open. [Foreground title replay](#p008-windows-foreground-title-probe)
 
 ## P0.09 Windows Note Editor history through rehosting
 
