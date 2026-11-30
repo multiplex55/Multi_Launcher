@@ -14236,10 +14236,6 @@ impl Render for RootWindow {
             self.app_editor_attached_frames(cx, metrics, palette);
         let floating_folder_bookmark_form_frame =
             self.folder_bookmark_attached_form(cx, metrics, palette);
-        let floating_tempfile_frame =
-            tempfile_view::render_current_floating_frame(self, window, cx, metrics, palette);
-        let floating_tempfile_alias_frame =
-            tempfile_alias::render_current_floating_frame(self, window, cx, metrics, palette);
         let floating_timer_frame =
             timer_view::render_current_frame(self, window, cx, metrics, palette);
         let floating_timer_finished_frame =
@@ -14807,8 +14803,6 @@ impl Render for RootWindow {
         let mut floating_app_editor_frame = floating_app_editor_frame;
         let mut floating_app_editor_form_frame = floating_app_editor_form_frame;
         let mut floating_folder_bookmark_form_frame = floating_folder_bookmark_form_frame;
-        let mut floating_tempfile_frame = floating_tempfile_frame;
-        let mut floating_tempfile_alias_frame = floating_tempfile_alias_frame;
         let mut floating_timer_frame = floating_timer_frame;
         let mut floating_timer_finished_frame = floating_timer_finished_frame;
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
@@ -14859,14 +14853,12 @@ impl Render for RootWindow {
                 && let Some(frame) = floating_folder_bookmark_form_frame.take()
             {
                 workspace = workspace.child(frame);
-            } else if key == floating_workspace::FloatingWindowKey::TempfileCreate
-                && let Some(frame) = floating_tempfile_frame.take()
+            } else if matches!(key, floating_workspace::FloatingWindowKey::TempfileCreate
+                | floating_workspace::FloatingWindowKey::TempfileAlias)
             {
-                workspace = workspace.child(frame);
-            } else if key == floating_workspace::FloatingWindowKey::TempfileAlias
-                && let Some(frame) = floating_tempfile_alias_frame.take()
-            {
-                workspace = workspace.child(frame);
+                workspace = workspace.child(tempfile_floating::AttachedForm {
+                    root: cx.weak_entity(), key, metrics, palette,
+                });
             } else if key == timer_view::FLOATING_KEY
                 && let Some(frame) = floating_timer_frame.take()
             {

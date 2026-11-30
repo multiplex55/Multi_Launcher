@@ -1180,3 +1180,9 @@ The locked Windows GPUI candidate used an isolated `ML_TMP_DIR`. `tmp new Café 
 ## P0.16 Windows Temporary Files matched List and Open
 
 GPUI and egui ran sequentially on the same locked Windows executable and isolated `ML_TMP_DIR`. Under `tmp list`, both displayed the edited Unicode original, its numbered sibling, and the unrelated witness in the same order. Selecting the original opened its exact path in the registered editor in both frontends. The edited contents, empty numbered file and witness hash remained intact. Both replay sessions and their owned editor tabs closed.
+
+## P0.16 Windows Temporary File attached forms and exact Remove
+
+The previous locked executable overflowed the main-thread stack when the Search action sheet opened Set Alias. The two Temporary File forms now build their frames through deferred components in the existing floating stack order.
+
+The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B32618D4A925203AEE87654A259A938F2C83298356AE627EA2B3D`, Set Alias opened with the exact Unicode file path and original alias. Save renamed only the selected file and retained its 32-byte contents. Bare `tmp` opened the attached Create form and Cancel retired it. Typed `tmp rm Café Renamed 119` removed only the renamed file on this profile. The numbered sibling stayed empty and the unrelated witness retained its SHA-256.

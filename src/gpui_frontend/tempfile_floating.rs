@@ -1,6 +1,26 @@
 //! Attached floating presentation shared by the temporary-file forms.
 use super::*;
 
+#[derive(IntoElement)]
+pub(super) struct AttachedForm {
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) key: floating_workspace::FloatingWindowKey,
+    pub(super) metrics: multi_launcher::gui::theme::ThemeMetrics,
+    pub(super) palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedForm {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.update(app, |root, cx| match self.key {
+            floating_workspace::FloatingWindowKey::TempfileCreate =>
+                tempfile_view::render_current_floating_frame(root, window, cx, self.metrics, self.palette),
+            floating_workspace::FloatingWindowKey::TempfileAlias =>
+                tempfile_alias::render_current_floating_frame(root, window, cx, self.metrics, self.palette),
+            _ => None,
+        }).ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
 pub(super) const CREATE_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 200.0,
     height: 150.0,
