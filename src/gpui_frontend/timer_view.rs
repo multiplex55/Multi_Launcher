@@ -1591,8 +1591,8 @@ impl Render for TimerView {
             }))
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3();
+            .gap_1()
+            .p_2();
         if self.open {
             let busy = self.busy.load(Ordering::Acquire);
             let start = self.mount.clone();
@@ -1607,7 +1607,6 @@ impl Render for TimerView {
             let picker_disabled = busy || self.rehosting || (self.alarm && !current_text.trim().is_empty()
                 && multi_launcher::plugins::timer::parse_alarm_spec(&current_text).is_err());
             panel = panel
-                .child(Label::new(if self.alarm { "Alarm" } else { "Timer" }))
                 .children(
                     self.alarm
                         .then(|| Label::new("Time: HH:MM, 1d HH:MM, or YYYY-MM-DD HH:MM")),
@@ -1621,13 +1620,13 @@ impl Render for TimerView {
                             "Duration"
                         }),
                 )
-                    .child(div().flex().flex_wrap().gap_2()
+                    .child(div().flex().flex_wrap().items_center().gap_1()
                     .child(Label::new(if self.alarm { "Hour (0–23)" } else { "Hours" }))
-                    .child(div().w(px(100.0)).child(Input::new(&inputs.hours).readonly(picker_disabled).aria_label(if self.alarm { "Alarm hour" } else { "Timer hours" })))
-                    .child(Label::new("Minutes (0–59)"))
-                    .child(div().w(px(75.0)).child(Input::new(&inputs.minutes).readonly(picker_disabled).aria_label(if self.alarm { "Alarm minute" } else { "Timer minutes" })))
-                    .children((!self.alarm).then(|| div().flex().gap_2().child(Label::new("Seconds (0–59)"))
-                        .child(div().w(px(75.0)).child(Input::new(&inputs.seconds).readonly(picker_disabled).aria_label("Timer seconds")))))
+                    .child(div().w(px(48.0)).child(Input::new(&inputs.hours).readonly(picker_disabled).aria_label(if self.alarm { "Alarm hour" } else { "Timer hours" })))
+                    .child(Label::new("Minutes"))
+                    .child(div().w(px(48.0)).child(Input::new(&inputs.minutes).readonly(picker_disabled).aria_label(if self.alarm { "Alarm minute" } else { "Timer minutes" })))
+                    .children((!self.alarm).then(|| div().flex().items_center().gap_1().child(Label::new("Seconds"))
+                        .child(div().w(px(48.0)).child(Input::new(&inputs.seconds).readonly(picker_disabled).aria_label("Timer seconds")))))
                     .child(Button::new("timer-apply-picker").label(if self.alarm { "Set time" } else { "Set duration" }).disabled(picker_disabled)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if picker_mount.is_current() && picker_mount.matches(&view.mount) { view.apply_picker(window, cx, true); }
@@ -1637,7 +1636,7 @@ impl Render for TimerView {
                     Label::new(picker::alarm_preview(&current_text, chrono::Local::now(), |time| chrono::Local.from_local_datetime(&time)))
                 }))
                 .child(Input::new(&inputs.label).readonly(busy || self.rehosting).aria_label("Label"))
-                .child(
+                .child(div().flex().flex_wrap().gap_1().child(
                     Button::new("timer-sound")
                         .label(format!(
                             "Sound: {}",
@@ -1656,8 +1655,7 @@ impl Render for TimerView {
                                 cx.notify();
                             }
                         })),
-                )
-                .child(
+                ).child(
                     Button::new("timer-preview")
                         .label("Preview sound")
                         .disabled(busy || self.rehosting)
@@ -1674,7 +1672,7 @@ impl Render for TimerView {
                                 );
                             }
                         })),
-                )
+                ))
                 .child(
                     div()
                         .flex()
