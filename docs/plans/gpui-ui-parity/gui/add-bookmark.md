@@ -1,5 +1,7 @@
 # Add Bookmark
 
+The paired replay verified the compact attached URL and Alias stack, Save/Cancel order, keyboard Tab to Alias and exact canonical Save. [Paired visual evidence](../evidence/visual/add-bookmark/README.md)
+
 G06 owns `add-bookmark`. Bare `bm` and exact `bm add` open the typed bookmark draft. A direct URL argument belongs to the separate storage action.
 
 | Criterion | Source-backed behavior |

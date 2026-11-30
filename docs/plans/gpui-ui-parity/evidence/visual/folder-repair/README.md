@@ -15,4 +15,6 @@ The corrected GPUI replay opened Repair through Ctrl+Enter and the exact row's r
 
 A separate GPUI replay selected the replacement in the native folder picker. Selection populated the retained field without changing the store. An external alias edit made the open draft stale. Confirm refused the stale request, retained the replacement field and preserved the external edit byte for byte.
 
-The `o Folder Repair Replay 173` replay selected the exact Folder row alongside the Calendar command, repaired it via Ctrl+Enter and returned the new path under the unchanged Omni query. Broader cross-store repair acceptance remains open.
+The `o Folder Repair Replay 173` replay selected the exact Folder row alongside the Calendar command, repaired it via Ctrl+Enter and returned the new path under the unchanged Omni query.
+
+The same candidate from `805495b4d` ran both frontends against separate copies of a cross-store fixture. Each changed the exact Folder path, Favorite target, History pin ID, Usage key and Mouse Gesture Execute binding. Count, alias, labels, query, timestamp and other metadata stayed intact. The sibling folder and Usage key, Favorite and pin with arguments, and gesture bindings with arguments or Set Query all stayed intact. All five canonical results matched and no repair journal remained. Radial and authorization-bound Hot Folder conflict cases are outside this replay.

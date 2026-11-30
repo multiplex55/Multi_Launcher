@@ -1,5 +1,7 @@
 # Bookmark Alias
 
+The compact attached form restores the stock URL caption, clear guidance and Save/Cancel order. Paired replay verified the prefill and a checked Enter-to-save from Alias, followed by Search focus restoration. [Paired visual evidence](../evidence/visual/bookmark-alias-editor/README.md)
+
 G06 owns `bookmark-alias-editor`. Set Alias for a current Bookmark result opens the root Bookmark Alias form for its exact stored URL.
 
 | Criterion | Source-backed behavior |

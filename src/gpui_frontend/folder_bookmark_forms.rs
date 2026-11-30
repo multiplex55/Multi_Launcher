@@ -3,8 +3,8 @@ use super::*;
 use multi_launcher::plugins::{bookmarks::BookmarkEntry, folders::FolderEntry};
 
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 500.0,
-    height: 340.0,
+    width: 380.0,
+    height: 250.0,
 };
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 320.0,
@@ -69,9 +69,9 @@ impl Form {
 
     fn title(&self) -> &'static str {
         match self.kind {
-            floating_workspace::FolderBookmarkFormKind::FolderAlias => "Folder Alias",
+            floating_workspace::FolderBookmarkFormKind::FolderAlias => "Set Folder Alias",
             floating_workspace::FolderBookmarkFormKind::BookmarkAdd => "Add Bookmark",
-            floating_workspace::FolderBookmarkFormKind::BookmarkAlias => "Bookmark Alias",
+            floating_workspace::FolderBookmarkFormKind::BookmarkAlias => "Set Bookmark Alias",
         }
     }
 
@@ -512,39 +512,47 @@ impl RootWindow {
             .gap_y(px(metrics.item_spacing_y))
             .w_full()
             .min_w(px(0.0))
+            .px(px(metrics.panel_padding))
+            .py(px(metrics.item_spacing_y))
             .text_color(appearance::to_hsla(palette.primary_text))
             .text_size(px(metrics.body_text_size))
             .line_height(px(metrics.line_height));
         if let Some(entry) = folder_entry {
             content = content
+                .child(Label::new("Folder path"))
                 .child(Label::new(entry.path).whitespace_normal())
                 .child(Label::new("Alias"))
-                .child(Input::new(&alias).aria_label("Folder alias"));
+                .child(Input::new(&alias).aria_label("Folder alias"))
+                .child(Label::new("Leave blank to clear the folder alias.").whitespace_normal());
         } else if let Some(entry) = bookmark_entry {
             if let Some(url) = &url {
                 content = content.child(Label::new("URL")).child(Input::new(url).aria_label("Bookmark URL"));
             } else {
-                content = content.child(Label::new(entry.url).whitespace_normal());
+                content = content
+                    .child(Label::new("Bookmark URL"))
+                    .child(Label::new(entry.url).whitespace_normal());
             }
             content = content.child(Label::new("Alias")).child(Input::new(&alias).aria_label("Bookmark alias"));
+            if url.is_none() {
+                content = content.child(Label::new("Leave blank to clear the bookmark alias.").whitespace_normal());
+            }
         }
         if let Some(feedback) = feedback {
             content = content.child(Label::new(feedback).whitespace_normal());
         }
         let cancel_ticket = ticket;
         let save_ticket = ticket;
-        let save_label = if matches!(ticket.key, floating_workspace::FloatingWindowKey::FolderBookmarkForm(floating_workspace::FolderBookmarkFormKind::BookmarkAdd)) { "Add Bookmark" } else { "Save" };
         let footer = div()
             .flex()
             .flex_row()
             .flex_shrink_0()
             .gap_x(px(metrics.item_spacing_x))
             .p(px(metrics.panel_padding))
+            .child(Button::new(("folder-bookmark-form-save", frame_id)).label("Save").on_click(cx.listener(move |root, _, window, cx| {
+                root.submit_folder_bookmark_form(save_ticket, window, cx);
+            })))
             .child(Button::new(("folder-bookmark-form-cancel", frame_id)).label("Cancel").on_click(cx.listener(move |root, _, window, cx| {
                 root.cancel_folder_bookmark_form(cancel_ticket, false, window, cx);
-            })))
-            .child(Button::new(("folder-bookmark-form-save", frame_id)).label(save_label).on_click(cx.listener(move |root, _, window, cx| {
-                root.submit_folder_bookmark_form(save_ticket, window, cx);
             })));
         let resize_handle = div()
             .id(("folder-bookmark-form-resize", frame_id))
@@ -582,12 +590,28 @@ impl RootWindow {
                 { cx.stop_propagation(); }
             });
         };
-        let key_ticket = ticket;
-        let escape_key = cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+        let bookmark_alias_focus = match form.kind {
+            floating_workspace::FolderBookmarkFormKind::BookmarkAlias => Some(alias.focus_handle(cx)),
+            _ => None,
+        };
+        let capture_key = cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "enter"
+                && event.keystroke.modifiers == Modifiers::default()
+                && bookmark_alias_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
+                && root.folder_bookmark_forms.is_ticket_current(ticket)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                if !event.is_held {
+                    root.pane_enter_latched = true;
+                    root.submit_folder_bookmark_form(ticket, window, cx);
+                }
+                return;
+            }
             if event.keystroke.key == "escape" && event.keystroke.modifiers == Modifiers::default() && !event.is_held
-                && root.folder_bookmark_forms.is_ticket_current(key_ticket)
-                && root.folder_bookmark_forms.owns_focus(key_ticket, window, cx)
-                && root.cancel_folder_bookmark_form(key_ticket, true, window, cx)
+                && root.folder_bookmark_forms.is_ticket_current(ticket)
+                && root.folder_bookmark_forms.owns_focus(ticket, window, cx)
+                && root.cancel_folder_bookmark_form(ticket, true, window, cx)
             { window.prevent_default(); cx.stop_propagation(); }
         });
         let frame = floating_workspace::floating_frame(
@@ -607,14 +631,24 @@ impl RootWindow {
                 .min_h(px(0.0))
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .child(div().id(("folder-bookmark-form-scroll", frame_id)).track_focus(&pane_focus).flex().flex_1().min_h(px(0.0)).min_w(px(0.0)).overflow_y_scroll().track_scroll(&scroll).on_scroll(|_, _, cx| cx.stop_propagation()).child(content))
+                .child(
+                    div()
+                        .id(("folder-bookmark-form-scroll", frame_id))
+                        .track_focus(&pane_focus)
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll)
+                        .child(content),
+                )
                 .child(footer)
                 .child(resize_handle),
         )
         .track_focus(&owner_focus)
         .key_context("FolderBookmarkAuthoring")
         .capture_action(escape_action)
-        .capture_key_down(escape_key)
+        .capture_key_down(capture_key)
         .on_drop(cx.listener(|root, paths: &ExternalPaths, window, cx| {
             root.receive_external_drop(paths.0.iter().cloned().collect(), window, cx);
         }))

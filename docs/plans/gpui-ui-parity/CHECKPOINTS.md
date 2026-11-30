@@ -2958,3 +2958,11 @@ The stock Windows Search route and Add Workspace each reproduced a main-thread s
 Direct Search, its row context menu and Omni Search dispatch an exact live saved Folder record into the compact attached Repair Target form. The shared repair coordinator applies the checked replacement and publishes the Folder snapshot. GPUI refreshes the current Search projection and applies the committed ranking-key update.
 
 The final locked Windows build passed in 43.77 seconds. Three focused action sheet and context menu tests passed in Nextest run `260f2f7d-6afc-455e-a249-57ad2f94272b`. Paired Windows evidence covers the attached presentation, native picker Cancel and selection, form Cancel, stale refusal, exact persistence and refreshed direct and Omni results. Cross-store reference replay and native Explorer drop remain open. [Paired Folder Repair evidence](evidence/visual/folder-repair/README.md)
+
+Paired replay on the same executable confirmed the exact Folder, Favorite, History pin, Usage and gesture Execute changes in both frontends. Both preserved sibling entries, differing arguments, gesture query text and metadata. Radial and authorization-bound Hot Folder refusal replay and native Explorer drop remain open. [Cross-store repair evidence](evidence/visual/folder-repair/README.md)
+
+## P0.03 and P0.04 compact Folder and Bookmark authoring
+
+One shared layout restores the stock field captions, clear guidance and Save/Cancel order in three attached forms. The compact Folder Alias replay exposed a wheel event consumed before the body scrolled. Giving the body its own GPUI scroll container restored access to Alias and guidance under the fixed footer at 320 × 210. Windows verified exact Folder Save and Add Bookmark Tab and HTTPS normalization. A focused keyboard correction restored checked Enter-to-save from Bookmark Alias and the replay confirmed the exact URL record and Search focus return. The final locked build passed in 35.06 seconds.
+
+P0.03 and P0.04 reach Stage 3 for ordinary use. Explorer drop remains its own P0.05 workflow. [Folder Alias](evidence/visual/alias-editor/README.md) [Bookmark Alias](evidence/visual/bookmark-alias-editor/README.md) [Add Bookmark](evidence/visual/add-bookmark/README.md)

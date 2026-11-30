@@ -1,5 +1,7 @@
 # Folder Alias
 
+The paired Windows replay verified compact resizing, independent body scrolling and exact Save. The attached form follows the stock path, Alias, clear guidance and Save/Cancel arrangement. [Paired visual evidence](../evidence/visual/alias-editor/README.md)
+
 G06 owns `alias-editor`. Set Alias for a current folder result opens the retained Folder Alias form. A dropped folder follows a distinct storage path.
 
 | Criterion | Source-backed behavior |
