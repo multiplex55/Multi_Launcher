@@ -1134,3 +1134,9 @@ On the locked Windows executable, two different Notes opened in separate native 
 ## P0.09 Windows Note Editor Find, Replace and Undo
 
 On the locked Windows executable, Find reported one match for `Markdown` in the attached editor. Replace Current changed only that text to `Ω replacement`. Ctrl+Z restored the original draft and Ctrl+Y reapplied the exact replacement. Discard closed the dirty editor, and the canonical file retained its SHA-256.
+
+## P0.09 Quick Notes accessible rows and creation
+
+The prior locked Windows executable wrote the new Markdown, then panicked while publishing accessibility nodes for the Quick Notes list. Reopening the resulting two-note catalog reproduced the panic. The backtrace placed the duplicate in a Label inside the virtual list. Each virtual row now scopes the identities of its descendants by the row's backing index.
+
+The locked fast-dev launcher built in 36.31 seconds. SHA-256 `8C3B312EA1F10DA1C36A412049C6CB10101E3E47D9FBE9BDE55AFABF559421AB` rendered both prior rows and their distinct slugs with accessibility active. Quick Notes saved a third Unicode Markdown note and returned to the list without a panic. Omni Search in the same process found the new note and opened an editor displaying its exact Markdown. The pre-existing fixture hash matched and the launcher exited.

@@ -2310,7 +2310,8 @@ impl Render for QuickNotesView {
             let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, _, _| {
                 range
                     .filter_map(|index| {
-                        let row = rows.get(*filtered.get(index)?)?.clone();
+                        let row_index = *filtered.get(index)?;
+                        let row = rows.get(row_index)?.clone();
                         let expected = row.note.clone();
                         let owner = weak.clone();
                         let receipt = mount.clone();
@@ -2322,6 +2323,7 @@ impl Render for QuickNotesView {
                         let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
                         Some(
                             div()
+                                .id(("quick-notes-row", row_index))
                                 .h(px(92.0))
                                 .w_full()
                                 .flex()
