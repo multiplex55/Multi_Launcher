@@ -28,3 +28,5 @@ The App Repair layout change in b4e66aa9c was replayed through Folder Repair on 
 November 30, 2026, Windows GPUI on the locked b4e66aa9c candidate, SHA-256 DB696CE4C3808336230EEB82A20780B82700E06A155A3AEDB932B8B136CEC175. Separate disposable profiles used the same missing Folder row and an existing replacement. Both Paste Sequence shortcuts were disabled. One profile stored an exact Folder reference in the Radial center action. The other stored a disabled authorization-bound Hot Folder rule targeting the exact Folder.
 
 The ordinary Folder Repair form refused both requests with the specific owner diagnostic and retained the attempted replacement in the draft. Cancel closed the form. The Folder store and each owner file stayed byte-identical, and neither fixture acquired a repair journal.
+
+Stock egui on the same locked candidate then replayed both protected fixtures. It showed the matching Radial and Hot Folder refusal in the repair form and retained the replacement. The saved Folder and owner bytes remained identical after both frontends. No repair journal appeared.
