@@ -107,28 +107,50 @@ impl MultiManagerView {
         }
         match &self.desktops {
             Catalog::Ready(desktops) => {
-                for (choice, desktop) in desktops.iter().enumerate() {
-                    let binding = VirtualDesktopBinding {
-                        id: desktop.id.clone(),
-                        cached_name: desktop.name.clone(),
-                    };
-                    let catalog = desktops.clone();
-                    let expected = expected.clone();
-                    let mount = mount.clone();
-                    section = section.child(
-                        Button::new(SharedString::from(format!("mm-desktop-{index}-{choice}")))
-                            .label(format!("Bind to {}", desktop.display_name()))
-                            .small()
-                            .disabled(disabled || row.virtual_desktop.as_ref() == Some(&binding))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if mount.is_current() && mount.matches(&view.mount)
-                                    && matches!(&view.desktops, Catalog::Ready(current) if Arc::ptr_eq(current, &catalog))
-                                {
-                                    view.set_desktop_binding(index, &expected, revision, Some(binding.clone()), window, cx);
-                                }
-                            })),
-                    );
-                }
+                let catalog = desktops.clone();
+                let view = cx.entity().downgrade();
+                section = section.child(
+                    Button::new(SharedString::from(format!("mm-desktop-bind-{index}")))
+                        .label("Bind / rebind…")
+                        .small()
+                        .disabled(disabled || catalog.is_empty())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for desktop in catalog.iter() {
+                                let binding = VirtualDesktopBinding {
+                                    id: desktop.id.clone(),
+                                    cached_name: desktop.name.clone(),
+                                };
+                                let selected = expected.virtual_desktop.as_ref() == Some(&binding);
+                                let catalog = catalog.clone();
+                                let expected = expected.clone();
+                                let mount = mount.clone();
+                                let view = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("{} — Desktop {}", desktop.display_name(), desktop.index))
+                                        .checked(selected)
+                                        .disabled(selected)
+                                        .on_click(move |_, window, _| {
+                                            let view = view.clone();
+                                            let mount = mount.clone();
+                                            let catalog = catalog.clone();
+                                            let expected = expected.clone();
+                                            let binding = binding.clone();
+                                            // Recheck authority after the menu retires from the dispatch tree.
+                                            window.on_next_frame(move |window, app| {
+                                                let _ = view.update(app, |view, cx| {
+                                                    if mount.is_current() && mount.matches(&view.mount)
+                                                        && matches!(&view.desktops, Catalog::Ready(current) if Arc::ptr_eq(current, &catalog))
+                                                    {
+                                                        view.set_desktop_binding(index, &expected, revision, Some(binding), window, cx);
+                                                    }
+                                                });
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                );
             }
             Catalog::Failed(error) => section = section.child(Label::new(error.clone())),
             Catalog::Unverified => {

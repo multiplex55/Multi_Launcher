@@ -24,6 +24,8 @@ The November 30 Windows replay used the locked artifact built from `a29131491` w
 
 ## Virtual desktop binding
 
+The November 30 corrected GPUI candidate built over `eac0d15d2` with SHA-256 `4B0255C2FB641A7D6DF24FDC38696C5F4F8BCFEFD4138D66D2CB25587A483C7E`. The dark 1516 × 937 Windows root held the default 352 × 420 attached MultiManager frame. The `mm` route, Refresh Desktops and expanded synthetic workspace exposed the compact **Bind / rebind…** menu in the same control group as the [stock expanded workspace](egui/expanded-workspace.jpg). The [GPUI selector capture](gpui/desktop-selector.jpg) shows three live desktop choices without resizing. Selecting Desktop 1 marked the draft unsaved and Save persisted an exact desktop ID. Escape dismissed the selector without changing the saved binding. Clear and Save restored the original workspace-file SHA-256. Both Paste Sequence shortcuts and MultiManager runtime were disabled in the fixture. The replay edited the saved binding without switching desktops.
+
 The November 30 locked Windows artifact built from `0e348d427` with the virtual desktop authoring change had SHA-256 `BF96BAC9CA1A359FFB5B50C3827AE580A3F5C1B82A96374C94816BF983377315`. Refresh Desktops discovered three live desktop choices. In the resized attached frame, binding the synthetic workspace to Desktop 1 marked the draft unsaved. Save wrote a desktop ID to the isolated workspace store. Clear followed by Save removed the binding from the store. No desktop switch was issued. GPUI currently exposes the desktop choices as buttons in the expanded workspace, where egui uses a selector. At the compact default size the initial replay needed a resize to reach the desktop choices. Compact scrolling remains open.
 
 ## Compact workspace scrolling
