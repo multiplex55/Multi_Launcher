@@ -2529,6 +2529,7 @@ impl NoteEditor {
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(
                             Button::new("note-decision-save")
@@ -2577,6 +2578,7 @@ impl NoteEditor {
             panel = panel.child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .child(
                         Button::new("note-close")
@@ -2651,13 +2653,28 @@ impl Render for NoteEditor {
                 }),
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
-        let mut content = div().flex().flex_1().min_h(px(0.0)).min_w(px(0.0)).gap_2().w_full();
+        let mut content = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .gap_2()
+            .w_full()
+            .overflow_hidden();
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             content = content.child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(Textarea::new(&self.body).readonly(self.pending || self.transition_pending).aria_label("Note Markdown")),
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        Textarea::new(&self.body)
+                            .h(relative(1.0))
+                            .min_h(px(0.0))
+                            .readonly(self.pending || self.transition_pending)
+                            .aria_label("Note Markdown"),
+                    ),
             );
         }
         if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
@@ -2688,7 +2705,7 @@ impl Render for NoteEditor {
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(400.0))
+                        .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
                         .child(text),
@@ -2699,7 +2716,7 @@ impl Render for NoteEditor {
                         .id(SharedString::from(format!("note-plain-scroll-{floating_suffix}")))
                         .flex_1()
                         .min_w(px(0.0))
-                        .h(px(400.0))
+                        .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
                         .child(Label::new(

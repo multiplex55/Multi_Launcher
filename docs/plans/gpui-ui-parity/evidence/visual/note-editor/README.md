@@ -18,3 +18,7 @@ The grouped GPUI candidate built over `2cc4eb149` used SHA-256 `3A213B00C7E98C9C
 
 - [Grouped GPUI Render](gpui/render-grouped.jpg)
 - [Grouped GPUI Split](gpui/split-grouped.jpg)
+
+The bounded Split candidate built over `0d85446e8` used SHA-256 `38C09DB23A042CB35CF72B156FF4FDB82422162A05019C9905400ABF526E11A8`. At approximately 420 × 320 pixels, Markdown and preview stayed above Close. A dirty Split draft survived Pop Out and Dock, with the native window retiring on Dock. Close then exposed the scoped Discard decision and the synthetic source file retained its original content.
+
+- [Bounded GPUI Split](gpui/split-bounded.jpg)
