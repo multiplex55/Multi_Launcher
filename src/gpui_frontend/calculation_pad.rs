@@ -1596,6 +1596,12 @@ impl CalculationPadView {
                     DocumentCommand::Open(id) => session.request_open_if(id, &current).map(|_| ()),
                     DocumentCommand::Save => session.save_if(&current),
                     DocumentCommand::SaveAs(name) => session.save_as_if(&name, &current).and_then(|_| {
+                        if current() {
+                            let refreshed = session.list_saved_documents();
+                            if current() {
+                                documents = refreshed.ok();
+                            }
+                        }
                         if session.pending_transition().is_some() {
                             session.resolve_pending_if(calculation_pad::TransitionDecision::Save, &current).map(|_| ())
                         } else { Ok(()) }
