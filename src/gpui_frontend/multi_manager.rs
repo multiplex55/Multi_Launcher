@@ -23,6 +23,13 @@ struct PlacementOverlay {
 
 enum PlacementRequest {
     Single { overlay: PlacementOverlay, destination: checked::Destination },
+    Member {
+        receipt: checked::BindingRowReceipt,
+        member: usize,
+        destination: checked::Destination,
+        startup_owner: Option<Arc<super::multi_manager_auto::Owner>>,
+        restored_row: Option<usize>,
+    },
     AllHome { rows: Vec<checked::BindingRowReceipt>, startup_owners: Vec<Arc<super::multi_manager_auto::Owner>>, binding_source: Option<checked::CheckedBindingSource> },
 }
 
@@ -757,6 +764,7 @@ impl MultiManagerView {
         let bulk = matches!(&request, PlacementRequest::AllHome { .. });
         let startup_owners = match &request {
             PlacementRequest::Single { overlay, .. } => match &overlay.source { OverlaySource::Startup(_, owner) => vec![owner.clone()], _ => Vec::new() },
+            PlacementRequest::Member { startup_owner, .. } => startup_owner.iter().cloned().collect(),
             PlacementRequest::AllHome { startup_owners, .. } => startup_owners.clone(),
         };
         let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
@@ -776,12 +784,15 @@ impl MultiManagerView {
                     false,
                 )
         });
-        let restore_placement = match &request { PlacementRequest::Single { overlay, .. } if matches!(&overlay.source, OverlaySource::Restore(_)) => Some(overlay.index), _ => None };
+        let restore_placement = match &request { PlacementRequest::Single { overlay, .. } if matches!(&overlay.source, OverlaySource::Restore(_)) => Some(overlay.index), PlacementRequest::Member { restored_row, .. } => *restored_row, _ => None };
         let task = cx.background_executor().spawn(async move {
             let mut backend = checked::NativePlacement {
                 effect_started: started,
             };
             let report = match request {
+                PlacementRequest::Member { receipt, member, destination, .. } => {
+                    checked::place_member_checked(receipt, member, issuer, destination, current, &mut backend)
+                }
                 PlacementRequest::AllHome { rows, binding_source, .. } => checked::place_all_home_checked(&placement_snapshot, binding_source.as_ref(), &rows, issuer, current, &mut backend),
                 PlacementRequest::Single { overlay, destination } => match overlay.source {
                 OverlaySource::Reconnect(ref reconnect) => {
@@ -2862,6 +2873,8 @@ impl MultiManagerView {
                         self.render_member_order(index, shared_row.clone(), window_index, cx),
                     ).child(
                         self.render_member_geometry(index, shared_row.clone(), window_index, cx),
+                    ).child(
+                        self.render_member_placement(index, shared_row.clone(), window_index, cx),
                     ));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {

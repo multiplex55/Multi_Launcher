@@ -884,6 +884,41 @@ fn place_targets_with_previous(workspace: &MmWorkspace, identities: &HashMap<usi
 
 /// Place exact checked rows at Home in canonical workspace and member order.
 /// No model HWND is admitted without an accompanying checked receipt.
+pub fn place_member_checked(
+    receipt: BindingRowReceipt,
+    member: usize,
+    issuer: WindowNativeIdentity,
+    destination: Destination,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    backend: &mut impl PlacementBackend,
+) -> PlacementReport {
+    let fail = |message: &str| PlacementReport { error: Some(message.into()), ..Default::default() };
+    let Some(window) = receipt.workspace.windows.get(member).filter(|window| !window.disabled) else {
+        return fail("Workspace member is unavailable");
+    };
+    let Some(identity) = receipt.identities.get(&member).cloned() else {
+        return fail("Workspace member has no checked live binding");
+    };
+    if receipt.source.workspaces().get(receipt.index).is_none_or(|original| {
+        original.disabled || !original.valid || !reconnect_row_matches_source(original, &receipt.workspace)
+    }) || receipt.identities.iter().any(|(index, other)| *index != member && other.native.hwnd == identity.native.hwnd) {
+        return fail("Workspace member receipt is stale or duplicated");
+    }
+    let workspace = MmWorkspace { windows: vec![window.clone()], ..receipt.workspace };
+    let checked: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        if !current() { return false; }
+        let Ok(_workspace_permit) = crate::common::repair_watch::require_path_read(receipt.source.path()) else { return false; };
+        if !store::checked_workspace_source_is_current(&receipt.source) { return false; }
+        if let Some(basis) = &receipt.restore_binding {
+            let Ok(_permit) = crate::common::repair_watch::require_path_read(basis.path()) else { return false; };
+            if !bindings::read_binding_bytes(basis.path()).is_ok_and(|bytes| bytes == basis.bytes) { return false; }
+        }
+        current()
+    });
+    if !checked() { return fail("Workspace or binding source changed"); }
+    place_targets(&workspace, &[(0, identity)].into(), issuer, destination, checked, backend)
+}
+
 pub fn place_all_home_checked(
     source: &CheckedWorkspaceSnapshot,
     binding_source: Option<&CheckedBindingSource>,

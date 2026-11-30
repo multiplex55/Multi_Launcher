@@ -66,6 +66,97 @@ impl MultiManagerView {
         actions
     }
 
+    #[inline(never)]
+    pub(super) fn render_member_placement(
+        &self,
+        index: usize,
+        row: Arc<MmWorkspace>,
+        member: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut actions = div().flex().flex_wrap().gap_1();
+        let available =
+            !self.pending && !self.dirty() && self.member_native(index, &row, member).is_some();
+        for (label, destination) in [
+            ("Move Home", checked::Destination::Home),
+            ("Move Target", checked::Destination::Target),
+        ] {
+            let expected = row.clone();
+            let mount = self.mount.clone();
+            let revision = self.revision;
+            actions = actions.child(
+                Button::new(SharedString::from(format!(
+                    "mm-place-member-{index}-{member}-{label}"
+                )))
+                .label(label)
+                .small()
+                .disabled(!available || row.windows[member].disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if mount.is_current()
+                        && mount.matches(&view.mount)
+                        && !view.pending
+                        && !view.dirty()
+                        && !view.editing()
+                        && view.review.is_none()
+                        && view.current(window, cx)
+                        && row_current(&view.rows, index, &expected, revision, view.revision)
+                    {
+                        view.move_member(index, &expected, member, destination, window, cx);
+                    }
+                })),
+            );
+        }
+        actions
+    }
+
+    fn move_member(
+        &mut self,
+        index: usize,
+        row: &MmWorkspace,
+        member: usize,
+        destination: checked::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let Some(overlay) = select_overlay(&self.overlays, index, row, self.revision) else {
+            return;
+        };
+        let mut startup_owner = None;
+        let mut restored_row = None;
+        let receipt = match &overlay.source {
+            OverlaySource::Reconnect(overlay) => {
+                checked::BindingRowReceipt::from_reconnected(snapshot, index, overlay)
+            }
+            OverlaySource::Catalog(plan) => checked::BindingRowReceipt::from_catalog(plan, index),
+            OverlaySource::Startup(plan, owner) => {
+                startup_owner = Some(owner.clone());
+                checked::BindingRowReceipt::from_catalog(plan, index)
+            }
+            OverlaySource::Restore(plan) => {
+                restored_row = Some(index);
+                self.binding_source.as_ref().and_then(|source| {
+                    checked::BindingRowReceipt::from_restore(plan, source, index)
+                })
+            }
+        };
+        if let Some(receipt) = receipt {
+            self.place_windows(
+                PlacementRequest::Member {
+                    receipt,
+                    member,
+                    destination,
+                    startup_owner,
+                    restored_row,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+
     fn capture_member_geometry(
         &mut self,
         index: usize,

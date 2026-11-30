@@ -79,3 +79,7 @@ The same locked artifact also saved the option in a disposable profile with a le
 The locked Windows artifact built from `c9db6d1d1` with member geometry capture had SHA-256 `E89403A4FF76B98D2A35140B9695E5689BD7069F86E0066982B895CEF39B8087`. Reconnect found the owned Alpha window. Capture Home read its native rectangle at 780,450. After moving the fixture, Capture Target read 900,510 in the same draft. One Save persisted both 420 × 240 rectangles on the exact member. The unrelated members remained unbound.
 
 The focused Nextest run for positional MultiManager capture exclusion and startup reconnect passed both tests.
+
+## Per-member Move Home and Move Target
+
+The locked Windows build from `ef43266a3` with per-member placement had SHA-256 `5E78703CB0FFCD10C10A36E75C52162693A6C567748B06BA24A4507900298277`. Reconnect matched the disposable Alpha and Beta windows on the current virtual desktop. Alpha's Move Home set its native rectangle to 780,450 at 420 × 240. Move Target set it to 900,510 at the same size. Beta stayed at 1070,600 throughout. Both operations used the canonical saved member rectangles.
