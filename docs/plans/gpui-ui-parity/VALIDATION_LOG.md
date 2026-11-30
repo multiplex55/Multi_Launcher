@@ -1113,7 +1113,9 @@ On the locked Windows executable, `cs replay-auto` expanded the saved automatic 
 
 ## P0.08 Windows foreground title probe
 
-The scoped Ctrl+Alt+F11 chord hid the locked GPUI launcher. The desktop controller did not reveal it when sending the chord from the owned Notepad document, including after focusing that document. No Snippet Run was dispatched, so this probe gives no evidence about title substitution. Reuse the previously verified measured-duration invocation when replaying the title path. The disposable processes were retired and the clipboard text was restored.
+The first scoped Ctrl+Alt+F11 probe hid the locked GPUI launcher. The desktop controller did not reveal it when sending the chord from the owned Notepad document, so no Snippet Run was dispatched. That probe retired the disposable processes and restored the clipboard text.
+
+The follow-up on the locked `b4e66aa9c` Windows artifact reproduced a title loss after successful invocation. In two runs with an isolated profile and both Paste Sequence shortcuts disabled, the measured 120 ms Ctrl+Alt+F11 chord moved foreground from GPUI to the owned `Owned Snippet Origin 173.txt - Notepad` HWND. The second chord restored the exact launcher HWND from that Notepad foreground. The automatic synthetic snippet published a value without the expected origin marker. A separate `prompt_for_fields` fixture showed `Origin [], field []` before any Copy action, then was cancelled. This isolates the observed failure from clipboard publication. Inspect the reveal transaction's captured foreground, accepted activation and revision-matched snippet origin before changing template rendering.
 
 ## P0.08 Windows native Snippet Save and egui readback
 
