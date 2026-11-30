@@ -1199,6 +1199,10 @@ The locked Windows launcher (SHA-256 `2FAFF7E48D6B78683F7732EEF3E02114FB7BF96B37
 
 The same locked Windows launcher used the explicit four-provider profile with both Paste Sequence shortcuts disabled and one synthetic History entry. With `hi clear` unchanged, the History Enabled control removed and restored the Clear history result in the same GPUI process. The independent History Search control also removed and restored the result while membership stayed enabled. Stock egui omitted or displayed Clear history when opened with the respective GPUI-saved membership. The History catalog hash remained unchanged in all profiles. The Clear action was never activated.
 
+## P0.14 Windows Timers and Alarms membership
+
+The same locked Windows launcher used the explicit four-provider fixture with both Paste Sequence shortcuts disabled. GPUI started the owned `timer add 30s Membership Timer 173` result and then searched for `timer add 45s Disabled Probe` without activating it. Turning Timer Enabled off removed that result from the unchanged query and persisted membership without `timer`. While that state was still active, Timer Finished showed the exact original countdown label. OK dismissed it, and re-enabling Timer restored the Search result without restarting. Stock egui omitted and displayed the same result under the respective GPUI-saved memberships.
+
 ## P0.16 Windows Temporary Files directory and Clear review
 
 The independent Settings membership replay is recorded under [P0.14 Windows Temporary Files membership](#p014-windows-temporary-files-membership).
