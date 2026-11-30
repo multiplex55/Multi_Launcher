@@ -2732,8 +2732,8 @@ impl RenderOnce for AppEditorPanel {
         };
         let reserved_height = 2.0 * metrics.panel_padding
             + metrics.heading_text_size.max(metrics.line_height)
-            + 4.0 * metrics.row_min_height
-            + 7.0 * metrics.item_spacing_y
+            + 3.0 * metrics.row_min_height
+            + 6.0 * metrics.item_spacing_y
             + if self.status.is_some() {
                 metrics.line_height + metrics.item_spacing_y
             } else {
@@ -2746,29 +2746,7 @@ impl RenderOnce for AppEditorPanel {
                     .as_ref()
                     .map(|filter| Input::new(filter).aria_label("Filter apps")),
             )
-            .child(
-                div()
-                    .id("app-catalog-list")
-                    .w_full()
-                    .h(px(body_height))
-                    .flex_shrink_0()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(catalog_list.size_full()),
-            )
-            .children(self.status.map(Label::new))
-            .child(
-                Button::new("app-editor-refresh")
-                    .label("Refresh")
-                    .disabled(self.pending || self.has_draft)
-                    .on_click(move |_, window, app| {
-                        let _ = refresh_root.update(app, |root, cx| {
-                            if root.app_editor.is_current_mount(mount) {
-                                root.refresh_app_catalog(window, cx);
-                            }
-                        });
-                    }),
-            )
-            .child(
+            .child(div().flex().gap_2().child(
                 Button::new("app-editor-new")
                     .label("New App")
                     .disabled(self.pending || self.has_draft)
@@ -2780,8 +2758,29 @@ impl RenderOnce for AppEditorPanel {
                             }
                         });
                     }),
-            )
+            ).child(
+                Button::new("app-editor-refresh")
+                    .label("Refresh")
+                    .disabled(self.pending || self.has_draft)
+                    .on_click(move |_, window, app| {
+                        let _ = refresh_root.update(app, |root, cx| {
+                            if root.app_editor.is_current_mount(mount) {
+                                root.refresh_app_catalog(window, cx);
+                            }
+                        });
+                    }),
+            ))
             .child(
+                div()
+                    .id("app-catalog-list")
+                    .w_full()
+                    .h(px(body_height))
+                    .flex_shrink_0()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(catalog_list.size_full()),
+            )
+            .children(self.status.map(Label::new))
+            .child(div().flex().child(
                 Button::new("app-editor-close")
                     .label("Close")
                     .disabled(self.pending || self.has_draft)
@@ -2792,7 +2791,7 @@ impl RenderOnce for AppEditorPanel {
                             }
                         });
                     }),
-            );
+            ));
         panel
     }
 }
