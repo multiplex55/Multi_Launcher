@@ -192,6 +192,8 @@ pub(super) fn current_provider(
                     | multi_launcher::commands::MultiManagerCommand::RecaptureAll
                     | multi_launcher::commands::MultiManagerCommand::Save
                     | multi_launcher::commands::MultiManagerCommand::Reload
+                    | multi_launcher::commands::MultiManagerCommand::SaveBindings
+                    | multi_launcher::commands::MultiManagerCommand::SendAllHome
             ))
         )
         && super::search_providers::search_routed(
@@ -234,6 +236,8 @@ pub(super) enum WorkspaceOperationKind {
     RecaptureAll,
     Save,
     Reload,
+    SaveBindings,
+    SendAllHome,
 }
 
 impl WorkspaceOperationKind {
@@ -250,6 +254,8 @@ pub(super) fn workspace_operation(action: &Action) -> Option<WorkspaceOperationK
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::RecaptureAll) => Some(WorkspaceOperationKind::RecaptureAll),
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Save) => Some(WorkspaceOperationKind::Save),
         Command::MultiManager(multi_launcher::commands::MultiManagerCommand::Reload) => Some(WorkspaceOperationKind::Reload),
+        Command::MultiManager(multi_launcher::commands::MultiManagerCommand::SaveBindings) => Some(WorkspaceOperationKind::SaveBindings),
+        Command::MultiManager(multi_launcher::commands::MultiManagerCommand::SendAllHome) => Some(WorkspaceOperationKind::SendAllHome),
         _ => None,
     }
 }
@@ -1445,6 +1451,16 @@ impl MultiManagerView {
                 }
                 WorkspaceOperationKind::Save => self.save(window, cx),
                 WorkspaceOperationKind::Reload => self.request_reload(window, cx),
+                WorkspaceOperationKind::SaveBindings | WorkspaceOperationKind::SendAllHome => {
+                    if self.overlays.is_empty() {
+                        self.adopt_auto_reconnect(cx);
+                    }
+                    if intent.kind == WorkspaceOperationKind::SaveBindings {
+                        self.save_binding_snapshot(window, cx);
+                    } else {
+                        self.move_all_home(window, cx);
+                    }
+                }
                 _ => unreachable!("Only authoring operations settle here"),
             }
             return;

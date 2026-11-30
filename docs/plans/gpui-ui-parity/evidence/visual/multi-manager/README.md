@@ -124,3 +124,7 @@ The locked build from `d31544e43` with the Search route applied had SHA-256 `944
 ## Save and Reload from Search
 
 The locked Windows build from `d7dcc7158` with the Save and Reload Search routes had SHA-256 `AC5FED20304F234A2DA0770B6365E27EAA4511660128401DB5646251AD1A6336`. Adding a workspace and choosing exact `mm save` persisted a second workspace while preserving the original three members. Adding another workspace and choosing `mm reload` opened the checked discard prompt. Cancel preserved all three draft workspaces. Repeating Reload and confirming Discard returned to the two saved workspaces. The disposable workspace file was restored after exit.
+
+## Save Bindings and Send All Home from Search
+
+The locked build from `0acb606a8` with both Search routes applied had SHA-256 `D4B40D7C78DEFB56A7D1F29EFBD7E4ADDC6836B05D2E631108F8BF44032BF21D`. After Reconnect matched the owned Alpha window, exact `mm save bindings` persisted only its live HWND. Exact `mm send all home` moved Alpha to the saved 780,450 rectangle at 420 × 240 on the current desktop. The disposable binding file was restored and the fixture closed after the replay.
