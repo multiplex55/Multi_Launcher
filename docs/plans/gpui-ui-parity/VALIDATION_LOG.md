@@ -1140,3 +1140,9 @@ On the locked Windows executable, Find reported one match for `Markdown` in the 
 The prior locked Windows executable wrote the new Markdown, then panicked while publishing accessibility nodes for the Quick Notes list. Reopening the resulting two-note catalog reproduced the panic. The backtrace placed the duplicate in a Label inside the virtual list. Each virtual row now scopes the identities of its descendants by the row's backing index.
 
 The locked fast-dev launcher built in 36.31 seconds. SHA-256 `8C3B312EA1F10DA1C36A412049C6CB10101E3E47D9FBE9BDE55AFABF559421AB` rendered both prior rows and their distinct slugs with accessibility active. Quick Notes saved a third Unicode Markdown note and returned to the list without a panic. Omni Search in the same process found the new note and opened an editor displaying its exact Markdown. The pre-existing fixture hash matched and the launcher exited.
+
+## P0.09 Windows Note Editor Copy and Paste
+
+The locked Windows executable from the Quick Notes row fix opened the Unicode note created by Quick Notes. In Edit, Ctrl+End and Ctrl+Shift+Home selected the whole Markdown body. Ctrl+C published the same multiline Unicode content to the Windows clipboard. Ctrl+V pasted a second copy into the draft. Discard kept the saved file at one copy, and the original clipboard text was restored.
+
+This replay, the paired layouts, canonical creation and saving, independent dirty decisions and checked rehosting establish ordinary Stage 3 Notes and Quick Notes behavior. Specialized Notes workflows and the shared workspace acceptance remain open.
