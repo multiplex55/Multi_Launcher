@@ -185,9 +185,6 @@ impl PathsView {
     pub(super) fn resize_focus_handle(&self) -> FocusHandle {
         self.resize_focus.clone()
     }
-    pub(super) fn body_scroll_handle(&self) -> ScrollHandle {
-        self.body_scroll.clone()
-    }
     pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
         self.resize_focus.is_focused(window)
     }
@@ -618,8 +615,19 @@ pub(super) fn preference_indicator(
 
 impl Render for PathsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let save = self.mount.clone();
-        let cancel = self.mount.clone();
+        let fields = self.render_fields(window, cx);
+        let footer = self.footer(cx);
+        div().flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
+            .child(div().id("multi-manager-paths-floating-body-scroll")
+                .flex().flex_col().flex_1().min_h(px(0.0)).min_w(px(0.0))
+                .overflow_y_scroll().track_scroll(&self.body_scroll).child(fields))
+            .child(footer)
+    }
+}
+
+impl PathsView {
+    #[inline(never)]
+    fn render_fields(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let checkbox_mount = self.mount.clone();
         let revision = self.revision;
         let checked = self.auto_reconnect_on_load;
@@ -672,36 +680,47 @@ impl Render for PathsView {
             .child(Input::new(&self.hotkey_poll)
                 .aria_label("Hotkey poll interval in milliseconds")
                 .readonly(self.pending || self.uncertain || self.baseline.is_none()))
-            .children(self.status.clone().map(Label::new))
+    }
+
+    #[inline(never)]
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
+        let save = self.mount.clone();
+        let cancel = self.mount.clone();
+        let revision = self.revision;
+        let actions = div()
+            .flex()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new(SharedString::from(format!("mm-paths-save-{:?}-{revision}", cx.entity_id())))
-                            .label("Save")
-                            .track_focus(&self.save_focus)
-                            .tab_stop(true)
-                            .disabled(self.pending || self.uncertain || self.baseline.is_none())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if save.is_current() && save.matches(&view.mount) && view.revision == revision {
-                                    view.save(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("mm-paths-cancel")
-                            .label("Cancel")
-                            .disabled(self.pending)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if cancel.is_current() && cancel.matches(&view.mount) {
-                                    view.cancel(window, cx);
-                                }
-                            })),
-                    ),
+                Button::new(SharedString::from(format!("mm-paths-save-{:?}-{revision}", cx.entity_id())))
+                    .label("Save")
+                    .track_focus(&self.save_focus)
+                    .tab_stop(true)
+                    .disabled(self.pending || self.uncertain || self.baseline.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if save.is_current() && save.matches(&view.mount) && view.revision == revision {
+                            view.save(window, cx);
+                        }
+                    })),
             )
+            .child(
+                Button::new("mm-paths-cancel")
+                    .label("Cancel")
+                    .disabled(self.pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if cancel.is_current() && cancel.matches(&view.mount) {
+                            view.cancel(window, cx);
+                        }
+                    })),
+            );
+        div().flex().flex_col().gap_1().flex_shrink_0().px_3().py_2()
+            .children(self.status.clone().map(|status| {
+                div().id("multi-manager-settings-status")
+                    .max_h(px(42.0)).overflow_y_scroll().child(Label::new(status))
+            }))
+            .child(actions)
     }
 }
+
 impl RootWindow {
     pub(super) fn open_multi_manager_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
@@ -878,7 +897,6 @@ pub(super) fn floating_frame(
 ) -> AnyElement {
     let resize_focus = view.read(cx).resize_focus_handle();
     let pane_focus = view.read(cx).pane_focus_handle();
-    let body_scroll = view.read(cx).body_scroll_handle();
     let title_payload = super::FloatingWorkspacePointerPayload {
         capture: title_capture,
         resize: None,
@@ -999,22 +1017,12 @@ pub(super) fn floating_frame(
             .id("multi-manager-paths-floating-content")
             .relative()
             .flex()
+            .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
             .overflow_hidden()
-            .child(
-                div()
-                    .id("multi-manager-paths-floating-body-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&body_scroll)
-                    .child(view.clone()),
-            )
+            .child(view.clone())
             .child(resize_handle),
     )
     .capture_action(escape_action)
