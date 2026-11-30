@@ -17,3 +17,7 @@ Select `activating_mm_open_opens_multi_manager_dialog`, `cancel_hotkey_edit_leav
 GPUI starts one launcher-lifetime hotkey poller from the configured workspace path. It loads the canonical catalog, reuses shared chord admission and Toggle behavior, and checks exact source bytes and native identities before movement. The capture reservation prevents concurrent activation and capture. Unsaved drafts have no effect. Saving a reset, disabling the provider, or changing the workspace source retires the corresponding runtime authority.
 
 Windows replay verified saved chord Home and Target movement, disabled runtime, capture suppression, and the transition from unsaved reset to saved removal. Live rotation exchanged two owned windows between saved slots. The toolbar shows the last workspace handled by the runtime. Cross-desktop activation remains open. [Native hotkey replay](../evidence/visual/multi-manager/README.md#live-workspace-hotkey)
+
+## Settings and persistence
+
+The independent attached Settings form supports checked source paths, startup Reconnect, capture exclusion, Enabled, the hotkey poll interval, Auto-save, and Save on launcher exit. Its collapsible title bar retains unsaved fields. Live Windows replay verified the Auto-save settings round trip, conflict-safe workspace and Reconnect binding writes, and ordinary exit persistence for workspace drafts and retained Reconnect bindings. Frontend restart and the remaining settings are open. [Settings and persistence replay](../evidence/visual/multi-manager/README.md#attached-settings-collapse)
