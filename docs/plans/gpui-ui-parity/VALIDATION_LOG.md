@@ -972,3 +972,7 @@ The owned PID 23856 Windows crash minidump and matching local PDB resolve the fa
 
 
 The locked application build passed in 4m 47s. Candidate SHA-256 `F5FD291EE81FCAF6025C74EE39962E6E18A4BEA2E214E1FD0E21F527F576D078` reached the real Dashboard and Search. PID 7404 used an owned profile and a 1516 × 937 capture. Typing `hash` replaced the Dashboard with the Search result. Clicking it opened attached Hash. Pointer drag moved the frame from approximately (29,157) to (384,279) in the capture and kept Search fixed. Clearing Search restored Dashboard behind the same Hash frame. Alt+F4 closed the process with exit 0. The controller is available for carefully scoped native replay. This preflight did not compare with egui or exercise a Dashboard widget action. A separate run of the same binary exited with a main-thread stack overflow when opening Mouse Gestures after Hash. That route needs a scoped correction and separate replay.
+
+## P0.07 Clipboard Modify focused write and transfer verification
+
+On `8ec4c0176`, the locked `fast-dev` Nextest library filter passed four tests covering full output, reviewed overwrite identity, protected or timed-out preflight and stale source reads. Run ID `df42eb3c-5593-4711-bc45-d01df91674a2`. The launcher filter passed all 25 Clipboard Modify ownership, effect and transfer tests. Run ID `4f7a4e0a-ba63-42ce-8dd4-04e112eae935`. The Windows clipboard still requires a disposable value for a write replay. These tests exercised simulated clipboard behavior and do not close the Windows publication gate.
