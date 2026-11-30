@@ -1195,6 +1195,10 @@ The locked fast-dev launcher built in 41.60 seconds. On SHA-256 `66DD6A54C23B326
 
 The locked Windows launcher (SHA-256 `2FAFF7E48D6B78683F7732EEF3E02114FB7BF96B3763E9B85911B89C4F999890`) used an explicit four-provider profile, an isolated `ML_TMP_DIR`, and both Paste Sequence shortcuts disabled. With `tmp list` unchanged, File → Apps → Edit Plugins → `tempfile` Enabled removed the synthetic witness row and then restored it in the same GPUI process. Switching the independent Search capability off omitted the row while the provider still reported enabled. Restoring Search returned the row again. Stock egui opened separate copies of the GPUI-saved disabled and restored memberships and respectively omitted and returned the same file under `tmp list`. The witness hash stayed unchanged. This replay covers Temporary Files Search and membership readback.
 
+## P0.14 Windows History membership
+
+The same locked Windows launcher used the explicit four-provider profile with both Paste Sequence shortcuts disabled and one synthetic History entry. With `hi clear` unchanged, the History Enabled control removed and restored the Clear history result in the same GPUI process. The independent History Search control also removed and restored the result while membership stayed enabled. Stock egui omitted or displayed Clear history when opened with the respective GPUI-saved membership. The History catalog hash remained unchanged in all profiles. The Clear action was never activated.
+
 ## P0.16 Windows Temporary Files directory and Clear review
 
 The independent Settings membership replay is recorded under [P0.14 Windows Temporary Files membership](#p014-windows-temporary-files-membership).
