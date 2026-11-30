@@ -1094,3 +1094,7 @@ Explicit `--ui=egui` on the same locked executable opened the disposable profile
 ## P0.07 P0.14 Windows saved pipeline visibility
 
 On the locked Windows executable, `cm apply apply-prompt-context` published the expected Context prefix and test text while the saved Hide Launcher option was off. The same launcher stayed visible. Native Settings saved `hide_launcher_after_apply: true`, and the next activation of the same pipeline published the second expected output and hid the launcher without a restart. The canonical modifier catalog SHA-256 stayed unchanged and the original clipboard text was restored.
+
+## P0.07 Windows Clipboard Modify Apply and Close
+
+On the locked Windows artifact, the attached Modify pane loaded `Close mIx 83` and previewed `CLOSE MIX 83` after Uppercase. Apply and Close published that exact text, removed the floating pane and returned focus to Search. Pressing End and typing immediately changed the retained Search query from `cm` to `cmx`. The launcher exited and the original Windows clipboard text was restored. Combined with the matched structural captures and the Windows evidence for copy, review, undo, named actions and native rehosting, this satisfies the ordinary P0.07 Stage 3 workflow.
