@@ -2429,6 +2429,8 @@ Stage 2. Paired Windows replay at 1516 × 937 remains open with both Paste Seque
 
 Paired Windows replay completed on locked executable SHA-256 `4DAAEA8D295C561073258ADE7A82405C23BB3C3676C9FE7F6BEE5C45513DC78E` from `450349b74`. The correct route is typed `bm add <url>`. The separate Add Bookmark form refreshes Search and retains its query. Each frontend cleared Search with Preserve off, then saved Preserve on in the same process and retained the `bm add` prefix after a second typed command. Separate fixture stores held both expected HTTPS records and the saved on value. No URL was opened. GPUI used the native Actions and Feedback Save in an expanded viewport. Stock egui used its attached Settings form.
 
+The follow-up prevents the parent column from shrinking the Actions and Feedback scroll region. The locked Windows build passed in 24.49 seconds. Search selection, toggle and scoped Save worked at the original 642 × 485 native size, and Dock retained the Settings controls. [Compact native capture](evidence/visual/settings-main/README.md)
+
 Continue P0.11 Calculation Pad Go to line and result-to-source navigation.
 
 ### P0.11 Calculation Pad source navigation

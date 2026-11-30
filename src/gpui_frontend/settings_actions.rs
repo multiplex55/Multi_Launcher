@@ -860,6 +860,7 @@ impl Render for ActionsSettings {
             .id("settings-actions-feedback")
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .gap_2()
             .max_h(px(350.0))
             .overflow_y_scroll()
