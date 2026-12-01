@@ -1270,3 +1270,9 @@ On December 1, 2026 the locked fast-dev candidate over `ab4ed98a1` with the Sett
 In a short-path copy of the same profile, checked MultiManager Settings changed both source paths from A to B in a single Save. Reopening `mm` without restarting showed the Beta workspace and the exact Beta binding marker. Only `multi_manager.bindings_path` and `multi_manager.workspaces_path` changed in the Settings record. All four workspace and binding files retained their original SHA-256. Explicit egui reopened the same Settings and displayed `workspaces-b.json` and `bindings-b.json`.
 
 The identical Save in a long relative Settings directory failed at the shared `MoveFileExW` replacement. The full sibling temporary path was 261 characters. The workspaces remained readable and the unsaved fields stayed visible. The short-path control isolated a platform path-handling gap while confirming normal source adoption and shared persistence.
+
+### Long-path repair replay
+
+The locked Windows candidate over `97c707e9f` (SHA-256 `D82362051FD56AC5B8675F90DCF790471C036324D4AD20B8E6BF9A9E0BC76800`) retried the exact long-directory profile with the two original A paths. Checked Save succeeded where the preceding artifact reported a MoveFileExW replacement error. The same launcher immediately opened Beta and its exact saved binding. Only the two canonical path leaves changed, the four store files retained their hashes, and the sibling Settings temporary file was cleaned up.
+
+Nextest run `db995b91-1260-4382-95c7-a6901629fac0` passed the 11 selected tests across the library and launcher binary. The library checks covered long relative durable and replaceable saves in a Unicode subprocess working directory, lexical normalization, UNC and existing verbatim syntax, retry authority, and failed-replacement cleanup. The launcher check retained the MultiManager source adoption guard.

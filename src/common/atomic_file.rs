@@ -145,17 +145,39 @@ fn replace_existing_replaceable_if(src: &Path, dst: &Path, is_current: impl Fn()
 }
 
 #[cfg(windows)]
-fn replace_existing_with_flags(src: &Path, dst: &Path, write_through: bool, is_current: impl Fn() -> bool) -> Result<()> {
+fn move_file_path(path: &Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    // Resolve relative names against the current directory before measuring.
+    // Unlike canonicalize(), absolute() does not resolve symlinks.
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("resolve Windows path {}", path.display()))?;
+    let name: Vec<_> = absolute.as_os_str().encode_wide().collect();
+    const MAX_PATH_WITH_NUL: usize = 260;
+    let (prefix, skip) = if name.len() + 1 >= MAX_PATH_WITH_NUL {
+        match absolute.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) => (r"\\?\", 0),
+                Prefix::UNC(..) => (r"\\?\UNC\", 2),
+                _ => ("", 0),
+            },
+            None | Some(_) => ("", 0),
+        }
+    } else {
+        ("", 0)
+    };
+    Ok(prefix.encode_utf16().chain(name.into_iter().skip(skip)).chain(Some(0)).collect())
+}
+
+#[cfg(windows)]
+fn replace_existing_with_flags(src: &Path, dst: &Path, write_through: bool, is_current: impl Fn() -> bool) -> Result<()> {
     use windows::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
     use windows::core::PCWSTR;
-    fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-    let s = wide(src);
-    let d = wide(dst);
+    let s = move_file_path(src)?;
+    let d = move_file_path(dst)?;
     let mut attempt = 0;
     loop {
         let flags = if write_through {
@@ -222,6 +244,74 @@ fn replace_existing_replaceable(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_atomic_replace_handles_long_relative_temp_path() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::process::Command;
+        const CHILD: &str = "MULTI_LAUNCHER_TEST_ATOMIC_LONG_RELATIVE_PATH";
+
+        if std::env::var_os(CHILD).is_some() {
+            let target = Path::new("settings.json");
+            let temporary = PathBuf::from(format!(".settings.json.tmp.{}.0", timestamp()));
+            let absolute = std::path::absolute(&temporary).unwrap();
+            assert!(absolute.as_os_str().encode_wide().count() >= 260);
+            let wide = move_file_path(&temporary).unwrap();
+            assert!(wide.starts_with(&r"\\?\".encode_utf16().collect::<Vec<_>>()));
+
+            fs::write(target, b"original").unwrap();
+            save_atomic(target, b"durable").unwrap();
+            assert_eq!(fs::read(target).unwrap(), b"durable");
+            save_atomic_replaceable_if(target, b"replaceable", || true).unwrap();
+            assert_eq!(fs::read(target).unwrap(), b"replaceable");
+            return;
+        }
+
+        // Keep the subprocess working directory below MAX_PATH. Only the
+        // generated temporary basename needs extended-length handling.
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::path::absolute(dir.path()).unwrap();
+        let base_length = base.as_os_str().encode_wide().count();
+        let cwd = if base_length < 242 {
+            base.join(format!("資料{}", "x".repeat(242usize.saturating_sub(base_length + 3))))
+        } else {
+            base
+        };
+        fs::create_dir_all(&cwd).unwrap();
+        let test_module = module_path!().split_once("::").unwrap().1;
+        let test_name = format!("{test_module}::windows_atomic_replace_handles_long_relative_temp_path");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .current_dir(&cwd)
+            .env(CHILD, "1")
+            .args(["--exact", &test_name, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read(cwd.join("settings.json")).unwrap(), b"replaceable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_atomic_replace_preserves_verbatim_and_encodes_long_unc_paths() {
+        let wide_text = |path: &Path| {
+            let wide = move_file_path(path).unwrap();
+            assert_eq!(wide.last(), Some(&0));
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+        };
+        let tail = format!("{}\\設定.json", "x".repeat(248));
+        let unc = format!(r"\\server\share\{tail}");
+        let verbatim_unc = format!(r"\\?\UNC\server\share\{tail}");
+        assert_eq!(wide_text(Path::new(&unc)), verbatim_unc);
+        assert_eq!(wide_text(Path::new(&verbatim_unc)), verbatim_unc);
+        let local = format!(r"C:\{tail}");
+        let verbatim_local = format!(r"\\?\{local}");
+        assert_eq!(wide_text(Path::new(&local)), verbatim_local);
+        let unnormalized = format!("C:/ignored/../{}", tail.replace('\\', "/"));
+        assert_eq!(wide_text(Path::new(&unnormalized)), verbatim_local);
+        assert_eq!(wide_text(Path::new(&verbatim_local)), verbatim_local);
+        assert_eq!(wide_text(Path::new(r"C:\設定.json")), r"C:\設定.json");
+    }
 
     #[cfg(windows)]
     #[test]
