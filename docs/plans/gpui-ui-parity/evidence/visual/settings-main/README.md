@@ -21,3 +21,12 @@ On December 1, 2026 the locked Windows artifact built over `cc2249fc6` with the 
 The unsaved Fuzzy weight draft changed from 1 to 2.2 in the native window. Dock restored the same launcher HWND and retired native Settings. Typing `5` without refocusing updated Fuzzy weight to 2.25 while launcher Search stayed blank. Closing the attachment without Save and reopening displayed the saved value of 1. The disposable settings file also retained 1.
 
 The [docked Settings capture](gpui/hidden-launcher-dirty-dock.jpg) shows the restored editing focus and unsaved value. It uses the same display as the earlier captures. The scale percentage was not independently recorded. The matched stock native comparison and broader Settings layout work remain open.
+
+## Matched attached overview and Search ranking
+
+On December 1, 2026 both frontends used the same locked `BD415FC8D57585AD322EC8823C832A586565D46B7D14DE65D2C035432B9D445A` artifact, a dark 1516 × 937 launcher, equivalent disposable settings and dashboard files, and both Paste Sequence shortcuts unset. Display scaling was matched on the same display. The scale percentage was not independently recorded. Both opened through Settings → Edit Settings, then searched Settings for `fuzzy weight` and selected the ranking match. The persisted value stayed at 1.
+
+- [Stock attached overview](egui/default-attached.jpg) and [GPUI attached overview](gpui/default-attached.jpg).
+- [Stock Search & Results ranking](egui/search-ranking.jpg) and [GPUI Search & Results ranking](gpui/search-ranking.jpg).
+
+Stock opens a roughly 640 × 452 attachment with a compact Hotkeys section, Expand all and Collapse all, and a fixed Save/Restart/Cancel/Pop Out footer. Its ranking controls use compact inline numeric rows, visible checkbox marks and the stock dependency order. GPUI opens a roughly 640 × 395 attachment with the stock controls distributed through one scrolling form. Its numeric edits are stacked full-width and checkbox marks are missing in this view. Both reached the editable weight through Settings Search. The captures identify structural gaps for reconciliation while preserving GPUI's checked scoped saves and retained host transitions.
