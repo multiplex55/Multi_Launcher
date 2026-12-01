@@ -26,3 +26,11 @@ The corrected Windows candidate SHA-256 `B40776F53C729C810CD1DEFFC43C351128CEE6D
 On the final Windows candidate SHA-256 `678532077AC6F208E9D75131E58248F2D51A10D97AB633676B8D781F1DD8C1B1`, Customize Dashboard opened the attached editor in the same disposable profile. The 1516 × 937 launcher had a saved 4 × 3 grid. An unsaved 5 × 3 draft transferred to the native 512 × 452 editor. Enabling preview in the native window and clicking Dock returned the same preview and draft to the launcher, with the native window retired. Discard left 4 × 3 saved after clean shutdown.
 
 - [GPUI native editor with unsaved preview](gpui/dirty-native.jpg)
+
+## Dirty Dock from hidden-launcher Settings
+
+On November 30, 2026 the locked Windows artifact at `86de271e1` (SHA-256 `632F54CE3B74213BF6BA0B9FD2B359C71E8A336BF54383E3DEC95467AB565371`, PID 21684) opened a dark 1516 × 937 launcher with the disposable saved 4 × 3 layout and both Paste Sequence shortcuts unset. The same display scale as the earlier GPUI capture was used. The OS scaling percentage was not independently recorded.
+
+Edit Settings opened the remembered native Settings window (HWND 59441494). Window Search switched to the owned Character Map witness with Hide After Run enabled. The original launcher (HWND 47254802) was absent from the visible window list before Settings Search `dashboard` and twice Enter opened the separate native Dashboard Editor (HWND 85000508). The launcher stayed hidden and Settings remained open. Rows + and Show preview produced the unsaved 5 × 3 draft. Dock returned that draft and preview to the original launcher, retired only the Editor HWND, and left the exact Settings HWND available. The returned launcher was foreground. Discard and reopen restored 4 × 3, and orderly shutdown left the layout file byte-identical.
+
+The [docked screenshot](gpui/hidden-settings-dirty-docked.jpg) shows the retained grid preview and fixed footer in the compact attachment. The [stock attached baseline](egui/default-attached.jpg) used the saved default 3 × 3 grid. It remains the layout reference for the compact control groups. Direct preview dragging and unexpected native host loss remain open.
