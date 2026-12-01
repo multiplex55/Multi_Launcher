@@ -229,6 +229,8 @@ pub(super) struct State {
     native: Option<NativeHost>,
     recovery: Option<LostNativeRecovery>,
     restart_retirement: Option<settings_editor::SettingsShellReceipt>,
+    restart_request_serial: u64,
+    restart_request: Option<(SettingsRestartRequest, bool)>,
     cold_popout: Option<ColdPopoutIntent>,
     pub(super) retiring: Vec<RetiringHashWindow>,
 }
@@ -239,7 +241,46 @@ pub(super) struct LostNativeRecovery {
     pub attached: settings_editor::SettingsShellReceipt,
 }
 
+#[derive(Clone)]
+pub(super) struct SettingsRestartRequest {
+    serial: u64,
+    pub(super) shell: settings_editor::SettingsShellReceipt,
+}
+
 impl State {
+    pub(super) fn begin_restart_request(&mut self, shell: settings_editor::SettingsShellReceipt) -> SettingsRestartRequest {
+        self.restart_request_serial = self.restart_request_serial.wrapping_add(1);
+        let request = SettingsRestartRequest { serial: self.restart_request_serial, shell };
+        self.restart_request = Some((request.clone(), false));
+        request
+    }
+
+    pub(super) fn restart_request_current(&self, request: &SettingsRestartRequest, approved: bool) -> bool {
+        self.restart_request.as_ref().is_some_and(|(current, confirmed)| {
+            *confirmed == approved && current.serial == request.serial && current.shell.matches_exact(&request.shell)
+        })
+    }
+
+    pub(super) fn approve_restart_request(&mut self, request: &SettingsRestartRequest) {
+        if self.restart_request_current(request, false) {
+            self.restart_request = Some((request.clone(), true));
+        }
+    }
+
+    pub(super) fn take_restart_request(&mut self, request: &SettingsRestartRequest, approved: bool) -> bool {
+        if !self.restart_request_current(request, approved) {
+            return false;
+        }
+        self.restart_request = None;
+        true
+    }
+
+    fn restart_dialog_for(&self, shell: &settings_editor::SettingsShellReceipt) -> Option<SettingsRestartRequest> {
+        self.restart_request.as_ref().and_then(|(request, approved)| {
+            (!approved && request.shell.matches_exact(shell)).then(|| request.clone())
+        })
+    }
+
     pub(super) fn accept_restart_retirement(
         &mut self,
         receipt: settings_editor::SettingsShellReceipt,
@@ -887,6 +928,44 @@ fn settings_input_transfer_error(error: TextareaTransferError) -> String {
 }
 
 impl RootWindow {
+    pub(super) fn settings_restart_dialog_active(&self, window: WindowId) -> bool {
+        self.settings_editor.shell_receipt().is_some_and(|shell| {
+            shell.window == window && self.settings_host.restart_dialog_for(&shell).is_some()
+        })
+    }
+
+    pub(super) fn settings_restart_source_current(
+        &self,
+        shell: &settings_editor::SettingsShellReceipt,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        window.is_window_active()
+            && shell.window == window.window_handle().window_id()
+            && checked_native_window(window).ok().flatten() == Some(shell.native)
+            && self.settings_restart_shell_current(shell, cx)
+    }
+
+    pub(super) fn settings_restart_shell_current(
+        &self,
+        shell: &settings_editor::SettingsShellReceipt,
+        cx: &App,
+    ) -> bool {
+        self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(shell))
+            && native_window_is_valid(shell.native)
+            && current_foreground_identity() == Some(shell.native.identity)
+            && self.settings_shell_host_current(shell, shell.window, cx)
+    }
+
+    pub(super) fn cancel_settings_restart_dialog(&mut self, request: &SettingsRestartRequest, cx: &mut Context<Self>) -> bool {
+        if !self.settings_host.take_restart_request(request, false) {
+            return false;
+        }
+        self.restart_admission.cancel_confirmation();
+        cx.notify();
+        true
+    }
+
     pub(super) fn abort_settings_restart_retirement(&mut self, cx: &mut Context<Self>) {
         if let Some(receipt) = self.settings_host.release_restart_retirement(native_window_is_valid)
             && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
@@ -1462,6 +1541,11 @@ impl RootWindow {
                                     host_receipt,
                                     window.window_handle().window_id(),
                                 ) {
+                                    if let Some(request) = root.settings_host.restart_dialog_for(host_receipt) {
+                                        root.cancel_settings_restart_dialog(&request, cx);
+                                        window.close_dialog(cx);
+                                        return false;
+                                    }
                                     root.cancel_settings_editor(window, cx, false);
                                     !root.settings_editor.open
                                 } else {
@@ -2142,6 +2226,9 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings_host.retiring.retain(|retiring| retiring.window.window_id() != window);
+        if receipt.window == window && let Some(request) = self.settings_host.restart_dialog_for(receipt) {
+            self.cancel_settings_restart_dialog(&request, cx);
+        }
         if self.settings_host.restart_owns_close(receipt, window) {
             // Keep ownership available for ordinary loss recovery if teardown fails.
             return;
@@ -2463,6 +2550,7 @@ impl RootWindow {
     fn settings_transition_busy(&self, cx: &App) -> bool {
         self.settings_host.transition_pending()
             || self.settings_host.recovery_pending()
+            || self.settings_host.restart_request.as_ref().is_some_and(|(_, approved)| !approved)
             || self.settings_operations_busy(cx)
     }
 
@@ -2595,6 +2683,42 @@ mod tests {
         assert_ne!(first.generation, second.generation);
         assert!(state.abort(&first).is_none());
         assert!(state.pending_matches(&second));
+    }
+
+    #[test]
+    fn settings_restart_approval_and_cancellation_require_exact_current_request() {
+        let mut editor = SettingsEditorState::default();
+        editor.attach(
+            WindowId::from(41),
+            NativeWindow {
+                identity: ForegroundIdentity { hwnd: 42, process_id: 43, thread_id: 44 },
+            },
+        );
+        let shell = editor.shell_receipt().expect("attached receipt");
+        let mut state = State::default();
+        let cancelled = state.begin_restart_request(shell.clone());
+        assert!(state.restart_dialog_for(&shell).is_some());
+        assert!(state.take_restart_request(&cancelled, false));
+        let fresh = state.begin_restart_request(shell.clone());
+        assert!(!state.take_restart_request(&cancelled, false));
+        let wrong_host = super::SettingsRestartRequest {
+            serial: fresh.serial,
+            shell: SettingsShellReceipt::candidate(&shell, WindowId::from(44), shell.native(), SettingsPresentation::Popout),
+        };
+        assert!(!state.take_restart_request(&wrong_host, false));
+        state.approve_restart_request(&wrong_host);
+        assert!(state.restart_request_current(&fresh, false));
+        state.approve_restart_request(&fresh);
+        assert!(state.restart_dialog_for(&shell).is_none());
+        assert!(!state.take_restart_request(&fresh, false));
+        assert!(state.take_restart_request(&fresh, true));
+        assert!(!state.take_restart_request(&fresh, true));
+        let old_worker = state.begin_restart_request(shell.clone());
+        state.approve_restart_request(&old_worker);
+        let newer = state.begin_restart_request(shell);
+        state.approve_restart_request(&newer);
+        assert!(!state.take_restart_request(&old_worker, true));
+        assert!(state.take_restart_request(&newer, true));
     }
 
     #[test]

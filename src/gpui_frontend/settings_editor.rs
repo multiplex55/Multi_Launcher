@@ -285,6 +285,7 @@ impl SettingsDisclosure {
 pub(super) struct SettingsEditorState {
     pub open: bool,
     pub status: Option<String>,
+    pub restart_status: Option<String>,
     owner: utility_mount::MountOwner,
     mount: Option<utility_mount::MountReceipt>,
     presentation: Option<SettingsPresentation>,
@@ -330,6 +331,7 @@ impl SettingsEditorState {
     pub(super) fn retire(&mut self) {
         self.open = false;
         self.status = None;
+        self.restart_status = None;
         self.owner.retire();
         self.mount = None;
         self.presentation = None;
@@ -646,6 +648,7 @@ impl RootWindow {
             } else {
                 self.settings_editor.status.clone()
             },
+            restart_status: self.settings_editor.restart_status.clone(),
             index_busy: transitioning || self.indexed_applications.busy(),
             index_status: self.indexed_applications.status.clone(),
             width: FLOATING_WIDTH,
@@ -702,6 +705,7 @@ pub(super) struct SettingsEditorPanel {
     section_focus: [FocusHandle; MainSection::ORDER.len()],
     pub busy: bool,
     pub status: Option<String>,
+    restart_status: Option<String>,
     pub index_busy: bool,
     pub index_status: Option<String>,
     pub width: f32,
@@ -754,6 +758,7 @@ impl RenderOnce for SettingsEditorPanel {
         let mount = self.mount;
         let visibility_revision = self.visibility_revision;
         let cancel_root = self.root.clone();
+        let restart_root = self.root.clone();
         let cancel_mount = mount;
         let scroll = self.scroll.clone();
         let line_height = px(self.metrics.line_height);
@@ -979,8 +984,8 @@ impl RenderOnce for SettingsEditorPanel {
         let footer = div()
             .id("settings-editor-footer")
             .flex()
+            .flex_col()
             .flex_shrink_0()
-            .items_center()
             .border_t_1()
             .border_color(appearance::to_hsla(self.palette.control_border))
             .bg(appearance::to_hsla(self.palette.panel_surface))
@@ -988,32 +993,60 @@ impl RenderOnce for SettingsEditorPanel {
             .pr(px(footer_padding + resize_clearance))
             .py_1()
             .child(
-                Button::new("settings-cancel")
-                    .label("Cancel")
-                    .small()
-                    .disabled(self.busy)
-                    .on_click(move |_, window, app| {
-                        let closed_native = cancel_root.update(app, |root, cx| {
-                            if root.settings_editor.is_current(cancel_mount)
-                                && root.settings_editor.shell_receipt().is_some_and(|shell| {
-                                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
-                                })
-                            {
-                                let native = root.settings_editor.shell_receipt().is_some_and(|shell| {
-                                    shell.presentation == SettingsPresentation::Popout
-                                        && shell.window == window.window_handle().window_id()
-                                });
-                                root.cancel_settings_editor(window, cx, true);
-                                native && !root.settings_editor.open
-                            } else {
-                                false
+                div().flex().items_center().gap_2()
+                .child(
+                    Button::new("settings-restart-in-egui")
+                        .label("Restart in egui")
+                        .small()
+                        .on_click(move |_, window, app| {
+                            let _ = restart_root.update(app, |root, cx| {
+                                if !root.settings_editor.is_current(mount) || window.has_active_dialog(cx) {
+                                    return;
+                                }
+                                let Some(shell) = root.settings_editor.shell_receipt() else { return; };
+                                if !root.settings_restart_source_current(&shell, window, cx) {
+                                    return;
+                                }
+                                root.settings_editor.restart_status = None;
+                                if !root.open_restart_confirmation(Some(shell), window, cx) {
+                                    root.settings_editor.restart_status = root.restart_status.clone();
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("settings-cancel")
+                        .label("Cancel")
+                        .small()
+                        .disabled(self.busy)
+                        .on_click(move |_, window, app| {
+                            let closed_native = cancel_root.update(app, |root, cx| {
+                                if root.settings_editor.is_current(cancel_mount)
+                                    && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                        root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                                    })
+                                {
+                                    let native = root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                        shell.presentation == SettingsPresentation::Popout
+                                            && shell.window == window.window_handle().window_id()
+                                    });
+                                    root.cancel_settings_editor(window, cx, true);
+                                    native && !root.settings_editor.open
+                                } else {
+                                    false
+                                }
+                            }).unwrap_or(false);
+                            if closed_native {
+                                window.remove_window();
                             }
-                        }).unwrap_or(false);
-                        if closed_native {
-                            window.remove_window();
-                        }
-                    }),
-            );
+                        }),
+                ),
+            )
+            .children(self.restart_status.map(|status| {
+                div().id("settings-restart-status").max_h(px(88.0)).overflow_y_scroll()
+                    .child(Label::new(status))
+            }));
         div()
             .flex()
             .flex_col()

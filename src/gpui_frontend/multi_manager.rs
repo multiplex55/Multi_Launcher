@@ -307,6 +307,7 @@ enum WorkspaceSave<'a> {
     Restart {
         context: RestartContext,
         expected_drafts: RestartDrafts,
+        settings: Option<settings_host::SettingsRestartRequest>,
     },
 }
 
@@ -316,6 +317,7 @@ enum MultiManagerSaveContinuation {
     Restart {
         context: RestartContext,
         expected_drafts: RestartDrafts,
+        settings: Option<settings_host::SettingsRestartRequest>,
     },
 }
 
@@ -1925,19 +1927,29 @@ impl MultiManagerView {
                 }
             });
             drop(permit);
+            if !matches!(&outcome, Ok(Some(_)))
+                && let MultiManagerSaveContinuation::Restart { settings: Some(settings), .. } = &reason
+            {
+                let _ = root.update(cx, |root, cx| {
+                    root.finish_multi_manager_restart_save_failure(Some(settings), None, cx);
+                });
+            }
             if !matches!(reason, MultiManagerSaveContinuation::Automatic)
                 && let Ok(Some(message)) = outcome
             {
                 let _ = root.update(cx, |root, cx| {
                     if !published {
-                        root.restart_status = message;
-                        cx.notify();
+                        let settings = match &reason {
+                            MultiManagerSaveContinuation::Restart { settings, .. } => settings.as_ref(),
+                            _ => None,
+                        };
+                        root.finish_multi_manager_restart_save_failure(settings, message, cx);
                         return;
                     }
                     match reason {
                         MultiManagerSaveContinuation::Quit => root.request_quit(cx),
-                        MultiManagerSaveContinuation::Restart { context, expected_drafts } => {
-                            root.resume_restart_after_multi_manager_save(context, expected_drafts, cx);
+                        MultiManagerSaveContinuation::Restart { context, expected_drafts, settings } => {
+                            root.resume_restart_after_multi_manager_save(context, expected_drafts, settings, cx);
                         }
                         MultiManagerSaveContinuation::Automatic => {}
                     }
@@ -2088,8 +2100,8 @@ impl MultiManagerView {
             }
             WorkspaceSave::Automatic => (None, MultiManagerSaveContinuation::Automatic),
             WorkspaceSave::Quit => (None, MultiManagerSaveContinuation::Quit),
-            WorkspaceSave::Restart { context, expected_drafts } => {
-                (None, MultiManagerSaveContinuation::Restart { context, expected_drafts })
+            WorkspaceSave::Restart { context, expected_drafts, settings } => {
+                (None, MultiManagerSaveContinuation::Restart { context, expected_drafts, settings })
             }
         };
         let manual = window.is_some();
@@ -2174,20 +2186,30 @@ impl MultiManagerView {
                 Some(outcome)
             });
             drop(permit);
+            if !matches!(&outcome, Ok(Some(_)))
+                && let MultiManagerSaveContinuation::Restart { settings: Some(settings), .. } = &continuation
+            {
+                let _ = root.update(cx, |root, cx| {
+                    root.finish_multi_manager_restart_save_failure(Some(settings), None, cx);
+                });
+            }
             if !matches!(continuation, MultiManagerSaveContinuation::Automatic)
                 && let Ok(Some(outcome)) = outcome
             {
                 let _ = root.update(cx, |root, cx| match outcome {
                     Ok(()) => match continuation {
                         MultiManagerSaveContinuation::Quit => root.request_quit(cx),
-                        MultiManagerSaveContinuation::Restart { context, expected_drafts } => {
-                            root.resume_restart_after_multi_manager_save(context, expected_drafts, cx);
+                        MultiManagerSaveContinuation::Restart { context, expected_drafts, settings } => {
+                            root.resume_restart_after_multi_manager_save(context, expected_drafts, settings, cx);
                         }
                         MultiManagerSaveContinuation::Automatic => {}
                     },
                     Err(message) => {
-                        root.restart_status = Some(message);
-                        cx.notify();
+                        let settings = match &continuation {
+                            MultiManagerSaveContinuation::Restart { settings, .. } => settings.as_ref(),
+                            _ => None,
+                        };
+                        root.finish_multi_manager_restart_save_failure(settings, Some(message), cx);
                     }
                 });
             }
@@ -3288,6 +3310,29 @@ impl RenderOnce for WorkspaceCards {
 }
 
 impl RootWindow {
+    pub(super) fn finish_multi_manager_restart_save_failure(
+        &mut self,
+        settings: Option<&settings_host::SettingsRestartRequest>,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = settings {
+            if !self.settings_host.take_restart_request(request, true) {
+                return;
+            }
+            if self.settings_editor.shell_receipt().is_some_and(|shell| shell.matches_exact(&request.shell)) {
+                let message = message.unwrap_or_else(|| "The MultiManager save could not be confirmed.".into());
+                self.settings_editor.restart_status = Some(format!(
+                    "{message} Review MultiManager and retry the restart."
+                ));
+                cx.notify();
+            }
+        } else {
+            self.restart_status = message;
+            cx.notify();
+        }
+    }
+
     pub(super) fn multi_manager_restart_draft(&self, cx: &App) -> Option<(EntityId, u64)> {
         let entity = self.multi_manager_view.as_ref()?;
         let view = entity.read(cx);
@@ -3301,32 +3346,60 @@ impl RootWindow {
         &mut self,
         context: RestartContext,
         expected_drafts: RestartDrafts,
+        settings: Option<settings_host::SettingsRestartRequest>,
         cx: &mut Context<Self>,
     ) {
         self.restart_admission.cancel_confirmation();
+        let failure_request = settings.clone();
         let started = self.multi_manager_view.as_ref().is_some_and(|view| {
             view.update(cx, |view, cx| {
-                view.save_workspace(WorkspaceSave::Restart { context, expected_drafts }, cx)
+                view.save_workspace(WorkspaceSave::Restart { context, expected_drafts, settings }, cx)
             })
         });
-        self.restart_status = Some(if started {
-            "Saving MultiManager workspaces before restarting…"
+        if started {
+            if failure_request.is_none() {
+                self.restart_status = Some("Saving MultiManager workspaces before restarting…".into());
+                cx.notify();
+            }
         } else {
-            "MultiManager workspace save could not start. Review the draft before restarting."
-        }.into());
-        cx.notify();
+            self.finish_multi_manager_restart_save_failure(
+                failure_request.as_ref(),
+                Some("MultiManager workspace save could not start. Review the draft before restarting.".into()),
+                cx,
+            );
+        }
     }
 
     fn resume_restart_after_multi_manager_save(
         &mut self,
         context: RestartContext,
         expected_drafts: RestartDrafts,
+        settings: Option<settings_host::SettingsRestartRequest>,
         cx: &mut Context<Self>,
     ) {
-        if !self.defer_restart_for_multi_manager_bindings(context.clone(), expected_drafts.clone(), cx)
-            && self.restart_admission.begin_confirmation()
+        if let Some(request) = &settings {
+            if !self.settings_host.restart_request_current(request, true) {
+                return;
+            }
+            if !self.settings_restart_shell_current(&request.shell, cx) {
+                self.settings_host.take_restart_request(request, true);
+                self.settings_editor.restart_status = Some("Settings lost its active window. Activate Settings and retry the restart.".into());
+                cx.notify();
+                return;
+            }
+            if !self.restart_admission.begin_confirmation() {
+                self.finish_multi_manager_restart_save_failure(
+                    Some(request),
+                    Some("Another launcher restart request took priority.".into()),
+                    cx,
+                );
+                return;
+            }
+        }
+        if !self.defer_restart_for_multi_manager_bindings(context.clone(), expected_drafts.clone(), settings.clone(), cx)
+            && (settings.is_some() || self.restart_admission.begin_confirmation())
         {
-            self.finish_restart_confirmation(context, &expected_drafts, cx);
+            self.finish_restart_confirmation(context, &expected_drafts, settings.as_ref(), cx);
         }
     }
 
@@ -3345,6 +3418,7 @@ impl RootWindow {
         &mut self,
         context: RestartContext,
         expected_drafts: RestartDrafts,
+        settings: Option<settings_host::SettingsRestartRequest>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(view) = self.multi_manager_view.as_ref() else {
@@ -3354,18 +3428,25 @@ impl RootWindow {
             return false;
         }
         self.restart_admission.cancel_confirmation();
+        let failure_request = settings.clone();
         let started = view.update(cx, |view, cx| {
             view.save_reconnected_bindings(
-                MultiManagerSaveContinuation::Restart { context, expected_drafts },
+                MultiManagerSaveContinuation::Restart { context, expected_drafts, settings },
                 cx,
             )
         });
-        self.restart_status = Some(if started {
-            "Saving MultiManager bindings before restarting…"
+        if started {
+            if failure_request.is_none() {
+                self.restart_status = Some("Saving MultiManager bindings before restarting…".into());
+                cx.notify();
+            }
         } else {
-            "MultiManager bindings are unresolved. Reopen the workspace and reconcile them before restarting."
-        }.into());
-        cx.notify();
+            self.finish_multi_manager_restart_save_failure(
+                failure_request.as_ref(),
+                Some("MultiManager bindings are unresolved. Reopen the workspace and reconcile them before restarting.".into()),
+                cx,
+            );
+        }
         true
     }
 

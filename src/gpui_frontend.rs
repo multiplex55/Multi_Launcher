@@ -7955,7 +7955,12 @@ impl RootWindow {
         })
     }
 
-    fn open_restart_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn open_restart_confirmation(
+        &mut self,
+        settings: Option<settings_editor::SettingsShellReceipt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.revoke_focus_bound_utility_operations(cx);
         self.external_launch.retire_focus_bound_effects();
         self.external_launch.retire_omni();
@@ -7963,8 +7968,13 @@ impl RootWindow {
         self.folder_authoring.revoke();
         self.bookmark_authoring.revoke();
         self.external_drop.revoke();
-        self.retire_action_sheet_now(window, cx, true);
-        if self.action_sheet.is_some() { return false; }
+        if settings.as_ref().is_none_or(|shell| shell.presentation == settings_editor::SettingsPresentation::Attached) {
+            self.retire_action_sheet_now(window, cx, true);
+        }
+        if self.action_sheet.is_some() {
+            self.restart_status = Some("Close the launcher action menu before restarting.".into());
+            return false;
+        }
         self.retire_context_favorite();
         let Some(context) = self.restart_context.clone() else {
             self.restart_status = Some(format!(
@@ -8015,6 +8025,7 @@ impl RootWindow {
             description.push_str(" MultiManager workspace changes will be saved before restarting.");
         }
         let expected_drafts = snapshot.drafts;
+        let settings = settings.map(|shell| self.settings_host.begin_restart_request(shell));
         let root = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let root_for_cancel = root.clone();
@@ -8022,6 +8033,9 @@ impl RootWindow {
             let root_for_accept = root.clone();
             let context_for_accept = context.clone();
             let expected_drafts_for_accept = expected_drafts.clone();
+            let cancel_request = settings.clone();
+            let close_request = settings.clone();
+            let accept_request = settings.clone();
             alert
                 .title(Label::new("Restart in egui?"))
                 .description(Label::new(description.clone()))
@@ -8030,6 +8044,10 @@ impl RootWindow {
                 .cancel_text("Cancel")
                 .on_cancel(move |_, _, app| {
                     let _ = root_for_cancel.update(app, |root, cx| {
+                        if let Some(request) = &cancel_request {
+                            root.cancel_settings_restart_dialog(request, cx);
+                            return;
+                        }
                         root.restart_admission.cancel_confirmation();
                         root.restart_status = None;
                         cx.notify();
@@ -8038,34 +8056,56 @@ impl RootWindow {
                 })
                 .on_close(move |_, _, app| {
                     let _ = root_for_close.update(app, |root, cx| {
+                        if let Some(request) = &close_request {
+                            root.cancel_settings_restart_dialog(request, cx);
+                            return;
+                        }
                         root.restart_admission.cancel_confirmation();
                         cx.notify();
                     });
                 })
-                .on_ok(move |_, _, app| {
+                .on_ok(move |_, window, app| {
                     let _ = root_for_accept.update(app, |root, cx| {
+                        if let Some(request) = &accept_request {
+                            if !root.settings_host.restart_request_current(request, false) {
+                                return;
+                            }
+                            if !root.settings_restart_source_current(&request.shell, window, cx) {
+                                root.cancel_settings_restart_dialog(request, cx);
+                                root.settings_editor.restart_status = Some("Settings lost its active window. Activate Settings and retry the restart.".into());
+                                cx.notify();
+                                return;
+                            }
+                            root.settings_host.approve_restart_request(request);
+                        }
                         if let Some(draft) = workspace_draft {
                             if root.multi_manager_restart_draft(cx) == Some(draft) {
                                 root.defer_restart_for_multi_manager_workspace(
                                     context_for_accept.clone(),
                                     expected_drafts_for_accept.clone(),
+                                    accept_request.clone(),
                                     cx,
                                 );
                             } else {
                                 root.restart_admission.cancel_confirmation();
-                                root.restart_status = Some("The MultiManager workspace changed after confirmation opened. Review it and confirm restart again.".into());
-                                cx.notify();
+                                root.finish_multi_manager_restart_save_failure(
+                                    accept_request.as_ref(),
+                                    Some("The MultiManager workspace changed after confirmation opened. Review it and confirm restart again.".into()),
+                                    cx,
+                                );
                             }
                             return;
                         }
                         if !root.defer_restart_for_multi_manager_bindings(
                             context_for_accept.clone(),
                             expected_drafts_for_accept.clone(),
+                            accept_request.clone(),
                             cx,
                         ) {
                             root.finish_restart_confirmation(
                                 context_for_accept.clone(),
                                 &expected_drafts_for_accept,
+                                accept_request.as_ref(),
                                 cx,
                             );
                         }
@@ -8080,8 +8120,20 @@ impl RootWindow {
         &mut self,
         context: RestartContext,
         expected_drafts: &RestartDrafts,
+        settings: Option<&settings_host::SettingsRestartRequest>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(request) = settings {
+            if !self.settings_host.take_restart_request(request, true) {
+                return;
+            }
+            if !self.settings_restart_shell_current(&request.shell, cx) {
+                self.restart_admission.cancel_confirmation();
+                self.settings_editor.restart_status = Some("Settings lost its active window. Activate Settings and retry the restart.".into());
+                cx.notify();
+                return;
+            }
+        }
         match self.accept_restart(context, expected_drafts, cx) {
             Ok(accepted) => {
                 cx.spawn(async move |root, cx| {
@@ -8091,6 +8143,9 @@ impl RootWindow {
             }
             Err(error) => {
                 self.restart_admission.cancel_confirmation();
+                if settings.is_some() {
+                    self.settings_editor.restart_status = Some(error.clone());
+                }
                 self.restart_status = Some(error);
                 cx.notify();
             }
@@ -9071,6 +9126,9 @@ impl RootWindow {
     }
 
     fn settings_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.settings_restart_dialog_active(window.window_handle().window_id()) {
+            return false;
+        }
         let Some(mount) = self.settings_editor.mount_identity() else { return false; };
         if self.settings_editor.shell_receipt().is_some_and(|shell| {
             shell.presentation == settings_editor::SettingsPresentation::Popout
@@ -9202,7 +9260,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
         restore_origin: bool,
     ) {
-        if !self.settings_editor.open {
+        if !self.settings_editor.open || self.settings_restart_dialog_active(window.window_handle().window_id()) {
             return;
         }
         if self.settings_host.transition_pending() || self.settings_host.recovery_pending() {
@@ -14684,7 +14742,7 @@ impl Render for RootWindow {
                         .unwrap_or_else(|| this.query.focus_handle(cx));
                     focus.focus(window, cx);
                 }
-                if this.open_restart_confirmation(window, cx) && menu_origin {
+                if this.open_restart_confirmation(None, window, cx) && menu_origin {
                     this.root_menu_action_routed_focus = true;
                 }
             }))

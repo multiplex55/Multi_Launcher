@@ -120,3 +120,5 @@ The four static placement inputs now share one responsive row while preserving t
 Cancel stays in a fixed lower-left footer for attached and native Settings. Windows replay confirmed that both presentations discard unsaved edits while preserving a previously committed scoped Save. [Compact Cancel replay](../evidence/visual/settings-main/README.md#fixed-cancel-footer)
 
 The existing File restart includes the admitted native Settings window in checked retirement. Windows verified dirty refusal, cancel with the same live Settings window, and a confirmed restart into stock on the same profile. [Native Settings retirement replay](../evidence/visual/settings-main/README.md#existing-file-restart-with-native-settings-open)
+
+Restart in egui is available from the fixed Settings footer. The existing checked restart owner presents the decision in the exact invoking attached or native Settings host. Native Windows replay covered dirty refusal with local feedback, Escape, native Close, Cancel, hidden-launcher confirmation and same-profile egui readback. [Settings footer restart replay](../evidence/visual/settings-main/README.md#restart-from-the-settings-footer)
