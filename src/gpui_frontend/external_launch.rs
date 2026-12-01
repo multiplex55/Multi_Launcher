@@ -33,6 +33,19 @@ pub(super) fn saved_external(action: &Action) -> Option<ExternalCommand> {
     ordinary_external(&multi_launcher::commands::parse_action(action).ok()?).cloned()
 }
 
+pub(super) fn gesture_saved_command(action: &Action) -> Option<ExternalCommand> {
+    #[cfg(windows)]
+    {
+        let command = saved_external(action)?;
+        let target = std::path::Path::new(&command.target);
+        (command.target == action.action && command.args == action.args
+            && multi_launcher::actions::exec::ordinary_local_path_is_admissible(target))
+            .then_some(command)
+    }
+    #[cfg(not(windows))]
+    { let _ = action; None }
+}
+
 #[cfg(windows)]
 pub(super) fn saved_shortcut(action: &Action) -> Option<ExternalCommand> {
     let command = multi_launcher::commands::parse_action(action).ok()?;
@@ -564,6 +577,7 @@ pub(super) enum DiagnosticKind {
 #[derive(Clone)]
 pub(super) enum RunCommand {
     GestureExternal { command: ExternalCommand, guard: super::gesture_query::Request, visibility: super::RootVisibility, admission: Arc<RestartAdmission>, gate: Arc<EffectGate> },
+    GestureSaved { command: ExternalCommand, guard: OmniGuard, receipt: GestureSavedReceipt },
     TimerCreate { session: Arc<multi_launcher::plugins::timer_session::TimerSession>, command: multi_launcher::commands::TimerCommand, guard: OmniGuard, lane: Arc<super::timer_view::TypedTimerLane> },
     HistoryClear { snapshot: Arc<std::collections::VecDeque<HistoryEntry>>, guard: OmniGuard },
     HistoryReplay { receipt: Arc<super::history_search::Receipt>, epoch: Arc<AtomicU64>, guard: OmniGuard },
@@ -640,6 +654,48 @@ pub(super) struct OmniGuard {
     pub revision: u64,
     pub native: super::NativeWindow,
     pub admission: Arc<super::RestartAdmission>,
+}
+
+#[derive(Clone)]
+pub(super) struct GestureSavedReceipt {
+    pub request: super::gesture_query::Request,
+    pub turn: super::invocation::Turn,
+    pub generation: u64,
+    pub activation_epoch: u64,
+    pub generation_signal: Arc<AtomicU64>,
+    pub activation_signal: Arc<AtomicU64>,
+    pub canonical: Arc<[Action]>,
+    pub canonical_revision: u64,
+    pub canonical_epoch: Arc<AtomicU64>,
+}
+
+impl GestureSavedReceipt {
+    fn current(&self, guard: &OmniGuard) -> bool {
+        #[cfg(windows)]
+        {
+            guard.current() && self.generation_signal.load(Ordering::Acquire) == self.generation
+                && self.activation_signal.load(Ordering::Acquire) == self.activation_epoch
+                && self.canonical_epoch.load(Ordering::Acquire) == self.canonical_revision
+                && self.request.owner.is_current(&self.request.release)
+                && !guard.visibility.has_current_visibility_request()
+                && !self.turn.pending() && !self.turn.help_pending()
+        }
+        #[cfg(not(windows))]
+        { let _ = guard; false }
+    }
+
+    fn saved_on_disk(&self, action: &Action) -> bool {
+        saved_gesture_catalog_matches(
+            std::path::Path::new(super::add_action::ACTIONS_FILE), &self.canonical, action,
+        )
+    }
+}
+
+fn saved_gesture_catalog_matches(path: &std::path::Path, canonical: &[Action], action: &Action) -> bool {
+    use multi_launcher::common::persistence::LoadState;
+    matches!(multi_launcher::actions::load_actions_typed(path),
+        Ok(LoadState::Loaded(rows)) if rows.as_slice() == canonical
+            && rows.iter().filter(|row| *row == action).take(2).count() == 1)
 }
 impl OmniGuard {
     fn current(&self) -> bool {
@@ -910,10 +966,10 @@ impl ExternalLaunch {
             focus_guard: None,
             query_guard: None,
             snippet_effect: matches!(&request.command, RunCommand::SnippetRun { .. }),
-            omni_lease: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
+            omni_lease: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.lease.clone()), _ => None },
             omni_category_effect: match &request.command { RunCommand::Omni { target, .. } => !matches!(target, OmniTarget::Tempfile(_)), RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } => true, _ => false },
-            omni_gate: match &request.command { RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
-            query_retire_lease: matches!(&request.command, RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. }),
+            omni_gate: match &request.command { RunCommand::GestureSaved { guard, .. } | RunCommand::TimerCreate { guard, .. } | RunCommand::HistoryReplay { guard, .. } | RunCommand::HistoryClear { guard, .. } | RunCommand::Omni { guard, .. } | RunCommand::TempfileCreate { guard, .. } | RunCommand::TempfileOpen { guard } | RunCommand::TempfileMutation { guard, .. } | RunCommand::TempfileClear { guard, .. } | RunCommand::Todo { guard, .. } | RunCommand::CalendarJump { guard, .. } => Some(guard.effect_gate.clone()), _ => None },
+            query_retire_lease: matches!(&request.command, RunCommand::GestureSaved { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. }),
             shell_handoff: matches!(&request.command, RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. })
                 || matches!(&request.command, RunCommand::HistoryReplay { receipt, .. } if receipt.kind != super::history_search::SavedKind::Executable),
             history_effect: matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. }),
@@ -1039,6 +1095,30 @@ struct GestureHost<'a> {
     admission: &'a RestartAdmission,
     gate: &'a EffectGate,
 }
+
+struct SavedGestureHost<'a> {
+    host: &'a Host,
+    guard: &'a OmniGuard,
+    receipt: &'a GestureSavedReceipt,
+}
+
+impl ExternalCommandHost for SavedGestureHost<'_> {
+    fn execute_external_command(&mut self, command: &ExternalCommand, action: &Action) -> anyhow::Result<()> {
+        anyhow::ensure!(gesture_saved_command(action).as_ref() == Some(command), "Invalid saved gesture target");
+        let current = || self.receipt.current(self.guard);
+        anyhow::ensure!(current(), "Gesture Search result is no longer current");
+        multi_launcher::actions::exec::launch_with_identity_if_current(&command.target, command.args.as_deref(), || {
+            if !current() || !self.receipt.saved_on_disk(action) { return false; }
+            #[cfg(windows)]
+            if multi_launcher::actions::exec::checked_local_file(std::path::Path::new(&command.target)).is_err() { return false; }
+            self.guard.effect_gate.claim(current) && current()
+        }).map(|_| ())
+    }
+
+    fn external_clear_query_after_run(&self) -> bool { self.host.external_clear_query_after_run() }
+    fn external_hide_after_run(&self) -> bool { false }
+    fn external_launcher_should_refocus(&self) -> bool { false }
+}
 impl GestureHost<'_> {
     fn current(&self) -> bool {
         self.visibility.active.load(Ordering::Acquire)
@@ -1131,6 +1211,10 @@ fn execute_request(
     copy: impl FnOnce(&str) -> anyhow::Result<()>,
 ) -> Result<CommandOutcome, CommandError> {
     match &request.command {
+        RunCommand::GestureSaved { command, guard, receipt } => CommandBus.dispatch_external(
+            command, &request.action, request.source, None,
+            &mut SavedGestureHost { host, guard, receipt },
+        ),
         RunCommand::GestureExternal { command, guard, visibility, admission, gate } => CommandBus.dispatch_external(
             command, &request.action, request.source, None,
             &mut GestureHost { host, guard, visibility, admission, gate },
@@ -1479,7 +1563,7 @@ pub(super) fn run(request: &Request) -> WorkerResult {
         settings: request.settings.clone(),
         association: match &request.command {
             RunCommand::External { association, .. } => *association,
-        RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
+        RunCommand::GestureSaved { .. } | RunCommand::GestureExternal { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryReplay { .. } | RunCommand::HistoryClear { .. } | RunCommand::Omni { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileMutation { .. } | RunCommand::TempfileClear { .. } | RunCommand::Todo { .. } | RunCommand::CalendarJump { .. } | RunCommand::WindowSwitch(_) | RunCommand::WindowClose(_) | RunCommand::Indexed { .. } | RunCommand::Favorite(_) | RunCommand::Copy(_) | RunCommand::Calculator(_) | RunCommand::CalculatorHistory(_) | RunCommand::Diagnostic { .. } | RunCommand::ClipboardUndo(..) | RunCommand::ClipboardExecute { .. } | RunCommand::SnippetRun { .. } | RunCommand::SnippetUpsert { .. } => None,
         },
         query: request.query.clone(),
     };
@@ -1549,6 +1633,15 @@ impl RootWindow {
             query, source: ActivationSource::Gesture, settings: self.external_launch_preferences.clone() };
         let Some(ticket) = self.external_launch.begin(&self.restart_admission, stamp, &request) else { return; };
         self.spawn_run_worker(ticket, request, root, cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn start_gesture_saved(
+        &mut self, action: Action, command: ExternalCommand, receipt: GestureSavedReceipt,
+        guard: OmniGuard, query: String, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_run(action, RunCommand::GestureSaved { command, guard, receipt },
+            query, ActivationSource::Gesture, None, window, cx);
     }
     pub(super) fn start_typed_timer(
         &mut self, action: Action, query: String, source: ActivationSource,
@@ -2137,6 +2230,25 @@ impl RootWindow {
         else {
             return;
         };
+        if let RunCommand::GestureSaved { guard, .. } = &request.command {
+            let focus = self.query.focus_handle(cx);
+            let blur = guard.lease.clone();
+            let inactive = guard.lease.clone();
+            let blur_subscription = cx.on_blur(&focus, window, move |_, _, _| {
+                blur.store(false, Ordering::Release);
+            });
+            let activation_subscription = cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() { inactive.store(false, Ordering::Release); }
+            });
+            let query_lease = guard.lease.clone();
+            let query_subscription = cx.subscribe_in(&self.query, window, move |_: &mut RootWindow, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) { query_lease.store(false, Ordering::Release); }
+            });
+            if let Some(pending) = self.external_launch.pending.as_mut().filter(|pending| pending.ticket == ticket) {
+                pending.focus_guard = Some(gpui_kit::Subscription::join(blur_subscription, activation_subscription));
+                pending.query_guard = Some(query_subscription);
+            }
+        }
         if let RunCommand::SnippetRun { lease, .. } | RunCommand::SnippetUpsert { lease, .. } = &request.command {
             if let Some(focus) = window.focused(cx) {
                 let lease = lease.clone();
@@ -2276,7 +2388,7 @@ impl RootWindow {
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::SnippetUpsert { .. });
+        let checked_delivery = matches!(&request.command, RunCommand::HistoryReplay { .. } | RunCommand::TimerCreate { .. } | RunCommand::HistoryClear { .. } | RunCommand::TempfileCreate { .. } | RunCommand::TempfileOpen { .. } | RunCommand::TempfileClear { .. } | RunCommand::GestureExternal { .. } | RunCommand::GestureSaved { .. } | RunCommand::SnippetUpsert { .. });
         let tempfile_clear_owner = match &request.command {
             RunCommand::TempfileClear { serial, guard, .. } => Some((*serial, guard.lease.clone())),
             _ => None,
@@ -2383,6 +2495,8 @@ impl RootWindow {
             _ => None,
         };
         let switch_current = match &receipt.request.command {
+            RunCommand::GestureSaved { guard, receipt, .. } => receipt.current(guard)
+                && window.is_window_active(),
             RunCommand::GestureExternal { guard, .. } => window.is_window_active()
                 && current_foreground_identity() == Some(guard.root.identity),
             RunCommand::WindowSwitch(checked) => {
@@ -2931,6 +3045,32 @@ pub(super) fn bookkeep_bookmark(outcome: Result<CommandOutcome, CommandError>, a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gesture_saved_worker_rejects_changed_or_ambiguous_persisted_action() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("actions.json");
+        let action = Action {
+            label: "Saved test app".into(),
+            desc: "Original description".into(),
+            action: r"C:\Apps\sample.exe".into(),
+            args: Some(r#"--name "two words""#.into()),
+        };
+        let write = |rows: &[Action]| std::fs::write(&path, serde_json::to_vec(rows).unwrap()).unwrap();
+        let canonical = std::slice::from_ref(&action);
+        write(canonical);
+        assert!(saved_gesture_catalog_matches(&path, canonical, &action));
+        for changed in [
+            Action { args: Some("--name changed".into()), ..action.clone() },
+            Action { desc: "Changed description".into(), ..action.clone() },
+        ] {
+            write(&[changed]);
+            assert!(!saved_gesture_catalog_matches(&path, canonical, &action));
+        }
+        let duplicated = [action.clone(), action.clone()];
+        write(&duplicated);
+        assert!(!saved_gesture_catalog_matches(&path, &duplicated, &action));
+    }
 
     #[test]
     fn clipboard_visibility_keeps_inline_hide_and_captures_named_policy() {

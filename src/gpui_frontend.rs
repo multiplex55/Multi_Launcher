@@ -2488,6 +2488,7 @@ struct RootWindow {
     settings_focus_intent_epoch: u64,
     settings_entry_epoch: u64,
     search_command_epoch: u64,
+    search_command_epoch_signal: Arc<AtomicU64>,
     #[cfg(windows)]
     gesture_query_execute: Option<gesture_query::PendingExecution>,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
@@ -2744,6 +2745,7 @@ impl ContextFavoriteReceipt {
 #[derive(Default)]
 struct LauncherSearchResults {
     generation: u64,
+    generation_signal: Arc<AtomicU64>,
     query: String,
     actions: Vec<LauncherSearchResult>,
     selected: Option<usize>,
@@ -2760,6 +2762,7 @@ impl LauncherSearchResults {
         page_jump: usize,
     ) {
         self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation_signal.store(self.generation, Ordering::Release);
         self.query = query;
         self.actions = actions;
         self.selected = None;
@@ -10286,6 +10289,12 @@ impl RootWindow {
             + usize::from(self.result_favorites.is_open())
     }
 
+    fn claim_search_command_epoch(&mut self) -> u64 {
+        self.search_command_epoch = self.search_command_epoch.wrapping_add(1).max(1);
+        self.search_command_epoch_signal.store(self.search_command_epoch, Ordering::Release);
+        self.search_command_epoch
+    }
+
     fn activate_launcher_result(
         &mut self,
         generation: u64,
@@ -10307,8 +10316,7 @@ impl RootWindow {
         if !self.launcher_result_activation_is_live(origin, window, cx) {
             return;
         }
-        self.search_command_epoch = self.search_command_epoch.wrapping_add(1).max(1);
-        let search_command_epoch = self.search_command_epoch;
+        let search_command_epoch = self.claim_search_command_epoch();
         if let LauncherResultOrigin::Missing { index } = &result.origin {
             if index.is_none() { return; }
             if self.missing_row_index(&query, &result.action) != *index {
@@ -17393,6 +17401,7 @@ pub(crate) fn run_foundation_window(
                 settings_focus_intent_epoch: 0,
                 settings_entry_epoch: 0,
                 search_command_epoch: 0,
+                search_command_epoch_signal: Arc::new(AtomicU64::new(0)),
                 #[cfg(windows)]
                 gesture_query_execute: None,
                 settings_search: None,
@@ -19937,6 +19946,7 @@ mod tests {
         ] {
             let mut results = LauncherSearchResults {
                 generation: 19,
+                generation_signal: Arc::new(std::sync::atomic::AtomicU64::new(19)),
                 query: "hash".to_owned(),
                 actions: jump_test_actions(7)
                     .into_iter()

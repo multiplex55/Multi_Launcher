@@ -141,7 +141,7 @@ fn editable_query(binding: &multi_launcher::mouse_gestures::db::BindingEntry) ->
     binding.kind.uses_query()
 }
 
-const QUERY_EXECUTE_SCOPE: &str = "Runs the first result only for Hash Generator or Command Help.";
+const QUERY_EXECUTE_SCOPE: &str = "Runs the first result if it opens Hash Generator or Command Help, or is a saved local executable.";
 
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
