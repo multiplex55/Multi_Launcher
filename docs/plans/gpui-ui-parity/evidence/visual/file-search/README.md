@@ -83,3 +83,32 @@ The final locked executable (SHA-256 `0B6E56AF324E9660EF9E30753B5D0F6C635380A70E
 The unrelated Hash reveal retained the attached Preview. The same frame moved and resized after reveal. It popped out with the exact three lines and highlight, then docked to its previous attached position and saved 668 × 448 size. Its own size was the only utility geometry written. Immediately pressing Escape retired only Preview and left File Search and Hash open. The trace showed accessibility active without a panic, overflow, duplicate identity or App borrow conflict. Two late invalid-window messages occurred during rehosts without preventing the verified transitions. [After the unrelated reveal](gpui/child-visibility-after.jpg) · [Moved frame](gpui/child-moved-after-reveal.jpg) · [Resized frame](gpui/child-resized-after-reveal.jpg)
 
 Locked `fast-dev` Nextest run `372d6b41-3486-45eb-b046-91f9487ceba5` passed all eight selected launcher tests. They cover exact child Dock and action receipts, a single mounted projection, preserved loads across action rotation, current visibility admission, stale focus return and checked copy payloads.
+
+## Global and Directory form reference
+
+The same stock executable used a separate 1516 × 937 dark fixture. Both Paste Sequence shortcuts were unset, Everything was disabled and the only configured Global root was the disposable `Global Only` folder. That folder, `Directory Alpha`, `Directory Beta` and the unselected `Outside Decoy` each contained one `scopecommon` match. The four corpus file hashes stayed unchanged.
+
+Bare `fs` opened Filename and Global. `fs content` changed only the kind. The configured roots disclosure showed one canonical folder. No-root `fs content scopecommon` found `GlobalNeedle.txt` only. Switching to Directory left the authored root list empty and marked the previous result as needing a new search. The real Add folder picker Cancel kept that exact draft and previous result. Two successive exact folder selections populated independently removable roots. The same no-root typed query used both Directory roots and found only Alpha and Beta. Scope changes retained both entries. Removing Alpha and using Search found only Beta. A quoted explicit Alpha folder then replaced Beta and found only Alpha. Restoring Beta and popping out kept both roots and results, and Dock retired the exact native parent.
+
+- [Stock Global root disclosure and mode-only selection](egui/scope-global-roots.jpg)
+- [Stock no-root Global result](egui/scope-global-result.jpg)
+- [Stock empty Directory draft](egui/scope-directory-empty.jpg)
+- [Stock two-root Directory result](egui/scope-directory-two-roots.jpg)
+- [Stock two-root native form and results](egui/scope-directory-native.jpg)
+- [Stock explicit-root replacement](egui/scope-directory-explicit.jpg)
+
+The previous GPUI executable from `6cefeb568` (SHA-256 `0B6E56AF324E9660EF9E30753B5D0F6C635380A70E090FE1F8778E993B65C70F`) used the same Global-only configuration and launcher dimensions. Its [initial form](gpui/scope-before.jpg) displayed one Directory input and no scope, root-list or folder picker controls.
+
+The first locked GPUI candidate (SHA-256 `4A295B102FC06FFD72BB327D5634CE575C121E237BBE7F17D4533838E74483C1`) opened Filename and Global and resolved the one configured root. An explicit Content command found Alpha. Cancelling the real attached picker preserved Alpha and its result. Selecting Beta appended it, and Search found exactly Alpha and Beta. Toggling Global and Directory kept both roots. Removing Alpha and searching found only Beta. The quoted explicit Alpha command then replaced Beta and found Alpha again. Accepted draft edits clear the result projection and its action authority in GPUI. Stock keeps the previous rows visible with a search-again indication.
+
+Pop Out retained both drafts and both results in the 762 × 592 native parent. The native parent's own folder picker opened and Cancel preserved its state. Dock retired that HWND and restored the attached session. The trace contained no panic, stack overflow, accessibility identity error, or App borrow conflict.
+
+The first candidate's typed mode-only and no-root results were dropped by the launcher projection. The explicit-root command and the form Search button remained available. Locked `fast-dev` Nextest run `2b695066-ae74-4cd6-a18c-2a74b48b8131` passed all eight selected cases on that source, including the worker projection and parser, but had no normal launcher composition case for the new actions.
+
+The corrected locked candidate (SHA-256 `7062F44D15035BAC6379D3363229670A52134DA6DB23A698909740436EA13FE1`) passed the paired typed workflow. Bare `fs` began in Filename and Global. Typed `fs content` selected Content without changing the scope or starting a search. No-root `fs content scopecommon` first returned only GlobalNeedle. After switching to Directory, real picker Cancel left the draft empty, and two successive picker selections authored Alpha and Beta. The same no-root command returned those two results only. Picker Cancel preserved the completed rows in both hosts. Dock retired the exact native window and kept the form. Switching to Global and back retained both roots. Removing Alpha and submitting found only Beta. The quoted explicit command then replaced Beta and found only Alpha. In a new native host, selecting Beta and submitting found both files again before the second Dock. The diagnostic trace contained none of the crash, recursion, accessibility identity or borrow failures checked in the first candidate.
+
+- [Bare Global Filename](gpui/scope-global-filename.jpg) · [Mode-only Content and Global disclosure](gpui/scope-global-roots.jpg) · [No-root Global result](gpui/scope-global-result.jpg)
+- [Empty Directory draft](gpui/scope-directory-empty.jpg) · [No-root Directory result](gpui/scope-directory-two-roots.jpg) · [Attached picker Cancel](gpui/scope-picker-cancel.jpg)
+- [Native Directory result after Cancel](gpui/scope-directory-native.jpg) · [Explicit-root replacement](gpui/scope-directory-explicit.jpg) · [Native picker acceptance and Search](gpui/scope-picker-native-accepted.jpg)
+
+The corrected build completed in 2 min 07 s. Locked Nextest run `8ee475d7-de85-49a9-b0de-13fb89892411` passed all six targeted launcher cases, including Exact Match composition accepting the real stock rows and rejecting forged ones. Both late native-window retirement messages (`0x80070578`) occurred during successful Dock transitions. All four original corpus hashes matched at cleanup.

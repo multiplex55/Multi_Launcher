@@ -12,6 +12,7 @@ use multi_launcher::file_search::{
 };
 
 mod floating;
+mod form;
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
     MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
@@ -161,13 +162,22 @@ fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(Pa
 
 struct SearchSource {
     term: String,
-    directory: PathBuf,
+    scope: RootScope,
+    roots: Vec<PathBuf>,
     kind: SearchKind,
     expected_root: Option<PathBuf>,
 }
 
-fn typed_source(draft: multi_launcher::file_search::query::SearchRequestDraft, canonical_root: PathBuf) -> Option<SearchSource> {
-    Some(SearchSource { term: draft.search_text, directory: draft.root?, kind: draft.kind, expected_root: Some(canonical_root) })
+fn typed_source(
+    draft: multi_launcher::file_search::query::SearchRequestDraft,
+    canonical_root: Option<PathBuf>, current_scope: RootScope, current_roots: Vec<PathBuf>,
+) -> Option<SearchSource> {
+    let (scope, roots) = match (draft.root, canonical_root.as_ref()) {
+        (Some(directory), Some(_)) => (RootScope::Directory, vec![directory]),
+        (None, None) => (current_scope, current_roots),
+        _ => return None,
+    };
+    Some(SearchSource { term: draft.search_text, scope, roots, kind: draft.kind, expected_root: canonical_root })
 }
 
 #[derive(Clone)]
@@ -224,7 +234,7 @@ pub(super) struct FileSearchView {
     resize_focus: FocusHandle,
     coordinator: SearchCoordinator,
     term: Entity<InputState>,
-    directory: Entity<InputState>,
+    form: form::SearchForm,
     focus: FocusHandle,
     calculate_focus: FocusHandle,
     folder_size_focus: FocusHandle,
@@ -274,7 +284,6 @@ impl FileSearchView {
         native: Option<NativeWindow>,
     ) -> Self {
         let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
-        let directory = cx.new(|cx| InputState::new(window, cx).placeholder("Directory to search"));
         let focus = cx.focus_handle();
         let explorer_focus = cx.focus_handle();
         let mut subscriptions = vec![
@@ -291,10 +300,10 @@ impl FileSearchView {
                 this.explorer_authority.store(false, Ordering::Release);
             }),
         ];
-        for input in [term.clone(), directory.clone()] {
+        {
             subscriptions.push(cx.subscribe(
-                &input,
-                |this, _, event: &InputEvent, cx| { if this.rehosting { return; } match event {
+                &term,
+                |this, _, event: &InputEvent, cx| { if this.rehosting || this.form.picker_pending { return; } match event {
                     InputEvent::Change => {
                         this.invalidate("Search changed. Search again.", cx);
                         cx.notify();
@@ -323,7 +332,7 @@ impl FileSearchView {
             coordinator: SearchCoordinator::from_settings(settings.clone()),
             settings,
             term,
-            directory,
+            form: form::SearchForm::default(),
             focus,
             calculate_focus: cx.focus_handle(),
             folder_size_focus: cx.focus_handle(),
@@ -347,7 +356,7 @@ impl FileSearchView {
             generation: 0,
             active: None,
             validating: false,
-            status: "Enter a directory and filename, then search.".into(),
+            status: "Enter filename text, then search.".into(),
             file_lock_error: None,
             backend: None,
             results: Vec::new(),
@@ -370,14 +379,11 @@ impl FileSearchView {
     }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         let term_value = self.term.read(cx).value().to_string();
-        let directory_value = self.directory.read(cx).value().to_string();
+        let roots = self.directory_draft(cx);
         let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
-        let directory = cx.new(|cx| InputState::new(window, cx).placeholder("Directory to search"));
         term.update(cx, |input, cx| input.set_value(term_value, window, cx));
-        directory.update(cx, |input, cx| input.set_value(directory_value, window, cx));
         if self.rehosting {
             term.update(cx, |input, cx| input.set_readonly(true, cx));
-            directory.update(cx, |input, cx| input.set_readonly(true, cx));
         }
         self.retire_explorer();
         self.pending_popup_typed = None;
@@ -395,7 +401,7 @@ impl FileSearchView {
             self.content_focus.insert(key.clone(), cx.focus_handle());
         }
         self.term = term;
-        self.directory = directory;
+        self.restore_directory_rows(roots, window, cx);
         let receipt = self.mount_receipt.clone();
         let mut subscriptions = Vec::new();
         let focus_receipt = receipt.clone();
@@ -412,10 +418,10 @@ impl FileSearchView {
         subscriptions.push(cx.on_blur(&self.explorer_focus, window, move |this, _, _| {
             if blur_receipt.is_current() { this.retire_explorer(); }
         }));
-        for input in [self.term.clone(), self.directory.clone()] {
+        {
             let receipt = receipt.clone();
-            subscriptions.push(cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
-                if !receipt.is_current() || this.rehosting { return; }
+            subscriptions.push(cx.subscribe(&self.term, move |this, _, event: &InputEvent, cx| {
+                if !receipt.is_current() || this.rehosting || this.form.picker_pending { return; }
                 match event {
                     InputEvent::Change => { this.invalidate("Search changed. Search again.", cx); cx.notify(); }
                     InputEvent::PressEnter { secondary: false, shift: false } => this.start(cx),
@@ -473,8 +479,9 @@ impl FileSearchView {
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         self.term.update(cx, |input, cx| input.set_readonly(value, cx));
-        self.directory.update(cx, |input, cx| input.set_readonly(value, cx));
+        self.set_directory_readonly(value, cx);
         if !value {
+            self.refresh_global_roots(cx);
             if let Some(child) = self.preview.clone() {
                 let mount = self.mount_receipt.clone();
                 let focus = if self.preview_popup.is_none() && self.popout { None } else { match &self.preview_return_role {
@@ -488,11 +495,11 @@ impl FileSearchView {
         }
     }
     pub(super) fn host_effect_pending(&self, cx: &App) -> bool {
-        self.explorer_pending || self.preview_host_pending || self.preview_retiring.iter().any(|item| item.native_window.is_none())
+        self.form.picker_pending || self.explorer_pending || self.preview_host_pending || self.preview_retiring.iter().any(|item| item.native_window.is_none())
             || self.preview.as_ref().is_some_and(|preview| preview.read(cx).effect_pending())
     }
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.preview_host_pending || self.explorer_pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
+        if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
         let Some(root) = self.root.upgrade() else { return; };
         if self.preview.as_ref().is_some_and(|child| child.read(cx).effect_pending())
             || root.read(cx).external_launch.auxiliary_effect_pending() { self.status = "Wait for the Preview action to finish.".into(); cx.notify(); return; }
@@ -538,12 +545,13 @@ impl FileSearchView {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open {
             self.status = match self.kind {
-                SearchKind::Filename => "Enter a directory and filename, then search.",
-                SearchKind::Content => "Enter a directory and content, then search.",
+                SearchKind::Filename => "Enter filename text, then search.",
+                SearchKind::Content => "Enter content text, then search.",
             }.to_owned();
         }
         self.open = true;
         self.collapsed = false;
+        self.refresh_global_roots(cx);
         self.term.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -668,7 +676,7 @@ impl FileSearchView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rehosting || self.explorer_pending || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+        if self.rehosting || self.form.picker_pending || self.explorer_pending || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
             || self.root.upgrade().is_some_and(|root| root.read(cx).external_launch.auxiliary_effect_pending()) { return; }
         if self.popout {
             let _ = self.root.update(cx, |root, cx| root.drain_file_search_geometry(cx, true));
@@ -1660,7 +1668,7 @@ impl FileSearchView {
         cx: &mut Context<Self>,
         held: Option<bool>,
     ) -> bool {
-        if !self.owns_focus(window, cx) || self.rehosting || self.admission.is_fenced() {
+        if !self.owns_focus(window, cx) || self.rehosting || self.form.picker_pending || self.admission.is_fenced() {
             return false;
         }
         if self.escape_waiting_for_release || held == Some(true) { return true; }
@@ -1702,24 +1710,36 @@ impl FileSearchView {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if !self.open || self.rehosting || self.running() {
+        if !self.open || self.rehosting || self.form.picker_pending || self.running() {
             return;
         }
         let source = SearchSource { term: self.term.read(cx).value().to_string(),
-            directory: PathBuf::from(self.directory.read(cx).value().as_str()), kind: self.kind, expected_root: None };
+            scope: self.form.scope, roots: self.directory_draft(cx), kind: self.kind, expected_root: None };
         self.start_source(source, cx);
     }
 
     fn start_typed(&mut self, receipt: ScopedReceipt, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = typed_source(receipt.draft, receipt.canonical_root) else {
+        if self.form.picker_pending { return; }
+        let (draft, canonical_root) = match receipt.intent {
+            TypedIntent::Mode(kind) => {
+                if self.kind != kind {
+                    self.invalidate("Mode changed. Search again.", cx);
+                    self.kind = kind;
+                }
+                self.show(window, cx);
+                return;
+            }
+            TypedIntent::Start { draft, canonical_root } => (draft, canonical_root),
+        };
+        let Some(source) = typed_source(draft, canonical_root, self.form.scope, self.directory_draft(cx)) else {
             self.status = "The search directory is unavailable; enter the query again.".into(); cx.notify(); return;
         };
         self.open = true;
         self.collapsed = false;
         self.kind = source.kind;
         self.term.update(cx, |input, cx| input.set_value(source.term.clone(), window, cx));
-        self.directory.update(cx, |input, cx| input.set_value(source.directory.to_string_lossy().into_owned(), window, cx));
         self.term.focus_handle(cx).focus(window, cx);
+        self.refresh_global_roots(cx);
         self.start_source(source, cx);
     }
 
@@ -1729,33 +1749,35 @@ impl FileSearchView {
             cx.notify();
             return;
         };
-        self.invalidate("Validating directory…", cx);
+        self.invalidate("Validating search roots…", cx);
         self.validating = true;
         let generation = self.generation;
-        let SearchSource { term, directory, kind, expected_root } = source;
+        let SearchSource { term, scope, roots, kind, expected_root } = source;
         let settings = self.settings.clone();
         let task = cx.background_executor().spawn(async move {
             let preferences = settings.ui_preferences.clone();
-            let request = if expected_root.is_some() && !checked_root(&directory) {
+            let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
+            let request = if explicit.as_ref().is_some_and(|root| checked_directory_identity(root).is_none()) {
                 Err(multi_launcher::file_search::request::RequestError::EmptyDirectoryRoots)
             } else { build_request(&RequestInput {
                 text: &term,
                 kind,
-                scope: RootScope::Directory,
-                custom_roots: vec![directory],
+                scope,
+                custom_roots: roots,
                 case_sensitive: settings.case_sensitive,
                 include_hidden: settings.include_hidden_files,
                 excluded_directory_names: settings.excluded_directory_names.clone(),
                 settings: &settings,
                 preferences: &preferences,
             }) };
-            (request, permit, expected_root)
+            (request, permit, expected_root, explicit)
         });
         let owner = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let (request, permit, expected_root) = task.await;
-            let started = owner
-                .update(cx, |this, cx| {
+            let (request, permit, expected_root, explicit) = task.await;
+            let Some(view) = owner.upgrade() else { return };
+            let host = cx.update(|cx| view.read(cx).host);
+            let started = update_kit_window_content(host, &view, cx, |this, window, cx| {
                     if !this.open || this.generation != generation || this.admission.is_fenced() {
                         return false;
                     }
@@ -1767,6 +1789,10 @@ impl FileSearchView {
                             false
                         }
                         Ok(request) => {
+                            if let Some(explicit) = explicit {
+                                this.form.scope = RootScope::Directory;
+                                this.restore_directory_rows(vec![explicit], window, cx);
+                            }
                             let id = this
                                 .coordinator
                                 .start_search_with_retirement_guard(request, permit);
@@ -1781,8 +1807,8 @@ impl FileSearchView {
                             false
                         }
                     }
-                })
-                .unwrap_or(false);
+                }).unwrap_or(false);
+            drop(view);
             if !started {
                 return;
             }
@@ -1884,11 +1910,13 @@ impl FileSearchView {
     fn render_search_modes(&self, cx: &mut Context<Self>) -> AnyElement {
         div().flex().gap_2()
                 .child(Button::new("file-search-filename-mode").label("Filename").selected(self.kind == SearchKind::Filename)
-                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; } if this.kind != SearchKind::Filename {
+                    .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Filename {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Filename; cx.notify();
                     } }) }))
                 .child(Button::new("file-search-content-mode").label("Content").selected(self.kind == SearchKind::Content)
-                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; } if this.kind != SearchKind::Content {
+                    .tab_stop(true).disabled(self.rehosting || self.form.picker_pending)
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !this.form_gesture_current(&mount, window, cx) { return; } if this.kind != SearchKind::Content {
                         this.invalidate("Mode changed. Search again.", cx); this.kind = SearchKind::Content; cx.notify();
                     } }) }))
             .into_any_element()
@@ -1900,26 +1928,11 @@ impl FileSearchView {
             SearchKind::Filename => "Filename search text",
             SearchKind::Content => "Content search text",
         };
-        let term = Input::new(&self.term).readonly(self.rehosting).aria_label(term_name);
-        let directory = Input::new(&self.directory).readonly(self.rehosting).aria_label("Search directory");
-        if self.popout {
-            div().flex().flex_col().gap_2()
-                .child(Label::new("Directory").id("file-search-directory-label"))
-                .child(directory)
-                .child(Label::new(if self.kind == SearchKind::Filename { "Filename" } else { "Content" })
-                    .id("file-search-term-label"))
-                .child(term)
-                .into_any_element()
-        } else {
-            div().flex().flex_col().gap_1()
-                .child(div().flex().items_center().gap_2()
-                    .child(Label::new("Search").id("file-search-term-label"))
-                    .child(div().flex_1().min_w(px(0.0)).child(term)))
-                .child(div().flex().items_center().gap_2()
-                    .child(Label::new("Directory").id("file-search-directory-label"))
-                    .child(div().flex_1().min_w(px(0.0)).child(directory)))
-                .into_any_element()
-        }
+        let term = Input::new(&self.term).readonly(self.rehosting || self.form.picker_pending).aria_label(term_name);
+        div().flex().items_center().gap_2()
+            .child(Label::new("Search").id("file-search-term-label"))
+            .child(div().flex_1().min_w(px(0.0)).child(term))
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1952,7 +1965,7 @@ impl FileSearchView {
             Button::new("file-search-start")
                 .tab_stop(true)
                 .label("Search")
-                .disabled(running)
+                    .disabled(running || self.form.picker_pending)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if start_mount.is_current()
                         && this.is_mounted_in(window.window_handle().window_id(), this.popout)
@@ -2102,7 +2115,7 @@ impl FileSearchView {
         let rehost_mount = self.mount_receipt.clone();
         Button::new("file-search-rehost")
             .label(if pop_out { "Pop Out" } else { "Dock" })
-            .disabled(self.rehosting || self.explorer_pending)
+            .disabled(self.rehosting || self.explorer_pending || self.form.picker_pending)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if rehost_mount.is_current()
                     && this.is_mounted_in(window.window_handle().window_id(), !pop_out)
@@ -2273,8 +2286,9 @@ impl Render for FileSearchView {
             .when(!self.popout, |pane| {
                 pane.child(div().flex().child(self.render_search_rehost(cx)))
             })
-            .child(self.render_search_modes(cx))
+            .child(div().flex().flex_wrap().gap_3().child(self.render_search_modes(cx)).child(self.render_scope_controls(cx)))
             .child(self.render_search_fields())
+            .child(self.render_scope_roots(cx))
             .child(self.render_action_toolbar(selected_receipt, cx))
             .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
             .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
@@ -2328,8 +2342,13 @@ pub(super) struct ScopedReceipt {
     query: String,
     action: Action,
     generation: u64,
-    draft: multi_launcher::file_search::query::SearchRequestDraft,
-    canonical_root: PathBuf,
+    intent: TypedIntent,
+}
+
+#[derive(Clone)]
+enum TypedIntent {
+    Mode(SearchKind),
+    Start { draft: multi_launcher::file_search::query::SearchRequestDraft, canonical_root: Option<PathBuf> },
 }
 
 struct ProbeRequest {
@@ -2361,7 +2380,13 @@ impl ProbeOwner {
         fenced: bool) -> Option<ScopedReceipt> {
         self.receipt.as_ref().filter(|receipt| !fenced && enabled(plugins, caps)
             && receipt.generation == generation && receipt.query == query && receipt.action == *action
-            && multi_launcher::plugins::file_search::scoped_search_start(query, action).as_ref() == Some(&receipt.draft)
+            && match &receipt.intent {
+                TypedIntent::Start { draft, canonical_root: Some(_) } =>
+                    multi_launcher::plugins::file_search::scoped_search_start(query, action).as_ref() == Some(draft),
+                TypedIntent::Start { draft, canonical_root: None } =>
+                    draft.root.is_none() && multi_launcher::plugins::file_search::start_action(draft.clone()) == *action,
+                TypedIntent::Mode(_) => true,
+            }
         ).cloned()
     }
 }
@@ -2373,8 +2398,8 @@ pub(super) fn enabled(plugins: Option<&HashSet<String>>, caps: Option<&HashMap<S
 
 pub(super) fn typed_query(query: &str) -> bool {
     let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
-    multi_launcher::file_search::query::explicit_search_root_candidate(&filtered)
-        .is_some_and(|path| local_absolute(&path))
+    let mut words = filtered.split_whitespace();
+    words.next().is_some_and(|prefix| prefix.eq_ignore_ascii_case("fs")) && words.next().is_some()
 }
 
 fn local_absolute(path: &std::path::Path) -> bool {
@@ -2389,6 +2414,58 @@ fn checked_root(path: &std::path::Path) -> bool {
     { multi_launcher::actions::exec::checked_local_directory(path).is_ok() }
     #[cfg(not(windows))]
     { local_absolute(path) && path.is_dir() }
+}
+
+fn checked_directory_identity(path: &std::path::Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    if !local_absolute(&absolute) || !checked_root(&absolute) { return None; }
+    multi_launcher::file_search::request::resolve_valid_roots([absolute]).into_iter().next()
+}
+
+fn stock_mode_action(filtered: &str) -> Option<Action> {
+    use multi_launcher::plugin::Plugin;
+    multi_launcher::plugins::file_search::FileSearchPlugin::default()
+        .search(filtered).into_iter().next()
+}
+
+pub(super) fn typed_action_matches(query: &str, action: &Action) -> bool {
+    use multi_launcher::file_search::query::{FileSearchCommand, parse_file_search_query_with};
+    use multi_launcher::plugins::file_search::{scoped_search_start, start_action};
+    if scoped_search_start(query, action).is_some() { return true; }
+    let (filtered, _) = multi_launcher::common::query::split_action_filters(query);
+    match parse_file_search_query_with(&filtered, |_| false) {
+        // Mode-only syntax never invokes the stock parser's directory probe.
+        Some(FileSearchCommand::OpenWindowWithMode { .. }) => stock_mode_action(&filtered).as_ref() == Some(action),
+        Some(FileSearchCommand::StartSearch(draft)) if draft.root.is_none() && !draft.search_text.trim().is_empty() =>
+            start_action(draft) == *action,
+        _ => false,
+    }
+}
+
+fn classify_typed_search(filtered: &str) -> Option<(Action, TypedIntent)> {
+    use multi_launcher::file_search::query::{FileSearchCommand, parse_file_search_query_with};
+    use multi_launcher::plugins::file_search::start_action;
+    let checked = std::cell::RefCell::new(None);
+    let command = parse_file_search_query_with(filtered, |path| {
+        let identity = checked_directory_identity(path).map(|root| (path.to_owned(), root));
+        let accepted = identity.is_some();
+        *checked.borrow_mut() = identity;
+        accepted
+    })?;
+    match command {
+        FileSearchCommand::OpenWindowWithMode { kind } => {
+            let action = stock_mode_action(filtered)?;
+            Some((action, TypedIntent::Mode(kind)))
+        }
+        FileSearchCommand::StartSearch(draft) if !draft.search_text.trim().is_empty() => {
+            let canonical_root = match draft.root.as_ref() {
+                Some(root) => Some(checked.into_inner().filter(|(original, _)| original == root)?.1),
+                None => None,
+            };
+            Some((start_action(draft.clone()), TypedIntent::Start { draft, canonical_root }))
+        }
+        _ => None,
+    }
 }
 
 fn validated_root_matches(expected: Option<&std::path::Path>, scope: &multi_launcher::file_search::model::SearchScope) -> bool {
@@ -2538,19 +2615,14 @@ impl RootWindow {
         let caps = request.caps.clone();
         let task = cx.background_executor().spawn(async move {
             let (filtered, _) = multi_launcher::common::query::split_action_filters(&query);
-            let root = multi_launcher::file_search::query::explicit_search_root_candidate(&filtered)?;
-            if !local_absolute(&root) || !checked_root(&root) { return None; }
-            let multi_launcher::file_search::query::FileSearchCommand::StartSearch(draft) =
-                multi_launcher::file_search::query::parse_file_search_query_with_root(&filtered, &root)? else { return None; };
-            let canonical_root = multi_launcher::file_search::request::resolve_valid_roots([root]).into_iter().next()?;
-            let action = multi_launcher::plugins::file_search::start_action(draft.clone());
+            let (action, intent) = classify_typed_search(&filtered)?;
             let plugin = ScopedStockRow(action.clone());
             let rows = search_providers::search_routed(
                 [&plugin as &dyn multi_launcher::plugin::Plugin], &query,
                 plugins.as_ref(), caps.as_ref(),
             );
             rows.into_iter().any(|(name, row)| name == "file_search" && row == action)
-                .then_some((action, draft, canonical_root))
+                .then_some((action, intent))
         });
         let root = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -2566,7 +2638,7 @@ impl RootWindow {
                     && !root.restart_admission.is_fenced()
                     && enabled(root.enabled_plugins.as_ref(), root.enabled_capabilities.as_ref());
                 if current {
-                    if let Some((action, draft, canonical_root)) = result {
+                    if let Some((action, intent)) = result {
                         let mut rows = request.other;
                         let names: Vec<_> = root.search_catalog.providers.plugins().map(|p| p.name().to_owned()).collect();
                         let position = names.iter().position(|name| name == "file_search").unwrap_or(names.len());
@@ -2574,7 +2646,7 @@ impl RootWindow {
                         rows.insert(index, ("file_search".into(), action.clone()));
                         root.publish_launcher_provider_results(request.query.clone(), rows, false);
                         root.file_search_probe.receipt = Some(ScopedReceipt {
-                            query: request.query, action, generation: root.launcher_results.generation, draft, canonical_root,
+                            query: request.query, action, generation: root.launcher_results.generation, intent,
                         });
                         cx.notify();
                     }
@@ -2613,7 +2685,8 @@ impl RootWindow {
 
 #[cfg(test)]
 mod typed_tests {
-    use super::{ProbeOwner, ProbeRequest, ScopedReceipt, validated_root_matches};
+    use super::{ProbeOwner, ProbeRequest, ScopedReceipt, TypedIntent, validated_root_matches};
+    use multi_launcher::file_search::request::RootScope;
     use std::{collections::HashSet, path::PathBuf};
     use multi_launcher::file_search::{model::{SearchKind, SearchScope}, query::SearchRequestDraft};
 
@@ -2730,7 +2803,8 @@ mod typed_tests {
         let draft = SearchRequestDraft { kind: SearchKind::Filename, root: Some(PathBuf::from(r"C:\Owned Corpus")), search_text: "Café Marker".into() };
         let action = multi_launcher::plugins::file_search::start_action(draft.clone());
         let mut owner = ProbeOwner::default();
-        owner.receipt = Some(ScopedReceipt { query: query.into(), action: action.clone(), generation: 7, draft, canonical_root: PathBuf::from("canonical") });
+        owner.receipt = Some(ScopedReceipt { query: query.into(), action: action.clone(), generation: 7,
+            intent: TypedIntent::Start { draft, canonical_root: Some(PathBuf::from("canonical")) } });
         assert!(owner.receipt(6, query, &action, None, None, false).is_none());
         let mut forged = action.clone();
         forged.desc.push('!');
@@ -2753,7 +2827,7 @@ mod typed_tests {
             let query = format!(r#"fs {alias} "café needle" "C:\Owned Corpus""#);
             let mut owner = ProbeOwner::default();
             owner.receipt = Some(ScopedReceipt { query: query.clone(), action: action.clone(), generation: 7,
-                draft: draft.clone(), canonical_root: PathBuf::from("canonical") });
+                intent: TypedIntent::Start { draft: draft.clone(), canonical_root: Some(PathBuf::from("canonical")) } });
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(7, &query, &action, None, None, false).is_some());
             assert!(owner.receipt(8, &query, &action, None, None, false).is_none());
@@ -2775,15 +2849,36 @@ mod typed_tests {
     }
 
     #[test]
-    fn typed_source_keeps_original_values_and_requires_a_root() {
+    fn typed_file_search_source_preserves_scope_without_root_and_replaces_on_explicit_path() {
         let root = PathBuf::from("owned/é directory");
         let draft = SearchRequestDraft { kind: SearchKind::Content, root: Some(root.clone()), search_text: "café needle".into() };
-        let source = super::typed_source(draft.clone(), PathBuf::from("canonical")).unwrap();
+        let source = super::typed_source(draft.clone(), Some(PathBuf::from("canonical")), RootScope::Global, vec![]).unwrap();
         assert_eq!(source.kind, SearchKind::Content);
         assert_eq!(source.term, "café needle");
-        assert_eq!(source.directory, root);
+        assert_eq!(source.scope, RootScope::Directory);
+        assert_eq!(source.roots, vec![root]);
         assert_eq!(source.expected_root, Some(PathBuf::from("canonical")));
-        assert!(super::typed_source(SearchRequestDraft { root: None, ..draft }, PathBuf::from("canonical")).is_none());
+        let unscoped = SearchRequestDraft { root: None, ..draft };
+        let roots = vec![PathBuf::from("one"), PathBuf::from("two")];
+        for scope in [RootScope::Global, RootScope::Directory] {
+            let source = super::typed_source(unscoped.clone(), None, scope, roots.clone()).unwrap();
+            assert_eq!(source.scope, scope);
+            assert_eq!(source.roots, roots);
+            assert!(source.expected_root.is_none());
+        }
+        assert!(super::typed_source(unscoped, Some(PathBuf::from("canonical")), RootScope::Global, vec![]).is_none());
+    }
+
+    #[test]
+    fn typed_file_search_probe_projects_stock_mode_and_no_root_actions() {
+        let (action, intent) = super::classify_typed_search("fs content").unwrap();
+        assert_eq!(action.label, "Open file search (content)");
+        assert!(matches!(intent, TypedIntent::Mode(SearchKind::Content)));
+        let (action, intent) = super::classify_typed_search("fs contents owned-fixture-unscoped-term").unwrap();
+        assert_eq!(action.label, "Start content search");
+        assert!(matches!(intent, TypedIntent::Start { draft, canonical_root: None }
+            if draft.root.is_none() && draft.search_text == "owned-fixture-unscoped-term"));
+        assert!(super::classify_typed_search("fs here content owned-fixture-unscoped-term").is_none());
     }
 
     #[test]
@@ -2793,7 +2888,8 @@ mod typed_tests {
             let query = format!("fs {mode} \"café needle\" \"{}\"", root.display());
             assert!(super::typed_query(&query));
         }
-        assert!(!super::typed_query("fs content needle"));
+        assert!(super::typed_query("fs content needle"));
+        assert!(!super::typed_query("fs"));
         assert!(validated_root_matches(Some(&root), &SearchScope::Roots { roots: vec![root.clone()] }));
         assert!(!validated_root_matches(Some(&root), &SearchScope::Roots { roots: vec![root.join("replacement")] }));
     }

@@ -3024,3 +3024,7 @@ The [paired compact Windows replay](evidence/visual/file-search/README.md#attach
 ## P1.04 Independent File Preview Dock and Pop Out
 
 The [paired Windows replay](evidence/visual/file-search/README.md#independent-preview-dock-reference) verifies child Dock from visible and hidden launchers, exact parent retention, a loaded round trip, parent Dock keeping the separate attached Preview, and retained Preview across an unrelated hide and reveal. The locked build and eight targeted tests passed. Common File Search scope and picker controls remain on the Stage 3 path before the next priority.
+
+## P1.04 File Search scope and folder picker
+
+The final locked build and six focused launcher cases passed, including the normal Exact Match composition path. Three shared parser cases passed in the first eight-test run and the corrective patch did not change the library. The [paired Windows replay](evidence/visual/file-search/README.md#global-and-directory-form-reference) verifies mode-only selection, one configured Global root, the same unscoped command under either live scope, two editable Directory roots, Cancel and selection in both hosts, exact root replacement, and positive Dock. Common request flags and result-only refinement remain on the Stage 3 path. File Search stays at Stage 2 pending that evidence. [Progress](PROGRESS.md#current-continuation) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)

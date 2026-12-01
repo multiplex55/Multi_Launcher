@@ -60,7 +60,8 @@ pub fn explicit_filename_root_candidate(query: &str) -> Option<PathBuf> {
     (kind == SearchKind::Filename).then_some(root)
 }
 
-fn parse_file_search_query_with(query: &str, is_directory: impl Fn(&Path) -> bool) -> Option<FileSearchCommand> {
+/// Parse with the caller's directory policy instead of accessing the filesystem directly.
+pub fn parse_file_search_query_with(query: &str, is_directory: impl Fn(&Path) -> bool) -> Option<FileSearchCommand> {
     let tokens = match split_shell_words_preserving_backslashes(query) {
         Ok(tokens) => tokens,
         Err(message) => {
@@ -248,6 +249,19 @@ mod tests {
                 kind: SearchKind::Content
             }
         );
+    }
+
+    #[test]
+    fn injected_probe_classifies_a_relative_root_and_leaves_plain_text_unscoped() {
+        let relative = Path::new("owned-corpus");
+        let explicit = parse_file_search_query_with("fs content needle owned-corpus", |path| path == relative);
+        assert_eq!(explicit, Some(FileSearchCommand::StartSearch(SearchRequestDraft {
+            kind: SearchKind::Content, root: Some(relative.to_owned()), search_text: "needle".into(),
+        })));
+        let unscoped = parse_file_search_query_with("fs content needle", |_| false);
+        assert_eq!(unscoped, Some(FileSearchCommand::StartSearch(SearchRequestDraft {
+            kind: SearchKind::Content, root: None, search_text: "needle".into(),
+        })));
     }
 
     #[test]

@@ -698,7 +698,10 @@ impl LauncherSearchCatalog {
                 let folder_command = provider == "folders" && matches!(parse_action(&action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_))));
                 let folder_size_result = provider == "folder_size" && folder_size::current_provider(raw_query, &action, None, None);
                 let file_lock_result = cfg!(windows) && provider == "file_lock" && file_lock::current_provider(raw_query, &action, None, None);
-                let file_result = provider == "file_search" && multi_launcher::plugins::file_search::scoped_search_start(raw_query, &action).is_some();
+                let file_result = provider == "file_search" && file_search::typed_action_matches(raw_query, &action);
+                if provider == "file_search" && !file_result && !is_file_search_opener(raw_query, &action) {
+                    return None;
+                }
                 let settings_result = provider == "settings" && (settings_navigation::current_provider(raw_query, &action, None, None).is_some() || dashboard_editor::current_provider(raw_query, &action, None, None));
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
@@ -9734,7 +9737,7 @@ impl RootWindow {
                 } else if provider == "folder_size" {
                     folder_size::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "file_search" {
-                    is_file_search_opener(&query, action) || multi_launcher::plugins::file_search::scoped_search_start(&query, action).is_some()
+                    is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
                     is_supported_launcher_search_action(action)
                 }
@@ -21206,6 +21209,33 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, exact);
         assert_eq!(rows[0].origin, super::LauncherResultOrigin::Provider("reddit".into()));
+    }
+
+    #[test]
+    fn file_search_mode_and_unscoped_stock_rows_survive_exact_launcher_composition() {
+        use multi_launcher::plugin::Plugin;
+        use multi_launcher::plugins::file_search::FileSearchPlugin;
+        let enabled = HashSet::from(["file_search".to_owned()]);
+        let mut catalog = completion_catalog(Vec::new(), true, Some(&enabled));
+        catalog.match_exact = true;
+        let stock = FileSearchPlugin::default();
+        for query in ["fs content", "fs contents owned-fixture-unscoped-term"] {
+            let action = stock.search(query).into_iter().next().unwrap();
+            assert!(super::file_search::typed_action_matches(query, &action));
+            let mut forged = action.clone();
+            forged.desc.push('!');
+            assert!(!super::file_search::typed_action_matches(query, &forged));
+            let rows = catalog.compose(
+                query, vec![("file_search".into(), action.clone()), ("file_search".into(), forged)], false,
+            );
+            let mut provider = rows.iter().filter(|row|
+                matches!(&row.origin, super::LauncherResultOrigin::Provider(name) if name == "file_search"));
+            assert_eq!(provider.next().map(|row| &row.action), Some(&action));
+            assert!(provider.next().is_none());
+        }
+        let query = "fs here content owned-fixture-unscoped-term";
+        let chooser = stock.search(query).into_iter().next().unwrap();
+        assert!(!super::file_search::typed_action_matches(query, &chooser));
     }
 
     #[test]
