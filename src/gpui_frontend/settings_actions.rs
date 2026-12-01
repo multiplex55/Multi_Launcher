@@ -856,6 +856,7 @@ impl Render for ActionsSettings {
         self.sync_pending_control(window, cx);
         let busy = self.busy();
         let scroll = self.scroll.clone();
+        let line_height = px(appearance::current(cx).metrics.line_height);
         let mut panel = div()
             .id("settings-actions-feedback")
             .flex()
@@ -863,23 +864,11 @@ impl Render for ActionsSettings {
             .flex_shrink_0()
             .gap_2()
             .max_h(px(350.0))
+            .line_height(line_height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .on_scroll(move |event, _, cx| {
-                let pixels = event.delta.pixel_delta(px(20.0));
-                let delta = if pixels.y.is_zero() {
-                    pixels.x
-                } else {
-                    pixels.y
-                }
-                .as_f32();
-                let offset = scroll.offset();
-                let maximum = scroll.max_offset().y.as_f32();
-                let previous = (offset.y.as_f32() - delta).clamp(-maximum, 0.0);
-                scroll.set_offset(point(offset.x, px(offset.y.as_f32().clamp(-maximum, 0.0))));
-                if inner_results_consumed_scroll(previous, maximum, delta) {
-                    cx.stop_propagation();
-                }
+                settings_editor::settings_wheel_handoff(&scroll, event.delta, line_height, cx);
             });
         if let Some(draft) = &self.draft {
             for (field, label, checked) in [

@@ -712,6 +712,33 @@ fn disclosure_action_current(root: &RootWindow, mount: floating_workspace::Mount
         && !root.restart_admission.is_fenced() && root.settings_interaction_current(window, cx)
 }
 
+fn settings_wheel_consumed(delta: ScrollDelta, line_height: Pixels, offset: Pixels, maximum: Pixels) -> bool {
+    let pixels = delta.pixel_delta(line_height);
+    // GPUI's vertical-only scroll surface uses X only when Y is zero.
+    let delta = if pixels.y.is_zero() { pixels.x } else { pixels.y };
+    if maximum.is_zero() {
+        return false;
+    }
+    // GPUI has already added the wheel delta. Compare with the same forward
+    // calculation from each edge so rounding cannot fabricate movement.
+    if delta < Pixels::ZERO {
+        offset > -maximum + delta
+    } else if delta > Pixels::ZERO {
+        offset < delta
+    } else {
+        false
+    }
+}
+
+pub(super) fn settings_wheel_handoff(scroll: &ScrollHandle, delta: ScrollDelta, line_height: Pixels, cx: &mut App) {
+    let offset = scroll.offset();
+    let maximum = scroll.max_offset().y;
+    scroll.set_offset(point(offset.x, px(offset.y.as_f32().clamp(-maximum.as_f32(), 0.0))));
+    if settings_wheel_consumed(delta, line_height, offset.y, maximum) {
+        cx.stop_propagation();
+    }
+}
+
 impl RenderOnce for SettingsEditorPanel {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let reload_root = self.root.clone();
@@ -799,20 +826,7 @@ impl RenderOnce for SettingsEditorPanel {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .on_scroll(move |event, _, cx| {
-                let pixels = event.delta.pixel_delta(line_height);
-                let delta = if pixels.y.is_zero() {
-                    pixels.x
-                } else {
-                    pixels.y
-                }
-                .as_f32();
-                let offset = scroll.offset();
-                let maximum = scroll.max_offset().y.as_f32();
-                let previous = (offset.y.as_f32() - delta).clamp(-maximum, 0.0);
-                scroll.set_offset(point(offset.x, px(offset.y.as_f32().clamp(-maximum, 0.0))));
-                if inner_results_consumed_scroll(previous, maximum, delta) {
-                    cx.stop_propagation();
-                }
+                settings_wheel_handoff(&scroll, event.delta, line_height, cx);
             })
             .p(px(self.metrics.panel_padding))
             .bg(appearance::to_hsla(self.palette.panel_surface))
@@ -1328,6 +1342,25 @@ mod tests {
     use super::{MainSection, SettingsEditorState, SettingsPresentation, default_size};
     use crate::gpui_frontend::{AppliedWindowSize, ForegroundIdentity, NativeWindow, utility_mount};
     use gpui_kit::{EntityId, WindowId};
+
+    #[test]
+    fn settings_wheel_handoff_distinguishes_movement_from_edges() {
+        use super::{ScrollDelta, point, px, settings_wheel_consumed};
+        let line_height = px(18.0);
+        let maximum = px(101.375);
+        let down = ScrollDelta::Lines(point(0.0, -1.0));
+        assert!(settings_wheel_consumed(down, line_height, px(-118.0), maximum));
+        assert!(!settings_wheel_consumed(down, line_height, -maximum - line_height, maximum));
+        let up = ScrollDelta::Lines(point(-1.0, 1.0));
+        assert!(settings_wheel_consumed(up, line_height, px(17.0), maximum));
+        assert!(!settings_wheel_consumed(up, line_height, line_height, maximum));
+
+        // Precise input uses pixels unchanged, including the X fallback.
+        let precise = ScrollDelta::Pixels(point(px(-2.125), px(0.0)));
+        assert!(settings_wheel_consumed(precise, line_height, -maximum - px(2.0), maximum));
+        assert!(!settings_wheel_consumed(precise, line_height, -maximum - px(2.125), maximum));
+        assert!(!settings_wheel_consumed(precise, line_height, px(-2.125), px(0.0)));
+    }
 
     #[test]
     fn close_and_reopen_issue_a_new_exact_workspace_mount() {

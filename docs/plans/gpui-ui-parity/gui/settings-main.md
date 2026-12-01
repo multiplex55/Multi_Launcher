@@ -110,3 +110,5 @@ The matched 1516 × 937 replay remains open for focus at matched scale, compact 
 The retained Launcher hotkey field is reachable through typed Settings navigation. The shared typed save worker checks the exact launcher value and the current invocation generation. Confirmed success updates the live label. Cancel and reconciliation preserve the authority of the exact durable and active values. Physical chord replay, keyboard recording, and the remaining Hotkeys controls are open. [Live hotkey checkpoint](../CHECKPOINTS.md#p014-live-launcher-hotkey-settings)
 
 [Windows native Settings geometry replay](../evidence/visual/settings-main/README.md)
+
+The checked Search & Results and Actions and Feedback nested panes hand the wheel to the outer Settings scroll at the content edge using the rendered line height. Windows replay exposed the scoped Search Save from a fixed pointer in both attached and native Settings. See the [Settings wheel replay](../evidence/visual/settings-main/README.md#settings-wheel-handoff).
