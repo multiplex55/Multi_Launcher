@@ -18,6 +18,7 @@ pub enum StatelessPlugin {
     History,
     Tempfile,
     Timer,
+    HashGenerator,
 }
 
 impl StatelessPlugin {
@@ -41,13 +42,16 @@ impl StatelessPlugin {
             Self::History => <crate::plugins::history::HistoryPlugin as BuiltinIdentity>::ID,
             Self::Tempfile => <crate::plugins::tempfile::TempfilePlugin as BuiltinIdentity>::ID,
             Self::Timer => <crate::plugins::timer::TimerPlugin as BuiltinIdentity>::ID,
+            Self::HashGenerator => {
+                <crate::plugins::hash_generator::HashGeneratorPlugin as BuiltinIdentity>::ID
+            }
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         [Self::DateArithmetic, Self::BaseConvert, Self::UnitConvert, Self::Google,
          Self::Wikipedia, Self::Youtube, Self::Reddit, Self::Runescape, Self::Weather,
-         Self::History, Self::Tempfile, Self::Timer]
+         Self::History, Self::Tempfile, Self::Timer, Self::HashGenerator]
             .into_iter().find(|plugin| plugin.id() == id)
     }
 }
@@ -390,8 +394,8 @@ mod tests {
     }
 
     #[test]
-    fn supported_history_tempfile_timer_membership_preserves_capabilities() {
-        for (plugin, id) in [(StatelessPlugin::History, "history"), (StatelessPlugin::Tempfile, "tempfile"), (StatelessPlugin::Timer, "timer")] {
+    fn supported_history_tempfile_timer_hash_membership_preserves_capabilities() {
+        for (plugin, id) in [(StatelessPlugin::History, "history"), (StatelessPlugin::Tempfile, "tempfile"), (StatelessPlugin::Timer, "timer"), (StatelessPlugin::HashGenerator, "hash_generator")] {
             assert_eq!(plugin.id(), id);
             assert_eq!(StatelessPlugin::from_id(id), Some(plugin));
             let dir = tempfile::tempdir().unwrap();

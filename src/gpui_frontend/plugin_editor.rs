@@ -970,7 +970,7 @@ mod tests {
 
     #[test]
     fn membership_edit_admits_only_supported_installed_ids() {
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
             assert_eq!(editable_membership(name).unwrap().id(), name);
         }
         assert!(editable_membership("uninstalled_plugin").is_none());
@@ -981,7 +981,7 @@ mod tests {
     fn disabled_membership_does_not_remove_installed_editor_rows() {
         let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
         let disabled = std::collections::HashSet::<String>::new();
-        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer"] {
+        for name in ["date_arithmetic", "base_convert", "unit_convert", "web_search", "wikipedia", "youtube", "reddit", "runescape_search", "weather", "history", "tempfile", "timer", "hash_generator"] {
             assert!(!disabled.contains(name));
             assert!(providers.plugins().any(|provider| provider.name() == name));
             assert!(editable_membership(name).is_some());
@@ -1035,5 +1035,24 @@ mod tests {
         assert!(matches!(effective_membership(Some(&canonical), None), Some(Cow::Borrowed(value)) if value == &canonical));
         let implicit = effective_membership(None, Some(StatelessPlugin::DateArithmetic)).unwrap();
         assert!(!implicit.contains("date_arithmetic") && implicit.contains("base_convert"));
+    }
+
+    #[test]
+    fn pending_hash_membership_hides_only_the_search_provider() {
+        let providers = super::super::search_providers::InstalledLauncherProviders::test_without_persisted_providers();
+        let canonical = HashSet::from(["hash_generator".to_owned(), "base_convert".to_owned()]);
+        let effective = effective_membership(Some(&canonical), Some(StatelessPlugin::HashGenerator)).unwrap();
+        assert!(!effective.contains("hash_generator"));
+        assert!(effective.contains("base_convert"));
+        assert!(canonical.contains("hash_generator"));
+
+        let before = super::super::search_providers::search_routed(
+            providers.plugins(), "hash", Some(&canonical), None,
+        );
+        let fenced = super::super::search_providers::search_routed(
+            providers.plugins(), "hash", Some(effective.as_ref()), None,
+        );
+        assert!(before.iter().any(|(name, _)| name == "hash_generator"));
+        assert!(!fenced.iter().any(|(name, _)| name == "hash_generator"));
     }
 }
