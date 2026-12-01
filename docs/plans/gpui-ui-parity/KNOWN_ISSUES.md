@@ -21,3 +21,7 @@ The Windows capture tool timed out when requesting imagery of the G01-A and G01-
 ## Confirmed utility Settings data loss
 
 The scoped G04/G06 utility write defect is resolved. Both shared writers patch the affected canonical utility field under the existing Settings lock. Twenty-two focused tests and separate native Pop Out and resize operations confirmed preservation of opaque Settings values. The broader HASH-08 lifecycle and mixed-DPI criteria remain open. [Reproduction](VALIDATION_LOG.md#g04-and-g06-utility-settings-preservation-baseline) · [Correction evidence](VALIDATION_LOG.md#g04-and-g06-utility-settings-preservation)
+
+### P0.13/P0.14 pinned launcher obscures overlapping native Settings
+
+A December 1, 2026 replay with the saved Always on top value enabled reproduced overlap in stock egui and in the GPUI window-level candidate. Enabling this preference in the current GPUI branch would make existing native Settings unusable in ordinary overlap. The issue is isolated from the rest of Settings and the daily-driver Dock/Undock work. The remaining window-level work needs an app-window z-order policy validated for visible and hidden launcher, overlapping native utilities, minimization, and exact Dock return. The candidate was compiled and retained in the local disposable replay at `always-on-top-candidate.patch`. [Replay and build identity](evidence/visual/settings-main/README.md#pinned-launcher-overlap)

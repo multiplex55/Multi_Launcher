@@ -50,3 +50,7 @@ On December 1, 2026 a locked fast-dev Windows build over `10d50d44b` (SHA-256 `7
 ## Stock Launcher Window & Appearance
 
 On December 1, 2026 the locked Windows artifact used for the wheel replay opened with `--ui=egui` on the equivalent disposable dark fixture. In the 1516 × 937 launcher, Settings → Edit Settings → search for `always on top` → select the result revealed and focused the checked Always on top control. The [stock Launcher Window & Appearance capture](egui/launcher-window-appearance.jpg) shows the separate section, neighboring appearance controls, and fixed Settings footer on the same display. Display scale was matched, with the percentage unrecorded.
+
+### Pinned launcher overlap
+
+A locked Windows candidate built over `7eadd373f` (SHA-256 `4D37B4B26919ED0D850D6218E926F0062491C144AE78B9F2786467F93624A329`) applied the canonical persisted Always on top value to the GPUI launcher. With that value enabled on the disposable display fixture, 642 × 485 native Settings opened as a separate HWND. The pinned launcher covered its title bar and most of its content. The stock egui launcher also covered its 642 × 485 native Settings under the same fixture. Both captures showed the underlying launcher where Settings was covered. Native Settings must stay usable while overlapping the visible launcher, so the runtime candidate was withheld pending a window-level policy that preserves the established independent tool lifecycle.
