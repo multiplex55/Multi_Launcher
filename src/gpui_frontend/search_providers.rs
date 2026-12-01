@@ -38,17 +38,44 @@ impl multi_launcher::plugin::Plugin for TodoViewBare {
     }
 }
 pub(super) struct MouseGestureEdit;
+
+fn mouse_gesture_inspection_query(query: &str) -> Option<String> {
+    let (namespace, rest) = query.trim().split_once(char::is_whitespace)?;
+    if !namespace.eq_ignore_ascii_case("mg") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let verb = rest.split_whitespace().next()?;
+    let suffix = &rest[verb.len()..];
+    if ["list", "find", "where"].iter().any(|name| verb.eq_ignore_ascii_case(name))
+        || (verb.eq_ignore_ascii_case("conflicts") && suffix.is_empty())
+    {
+        Some(format!("mg {rest}"))
+    } else {
+        None
+    }
+}
+
 impl multi_launcher::plugin::Plugin for MouseGestureEdit {
     fn name(&self) -> &str { "mouse_gestures" }
     fn description(&self) -> &str { "Edit mouse gestures" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["mg"] }
     fn search(&self, query: &str) -> Vec<Action> {
-        let route = if query.trim().eq_ignore_ascii_case("mg edit") { "mg:dialog" }
-            else if query.trim().eq_ignore_ascii_case("mg add") { "mg:dialog:binding" }
-            else if query.trim().eq_ignore_ascii_case("mg settings") { "mg:dialog:settings" }
-            else { return Vec::new(); };
-        multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default(), query)
+        let command = query.trim();
+        let inspection;
+        let (route, stock_query) = if command.eq_ignore_ascii_case("mg edit") {
+            ("mg:dialog", command)
+        } else if command.eq_ignore_ascii_case("mg add") {
+            ("mg:dialog:binding", command)
+        } else if command.eq_ignore_ascii_case("mg settings") {
+            ("mg:dialog:settings", command)
+        } else {
+            let Some(approved) = mouse_gesture_inspection_query(command) else { return Vec::new(); };
+            inspection = approved;
+            ("mg:dialog", inspection.as_str())
+        };
+        multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::mouse_gestures::MouseGesturesPlugin::default(), stock_query)
             .into_iter().filter(|action| action.action == route && action.args.is_none()).collect()
     }
     fn commands(&self) -> Vec<Action> {
@@ -871,6 +898,21 @@ fn admitted_commands(provider: &dyn multi_launcher::plugin::Plugin) -> Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mouse_gesture_inspection_requires_a_whole_explicit_command() {
+        for (query, expected) in [
+            (" MG LIST ", "mg LIST"),
+            ("mG\tfind  Keep Case", "mg find  Keep Case"),
+            ("mg where\tquery:run", "mg where\tquery:run"),
+            ("mg conflicts ", "mg conflicts"),
+        ] {
+            assert_eq!(super::mouse_gesture_inspection_query(query).as_deref(), Some(expected));
+        }
+        for query in ["mg", "mg free text", "mgl ist", "mg listing", "mg finder", "mg wherever", "mg conflictsExtra", "mg conflicts extra"] {
+            assert_eq!(super::mouse_gesture_inspection_query(query), None, "{query}");
+        }
+    }
+
     #[test]
     fn note_provider_projects_body_search_to_exact_stock_open() {
         use multi_launcher::plugin::Plugin;

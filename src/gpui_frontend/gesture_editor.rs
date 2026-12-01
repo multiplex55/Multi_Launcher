@@ -2309,6 +2309,10 @@ mod tests {
         assert!(current_provider("mg add", &binding[0], None, None));
         assert!(!current_provider("mg edit", &binding[0], None, None));
         assert!(!current_provider("mg add", &binding[0], Some(&Default::default()), None));
+        let search_disabled = std::collections::HashMap::from([("mouse_gestures".to_owned(), Vec::new())]);
+        assert!(!current_provider("mg add", &binding[0], None, Some(&search_disabled)));
+        let forged = Action { args: Some("unexpected".into()), ..row };
+        assert!(!current_provider("mg edit", &forged, None, None));
     }
 
     #[cfg(windows)]
