@@ -75,15 +75,16 @@ impl Target {
                 | Self::Grid
                 | Self::Columns
                 | Self::Respect
-                | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY | Self::StaticWidth | Self::StaticHeight
         )
     }
 
-    fn main_section(self) -> Option<MainSection> {
+    pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
             Self::DashboardEditor => None,
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::OmniCategories => Some(MainSection::Omni),
+            Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
+            | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
             target if target.search_section() => Some(MainSection::SearchResults),
             _ => Some(MainSection::ActionsFeedback),
         }
@@ -512,7 +513,7 @@ impl NavigationDelivery {
                 MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
-                MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
+                MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
                 MainSection::ActionsFeedback => root.settings_actions.as_ref().is_some_and(|view| {
@@ -538,7 +539,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     match target.main_section() {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
-        Some(MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ActionsFeedback) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
     }
@@ -771,11 +772,11 @@ mod tests {
     fn typed_target_scroll_indexes_match_floating_settings_body_children() {
         let target_scroll_item = |target: Target| target.main_section().and_then(|section| section.scroll_item(|_| true));
         assert_eq!(target_scroll_item(Target::LauncherHotkey), Some(2));
-        assert_eq!(target_scroll_item(Target::Autocomplete), Some(3));
+        assert_eq!(target_scroll_item(Target::Autocomplete), Some(4));
         assert_eq!(target_scroll_item(Target::StaticY), Some(3));
-        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(4));
-        assert_eq!(target_scroll_item(Target::OmniCategories), Some(5));
+        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(5));
+        assert_eq!(target_scroll_item(Target::OmniCategories), Some(6));
         assert_eq!(target_scroll_item(Target::DashboardEditor), None);
-        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(3));
+        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(4));
     }
 }

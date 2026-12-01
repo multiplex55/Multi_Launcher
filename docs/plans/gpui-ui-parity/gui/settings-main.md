@@ -112,3 +112,5 @@ The retained Launcher hotkey field is reachable through typed Settings navigatio
 [Windows native Settings geometry replay](../evidence/visual/settings-main/README.md)
 
 The checked Search & Results and Actions and Feedback nested panes hand the wheel to the outer Settings scroll at the content edge using the rendered line height. Windows replay exposed the scoped Search Save from a fixed pointer in both attached and native Settings. See the [Settings wheel replay](../evidence/visual/settings-main/README.md#settings-wheel-handoff).
+
+Launcher Window & Appearance and Search & Results now have separate disclosures and scroll positions with one shared draft and Save. Attached and native Settings Search revealed the correct section throughout Pop Out and Dock. Closing both sections leaves the shared Save available. [Matched placement and shared Save replay](../evidence/visual/settings-main/README.md#gpui-launcher-window-and-search-split)

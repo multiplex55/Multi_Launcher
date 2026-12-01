@@ -58,3 +58,9 @@ A locked Windows candidate built over `7eadd373f` (SHA-256 `4D37B4B26919ED0D850D
 ### Stock placement controls
 
 On December 1, 2026 the same 1516 × 937 dark stock launcher and disposable settings opened attached Settings. Settings Search for `follow mouse` revealed that control inside Launcher Window & Appearance. The [stock placement capture](egui/launcher-placement.jpg) shows Follow mouse, enabled static position, the inline X/Y/W/H tuple, and the fixed whole-editor footer. The settings values were unchanged.
+
+## GPUI Launcher Window and Search split
+
+On December 1, 2026 the locked Windows build over `ab4ed98a1` (SHA-256 `F9E8B53B3F09B619C3B98FAB113926377EAD4020C41FCC9AE8DDE6A2F80A24DD`) used the same dark 1516 × 937 launcher and both Paste Sequence shortcuts unset. Collapse all followed by Settings Search for `follow mouse` opened only Launcher Window & Appearance. The [GPUI attached capture](gpui/launcher-placement.jpg) and [stock placement capture](egui/launcher-placement.jpg) show the separately organized section. The stock X/Y/W/H inputs share one line. GPUI currently uses four labeled rows.
+
+Static X was edited to 34. After collapsing all again, searching for `fuzzy weight` opened only Search & Results. Typing `.25` without clicking the revealed input changed the weight to 1.25 and launcher Search stayed blank. Native Pop Out preserved that draft and disclosure. Native Settings Search reopened Launcher Window & Appearance, where X still showed 34. Dock retained the value in the original launcher. Collapse all left one shared Save. Saving changed only `fuzzy_weight` and `static_pos`, to 1.25 and [34, 30]. The [642 × 485 native capture](gpui/launcher-placement-native-collapsed.jpg) shows the shared Save after both sections collapse. A subsequent fixed-pointer wheel replay from native Search exposed Save and Cancel. Nextest `f7da5f80-f8bc-4a04-aa72-dbb863b7b7e3` passed all five focused checks.

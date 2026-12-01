@@ -210,13 +210,14 @@ impl SettingsOperationReceipt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MainSection {
     Hotkeys,
+    LauncherWindow,
     SearchResults,
     ActionsFeedback,
     Omni,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 4] = [Self::Hotkeys, Self::SearchResults, Self::ActionsFeedback, Self::Omni];
+    pub(super) const ORDER: [Self; 5] = [Self::Hotkeys, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni];
 
     fn index(self) -> usize {
         self as usize
@@ -225,6 +226,7 @@ impl MainSection {
     fn label(self) -> &'static str {
         match self {
             Self::Hotkeys => "Hotkeys",
+            Self::LauncherWindow => "Launcher Window & Appearance",
             Self::SearchResults => "Search & Results",
             Self::ActionsFeedback => "Actions and Feedback",
             Self::Omni => "Omni Search",
@@ -235,6 +237,7 @@ impl MainSection {
         use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
         match self {
             Self::Hotkeys => Stock::Hotkeys,
+            Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
             Self::Omni => Stock::Plugins,
@@ -251,7 +254,7 @@ type RenderedDisclosure = std::rc::Rc<std::cell::Cell<Option<(WindowId, u64)>>>;
 
 #[derive(Clone)]
 struct SettingsDisclosure {
-    expanded: [bool; 4],
+    expanded: [bool; MainSection::ORDER.len()],
     revision: u64,
     rendered: RenderedDisclosure,
 }
@@ -263,7 +266,7 @@ impl Default for SettingsDisclosure {
 }
 
 impl SettingsDisclosure {
-    fn change(&mut self, next: [bool; 4]) -> bool {
+    fn change(&mut self, next: [bool; MainSection::ORDER.len()]) -> bool {
         if next == self.expanded { return false; }
         self.expanded = next;
         self.revision = self.revision.wrapping_add(1).max(1);
@@ -286,7 +289,7 @@ pub(super) struct SettingsEditorState {
     presentation: Option<SettingsPresentation>,
     host: SettingsHostOwner,
     disclosure: SettingsDisclosure,
-    section_focus: Option<[FocusHandle; 4]>,
+    section_focus: Option<[FocusHandle; MainSection::ORDER.len()]>,
 }
 
 pub(super) struct DashboardHandoff {
@@ -402,7 +405,7 @@ impl RootWindow {
     pub(super) fn settings_section_present(&self, section: MainSection) -> bool {
         match section {
             MainSection::Hotkeys => self.settings_hotkey.is_some(),
-            MainSection::SearchResults => self.settings_search.is_some(),
+            MainSection::LauncherWindow | MainSection::SearchResults => self.settings_search.is_some(),
             MainSection::ActionsFeedback => self.settings_actions.is_some(),
             MainSection::Omni => self.settings_omni.is_some(),
         }
@@ -694,7 +697,7 @@ pub(super) struct SettingsEditorPanel {
     pub omni: Option<Entity<settings_omni::SettingsOmni>>,
     pub hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
     disclosure: SettingsDisclosure,
-    section_focus: [FocusHandle; 4],
+    section_focus: [FocusHandle; MainSection::ORDER.len()],
     pub busy: bool,
     pub status: Option<String>,
     pub index_busy: bool,
@@ -765,7 +768,7 @@ impl RenderOnce for SettingsEditorPanel {
                         .on_click(move |_, window, app| {
                             let _ = root.update(app, |root, cx| {
                                 if !disclosure_action_current(root, mount, window, cx) { return; }
-                                if root.settings_editor.disclosure.change([expanded; 4]) {
+                                if root.settings_editor.disclosure.change([expanded; MainSection::ORDER.len()]) {
                                     if !expanded {
                                         navigation.update(cx, |navigation, cx| navigation.focus_filter(window, cx));
                                     }
@@ -779,9 +782,13 @@ impl RenderOnce for SettingsEditorPanel {
                     rendered.set(Some((window.window_handle().window_id(), revision)));
                 }).absolute().size(px(0.0)))
         });
+        let projection = |projection| self.search.as_ref().map(|owner| {
+            settings_search::SettingsProjection { owner: owner.clone(), projection }.into_any_element()
+        });
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
-            self.search.map(IntoElement::into_any_element),
+            projection(settings_search::Projection::Launcher),
+            projection(settings_search::Projection::Search),
             self.actions.map(IntoElement::into_any_element),
             self.omni.map(IntoElement::into_any_element),
         ];
@@ -792,6 +799,9 @@ impl RenderOnce for SettingsEditorPanel {
             let focus = self.section_focus[section.index()].clone();
             let return_focus = focus.clone();
             let label = section.label();
+            let shared_save = (section == MainSection::SearchResults).then(|| {
+                self.search.as_ref().map(|owner| settings_search::SharedSettingsSave { owner: owner.clone() })
+            }).flatten();
             Some(div().id(("settings-section", section.index())).flex().flex_col()
                 .child(div().flex().child(
                     Button::new(("settings-section-heading", section.index())).small().ghost()
@@ -811,7 +821,8 @@ impl RenderOnce for SettingsEditorPanel {
                             });
                         }),
                 ))
-                .when(expanded, |section| section.child(body)))
+                .when(expanded, |section| section.child(body))
+                .when_some(shared_save, |section, save| section.child(save)))
         });
         div()
             .id("settings-editor-content")
@@ -1391,21 +1402,21 @@ mod tests {
         let attached = WindowId::from(31);
         let native = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
         let mount = state.attach(attached, native);
-        assert_eq!(state.disclosure.expanded, [true, true, false, false]);
-        assert!(state.disclosure.change([false; 4]));
+        assert_eq!(state.disclosure.expanded, [true, true, true, false, false]);
+        assert!(state.disclosure.change([false; MainSection::ORDER.len()]));
         assert!(state.reveal_section(MainSection::SearchResults));
         assert!(!state.reveal_section(MainSection::SearchResults));
-        assert_eq!(state.disclosure.expanded, [false, true, false, false]);
+        assert_eq!(state.disclosure.expanded, [false, false, true, false, false]);
         let revision = state.disclosure_revision();
         state.disclosure.rendered.set(Some((attached, revision)));
         let popup = WindowId::from(32);
         state.replace_host(popup, native, SettingsPresentation::Popout).unwrap();
         assert!(state.is_current(mount));
-        assert_eq!(state.disclosure.expanded, [false, true, false, false]);
+        assert_eq!(state.disclosure.expanded, [false, false, true, false, false]);
         assert!(!state.disclosure_rendered(popup, revision));
         state.retire();
         state.attach(attached, native);
-        assert_eq!(state.disclosure.expanded, [true, true, false, false]);
+        assert_eq!(state.disclosure.expanded, [true, true, true, false, false]);
         assert!(!state.disclosure_rendered(attached, revision));
     }
 

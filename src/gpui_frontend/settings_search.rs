@@ -7,27 +7,32 @@ use multi_launcher::settings::{
     ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
 };
 
-pub(super) const WAIT: &str = "Wait for Search Results settings to finish.";
+pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish.";
 
 #[derive(Clone, Copy)]
 enum SettingRow {
-    Heading(&'static str),
     Checkbox(Target, Field, &'static str),
     Number(Target, usize, &'static str),
 }
 
 impl SettingRow {
-    fn target(self) -> Option<Target> {
+    fn target(self) -> Target {
         match self {
-            Self::Heading(_) => None,
-            Self::Checkbox(target, ..) | Self::Number(target, ..) => Some(target),
+            Self::Checkbox(target, ..) | Self::Number(target, ..) => target,
         }
     }
 }
 
-fn rendered_settings_rows(grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
-    use SettingRow::{Checkbox, Heading, Number};
-    [
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Search,
+    Launcher,
+}
+
+fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
+    use SettingRow::{Checkbox, Number};
+    let rows: &[SettingRow] = match projection {
+        Projection::Search => &[
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
         Number(Target::Fuzzy, 0, "Fuzzy weight"),
         Number(Target::Usage, 1, "Usage weight"),
@@ -36,16 +41,19 @@ fn rendered_settings_rows(grid: bool, static_geometry: bool) -> impl Iterator<It
         Checkbox(Target::Grid, Field::GridEnabled, "Display results in grid layout"),
         Number(Target::Columns, 3, "Grid columns"),
         Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
-        Heading("Launcher Window"),
+        ],
+        Projection::Launcher => &[
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
         Number(Target::StaticX, 4, "Static position X"),
         Number(Target::StaticY, 5, "Static position Y"),
         Number(Target::StaticWidth, 6, "Static window width"),
         Number(Target::StaticHeight, 7, "Static window height"),
-    ].into_iter().filter(move |row| match row.target() {
-        Some(Target::Columns | Target::Respect) => grid,
-        Some(Target::StaticX | Target::StaticY | Target::StaticWidth | Target::StaticHeight) => static_geometry,
+        ],
+    };
+    rows.iter().copied().filter(move |row| match row.target() {
+        Target::Columns | Target::Respect => grid,
+        Target::StaticX | Target::StaticY | Target::StaticWidth | Target::StaticHeight => static_geometry,
         _ => true,
     })
 }
@@ -211,7 +219,8 @@ pub(super) struct SearchSettings {
     pending_control_sync: Option<PendingControlSync>,
     focus: FocusHandle,
     checkbox_focus: HashMap<Field, FocusHandle>,
-    scroll: ScrollHandle,
+    search_scroll: ScrollHandle,
+    launcher_scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
     inputs: [Entity<InputState>; 8],
@@ -283,7 +292,8 @@ impl SearchSettings {
             pending_control_sync: None,
             focus,
             checkbox_focus,
-            scroll: ScrollHandle::new(),
+            search_scroll: ScrollHandle::new(),
+            launcher_scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
             inputs,
@@ -385,19 +395,23 @@ impl SearchSettings {
         let Some(draft) = &self.draft else {
             return false;
         };
-        let rows = rendered_settings_rows(draft.grid, !draft.follow_mouse && draft.static_enabled);
-        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.target() == Some(target)) else {
+        let projection = match target.main_section() {
+            Some(settings_editor::MainSection::SearchResults) => Projection::Search,
+            Some(settings_editor::MainSection::LauncherWindow) => Projection::Launcher,
+            _ => return false,
+        };
+        let rows = rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled);
+        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.target() == target) else {
             return false;
         };
         let focus = match row {
             SettingRow::Checkbox(_, field, _) => self.checkbox_focus.get(&field).cloned(),
             SettingRow::Number(_, input, _) => Some(self.inputs[input].focus_handle(cx)),
-            SettingRow::Heading(_) => None,
         };
         let Some(focus) = focus else {
             return false;
         };
-        self.scroll.scroll_to_top_of_item(index);
+        self.projection_scroll(projection).scroll_to_top_of_item(index);
         focus.focus(window, cx);
         cx.notify();
         true
@@ -617,7 +631,7 @@ impl SearchSettings {
                     }
                     Err(error) => {
                         view.status =
-                            Some(format!("Could not read Search Results settings: {error}"))
+                            Some(format!("Could not read Search and Launcher settings: {error}"))
                     }
                 }
                 view.clear_wait(cx);
@@ -767,7 +781,7 @@ impl SearchSettings {
                             kind: ControlSyncKind::Saved,
                         });
                         accepted_ack = Some(ack.clone());
-                        view.status = Some("Search Results settings saved.".into());
+                        view.status = Some("Search and Launcher settings saved.".into());
                     }
                     Ok(_) => {
                         view.status = Some(
@@ -776,7 +790,7 @@ impl SearchSettings {
                     }
                     Err(error) => {
                         view.status =
-                            Some(format!("Could not save Search Results settings: {error}"))
+                            Some(format!("Could not save Search and Launcher settings: {error}"))
                     }
                 }
                 view.clear_wait(cx);
@@ -1049,15 +1063,23 @@ impl SearchSettings {
     }
 }
 
-impl Render for SearchSettings {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_pending_controls(window, cx);
+impl SearchSettings {
+    fn projection_scroll(&self, projection: Projection) -> &ScrollHandle {
+        match projection {
+            Projection::Search => &self.search_scroll,
+            Projection::Launcher => &self.launcher_scroll,
+        }
+    }
+
+    fn render_projection(&self, projection: Projection, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.busy();
-        let scroll = self.scroll.clone();
+        let scroll = self.projection_scroll(projection).clone();
         let line_height = px(appearance::current(cx).metrics.line_height);
         let mut panel = div()
-            .id("settings-search-results")
-            .when(self.draft.is_none(), |panel| panel.track_focus(&self.focus))
+            .id(match projection {
+                Projection::Search => "settings-search-results",
+                Projection::Launcher => "settings-launcher-window",
+            })
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -1065,14 +1087,13 @@ impl Render for SearchSettings {
             .max_h(px(350.0))
             .line_height(line_height)
             .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .track_scroll(&scroll)
             .on_scroll(move |event, _, cx| {
                 settings_editor::settings_wheel_handoff(&scroll, event.delta, line_height, cx);
             });
         if let Some(draft) = &self.draft {
-            for row in rendered_settings_rows(draft.grid, !draft.follow_mouse && draft.static_enabled) {
+            for row in rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled) {
                 panel = match row {
-                    SettingRow::Heading(label) => panel.child(Label::new(label).id(label)),
                     SettingRow::Number(_, index, label) => panel.child(
                         div().id(("settings-number-row", index))
                             .flex().items_center().gap_2()
@@ -1086,23 +1107,60 @@ impl Render for SearchSettings {
                     ),
                 };
             }
-            panel = panel.child(
+        }
+        panel
+    }
+
+    fn render_shared_save(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut bar = div().id("settings-search-launcher-save-bar").flex().flex_col().gap_2()
+            .when(self.draft.is_none(), |bar| bar.track_focus(&self.focus));
+        if self.draft.is_some() {
+            bar = bar.child(
                 Button::new("settings-search-save")
                     .label(if self.pending.is_some() {
                         "Saving…"
                     } else {
-                        "Save Search Settings"
+                        "Save Search and Launcher Settings"
                     })
-                    .disabled(busy)
+                    .disabled(self.busy())
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
             );
         } else if self.reading {
-            panel = panel.child(Label::new("Reading Search Results…"));
+            bar = bar.child(Label::new("Reading Search and Launcher settings…"));
         }
         if let Some(status) = &self.status {
-            panel = panel.child(Label::new(status.clone()).id("settings-search-status"));
+            bar = bar.child(Label::new(status.clone()).id("settings-search-status"));
         }
-        panel
+        bar
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SettingsProjection {
+    pub owner: Entity<SearchSettings>,
+    pub projection: Projection,
+}
+
+impl RenderOnce for SettingsProjection {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |owner, cx| {
+            owner.sync_pending_controls(window, cx);
+            owner.render_projection(self.projection, cx).into_any_element()
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct SharedSettingsSave {
+    pub owner: Entity<SearchSettings>,
+}
+
+impl RenderOnce for SharedSettingsSave {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |owner, cx| {
+            owner.sync_pending_controls(window, cx);
+            owner.render_shared_save(cx).into_any_element()
+        })
     }
 }
 impl RootWindow {
@@ -1129,25 +1187,27 @@ impl RootWindow {
 mod tests {
     #[test]
     fn settings_search_focus_rows_follow_the_rendered_conditional_order() {
-        use super::{SettingRow, Target, rendered_settings_rows};
+        use super::{Projection, SettingRow, Target, rendered_settings_rows};
         use Target::*;
 
-        let basic = [Some(Autocomplete), Some(Fuzzy), Some(Usage), Some(Exact), Some(Page), Some(Grid)];
-        let window = [None, Some(FollowMouse), Some(StaticPosition)];
-        let static_rows = [Some(StaticX), Some(StaticY), Some(StaticWidth), Some(StaticHeight)];
+        let basic = [Autocomplete, Fuzzy, Usage, Exact, Page, Grid];
+        let window = [FollowMouse, StaticPosition];
+        let static_rows = [StaticX, StaticY, StaticWidth, StaticHeight];
         for grid in [false, true] {
             for static_geometry in [false, true] {
-                let mut expected = basic.to_vec();
+                let mut expected_search = basic.to_vec();
                 if grid {
-                    expected.extend([Some(Columns), Some(Respect)]);
+                    expected_search.extend([Columns, Respect]);
                 }
-                expected.extend(window);
+                let mut expected_window = window.to_vec();
                 if static_geometry {
-                    expected.extend(static_rows);
+                    expected_window.extend(static_rows);
                 }
-                let actual: Vec<_> = rendered_settings_rows(grid, static_geometry)
-                    .map(SettingRow::target).collect();
-                assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
+                for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
+                    let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
+                        .map(SettingRow::target).collect();
+                    assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
+                }
             }
         }
     }
