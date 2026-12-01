@@ -13,3 +13,11 @@ On November 30, 2026, the dark 642 × 485 native Settings window opened from `se
 The Search & Results section uses the same bounded-scroll layout. On November 30, 2026, `settings autocomplete` opened the attached editor, then Pop Out transferred it to the 642 × 485 native window. Selecting Query autocomplete revealed Search & Results, where the option could be changed. Scrolling the section exposed Save Search Settings without maximizing, and Save persisted `query_autocomplete: false`. The locked artifact built in 25.43 seconds from this checkpoint with SHA-256 `AD1A00539F8F123F6BCD4AE40571B416BAEFF526402F03BDF84DB06746C91D75`. The disposable profile used the same dark launcher and had both Paste Sequence shortcuts disabled.
 
 - [Search Settings Save at compact native size](gpui/compact-search-save.jpg)
+
+## Dirty Settings Dock from a hidden launcher
+
+On December 1, 2026 the locked Windows artifact built over `cc2249fc6` with the retained binding editor (SHA-256 `BD415FC8D57585AD322EC8823C832A586565D46B7D14DE65D2C035432B9D445A`, PID 18476) opened a disposable dark 1516 × 937 launcher with both Paste Sequence shortcuts unset. Edit Settings opened its remembered native presentation (HWND 97585394). The checked Window Switch to an owned Character Map witness, with Hide After Run enabled, removed the original launcher (HWND 30671274) from the visible window list while native Settings remained open.
+
+The unsaved Fuzzy weight draft changed from 1 to 2.2 in the native window. Dock restored the same launcher HWND and retired native Settings. Typing `5` without refocusing updated Fuzzy weight to 2.25 while launcher Search stayed blank. Closing the attachment without Save and reopening displayed the saved value of 1. The disposable settings file also retained 1.
+
+The [docked Settings capture](gpui/hidden-launcher-dirty-dock.jpg) shows the restored editing focus and unsaved value. It uses the same display as the earlier captures. The scale percentage was not independently recorded. The matched stock native comparison and broader Settings layout work remain open.
