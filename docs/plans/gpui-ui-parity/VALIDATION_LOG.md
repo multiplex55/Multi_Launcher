@@ -1258,3 +1258,7 @@ The Windows launcher at 1516 × 937 opened Hash Generator, an exact Markdown Not
 ## G04 Windows Hash editor history through rehosting
 
 On the locked Windows executable used for the three-tool workspace, Hash opened attached with focus in Text. A selected `x` survived Pop Out and direct typing replaced it with `y`. Ctrl+Z and Ctrl+Y restored the exact values before and after Dock without clicking the editor. End followed by `z` appended to the docked draft. Dock retired the native window and the disposable launcher exited after closing the tool.
+
+## P0.05 Windows Explorer overlap replay
+
+The December 1, 2026 Windows overlap attempt used the locked disposable candidate `4D37B4B26919ED0D850D6218E926F0062491C144AE78B9F2786467F93624A329` to keep a compact launcher above the right portion of Explorer while Explorer held foreground. Both pointer endpoints fell within Explorer's captured 1280 × 1440 rectangle. The owned file was uncovered at (310, 152), and the launcher client covered the destination at (790, 420). The controller rejected the drag because the destination hit the launcher rather than the selected Explorer HWND. This isolates the restriction to the destination window hit check, even when both coordinates fall inside the source bounds. No OLE drop was delivered. Physical cross-window Explorer replay remains open.
