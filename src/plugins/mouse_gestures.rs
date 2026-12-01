@@ -518,7 +518,8 @@ pub fn gesture_executable(binding: &crate::mouse_gestures::db::BindingEntry) -> 
 fn gpui_binding_supported(binding: &crate::mouse_gestures::db::BindingEntry) -> bool {
     binding.kind == crate::mouse_gestures::db::BindingKind::ToggleLauncher
         || (matches!(binding.kind, crate::mouse_gestures::db::BindingKind::SetQuery
-        | crate::mouse_gestures::db::BindingKind::SetQueryAndShow)
+        | crate::mouse_gestures::db::BindingKind::SetQueryAndShow
+        | crate::mouse_gestures::db::BindingKind::SetQueryAndExecute)
         && !binding.action.trim().is_empty() && !binding.action.contains(['\r', '\n']))
         || gesture_executable(binding).is_some()
 }
@@ -1476,7 +1477,8 @@ mod persistence_tests {
         let query = BindingEntry { label: "query".into(), kind: BindingKind::SetQuery, action: "hello".into(), args: None, enabled: true };
         let unsupported = BindingEntry { label: "other".into(), kind: BindingKind::Execute, action: "query:hello".into(), args: None, enabled: true };
         let toggle = BindingEntry { label: "toggle".into(), kind: BindingKind::ToggleLauncher, action: String::new(), args: None, enabled: true };
-        database.gestures[0].bindings = vec![unsupported.clone(), query.clone(), toggle.clone()];
+        let query_execute = BindingEntry { label: "query and execute".into(), kind: BindingKind::SetQueryAndExecute, action: "  hash 東京  ".into(), args: None, enabled: true };
+        database.gestures[0].bindings = vec![unsupported.clone(), query.clone(), toggle.clone(), query_execute.clone()];
         let (sender, receiver) = std::sync::mpsc::sync_channel(2);
         let owner = GpuiGestureOwner { db: Arc::new(Mutex::new(database)), generation: Arc::new(AtomicU64::new(9)), editor_revision: AtomicU64::new(0), latest_sequence: Arc::new(AtomicU64::new(0)), active: AtomicBool::new(true), ready: AtomicBool::new(true), sender, receiver: Mutex::new(receiver), wake: Arc::new(|| {}), shutdown_gate: Mutex::new(()), shutdown_complete: AtomicBool::new(false), status: Mutex::new((None, false)), shutdown_error: Mutex::new(None) };
         let foreground = Some(crate::mouse_gestures::service::GestureForeground { hwnd: 1, process_id: 2, thread_id: 3 });
@@ -1493,9 +1495,14 @@ mod persistence_tests {
         assert_eq!(owner.release(9, Some(1), foreground, Some(0), "L", DirMode::Four, 2, toggle.to_action("left")), Accepted);
         let toggle_release = owner.take().pop().unwrap();
         assert!(owner.is_current(&toggle_release));
+        assert_eq!(owner.release(9, Some(1), foreground, Some(0), "L", DirMode::Four, 3, query_execute.to_action("left")), Accepted);
+        let execute_release = owner.take().pop().unwrap();
+        assert_eq!(execute_release.action.action, "queryexec:  hash 東京  ");
+        assert!(owner.is_current(&execute_release));
         owner.invalidate();
         assert!(!owner.is_current(&queued));
         assert!(!owner.is_current(&toggle_release));
+        assert!(!owner.is_current(&execute_release));
         assert_eq!(owner.release(9, Some(0), foreground, Some(0), "L", DirMode::Four, 1, query.to_action("left")), Ignore);
         owner.fence();
         assert_eq!(owner.release(owner.stroke_generation(), Some(0), foreground, Some(0), "L", DirMode::Four, 1, query.to_action("left")), Ignore);

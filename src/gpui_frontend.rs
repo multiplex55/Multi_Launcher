@@ -2488,6 +2488,8 @@ struct RootWindow {
     settings_focus_intent_epoch: u64,
     settings_entry_epoch: u64,
     search_command_epoch: u64,
+    #[cfg(windows)]
+    gesture_query_execute: Option<gesture_query::PendingExecution>,
     settings_search: Option<Entity<settings_search::SearchSettings>>,
     settings_navigation: Option<Entity<settings_navigation::SettingsNavigation>>,
     settings_hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
@@ -3140,6 +3142,7 @@ fn result_click_source(is_keyboard: bool) -> ActivationSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherResultActivationOrigin {
     DeferredSearchEnter,
+    DeferredGesture,
     ResultWidget,
 }
 
@@ -3479,7 +3482,7 @@ fn launcher_result_activation_is_current(
         lifecycle_active,
         root_window_matches,
         window_active,
-    ) && (origin != LauncherResultActivationOrigin::DeferredSearchEnter || search_focused)
+    ) && (origin == LauncherResultActivationOrigin::ResultWidget || search_focused)
 }
 
 fn search_completion_session_is_current(session_revision: Option<u64>, revision: u64) -> bool {
@@ -9221,8 +9224,8 @@ impl RootWindow {
         cx.notify();
     }
 
-    fn refresh_launcher_results(&mut self, query: String, cx: &mut Context<Self>) {
-        self.refresh_launcher_results_with_viewport(query, true, cx);
+    fn refresh_launcher_results(&mut self, query: String, cx: &mut Context<Self>) -> bool {
+        self.refresh_launcher_results_inner(query, true, false, cx)
     }
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
@@ -9244,7 +9247,7 @@ impl RootWindow {
         self.refresh_launcher_results_inner(query, false, true, cx);
     }
 
-    fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) {
+    fn refresh_launcher_results_inner(&mut self, query: String, scroll_to_search: bool, preserve_entered_omni: bool, cx: &mut Context<Self>) -> bool {
         self.external_launch.retire_timer_before_effect();
         if self.launcher_results.query != query {
             if let Some(view) = &self.multi_manager_view { view.update(cx, |view, _| view.revoke_restore()); }
@@ -9274,7 +9277,7 @@ impl RootWindow {
         self.tempfile_clear.retire();
         if query.trim().is_empty() {
             self.publish_launcher_provider_results(query, Vec::new(), scroll_to_search);
-            return;
+            return true;
         }
         let missing_enabled = missing_search::query_is_missing(&query) && {
             let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
@@ -9304,17 +9307,17 @@ impl RootWindow {
             .map(|(effective, snapshot)| (query.clone(), effective, snapshot));
         if tempfile_search::supported_query(&query) && tempfile_search::enabled(effective.as_deref(), self.enabled_capabilities.as_ref()) {
             self.start_tempfile_search(query, raw_provider_actions, scroll_to_search, cx);
-            return;
+            return false;
         }
         if file_search::typed_query(&query) && file_search::enabled(self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
             self.start_file_search_probe(query, raw_provider_actions, scroll_to_search, cx);
-            return;
+            return false;
         }
         if window_search::query_is_windows(&query) && window_search::enabled(
             self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
         ) {
             self.start_window_search(query, raw_provider_actions, scroll_to_search, cx);
-            return;
+            return false;
         }
         let calculator_enabled = calculator_search::eligible_query(&query)
             && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("calculator"))
@@ -9336,9 +9339,10 @@ impl RootWindow {
                 other_rows: raw_provider_actions, insert_at,
             });
             self.start_pending_calculator_search(cx);
-            return;
+            return false;
         }
         self.publish_launcher_provider_results(query, raw_provider_actions, scroll_to_search);
+        !missing_enabled
     }
 
     fn publish_launcher_provider_results(&mut self, query: String, raw_provider_actions: Vec<(String, Action)>, scroll_to_search: bool) {
@@ -17389,6 +17393,8 @@ pub(crate) fn run_foundation_window(
                 settings_focus_intent_epoch: 0,
                 settings_entry_epoch: 0,
                 search_command_epoch: 0,
+                #[cfg(windows)]
+                gesture_query_execute: None,
                 settings_search: None,
                 settings_navigation: None,
                 settings_hotkey: None,
@@ -17755,6 +17761,8 @@ pub(crate) fn run_foundation_window(
                         match event {
                             InputEvent::Change => {
                                 let query_text = query.read(cx).value().to_string();
+                                #[cfg(windows)]
+                                let gesture = root.take_gesture_query_execution(&query_text);
                                 root.note_remove
                                     .revoke_if_query_changed(&query_text);
                                 root.external_launch.retire_timer_before_effect();
@@ -17770,7 +17778,11 @@ pub(crate) fn run_foundation_window(
                                 root.query_history.synchronize(&query_text);
                                 root.search_completion
                                     .apply_change(&root.search_catalog, &query_text);
-                                root.refresh_launcher_results(query_text, cx);
+                                let _terminal = root.refresh_launcher_results(query_text, cx);
+                                #[cfg(windows)]
+                                if let Some(gesture) = gesture {
+                                    root.schedule_gesture_query_execution(gesture, _terminal, cx);
+                                }
                                 cx.notify();
                             }
                             InputEvent::PressEnter { secondary, shift } => {
@@ -18457,7 +18469,7 @@ pub(crate) fn run_foundation_window(
                         .is_some_and(|request| request.superseded_by_hotkey(|| turn.take()));
                     let gesture_toggle = matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::GestureToggle(_)));
                     let gesture_request = requested_visible.as_ref().and_then(RootVisibilityRequest::gesture).cloned();
-                    let gesture_outcome = gesture_request.as_ref().and_then(|request| request.outcome()).filter(|outcome| query_set_outcome_text(outcome).is_some());
+                    let gesture_outcome = gesture_request.as_ref().and_then(|request| request.outcome());
                     let gesture_prior_state = gesture_request.as_ref().and_then(|_| gesture_query::prior_window_state(native_window));
                     let gesture_destination_available = gesture_request.as_ref().is_none_or(|request| {
                         (request.source().process_id != std::process::id() || request.source() == native_window.identity)
@@ -19142,7 +19154,10 @@ pub(crate) fn run_foundation_window(
                                     || !root.gesture_query_destination_available(window, cx) { return false; }
                                 let Some(outcome) = gesture_outcome.clone() else { return false; };
                                 let Some(permit) = root.restart_admission.admit() else { return false; };
-                                if let Err(error) = root.apply_query_set_outcome(outcome, permit, window, cx) { root.launcher_search_error = Some(error); return false; }
+                                if let Err(error) = root.apply_gesture_query_outcome(outcome, request, revision, turn.clone(), permit, window, cx) {
+                                    root.launcher_search_error = Some(error);
+                                    return false;
+                                }
                                 cx.notify();
                                 true
                             }).unwrap_or(false) };
