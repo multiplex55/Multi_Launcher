@@ -21,3 +21,5 @@ Allow one pending change across the editor. Keep the restart permit until the re
 Use scoped fast-dev checks, one focused Nextest batch and one Windows artifact with both Paste Sequence shortcuts unset. Exercise the actual menu, filter, disable and re-enable a provider, explicit Google capability refusal, direct Hash shortcut and matched egui readback. Complete catalog membership editing, Settings Search routing, the native popout and provider-specific controls remain tracked by PLUGIN-EDITOR-01.
 
 Hash Generator now supports checked Enabled membership alongside its independent Search capability. Matched Windows replay verified canonical membership and live provider updates, explicit shortcut access, and the existing retained Hash window. [Hash membership evidence](../evidence/visual/plugin-editor/README.md)
+
+GPUI now opens the retained Plugin Editor in an independent floating attachment. Windows replay covered menu entry, Filter input, checked membership, moving and resizing alongside Hash, repeated open, exact Close focus and shared keyboard resize. [Floating attachment evidence](../evidence/visual/plugin-editor/README.md#gpui-floating-plugin-settings)

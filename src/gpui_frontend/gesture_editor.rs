@@ -1665,6 +1665,10 @@ fn floating_owner_has_focus(
             .multi_manager_paths
             .as_ref()
             .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
+        floating_workspace::FloatingWindowKey::PluginEditor => root
+            .plugin_editor
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::Settings => settings_editor::contains_focus(
             &root.settings_owner_focus_handle,
             &root.settings_close_focus_handle,

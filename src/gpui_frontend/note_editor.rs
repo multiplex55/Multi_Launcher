@@ -2605,6 +2605,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::Snippets(_)
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
+            | floating_workspace::FloatingWindowKey::PluginEditor
             | floating_workspace::FloatingWindowKey::Settings
             | floating_workspace::FloatingWindowKey::AppEditor
             | floating_workspace::FloatingWindowKey::AppEditorForm(_)
@@ -3882,6 +3883,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Snippets(_)
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
+            | floating_workspace::FloatingWindowKey::PluginEditor
             | floating_workspace::FloatingWindowKey::Settings
             | floating_workspace::FloatingWindowKey::AppEditor
             | floating_workspace::FloatingWindowKey::AppEditorForm(_)

@@ -24,6 +24,7 @@ pub(super) enum FloatingWindowKey {
     Snippets(SnippetsWindowId),
     MultiManager,
     MultiManagerPaths,
+    PluginEditor,
     Settings,
     AppEditor,
     AppEditorForm(AppEditorFormWindowId),

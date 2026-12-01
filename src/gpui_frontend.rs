@@ -2055,7 +2055,7 @@ const GPUI_BOUND_KEYS: &[GpuiBoundKey] = &[
     GpuiBoundKey {
         chord: "ctrl-shift-r",
         context: "RootWindow",
-        label: "Focus docked Hash resize",
+        label: "Focus Plugin Settings or docked Hash resize",
         action: GpuiBoundAction::FocusDockedHashResize,
     },
     GpuiBoundKey {
@@ -5647,6 +5647,10 @@ impl RootWindow {
                     .multi_manager_paths
                     .as_ref()
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::PluginEditor => self
+                    .plugin_editor
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::Settings => {
                     self.settings_editor.is_current(mount)
                 }
@@ -5933,6 +5937,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::PluginEditor => {
+                    if let Some(view) = &self.plugin_editor {
+                        view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::Settings => {
                     if !settings_editor::owns_focus(
                         &self.settings_owner_focus_handle,
@@ -6008,6 +6017,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::QuickNotes(_)
                 | floating_workspace::FloatingWindowKey::MultiManager
                 | floating_workspace::FloatingWindowKey::MultiManagerPaths
+                | floating_workspace::FloatingWindowKey::PluginEditor
                 | floating_workspace::FloatingWindowKey::Settings
                 | floating_workspace::FloatingWindowKey::AppEditor
                 | floating_workspace::FloatingWindowKey::AppEditorForm(_)
@@ -6060,6 +6070,11 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::MultiManagerPaths => {
                 if let Some(view) = &self.multi_manager_paths {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            floating_workspace::FloatingWindowKey::PluginEditor => {
+                if let Some(view) = &self.plugin_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
@@ -6242,6 +6257,14 @@ impl RootWindow {
                         floating_workspace::PointerKind::Resize => {
                             view.focus_resize_handle(window, cx)
                         }
+                    });
+                }
+            }
+            floating_workspace::FloatingWindowKey::PluginEditor => {
+                if let Some(view) = &self.plugin_editor {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.ensure_floating_focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.focus_resize_handle(window, cx),
                     });
                 }
             }
@@ -6438,6 +6461,11 @@ impl RootWindow {
                 self.floating_workspace
                     .preferred_size(key, multi_manager_paths::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::PluginEditor => Some((
+                plugin_editor::FLOATING_MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, plugin_editor::FLOATING_DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::Settings => {
                 let available = self
                     .root_body_viewport
@@ -6551,6 +6579,10 @@ impl RootWindow {
                 .multi_manager_paths
                 .as_ref()
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
+            floating_workspace::FloatingWindowKey::PluginEditor => self
+                .plugin_editor
+                .as_ref()
+                .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::Settings => {
                 self.settings_resize_focus_handle.is_focused(window)
             }
@@ -6596,10 +6628,10 @@ impl RootWindow {
         };
         let mut preferred = self.floating_workspace.preferred_size(key, fallback);
         let step = match key_name {
-            "ArrowLeft" => { preferred.width -= 16.0; true }
-            "ArrowRight" => { preferred.width += 16.0; true }
-            "ArrowUp" => { preferred.height -= 16.0; true }
-            "ArrowDown" => { preferred.height += 16.0; true }
+            "left" | "ArrowLeft" => { preferred.width -= 16.0; true }
+            "right" | "ArrowRight" => { preferred.width += 16.0; true }
+            "up" | "ArrowUp" => { preferred.height -= 16.0; true }
+            "down" | "ArrowDown" => { preferred.height += 16.0; true }
             _ => false,
         };
         if !step {
@@ -6695,6 +6727,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Snippets(_)
             | floating_workspace::FloatingWindowKey::MultiManager
             | floating_workspace::FloatingWindowKey::MultiManagerPaths
+            | floating_workspace::FloatingWindowKey::PluginEditor
             | floating_workspace::FloatingWindowKey::Settings
             | floating_workspace::FloatingWindowKey::AppEditor
             | floating_workspace::FloatingWindowKey::AppEditorForm(_)
@@ -6750,6 +6783,11 @@ impl RootWindow {
             }
             Some(floating_workspace::FloatingWindowKey::MultiManagerPaths) => {
                 if let Some(view) = &self.multi_manager_paths {
+                    view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
+                }
+            }
+            Some(floating_workspace::FloatingWindowKey::PluginEditor) => {
+                if let Some(view) = &self.plugin_editor {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
                 }
             }
@@ -10349,26 +10387,34 @@ impl RootWindow {
     }
 
     fn open_plugin_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() { return; }
+        if !self.floating_workspace_host_is_current()
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
         let view = if let Some(view) = &self.plugin_editor { view.clone() } else {
             let root = cx.entity().downgrade();
             let view = cx.new(|cx| plugin_editor::PluginEditorView::new(window, cx, root));
             self.plugin_editor = Some(view.clone());
             view
         };
-        let origin = self.root_menu_previous_focus.clone().filter(|focus| self.focus_handle.contains(focus, window));
-        let scroll = self.root_scroll.offset();
-        view.update(cx, |view, cx| {
-            view.show(origin, scroll, window, cx);
-            let session = view.session();
-            view.focus_filter(session, window, cx);
-        });
-        let weak = view.downgrade();
-        window.defer(cx, move |window, cx| { let _ = weak.update(cx, |view, cx| view.load_membership(window, cx)); });
-        let index = self.file_search_scroll_item()
-            + usize::from(self.file_search.as_ref().is_some_and(|view| view.read(cx).root_slot_occupied()))
-            + usize::from(self.downloads_triage_open(cx));
-        self.root_scroll.scroll_to_top_of_item(index);
+        let origin = self.root_menu_previous_focus.clone()
+            .or_else(|| window.focused(cx))
+            .filter(|focus| self.focus_handle.contains(focus, window));
+        let (mount, opening) = view.update(cx, |view, cx| view.show(origin, cx));
+        self.floating_workspace.mount(plugin_editor::FLOATING_KEY, mount);
+        self.raise_floating_workspace_window(plugin_editor::FLOATING_KEY, mount, window, cx);
+        if opening {
+            let weak = view.downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.floating_mount_is_current(mount) {
+                        view.load_membership(window, cx);
+                    }
+                });
+            });
+        }
         cx.notify();
     }
 
@@ -14653,7 +14699,11 @@ impl Render for RootWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusDockedHashResize, window, cx| {
-                this.focus_docked_hash_resize_handle(window, cx);
+                if this.route_plugin_editor_resize_shortcut(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    this.focus_docked_hash_resize_handle(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CalculateHash, window, cx| {
                 if this.forward_docked_hash_action(DockedHashAction::Calculate, window, cx) {
@@ -14808,9 +14858,6 @@ impl Render for RootWindow {
         if let Some(view) = self.downloads_triage.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.plugin_editor.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.activity_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -14936,6 +14983,8 @@ impl Render for RootWindow {
         let mut floating_quick_notes_frame = floating_quick_notes_frame;
         let mut floating_multi_manager_frame = floating_multi_manager_frame;
         let mut floating_multi_manager_paths_frame = floating_multi_manager_paths_frame;
+        let mut floating_plugin_editor_frame =
+            plugin_editor::render_current_frame(self, cx, metrics, palette);
         let mut floating_calculation_pad_frame = floating_calculation_pad_frame;
         let mut floating_clipboard_modify_frame = floating_clipboard_modify_frame;
         let mut floating_snippets_frame = floating_snippets_frame;
@@ -14961,6 +15010,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == floating_workspace::FloatingWindowKey::MultiManagerPaths
                 && let Some(frame) = floating_multi_manager_paths_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == plugin_editor::FLOATING_KEY
+                && let Some(frame) = floating_plugin_editor_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == floating_workspace::CALCULATION_PAD_WINDOW

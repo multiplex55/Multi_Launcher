@@ -8,6 +8,41 @@ use multi_launcher::settings::{
     provider_search_capability_enabled,
 };
 
+pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
+    floating_workspace::FloatingWindowKey::PluginEditor;
+pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize =
+    PreferredWindowSize { width: 540.0, height: 440.0 };
+pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize =
+    PreferredWindowSize { width: 320.0, height: 240.0 };
+
+fn plugin_mount_identity(receipt: &utility_mount::MountReceipt) -> floating_workspace::MountIdentity {
+    floating_workspace::MountIdentity {
+        generation: receipt.generation(),
+        session_epoch: receipt.owner_identity(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseDecision {
+    Ignore,
+    Wait,
+    Close,
+}
+
+fn close_decision(
+    mounted: Option<&utility_mount::MountReceipt>,
+    requested: floating_workspace::MountIdentity,
+    pending: bool,
+) -> CloseDecision {
+    if !mounted.is_some_and(|receipt| receipt.is_current() && plugin_mount_identity(receipt) == requested) {
+        CloseDecision::Ignore
+    } else if pending {
+        CloseDecision::Wait
+    } else {
+        CloseDecision::Close
+    }
+}
+
 fn receipt_is_current(
     open: bool,
     pending: bool,
@@ -60,9 +95,10 @@ pub(super) struct PluginEditorView {
     root: WeakEntity<RootWindow>,
     filter: Entity<InputState>,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
-    return_scroll: Option<Point<Pixels>>,
-    focus_pending: bool,
+    mount_owner: utility_mount::MountOwner,
+    mount: Option<utility_mount::MountReceipt>,
     escape_waiting_for_release: bool,
     _focus_subscriptions: Vec<Subscription>,
     session: u64,
@@ -97,9 +133,10 @@ impl PluginEditorView {
             root,
             filter,
             focus,
+            resize_focus: cx.focus_handle(),
             return_focus: None,
-            return_scroll: None,
-            focus_pending: false,
+            mount_owner: utility_mount::MountOwner::default(),
+            mount: None,
             escape_waiting_for_release: false,
             _focus_subscriptions: subscriptions,
             session: 0,
@@ -111,32 +148,41 @@ impl PluginEditorView {
             membership_active: None,
         }
     }
-    pub fn show(
+    pub(super) fn show(
         &mut self,
         return_focus: Option<FocusHandle>,
-        return_scroll: Point<Pixels>,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> (floating_workspace::MountIdentity, bool) {
+        let opening = !self.open;
         if !self.open {
             self.session = self.session.wrapping_add(1).max(1);
             self.open = true;
             self.membership = None;
+            self.status = None;
             self.return_focus = return_focus;
-            self.return_scroll = Some(return_scroll);
+            self.mount = Some(self.mount_owner.attach());
         }
-        self.focus_pending = true;
-        let _ = window;
         cx.notify();
+        let mount = self.mount.as_ref().expect("open Plugin Editor owns a mount");
+        (plugin_mount_identity(mount), opening)
     }
-    pub fn session(&self) -> u64 {
-        self.session
+
+    pub(super) fn floating_mount_is_current(&self, mount: floating_workspace::MountIdentity) -> bool {
+        self.open && self.mount.as_ref().is_some_and(|current| {
+            current.is_current() && plugin_mount_identity(current) == mount
+        })
     }
-    pub fn focus_filter(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && self.focus_pending && self.session == session {
-            self.focus_pending = false;
+
+    pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && !self.owns_focus(window, cx) {
             self.filter.focus_handle(cx).focus(window, cx);
         }
+    }
+    pub(super) fn focus_resize_handle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resize_focus.focus(window, cx);
+    }
+    pub(super) fn resize_handle_is_focused(&self, window: &Window) -> bool {
+        self.resize_focus.is_focused(window)
     }
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.open && self.focus.contains_focused(window, cx)
@@ -159,10 +205,14 @@ impl PluginEditorView {
         let root = self.root.clone();
         let owner_id = cx.entity_id();
         let session = self.session;
+        let Some(mount) = self.mount.as_ref().map(plugin_mount_identity) else { return; };
         let start = root.update(cx, |root, _| {
             if !root.plugin_membership_startup_safe || root.plugin_membership_uncertain { return Err("Plugin membership requires a clean startup without plugin directories; close and relaunch to reconcile.".to_owned()); }
             if !root.plugin_editor.as_ref().is_some_and(|view| view.entity_id() == owner_id) { return Err("Plugin Editor is no longer current.".to_owned()); }
-            if !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id()) || !root.root_visibility.active.load(Ordering::Acquire) || root.restart_admission.is_fenced() { return Err("Plugin Editor window is no longer current.".into()); }
+            if !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                || !root.floating_workspace.is_mounted(FLOATING_KEY, mount)
+                || !root.floating_workspace_host_is_current()
+            { return Err("Plugin Editor window is no longer current.".into()); }
             let permit = root.restart_admission.admit().ok_or_else(|| "Application is closing.".to_owned())?;
             let receiver = root.settings_save_workers.begin_plugin_membership_read(root.settings_path.clone())?;
             Ok((receiver, permit))
@@ -445,30 +495,42 @@ impl PluginEditorView {
         });
         cx.notify();
     }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending {
-            self.status = Some(self.pending_message().into());
-            cx.notify();
-            return;
-        }
-        let owned_focus = self.owns_focus(window, cx);
-        self.open = false;
-        self.focus_pending = false;
-        self.session = self.session.wrapping_add(1).max(1);
-        let return_focus = self.return_focus.take();
-        let return_scroll = self.return_scroll.take();
-        let _ = self.root.update(cx, |root, cx| {
+    fn close(&mut self, mount: floating_workspace::MountIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let owner_id = cx.entity_id();
+        let _ = root.update(cx, |root, cx| {
+            if !root.plugin_editor.as_ref().is_some_and(|view| view.entity_id() == owner_id)
+                || root.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+                || !root.floating_workspace_host_is_current()
+                || !root.floating_workspace.is_mounted(FLOATING_KEY, mount)
+                || window.has_active_dialog(cx)
+            {
+                return;
+            }
+            match close_decision(self.mount.as_ref(), mount, self.pending) {
+                CloseDecision::Ignore => return,
+                CloseDecision::Wait => {
+                    self.status = Some(self.pending_message().into());
+                    cx.notify();
+                    return;
+                }
+                CloseDecision::Close => {}
+            }
+            let owned_focus = self.owns_focus(window, cx);
+            self.open = false;
+            self.mount_owner.retire();
+            self.mount = None;
+            self.session = self.session.wrapping_add(1).max(1);
+            let return_focus = self.return_focus.take();
+            root.floating_workspace.unmount(FLOATING_KEY);
             if owned_focus {
                 if let Some(focus) =
                     return_focus.filter(|focus| root.focus_handle.contains(focus, window))
                 {
-                    if let Some(offset) = return_scroll {
-                        root.root_scroll.set_offset(offset);
-                    }
                     focus.focus(window, cx);
+                } else if root.floating_workspace.focused_window().is_some() {
+                    root.focus_focused_floating_window(window, cx);
                 } else {
-                    root.root_scroll
-                        .scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM);
                     root.query.focus_handle(cx).focus(window, cx);
                 }
             }
@@ -494,7 +556,9 @@ impl PluginEditorView {
         }
         if !held.unwrap_or(self.escape_waiting_for_release) {
             self.escape_waiting_for_release = true;
-            self.close(window, cx);
+            if let Some(mount) = self.mount.as_ref().map(plugin_mount_identity) {
+                self.close(mount, window, cx);
+            }
         }
         true
     }
@@ -885,35 +949,14 @@ impl Render for PluginEditorView {
             .collect::<Vec<_>>();
         div()
             .id("plugin-editor-pane")
-            .key_context("PluginEditorPane")
             .role(Role::Group)
-            .track_focus(&self.focus)
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
             .gap_2()
             .w_full()
             .p_3()
-            .capture_action(
-                cx.listener(|this, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if this.handle_escape(window, cx, None) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && event.keystroke.modifiers == Modifiers::default()
-                    && this.handle_escape(window, cx, Some(event.is_held))
-                {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                if event.keystroke.key == "escape" {
-                    this.escape_waiting_for_release = false;
-                }
-            }))
-            .child(Label::new("Plugin Editor · Search capabilities"))
             .child(Input::new(&self.filter).aria_label("Filter plugins"))
             .child(
                 Button::new("plugin-editor-reload-membership")
@@ -928,12 +971,6 @@ impl Render for PluginEditorView {
                         }
                     })),
             )
-            .child(
-                Button::new("plugin-editor-close")
-                    .tab_stop(true)
-                    .label("Close")
-                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
-            )
             .when_some(self.status.clone(), |pane, status| {
                 pane.child(Label::new(status))
             })
@@ -942,22 +979,230 @@ impl Render for PluginEditorView {
                     .id("plugin-editor-rows")
                     .flex()
                     .flex_col()
-                    .max_h(px(300.0))
+                    .flex_1()
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
                     .children(items),
             )
     }
 }
 
+pub(super) fn render_current_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.plugin_editor.clone()?;
+    let mount = view.read(cx).mount.as_ref().map(plugin_mount_identity)?;
+    if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
+        return None;
+    }
+    let available = root.root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let fitted = root.floating_workspace.fitted_rect(
+        FLOATING_KEY,
+        root.floating_workspace.preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE),
+        available,
+    )?;
+    let capture = |root: &mut RootWindow, kind| Some(FloatingWorkspacePointerPayload {
+        capture: root.floating_workspace.reserve_capture(FLOATING_KEY, mount, kind)?,
+        resize: None,
+        geometry: fitted,
+    });
+    let move_drag = capture(root, floating_workspace::PointerKind::Move)?;
+    let resize_drag = capture(root, floating_workspace::PointerKind::Resize)?;
+    Some(AttachedFrame {
+        root: cx.weak_entity(),
+        view,
+        mount,
+        fitted,
+        move_drag,
+        resize_drag,
+        metrics,
+        palette,
+    }.into_any_element())
+}
+
+impl RootWindow {
+    pub(super) fn route_plugin_editor_resize_shortcut(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.plugin_editor.clone() else { return false; };
+        let state = view.read(cx);
+        if !state.owns_focus(window, cx) {
+            return false;
+        }
+        let mount = state.mount.as_ref().map(plugin_mount_identity);
+        if let Some(mount) = mount
+            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+            && self.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
+            && self.floating_workspace_host_is_current()
+            && !window.has_active_dialog(cx)
+            && self.floating_workspace.raise(FLOATING_KEY)
+        {
+            view.update(cx, |view, cx| view.focus_resize_handle(window, cx));
+            cx.notify();
+        }
+        true
+    }
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<PluginEditorView>,
+    mount: floating_workspace::MountIdentity,
+    fitted: floating_workspace::FittedFloatingRect,
+    move_drag: FloatingWorkspacePointerPayload,
+    resize_drag: FloatingWorkspacePointerPayload,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root.clone().update(app, |root, cx| {
+            root.floating_workspace_mount_is_current(FLOATING_KEY, self.mount, cx)
+                .then(|| self.frame(window, cx))
+        }).ok().flatten().unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl AttachedFrame {
+    #[inline(never)]
+    fn frame(self, window: &Window, cx: &mut Context<RootWindow>) -> AnyElement {
+        let Self { view, mount, fitted, move_drag, resize_drag, metrics, palette, .. } = self;
+        let move_down = move_drag.clone();
+        let resize_down = resize_drag.clone();
+        let close = view.downgrade();
+        let escape_action = view.downgrade();
+        let escape_down = view.downgrade();
+        let escape_up = view.downgrade();
+        let focus = view.read(cx).focus.clone();
+        let resize_focus = view.read(cx).resize_focus.clone();
+        let focused = view.read(cx).owns_focus(window, cx);
+        let title = div()
+            .id("plugin-editor-titlebar")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .h(px(36.0))
+            .px(px(metrics.panel_padding))
+            .child(div()
+                .id("plugin-editor-title-drag")
+                .role(Role::Group)
+                .aria_label("Plugin Settings title bar drag region")
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.begin_floating_workspace_pointer_capture(&move_down, event.position, window, cx);
+                    cx.stop_propagation();
+                }))
+                .on_drag(move_drag, |_, _, _, cx| cx.new(|_| Empty))
+                .child(Label::new("Plugin Settings").text_size(px(metrics.heading_text_size))))
+            .child(Button::new("plugin-editor-close")
+                .label("Close")
+                .small()
+                .tab_stop(true)
+                .on_click(move |_, window, app| {
+                    let _ = close.update(app, |view, cx| view.close(mount, window, cx));
+                }));
+        let resize = div()
+            .id("plugin-editor-resize")
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size(px(26.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label("Resize Plugin Settings window")
+            .track_focus(&resize_focus)
+            .tab_index(0)
+            .bg(appearance::to_hsla(palette.panel_surface))
+            .text_color(appearance::to_hsla(palette.accent))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                root.begin_floating_workspace_pointer_capture(&resize_down, event.position, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_drag(resize_drag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(FLOATING_KEY, mount, event.keystroke.key.as_str(), window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Label::new("↘").text_size(px(metrics.heading_text_size)));
+        floating_workspace::floating_frame(
+            "plugin-editor-floating-frame".into(),
+            "Plugin Settings floating window",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(if focused { palette.focus } else { palette.control_border }),
+            metrics.corner_radius,
+            title,
+            div().relative().flex().flex_col().flex_1().min_h(px(0.0)).pr(px(14.0))
+                .child(view).child(resize),
+        )
+        .track_focus(&focus)
+        .key_context("PluginEditorPane")
+        .capture_action(move |_: &gpui_kit::base::input::Escape, window, app| {
+            let _ = escape_action.update(app, |view, cx| {
+                if view.floating_mount_is_current(mount) && view.handle_escape(window, cx, None) {
+                    cx.stop_propagation();
+                }
+            });
+        })
+        .capture_key_down(move |event: &KeyDownEvent, window, app| {
+            if event.keystroke.key != "escape" || event.keystroke.modifiers != Modifiers::default() {
+                return;
+            }
+            let _ = escape_down.update(app, |view, cx| {
+                if view.floating_mount_is_current(mount) && view.handle_escape(window, cx, Some(event.is_held)) {
+                    cx.stop_propagation();
+                }
+            });
+        })
+        .capture_key_up(move |event: &KeyUpEvent, _, app| {
+            if event.keystroke.key == "escape" {
+                let _ = escape_up.update(app, |view, _| {
+                    if view.floating_mount_is_current(mount) {
+                        view.escape_waiting_for_release = false;
+                    }
+                });
+            }
+        })
+        .into_any_element()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PendingKind, StatelessPlugin, editable_membership, effective_membership, receipt_is_current};
+    use super::{CloseDecision, PendingKind, StatelessPlugin, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
     #[test]
     fn pending_messages_follow_the_actual_operation() {
         assert_eq!(PendingKind::MembershipRead.message(), "Wait for the plugin membership read.");
         assert_eq!(PendingKind::MembershipSave.message(), "Wait for the plugin membership save.");
         assert_eq!(PendingKind::SearchSave.message(), "Wait for the plugin Search capability save.");
+    }
+    #[test]
+    fn attached_close_requires_exact_live_mount_and_waits_for_pending_work() {
+        let owner = utility_mount::MountOwner::default();
+        let first = owner.attach();
+        let old = plugin_mount_identity(&first);
+        assert_eq!(close_decision(Some(&first), old, true), CloseDecision::Wait);
+        assert_eq!(close_decision(Some(&first), old, false), CloseDecision::Close);
+        owner.retire();
+        assert_eq!(close_decision(Some(&first), old, false), CloseDecision::Ignore);
+        let second = owner.attach();
+        assert_eq!(close_decision(Some(&second), old, true), CloseDecision::Ignore);
+        assert_eq!(close_decision(Some(&second), plugin_mount_identity(&second), false), CloseDecision::Close);
     }
     #[test]
     fn save_receipt_requires_current_open_session_and_request() {
