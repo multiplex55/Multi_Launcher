@@ -3016,3 +3016,7 @@ With Alpha selected in the Windows Grid, right-clicking Bravo pinned only Bravo'
 ## P1.04 File Search first render and native Preview
 
 The [paired Windows replay](evidence/visual/file-search/README.md#verified-gpui-replay) verifies bare and quoted Content Search opening, exact pointer selection and Enter, native first-show dimensions, ownership through parent Dock and checked Preview return. The accepted source change reduces toolbar stack use, fixes Preview's accessibility identities and moves native visibility and activation outside the GPUI App borrow. The shared attached frame is the next File Search checkpoint. Preview-specific Dock and the remaining File Search controls still belong to G07.
+
+## P1.04 Attached File Search workspace
+
+The [paired compact Windows replay](evidence/visual/file-search/README.md#attached-workspace-reference) verifies the independent frame, checked move and resize, persisted compact size, collapse, retained Hash and File Search, parent Dock with an existing native Preview, and exact inline Preview from a scrolled result. The final locked build and seven focused tests passed. The next checkpoint is independent Preview Dock and Pop Out, retaining the exact File Search owner and document.

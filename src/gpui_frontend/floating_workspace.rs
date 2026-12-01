@@ -35,6 +35,7 @@ pub(super) enum FloatingWindowKey {
     MouseGestures,
     MouseGestureSettings,
     DashboardEditor,
+    FileSearch,
     TimerFinished,
 }
 
@@ -123,6 +124,12 @@ pub(super) struct ActivePointerCapture {
     moved: bool,
 }
 
+impl ActivePointerCapture {
+    pub fn starting_size(&self) -> PreferredWindowSize {
+        PreferredWindowSize { width: self.width, height: self.height }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FloatingWindowState {
     key: FloatingWindowKey,
@@ -167,11 +174,16 @@ impl FloatingWorkspace {
     fn update_mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) -> bool {
         let index = self.window_index(key).unwrap_or_else(|| {
             let stagger = self.windows.len() as f32 * 24.0;
+            let (x, y) = if key == FloatingWindowKey::FileSearch {
+                (16.0, 12.0)
+            } else {
+                (20.0 + stagger, 20.0 + stagger)
+            };
             self.windows.push(FloatingWindowState {
                 key,
                 mount: None,
-                x: 20.0 + stagger,
-                y: 20.0 + stagger,
+                x,
+                y,
                 preferred_size: None,
                 stack_order: 0,
             });
@@ -334,6 +346,12 @@ impl FloatingWorkspace {
             height: preferred.height.max(1.0),
         });
         true
+    }
+
+    pub fn seed_preferred_size(&mut self, key: FloatingWindowKey, size: PreferredWindowSize) {
+        if let Some(index) = self.window_index(key) {
+            self.windows[index].preferred_size.get_or_insert(size);
+        }
     }
 
     pub fn fitted_rect(

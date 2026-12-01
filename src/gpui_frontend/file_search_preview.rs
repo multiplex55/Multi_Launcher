@@ -363,8 +363,11 @@ impl FileSearchPreview {
     }
 }
 
-impl Render for FileSearchPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl FileSearchPreview {
+    // Keep document and small button groups on separate stack frames. Building
+    // every Kit element in one frame exhausts the Windows GUI thread stack.
+    #[inline(never)]
+    fn render_document(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut pane = div().id("file-search-preview-document")
             .role(Role::Document)
             .aria_label("File Search Preview document")
@@ -421,18 +424,135 @@ impl Render for FileSearchPreview {
                     lines = lines.child(row);
                 }
                 pane = pane.child(lines.vertical_scrollbar(&self.scroll));
+                if !preview.lines.is_empty() {
+                    pane = pane.child(self.render_navigation(preview.lines.len(), cx));
+                }
             }
         }
-        let line_count = match &self.state.state {
-            PreviewLoadingState::Loaded { preview, .. } => preview.lines.len(), _ => 0,
-        };
-        if line_count > 0 {
-            pane = pane.child(div().flex().flex_wrap().gap_2()
-                .child(Button::new("preview-prev").label("Previous lines").disabled(self.line_offset == 0).on_click(cx.listener(|view, _, _, cx| { view.navigate("pageup", cx); })))
-                .child(Button::new("preview-next").label("Next lines").disabled(self.line_offset + MAX_LINES >= line_count).on_click(cx.listener(|view, _, _, cx| { view.navigate("pagedown", cx); })))
-                .child(Button::new("preview-left").label("Previous columns").disabled(self.column_offset == 0).on_click(cx.listener(|view, _, _, cx| { view.navigate("left", cx); })))
-                .child(Button::new("preview-right").label("Next columns").disabled(self.column_offset.saturating_add(MAX_LINE_CHARS) > self.max_column).on_click(cx.listener(|view, _, _, cx| { view.navigate("right", cx); }))));
-        }
+        pane.into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_navigation(&self, line_count: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.render_line_navigation(line_count, cx))
+            .children(self.render_column_navigation(cx))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_line_navigation(&self, line_count: usize, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            Button::new("preview-prev")
+                .label("Previous lines")
+                .disabled(self.line_offset == 0)
+                .on_click(cx.listener(|view, _, _, cx| { view.navigate("pageup", cx); }))
+                .into_any_element(),
+            Button::new("preview-next")
+                .label("Next lines")
+                .disabled(self.line_offset + MAX_LINES >= line_count)
+                .on_click(cx.listener(|view, _, _, cx| { view.navigate("pagedown", cx); }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_column_navigation(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            Button::new("preview-left")
+                .label("Previous columns")
+                .disabled(self.column_offset == 0)
+                .on_click(cx.listener(|view, _, _, cx| { view.navigate("left", cx); }))
+                .into_any_element(),
+            Button::new("preview-right")
+                .label("Next columns")
+                .disabled(self.column_offset.saturating_add(MAX_LINE_CHARS) > self.max_column)
+                .on_click(cx.listener(|view, _, _, cx| { view.navigate("right", cx); }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.render_path_actions(cx))
+            .children(self.render_copy_match_action(cx))
+            .child(self.render_return_action(cx))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_path_actions(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let explorer_receipt = self.action_mount.clone();
+        let path_receipt = self.action_mount.clone();
+        [
+            Button::new("file-search-preview-explorer")
+                .label("Open in Explorer")
+                .tab_stop(true)
+                .track_focus(&self.explorer_focus)
+                .disabled(self.pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.start_action(PreviewAction::Explorer, &explorer_receipt, window, cx);
+                }))
+                .into_any_element(),
+            Button::new("file-search-preview-copy-path")
+                .label("Copy Full Path")
+                .tab_stop(true)
+                .track_focus(&self.copy_path_focus)
+                .disabled(self.pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.start_action(PreviewAction::CopyPath, &path_receipt, window, cx);
+                }))
+                .into_any_element(),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_copy_match_action(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.found.as_ref()?;
+        let receipt = self.action_mount.clone();
+        Some(
+            Button::new("file-search-preview-copy-line")
+                .label("Copy Matching Line")
+                .tab_stop(true)
+                .track_focus(&self.copy_line_focus)
+                .disabled(self.pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.start_action(PreviewAction::CopyLine, &receipt, window, cx);
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[inline(never)]
+    fn render_return_action(&self, cx: &mut Context<Self>) -> AnyElement {
+        let parent = self.parent.clone();
+        let owner = cx.entity_id();
+        let return_receipt = self.action_mount.clone();
+        Button::new("file-search-preview-return")
+            .label("Return to Search")
+            .tab_stop(true)
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let parent = parent.clone();
+                let receipt = return_receipt.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = parent.update(app, |parent, cx| {
+                        parent.close_preview_if_action(owner, &receipt, false, window, cx);
+                    });
+                });
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for FileSearchPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parent_escape = self.parent.clone(); let escape_receipt = self.action_mount.clone(); let child_id = cx.entity_id();
         let mut pane = div().id("file-search-preview").track_focus(&self.focus).flex().flex_col().gap_2().p_3()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
@@ -443,33 +563,11 @@ impl Render for FileSearchPreview {
                         window.defer(cx, move |window, app| { let _ = parent.update(app, |parent, cx|
                             parent.close_preview_if_action(child_id, &receipt, true, window, cx)); }); }
                 }
-            })).child(pane);
+            })).child(self.render_document(cx));
         if let Some(message) = &self.feedback {
             pane = pane.child(Label::new(message.clone()).id("file-search-preview-action-feedback"));
         }
-        let parent = self.parent.clone();
-        let owner = cx.entity_id();
-        let explorer_receipt = self.action_mount.clone();
-        let path_receipt = self.action_mount.clone();
-        let line_receipt = self.action_mount.clone();
-        let return_receipt = self.action_mount.clone();
-        pane.child(div().flex().flex_wrap().gap_2()
-            .child(Button::new("file-search-preview-explorer").label("Open in Explorer").tab_stop(true)
-                .track_focus(&self.explorer_focus).disabled(self.pending)
-                .on_click(cx.listener(move |view, _, window, cx| view.start_action(PreviewAction::Explorer, &explorer_receipt, window, cx))))
-            .child(Button::new("file-search-preview-copy-path").label("Copy Full Path").tab_stop(true)
-                .track_focus(&self.copy_path_focus).disabled(self.pending)
-                .on_click(cx.listener(move |view, _, window, cx| view.start_action(PreviewAction::CopyPath, &path_receipt, window, cx))))
-            .when(self.found.is_some(), |row| row.child(Button::new("file-search-preview-copy-line").label("Copy Matching Line").tab_stop(true)
-                .track_focus(&self.copy_line_focus).disabled(self.pending)
-                .on_click(cx.listener(move |view, _, window, cx| view.start_action(PreviewAction::CopyLine, &line_receipt, window, cx)))))
-            .child(Button::new("file-search-preview-return").label("Return to Search").tab_stop(true).on_click(cx.listener(move |_, _, window, cx| {
-                let parent = parent.clone();
-                let receipt = return_receipt.clone();
-                window.defer(cx, move |window, app| {
-                    let _ = parent.update(app, |parent, cx| parent.close_preview_if_action(owner, &receipt, false, window, cx));
-                });
-            }))))
+        pane.child(self.render_actions(cx))
     }
 }
 

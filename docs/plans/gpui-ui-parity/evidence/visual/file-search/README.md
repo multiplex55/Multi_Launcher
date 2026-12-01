@@ -45,3 +45,25 @@ Locked `fast-dev` Nextest run `31cfc24b-26be-4c6c-b6ae-391f51e2dfe4` passed all 
 - [Docked match with the existing native Preview retained, 1516 × 937 launcher](gpui/docked-selected-match.jpg)
 
 The native screens match the reference first-show dimensions. GPUI's platform log still reports late active or hover notifications for retired windows and one invalid-handle message during the Dock and close sequence. The exact windows retired and the launcher stayed usable through ordinary close. Content Search still fills the launcher body while stock uses a compact attached frame. Native control grouping and the Preview's own Dock action remain open.
+
+## Attached workspace reference
+
+The same stock executable docked its native File Search into a 760 × 560 attached frame and retained the selected match. The [collapsed reference](egui/attached-collapsed.jpg) shows its title strip and launcher Search, with File Search still open.
+
+The compact comparison used three disposable files with 20 `workspaceparity` matches each. A saved 560 × 420 preference produced an actual stock frame about 560 × 551 because its form needed additional height. The controller moved the pointer to the requested endpoints without moving or resizing the stock frame, so the compact sample uses the canonical saved size. Scrolling inside the result area changed which matches were visible while the launcher and form stayed in place. [Compact reference](egui/attached-compact.jpg) · [Scrolled results](egui/attached-compact-scrolled.jpg)
+
+The initial GPUI attachment executable (SHA-256 `9905BB080C41B473B178706542B9BECD7E4899C54C6239ECDF665186225B658D`) placed the 760 × 560 frame below the independently focusable launcher Search. Native pointer drag moved it 356 pixels right and 62 down. Its grip reduced it to 560 × 420 and kept the exact match. Launcher Search opened Hash Generator while File Search stayed in place. Raising and collapsing File Search preserved the Hash text draft. Pop Out retained the exact selected match and parent Dock restored the previous attached location and size without retiring the native Preview. A restart loaded the canonical 560 × 420 size, the focused grip resized by the keyboard, and ordinary title Close returned to Search.
+
+The compact query reported three files and 60 matches. Scrolling showed later matching lines without moving the launcher header. Opening Preview from that compact scrolled frame terminated the candidate with Windows exception `0xc00000fd`. The matching PDB and minidump identified a 432,984-byte Preview render frame plus a 57,784-byte action closure while GPUI constructed Copy Matching Line. The correction keeps the normal stack reserve and splits the Preview render into smaller builders.
+
+- [Default attached Content Search](gpui/attached-content.jpg)
+- [Moved and resized File Search](gpui/attached-moved-resized.jpg)
+- [File Search raised over Hash Generator with both drafts retained](gpui/attached-with-hash.jpg)
+- [Collapsed File Search with Hash still present](gpui/attached-collapsed.jpg)
+- [Previous compact geometry and exact selection restored after native Dock](gpui/attached-after-dock.jpg)
+- [Compact search before scrolling](gpui/attached-compact.jpg) · [After scrolling](gpui/attached-compact-scrolled.jpg)
+- [Canonical compact size restored on restart](gpui/attached-persisted-size.jpg)
+
+The final locked executable (SHA-256 `D22E6502ECDFB0DA68FB8471D9298D563015058FE33A121C55B0215D06B5A0BF`, over `65034c40e`) opened the exact scrolled `beta.txt` line 16. The [compact inline Preview](gpui/attached-compact-preview.jpg) showed the matching highlight and loaded lines 13–19. Its action footer was reachable by scrolling. [Return to Search](gpui/attached-compact-preview-return.jpg) restored the previous results scroll, and Enter reopened the same match without a pointer selection. Windows accessibility was active and the log showed no overflow, duplicate accessibility identity, borrow conflict or panic. All three corpus file hashes stayed unchanged. The initial visual difference that matters for the next checkpoint is Preview placement. Stock mounts it in a separate compact attached frame.
+
+Locked `fast-dev` Nextest run `f924d54c-6b28-4d79-b3de-fdf24c68ad5d` passed all seven selected launcher tests, including stale pointer revocation, geometry retention, detached Preview root-slot ownership, exact remount and focus return, content-row identity, navigation and checked clipboard payload preservation.

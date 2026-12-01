@@ -635,8 +635,40 @@ impl HostedUtility for super::file_search::FileSearchView {
     fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
         if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
     }
-    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) { root.remember_host_presentation(Self::KEY, mode, cx); }
-    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) { if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => {
+                root.floating_workspace.unmount(file_search::FLOATING_KEY);
+                let detached = root.root_window.is_some_and(|host| {
+                    root.file_search.as_ref().is_some_and(|view| {
+                        view.read(cx).detached_inline_preview(host.window_id(), cx).is_some()
+                    })
+                });
+                if detached {
+                    root.root_scroll.scroll_to_top_of_item(root.file_search_scroll_item());
+                }
+            }
+            RememberedPresentation::Docked => {
+                if root.sync_file_search_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(file_search::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(file_search::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_file_search_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
+        root.floating_workspace.unmount(file_search::FLOATING_KEY);
+    }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }
