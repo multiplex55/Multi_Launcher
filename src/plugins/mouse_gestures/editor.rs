@@ -58,9 +58,19 @@ impl BindingEditBasis {
 
 #[derive(Clone, Debug)]
 pub enum BindingEditPayload {
-    Query(String),
+    Query { kind: BindingKind, query: String },
     Execute { target: String, args: Option<String> },
     Toggle,
+}
+
+impl BindingEditPayload {
+    pub fn kind(&self) -> BindingKind {
+        match self {
+            Self::Query { kind, .. } => *kind,
+            Self::Execute { .. } => BindingKind::Execute,
+            Self::Toggle => BindingKind::ToggleLauncher,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -193,19 +203,27 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
                 && basis.is_current(&db.gestures[index]), "Binding changed or is ambiguous; reload before saving");
             anyhow::ensure!(!label.trim().is_empty() && !label.contains(['\r', '\n']), "Enter a single-line binding name");
             let mut updated = basis.entry;
+            let destination = payload.kind();
+            let converted = destination != updated.kind;
+            updated.kind = destination;
             match payload {
-                BindingEditPayload::Query(query) if updated.kind.uses_query() => {
+                BindingEditPayload::Query { kind, query } => {
+                    anyhow::ensure!(kind.uses_query(), "Invalid query binding type");
                     anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
                     updated.action = query;
+                    if converted { updated.args = None; }
                 }
-                BindingEditPayload::Execute { target, args } if updated.kind == BindingKind::Execute => {
+                BindingEditPayload::Execute { target, args } => {
                     anyhow::ensure!(args.as_deref().is_none_or(|args| !args.contains(['\r', '\n'])), "Arguments must use a single line");
                     updated.action = target;
                     updated.args = args;
                     anyhow::ensure!(super::gesture_executable(&updated).is_some(), "Choose an ordinary absolute local executable");
                 }
-                BindingEditPayload::Toggle if updated.kind == BindingKind::ToggleLauncher => {}
-                _ => anyhow::bail!("Binding type changed; reopen the editor"),
+                BindingEditPayload::Toggle if converted => {
+                    updated.action.clear();
+                    updated.args = None;
+                }
+                BindingEditPayload::Toggle => {}
             }
             updated.label = label;
             updated.enabled = enabled;
@@ -597,7 +615,7 @@ mod tests {
                     target: r"C:\Apps\other.exe".into(), args: Some("new arguments".into()),
                 },
                 BindingKind::ToggleLauncher => BindingEditPayload::Toggle,
-                _ => BindingEditPayload::Query("  exact query  ".into()),
+                _ => BindingEditPayload::Query { kind, query: "  exact query  ".into() },
             };
             let edit = GestureEdit::EditBinding {
                 index: 0, expected: before.clone(), basis, label: "Updated".into(), payload, enabled: true,
@@ -633,6 +651,63 @@ mod tests {
             db.gestures[0].bindings[1] = existing;
             assert_eq!(db.gestures[0], before);
         }
+    }
+
+    #[test]
+    fn checked_binding_child_converts_exact_slot_with_canonical_destination_fields() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let original = BindingEntry {
+            label: "Original".into(), kind: BindingKind::SetQueryAndShow,
+            action: "original query".into(), args: Some("legacy arguments".into()), enabled: false,
+        };
+        let sibling = BindingEntry {
+            label: "Sibling".into(), kind: BindingKind::SetQuery,
+            action: "untouched".into(), args: None, enabled: true,
+        };
+        db.gestures[0].bindings = vec![original.clone(), sibling.clone()];
+        let edit = |expected: crate::mouse_gestures::db::GestureEntry, payload| GestureEdit::EditBinding {
+            index: 0, basis: BindingEditBasis::capture(&expected, 0).unwrap(),
+            expected, label: "Original".into(), payload, enabled: false,
+        };
+        let initial = db.gestures[0].clone();
+        apply_edit(&mut db, edit(initial.clone(), BindingEditPayload::Toggle)).unwrap();
+        assert_eq!(db.gestures[0].bindings[0], BindingEntry {
+            kind: BindingKind::ToggleLauncher, action: String::new(), args: None, ..original.clone()
+        });
+        assert!(apply_edit(&mut db, edit(initial, BindingEditPayload::Toggle)).is_err());
+
+        let toggled = db.gestures[0].clone();
+        apply_edit(&mut db, edit(toggled, BindingEditPayload::Query {
+            kind: BindingKind::SetQueryAndExecute, query: "  exact query  ".into(),
+        })).unwrap();
+        assert_eq!(db.gestures[0].bindings[0], BindingEntry {
+            kind: BindingKind::SetQueryAndExecute, action: "  exact query  ".into(), args: None, ..original.clone()
+        });
+
+        #[cfg(windows)]
+        {
+            let query = db.gestures[0].clone();
+            assert!(apply_edit(&mut db, edit(query.clone(), BindingEditPayload::Execute {
+                target: r"C:\Apps\sample.lnk".into(), args: None,
+            })).is_err());
+            assert_eq!(db.gestures[0], query);
+            apply_edit(&mut db, edit(query, BindingEditPayload::Execute {
+                target: r"C:\Apps\sample.exe".into(), args: Some(r#""fixture.txt""#.into()),
+            })).unwrap();
+            assert_eq!(db.gestures[0].bindings[0], BindingEntry {
+                kind: BindingKind::Execute, action: r"C:\Apps\sample.exe".into(),
+                args: Some(r#""fixture.txt""#.into()), ..original.clone()
+            });
+            let executable = db.gestures[0].clone();
+            apply_edit(&mut db, edit(executable, BindingEditPayload::Query {
+                kind: BindingKind::SetQueryAndShow, query: "returned query".into(),
+            })).unwrap();
+            assert_eq!(db.gestures[0].bindings[0], BindingEntry {
+                action: "returned query".into(), args: None, ..original
+            });
+        }
+        assert_eq!(db.gestures[0].bindings[1], sibling);
     }
 
     #[test]

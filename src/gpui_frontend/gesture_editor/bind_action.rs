@@ -13,6 +13,7 @@ pub(super) struct SaveAuthority {
     pub(super) native: Option<NativeWindow>,
     pub(super) lease: Option<Arc<AtomicBool>>,
     pub(super) basis: Option<BindingEditBasis>,
+    converted: bool,
     focus: FocusHandle,
 }
 
@@ -45,6 +46,15 @@ enum DragKind {
     Resize,
 }
 
+pub(super) struct DraftType {
+    pub(super) kind: BindingKind,
+    pub(super) revision: u64,
+}
+
+fn action_placeholder(kind: BindingKind) -> &'static str {
+    if kind == BindingKind::Execute { "Absolute executable path" } else { "Search query" }
+}
+
 #[derive(Clone, Copy)]
 struct Drag {
     kind: DragKind,
@@ -67,10 +77,9 @@ pub(super) struct BindAction {
     scroll: ScrollHandle,
     inherit_native: bool,
     pub(super) label: Entity<InputState>,
-    query: Entity<InputState>,
-    target: Entity<InputState>,
+    action: Entity<InputState>,
     execute_args: Entity<InputState>,
-    kind: Entity<BindingKind>,
+    kind: Entity<DraftType>,
     enabled: Entity<bool>,
     picker: query_picker::QueryPicker,
     requested: floating_workspace::FloatingRect,
@@ -179,10 +188,9 @@ impl BindAction {
             scroll: ScrollHandle::new(),
             inherit_native,
             label: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name").default_value(label.to_owned())),
-            query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query").default_value(if kind.uses_query() { action.to_owned() } else { String::new() })),
-            target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path").default_value(if kind == BindingKind::Execute { action.to_owned() } else { String::new() })),
+            action: cx.new(|cx| InputState::new(window, cx).placeholder(action_placeholder(kind)).default_value(action.to_owned())),
             execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments").default_value(if kind == BindingKind::Execute { args.to_owned() } else { String::new() })),
-            kind: cx.new(|_| kind),
+            kind: cx.new(|_| DraftType { kind, revision: 0 }),
             enabled: cx.new(|_| enabled),
             picker: query_picker::QueryPicker::new(root, window, cx),
             basis,
@@ -198,8 +206,7 @@ impl BindAction {
 
     fn observe_fields(&self, cx: &mut Context<Self>) {
         cx.observe(&self.label, |_, _, cx| cx.notify()).detach();
-        cx.observe(&self.query, |_, _, cx| cx.notify()).detach();
-        cx.observe(&self.target, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.action, |_, _, cx| cx.notify()).detach();
         cx.observe(&self.execute_args, |_, _, cx| cx.notify()).detach();
         self.picker.observe(cx);
     }
@@ -220,6 +227,7 @@ impl BindAction {
             native: self.native.as_ref().map(|host| host.native),
             lease: self.native.as_ref().map(|host| host.lease.clone()),
             basis: self.basis.clone(),
+            converted: self.basis.as_ref().is_some_and(|basis| basis.entry.kind != self.kind.read(cx).kind),
             focus: self.focus.clone(),
         }
     }
@@ -255,9 +263,12 @@ impl BindAction {
     }
 
     fn dismiss_parent(&self, cx: &mut Context<Self>) {
+        self.dismiss_parent_with_focus(self.restore.clone(), cx);
+    }
+
+    fn dismiss_parent_with_focus(&self, restore: Option<FocusHandle>, cx: &mut Context<Self>) {
         let Some(manager) = self.manager.upgrade() else { return; };
         let id = cx.entity_id();
-        let restore = self.restore.clone();
         let parent = self.parent;
         cx.defer(move |app| {
             let _ = update_kit_window_content(parent, &manager, app, |manager, window, cx| {
@@ -268,8 +279,9 @@ impl BindAction {
 
     pub(super) fn finish_save(&mut self, authority: SaveAuthority, cx: &mut Context<Self>) {
         if cx.entity_id() != authority.id || !self.matches_save(&authority) { return; }
+        let restore = if authority.converted { None } else { self.restore.clone() };
         self.retire_native(Retirement::Close, cx);
-        self.dismiss_parent(cx);
+        self.dismiss_parent_with_focus(restore, cx);
     }
 
     pub(super) fn matches_save(&self, authority: &SaveAuthority) -> bool {
@@ -289,17 +301,16 @@ impl BindAction {
             cx.notify();
             return;
         }
-        let selected = *self.kind.read(cx);
+        let selected = self.kind.read(cx).kind;
         let enabled = *self.enabled.read(cx);
         let index = self.index;
         let expected = self.expected.clone();
         let edit = if let Some(basis) = &self.basis {
-            if selected != basis.entry.kind { return; }
             let payload = match selected {
                 BindingKind::Execute => {
-                    let target = self.target.read(cx).value();
+                    let target = self.action.read(cx).value();
                     let args = self.execute_args.read(cx).value();
-                    let original = basis.entry.args.as_deref();
+                    let original = (basis.entry.kind == BindingKind::Execute).then_some(basis.entry.args.as_deref()).flatten();
                     let args = if args.as_str() == original.unwrap_or_default() {
                         original.map(str::to_owned)
                     } else {
@@ -309,13 +320,13 @@ impl BindAction {
                     BindingEditPayload::Execute { target: target.trim().to_owned(), args }
                 }
                 BindingKind::ToggleLauncher => BindingEditPayload::Toggle,
-                _ => BindingEditPayload::Query(self.query.read(cx).value().to_string()),
+                kind => BindingEditPayload::Query { kind, query: self.action.read(cx).value().to_string() },
             };
             GestureEdit::EditBinding { index, expected, basis: basis.clone(), label, payload, enabled }
         } else { match selected {
             BindingKind::ToggleLauncher => GestureEdit::AddToggleLauncher { index, expected, label, enabled },
             BindingKind::Execute => {
-                let target = self.target.read(cx).value();
+                let target = self.action.read(cx).value();
                 let args = self.execute_args.read(cx).value();
                 let args = args.trim();
                 let args = (!args.is_empty()).then(|| args.to_owned());
@@ -331,7 +342,7 @@ impl BindAction {
                     BindingKind::SetQueryAndExecute => QueryBindingTarget::CreateAndExecute { enabled },
                     _ => return,
                 };
-                let query = self.query.read(cx).value().to_string();
+                let query = self.action.read(cx).value().to_string();
                 if query.trim().is_empty() || query.contains(['\r', '\n']) {
                     self.validation = Some("Enter a nonempty, single-line query.");
                     cx.notify();
@@ -392,10 +403,8 @@ impl Render for BindAction {
         let status = self.host_error.clone().or_else(|| self.validation.map(str::to_owned)).or_else(|| {
             self.manager.upgrade().and_then(|manager| manager.read(cx).status.clone())
         });
-        let selected = *self.kind.read(cx);
+        let selected = self.kind.read(cx).kind;
         let enabled = *self.enabled.read(cx);
-        let kind = self.kind.clone();
-        let editing = self.basis.is_some();
         let enabled_control = self.enabled.clone();
         let types = [
             (BindingKind::Execute, "Execute"),
@@ -429,24 +438,50 @@ impl Render for BindAction {
                 .child(RadioGroup::horizontal("gesture-binding-type").min_w(px(0.0))
                     .children(types.iter().map(|(_, label)| *label))
                     .selected_index(types.iter().position(|(kind, _)| *kind == selected))
-                    .disabled(disabled || editing)
-                    .on_change(move |index, _, app| {
-                        if !editing && let Some((selected, _)) = types.get(*index) {
-                            kind.update(app, |kind, cx| {
-                                *kind = *selected;
+                    .disabled(disabled)
+                    .on_change(cx.listener(move |child, index, window, cx| {
+                        if let Some((selected, _)) = types.get(*index)
+                            && child.kind.read(cx).kind != *selected
+                            && child.pending.is_none()
+                            && child.authority(cx).window_current(window, cx)
+                            && child.manager.upgrade().is_some_and(|manager| {
+                                let manager = manager.read(cx);
+                                !manager.busy && manager.binding_parent_current(cx.entity_id(), &child.mount, cx)
+                            })
+                        {
+                            let previous = child.kind.read(cx).kind;
+                            let hiding_picker = *selected == BindingKind::ToggleLauncher;
+                            let leaving_execute = previous == BindingKind::Execute;
+                            let changing_category = leaving_execute != (*selected == BindingKind::Execute);
+                            let category = if leaving_execute { &child.picker.saved_category } else { &child.picker.category };
+                            let focus_will_unmount = (hiding_picker
+                                && [&child.action, &child.picker.filter, &child.picker.args].iter().any(|input| {
+                                    input.focus_handle(cx).contains_focused(window, cx)
+                                }))
+                                || (leaving_execute && *selected != BindingKind::Execute
+                                    && child.execute_args.focus_handle(cx).contains_focused(window, cx))
+                                || ((hiding_picker || changing_category)
+                                    && category.focus_handle(cx).contains_focused(window, cx));
+                            if focus_will_unmount {
+                                child.label.focus_handle(cx).focus(window, cx);
+                            }
+                            child.kind.update(cx, |draft, cx| {
+                                draft.kind = *selected;
+                                draft.revision = draft.revision.wrapping_add(1);
                                 cx.notify();
                             });
+                            child.action.update(cx, |input, cx| input.set_placeholder(action_placeholder(*selected), window, cx));
                         }
-                    })))
+                    }))))
             .when(selected.uses_query(), |form| {
                 form.child(div().flex().items_center().gap_2()
                     .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Query")))
                     .child(div().flex_1().min_w(px(0.0))
-                        .child(Input::new(&self.query).readonly(disabled).aria_label("Search query"))))
+                        .child(Input::new(&self.action).readonly(disabled).aria_label("Search query"))))
             })
             .when(selected == BindingKind::Execute, |form| {
                 form.children([
-                    ("gesture-binding-action-label", "Action", "Executable path", &self.target),
+                    ("gesture-binding-action-label", "Action", "Executable path", &self.action),
                     ("gesture-binding-args-label", "Args", "Binding arguments", &self.execute_args),
                 ].into_iter().map(|(label_id, label, aria_label, input)| {
                     div().flex().items_center().gap_2()
@@ -454,6 +489,9 @@ impl Render for BindAction {
                         .child(div().flex_1().min_w(px(0.0))
                             .child(Input::new(input).readonly(disabled).aria_label(aria_label)))
                 }))
+            })
+            .when(selected == BindingKind::ToggleLauncher, |form| {
+                form.child(Label::new("No action details required for toggling the launcher."))
             })
             .child(Checkbox::new("gesture-binding-draft-enabled").checked(enabled).disabled(disabled)
                 .accessibility_label("Enabled")
@@ -475,8 +513,7 @@ impl Render for BindAction {
             form = form.child(self.picker.render(
                 query_picker::QueryFields {
                     label: self.label.clone(),
-                    query: self.query.clone(),
-                    target: self.target.clone(),
+                    action: self.action.clone(),
                     execute_args: self.execute_args.clone(),
                     kind: self.kind.clone(),
                     enabled: self.enabled.clone(),

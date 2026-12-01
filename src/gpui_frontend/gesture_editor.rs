@@ -131,6 +131,7 @@ impl GestureOperationReceipt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowProjection {
     Query,
+    Bindings,
     Selection,
     Directions,
     Recording { label_changed: bool },
@@ -448,7 +449,7 @@ impl GestureEditor {
         if matches!(projection, RowProjection::Selection | RowProjection::Recording { label_changed: true }) {
             self.name.update(cx, |input, cx| input.set_value(&row.label, window, cx));
         }
-        if matches!(projection, RowProjection::Selection | RowProjection::Query) {
+        if matches!(projection, RowProjection::Selection | RowProjection::Query | RowProjection::Bindings) {
             let binding = self.selected_query.and_then(|index| row.bindings.get(index));
             self.binding.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.label.as_str()), window, cx));
             self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
@@ -456,7 +457,7 @@ impl GestureEditor {
         if matches!(projection, RowProjection::Selection | RowProjection::Directions | RowProjection::Recording { .. }) {
             self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
         }
-        if matches!(projection, RowProjection::Selection | RowProjection::Execute) {
+        if matches!(projection, RowProjection::Selection | RowProjection::Execute | RowProjection::Bindings) {
             let executable = self.selected_execute.and_then(|index| row.bindings.get(index));
             self.execute_label.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.label.as_str()), window, cx));
             self.execute_target.update(cx, |input, cx| input.set_value(executable.map_or("", |item| item.action.as_str()), window, cx));
@@ -504,10 +505,10 @@ impl GestureEditor {
             projection != Some(RowProjection::Selection)
                 && ((!matches!(projection, Some(RowProjection::Directions | RowProjection::Recording { .. }))
                 && self.tokens.read(cx).value().as_str() != row.tokens)
-                || (projection != Some(RowProjection::Query)
+                || (!matches!(projection, Some(RowProjection::Query | RowProjection::Bindings))
                     && (self.binding.read(cx).value().as_str() != binding.map_or("", |item| item.label.as_str())
                         || self.query.read(cx).value().as_str() != binding.map_or("", |item| item.action.as_str())))
-                || (projection != Some(RowProjection::Execute)
+                || (!matches!(projection, Some(RowProjection::Execute | RowProjection::Bindings))
                     && (self.execute_label.read(cx).value().as_str() != executable.map_or("", |item| item.label.as_str())
                         || self.execute_target.read(cx).value().as_str() != executable.map_or("", |item| item.action.as_str())
                         || self.execute_args.read(cx).value().as_str() != executable.and_then(|item| item.args.as_deref()).unwrap_or(""))))
@@ -767,7 +768,7 @@ impl GestureEditor {
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: ExecuteBindingTarget::Create { .. }, .. }));
         let binding_edit = match &edit {
-            Some(GestureEdit::EditBinding { basis, .. }) => Some((basis.slot, basis.entry.kind)),
+            Some(GestureEdit::EditBinding { basis, payload, .. }) => Some((basis.slot, payload.kind())),
             _ => None,
         };
         let new_query = matches!(edit, Some(GestureEdit::SetQuery {
@@ -870,13 +871,15 @@ impl GestureEditor {
                                 } else if let Some((slot, kind)) = binding_edit.filter(|_| binding_saved) {
                                     if kind.uses_query() {
                                         view.selected_query = Some(slot);
-                                        Some(RowProjection::Query)
-                                    } else if kind == BindingKind::Execute {
-                                        view.selected_execute = Some(slot);
-                                        Some(RowProjection::Execute)
-                                    } else {
-                                        None
+                                    } else if view.selected_query == Some(slot) {
+                                        view.selected_query = None;
                                     }
+                                    if kind == BindingKind::Execute {
+                                        view.selected_execute = Some(slot);
+                                    } else if view.selected_execute == Some(slot) {
+                                        view.selected_execute = None;
+                                    }
+                                    Some(RowProjection::Bindings)
                                 } else if new_query {
                                     view.selected_query = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
                                     Some(RowProjection::Query)

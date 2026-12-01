@@ -32,10 +32,10 @@ struct ChoiceState {
     filter: String,
     args: String,
     kind: BindingKind,
+    type_revision: u64,
     enabled: bool,
     label: String,
-    query: String,
-    target: String,
+    action: String,
     execute_args: String,
     saved_revision: Option<u64>,
 }
@@ -103,7 +103,7 @@ impl QueryPicker {
         can_pick: impl Fn(&mut Window, &mut App) -> bool + Clone + 'static,
         cx: &App,
     ) -> Div {
-        let execute = *fields.kind.read(cx) == BindingKind::Execute;
+        let execute = fields.kind.read(cx).kind == BindingKind::Execute;
         let mut list = div().id("gesture-binding-query-choices")
             .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll().track_scroll(&self.result_scroll);
         if let Some(state) = fields.state(self, cx) {
@@ -128,9 +128,12 @@ impl QueryPicker {
                         }
                         let Some(value) = picker_value(&action, state.kind, &state.args) else { return; };
                         match value {
-                            PickerValue::Query(query) => fields.query.update(app, |input, cx| input.set_value(&query, window, cx)),
+                            PickerValue::Query(query) => {
+                                fields.action.update(app, |input, cx| input.set_value(&query, window, cx));
+                                fields.execute_args.update(app, |input, cx| input.set_value("", window, cx));
+                            }
                             PickerValue::Execute(args) => {
-                                fields.target.update(app, |input, cx| input.set_value(&action.action, window, cx));
+                                fields.action.update(app, |input, cx| input.set_value(&action.action, window, cx));
                                 fields.execute_args.update(app, |input, cx| input.set_value(&args, window, cx));
                             }
                         }
@@ -193,23 +196,24 @@ mod tests {
 
     #[test]
     fn gesture_query_picker_rechecks_execute_kind_and_enabled_draft() {
-        let choice = |kind, enabled| ChoiceState {
+        let choice = |kind, enabled, type_revision| ChoiceState {
             category: "hash".into(),
             filter: String::new(),
             args: "  option  ".into(),
             kind,
+            type_revision,
             enabled,
             label: "Current draft".into(),
-            query: "current query".into(),
-            target: "current action".into(),
+            action: "current action".into(),
             execute_args: String::new(),
             saved_revision: None,
         };
         let execute = BindingKind::SetQueryAndExecute;
         assert!(execute.uses_query());
-        assert!(choice(execute, false) == choice(execute, false));
-        assert!(choice(execute, false) != choice(BindingKind::SetQueryAndShow, false));
-        assert!(choice(execute, false) != choice(execute, true));
+        assert!(choice(execute, false, 1) == choice(execute, false, 1));
+        assert!(choice(execute, false, 1) != choice(BindingKind::SetQueryAndShow, false, 1));
+        assert!(choice(execute, false, 1) != choice(execute, true, 1));
+        assert!(choice(execute, false, 1) != choice(execute, false, 3));
     }
 
     #[cfg(windows)]
@@ -233,16 +237,16 @@ mod tests {
 #[derive(Clone)]
 pub(super) struct QueryFields {
     pub label: Entity<InputState>,
-    pub query: Entity<InputState>,
-    pub target: Entity<InputState>,
+    pub action: Entity<InputState>,
     pub execute_args: Entity<InputState>,
-    pub kind: Entity<BindingKind>,
+    pub kind: Entity<super::bind_action::DraftType>,
     pub enabled: Entity<bool>,
 }
 
 impl QueryFields {
     fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
-        let kind = *self.kind.read(cx);
+        let draft = self.kind.read(cx);
+        let kind = draft.kind;
         let execute = kind == BindingKind::Execute;
         if !kind.uses_query() && !execute {
             return None;
@@ -253,10 +257,10 @@ impl QueryFields {
             filter: picker.filter.read(cx).value().to_string(),
             args: picker.args.read(cx).value().to_string(),
             kind,
+            type_revision: draft.revision,
             enabled: *self.enabled.read(cx),
             label: self.label.read(cx).value().to_string(),
-            query: self.query.read(cx).value().to_string(),
-            target: self.target.read(cx).value().to_string(),
+            action: self.action.read(cx).value().to_string(),
             execute_args: self.execute_args.read(cx).value().to_string(),
             saved_revision: if execute { Some(picker.root.upgrade()?.read(cx).search_catalog.canonical_revision) } else { None },
         })
