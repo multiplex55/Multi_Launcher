@@ -51,6 +51,9 @@ pub(super) enum OpenOrigin {
     QuickNative {
         source: super::quick_notes_host::NativeNoteOpenReceipt,
     },
+    Dashboard {
+        source: super::dashboard::RecentNoteOrigin,
+    },
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -4394,6 +4397,7 @@ impl RootWindow {
                             })
                     })
             }
+            OpenOrigin::Dashboard { .. } => true,
             OpenOrigin::Search { .. }
             | OpenOrigin::Quick { .. }
             | OpenOrigin::QuickNative { .. } => {
@@ -4632,6 +4636,8 @@ impl RootWindow {
             || window.has_active_dialog(cx)
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.note_origin_enabled(&origin, &expected, version)
+            || matches!(&origin, OpenOrigin::Dashboard { source }
+                if !self.dashboard_recent_note_current(source, &expected, version, window, cx))
         {
             return;
         }
@@ -4743,6 +4749,9 @@ impl RootWindow {
                                     true,
                                 )
                         }
+                        OpenOrigin::Dashboard { source } => root.dashboard_recent_note_current(
+                            source, &expected, version, window, cx,
+                        ),
                     };
                     if !origin_current {
                         return;

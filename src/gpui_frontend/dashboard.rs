@@ -1,7 +1,11 @@
 //! Profile-scoped, read-only Dashboard source. Rendering is owned separately.
 use super::*;
 use multi_launcher::dashboard::config::DashboardConfig;
-use multi_launcher::dashboard::widgets::QuickToolsWidget;
+use multi_launcher::dashboard::widgets::{
+    NoteOpenMode, QuickToolsWidget, RecentNoteRow, RecentNotesConfig, project_recent_notes,
+    recent_note_modified_ts,
+};
+use multi_launcher::plugins::note::{self, Note};
 use multi_launcher::dashboard::{
     ActiveTimersConfig, DashboardLayout, QuickToolsConfig, WidgetAction, WidgetRegistry,
 };
@@ -26,6 +30,7 @@ pub(super) enum SlotIdentity {
 #[derive(Clone, Debug)]
 pub(super) enum Widget {
     Timers(ActiveTimersConfig),
+    RecentNotes(RecentNotesConfig),
     QuickTools {
         config: QuickToolsConfig,
         actions: Vec<QuickTool>,
@@ -60,6 +65,39 @@ pub(super) struct Snapshot {
 pub(super) struct UiState {
     slots: HashMap<SlotIdentity, ScrollHandle>,
     focuses: HashMap<(SlotIdentity, usize, usize), ToolFocus>,
+    recent_notes_request: u64,
+    recent_notes_target: Option<(u64, u64)>,
+    recent_notes: Option<RecentNotesSnapshot>,
+}
+
+struct RecentNotesSnapshot {
+    layout: u64,
+    version: u64,
+    request: u64,
+    rows: Result<HashMap<SlotIdentity, Vec<RecentNoteRow>>, String>,
+}
+
+#[derive(Clone)]
+pub(super) struct RecentNoteOrigin {
+    slot: SlotIdentity,
+    layout: u64,
+    version: u64,
+    request: u64,
+    epoch: u64,
+    revision: u64,
+    index: usize,
+    mode: NoteOpenMode,
+    note: Arc<Note>,
+}
+
+fn matching_recent_note(snapshot: &RecentNotesSnapshot, origin: &RecentNoteOrigin) -> bool {
+    snapshot.layout == origin.layout
+        && snapshot.version == origin.version
+        && snapshot.request == origin.request
+        && snapshot.rows.as_ref().ok()
+            .and_then(|slots| slots.get(&origin.slot))
+            .and_then(|rows| rows.get(origin.index))
+            .is_some_and(|row| row.note == origin.note)
 }
 
 struct ToolFocus {
@@ -137,6 +175,9 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
         .filter_map(|slot| {
             let widget = match slot.widget.as_str() {
                 "timers" => Widget::Timers(
+                    serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
+                ),
+                "recent_notes" => Widget::RecentNotes(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
                 "quick_tools" => {
@@ -376,6 +417,179 @@ impl RenderOnce for DashboardBody {
 }
 
 impl RootWindow {
+    pub(super) fn dashboard_needs_notes(&self) -> bool {
+        self.dashboard_source.settings.enabled
+            && self.dashboard_source.settings.show_when_query_empty
+            && self.dashboard_source.snapshot().is_some_and(|layout| {
+                layout.slots.iter().any(|slot| matches!(&slot.widget, Widget::RecentNotes(_)))
+            })
+    }
+
+    pub(super) fn refresh_dashboard_recent_notes(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(layout) = self.dashboard_source.snapshot() else { return; };
+        let configs: Vec<_> = layout.slots.iter().filter_map(|slot| match &slot.widget {
+            Widget::RecentNotes(config) => Some((slot.identity.clone(), config.clone())),
+            _ => None,
+        }).collect();
+        if configs.is_empty() || !self.dashboard_source.settings.enabled
+            || !self.dashboard_source.settings.show_when_query_empty || self.restart_admission.is_fenced()
+        {
+            self.dashboard_ui.recent_notes_target = None;
+            self.dashboard_ui.recent_notes = None;
+            return;
+        }
+        self.ensure_notes_owner(cx);
+        let generation = layout.generation;
+        let version = note::note_version();
+        if !force && self.dashboard_ui.recent_notes_target == Some((generation, version)) {
+            return;
+        }
+        self.dashboard_ui.recent_notes_target = Some((generation, version));
+        self.dashboard_ui.recent_notes_request = self.dashboard_ui.recent_notes_request.wrapping_add(1);
+        let request = self.dashboard_ui.recent_notes_request;
+        let task = cx.background_executor().spawn(async move {
+            let (version, notes) = note::note_cache_snapshot_with_version().map_err(|error| error.to_string())?;
+            let notes: Vec<_> = notes.into_iter().filter(|note| {
+                configs.iter().any(|(_, config)| config.matches_tag(note))
+            }).map(|note| {
+                let modified = recent_note_modified_ts(&note);
+                (Arc::new(note), modified)
+            }).collect();
+            let rows = configs.into_iter().map(|(identity, config)| {
+                (identity, project_recent_notes(&config, &notes))
+            }).collect();
+            Ok::<_, String>((version, rows))
+        });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                if root.restart_admission.is_fenced()
+                    || root.dashboard_ui.recent_notes_request != request
+                    || root.dashboard_ui.recent_notes_target != Some((generation, version))
+                    || note::note_version() != version
+                    || !root.dashboard_source.snapshot().is_some_and(|layout| layout.generation == generation)
+                {
+                    return;
+                }
+                let rows = match result {
+                    Ok((current, rows)) if current == version => Ok(rows),
+                    Ok(_) => return,
+                    Err(error) => Err(error),
+                };
+                root.dashboard_ui.recent_notes = Some(RecentNotesSnapshot {
+                    layout: generation, version, request, rows,
+                });
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    #[inline(never)]
+    fn dashboard_recent_notes_tile(
+        &mut self,
+        slot: &Slot,
+        config: &RecentNotesConfig,
+        generation: u64,
+        epoch: u64,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scroll = self.dashboard_ui.slots.entry(slot.identity.clone()).or_default().clone();
+        let heading = match &slot.identity {
+            SlotIdentity::Id { id, .. } => id.as_str(),
+            SlotIdentity::Position { widget, .. } => widget.as_str(),
+        };
+        let mut tile = div().flex().flex_col().gap_1().min_h(px(0.0)).flex_1()
+            .child(Label::new(heading.to_owned()));
+        let Some(notes) = self.dashboard_ui.recent_notes.as_ref().filter(|notes| {
+            notes.layout == generation && notes.request == self.dashboard_ui.recent_notes_request
+        }) else {
+            return tile.child(Label::new("Loading notes…")).into_any_element();
+        };
+        let rows = match &notes.rows {
+            Ok(rows) => rows.get(&slot.identity).map(Vec::as_slice).unwrap_or_default(),
+            Err(error) => return tile.child(Label::new(format!("Could not load recent notes: {error}"))).into_any_element(),
+        };
+        if rows.is_empty() {
+            return tile.child(Label::new("No notes found")).into_any_element();
+        }
+        let mut list = div().id("dashboard-recent-notes-list")
+            .flex().flex_col().gap_1().min_h(px(0.0)).flex_1()
+            .overflow_y_scroll().track_scroll(&scroll);
+        for (index, row) in rows.iter().enumerate() {
+            let origin = RecentNoteOrigin {
+                slot: slot.identity.clone(),
+                layout: generation,
+                version: notes.version,
+                request: notes.request,
+                epoch,
+                revision,
+                index,
+                mode: config.open_mode,
+                note: row.note.clone(),
+            };
+            let (action, query_override) = row.action(config.open_mode);
+            let label = row.title.clone();
+            list = list.child(div().id(SharedString::from(format!("dashboard-recent-note-{index}")))
+                .flex().flex_col().min_w(px(0.0)).flex_shrink_0().items_start()
+                .child(Button::new("dashboard-recent-note-open").label(label.clone())
+                    .accessibility_label(label.clone()).tooltip(label).small().tab_stop(true)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        if window.has_active_dialog(cx)
+                            || !root.dashboard_recent_note_current(&origin, &origin.note, origin.version, window, cx)
+                        {
+                            return;
+                        }
+                        let Some(permit) = root.restart_admission.admit() else { return; };
+                        match origin.mode {
+                            NoteOpenMode::Panel => root.open_checked_note(
+                                (*origin.note).clone(), origin.version,
+                                note_editor::OpenOrigin::Dashboard { source: origin.clone() }, window, cx,
+                            ),
+                            NoteOpenMode::Query => {
+                                if let Some(outcome) = manual_outcome(&action) {
+                                    let _ = root.apply_query_set_outcome(outcome, permit, window, cx);
+                                }
+                            }
+                            NoteOpenMode::Dialog => {
+                                if let Some(query) = query_override.clone()
+                                    && root.apply_query_set_outcome(CommandOutcome::query(query), permit, window, cx).is_ok()
+                                {
+                                    root.open_quick_notes(window, cx);
+                                }
+                            }
+                        }
+                    })))
+                .children(config.show_snippet.then(|| Label::new(row.snippet.clone()).text_size(px(12.0))))
+                .children((!row.note.tags.is_empty()).then(|| Label::new(format!("#{}", row.note.tags.join(" #"))).text_size(px(12.0))))
+            );
+        }
+        tile = tile.child(list);
+        tile.into_any_element()
+    }
+
+    pub(super) fn dashboard_recent_note_current(
+        &self,
+        origin: &RecentNoteOrigin,
+        expected: &Note,
+        version: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        origin.note.as_ref() == expected
+            && origin.version == version
+            && note::note_version() == version
+            && self.dashboard_ui.recent_notes_request == origin.request
+            && self.dashboard_action_current(origin.layout, &origin.slot, origin.epoch, origin.revision, window, cx)
+            && self.dashboard_ui.recent_notes.as_ref().is_some_and(|rows| matching_recent_note(rows, origin))
+            && self.dashboard_source.claim(|snapshot| {
+                current_slot(snapshot, origin.layout, &origin.slot)
+                    && snapshot.slots.iter().any(|slot| {
+                        slot.identity == origin.slot && matches!(&slot.widget, Widget::RecentNotes(config) if config.open_mode == origin.mode)
+                    })
+            })
+    }
+
     pub(super) fn dashboard_body_owned(&self, cx: &App) -> bool {
         body_visible(
             self.dashboard_source.settings.enabled,
@@ -604,6 +818,10 @@ impl RootWindow {
                 .min_w(px(0.0))
                 .overflow_y_scroll();
             match &slot.widget {
+                Widget::RecentNotes(config) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(self.dashboard_recent_notes_tile(slot, config, snapshot.generation, epoch, revision, cx));
+                }
                 Widget::Timers(config) => {
                     let identity = slot.identity.clone();
                     let generation = snapshot.generation;
@@ -787,7 +1005,10 @@ impl RootWindow {
     ) {
         cx.spawn(async move |root, cx| {
             while wake.wait().await {
-                if root.update(cx, |_, cx| cx.notify()).is_err() {
+                if root.update(cx, |root, cx| {
+                    root.refresh_dashboard_recent_notes(false, cx);
+                    cx.notify();
+                }).is_err() {
                     break;
                 }
             }
@@ -800,11 +1021,48 @@ impl RootWindow {
 mod tests {
     use super::super::wake::HashWakeSignal;
     use super::{
-        SlotIdentity, Snapshot, Source, Widget, body_visible, current_slot, format_remaining,
-        manual_outcome, matching_tool, project, running_rows,
+        Note, NoteOpenMode, RecentNoteOrigin, RecentNoteRow, RecentNotesSnapshot, SlotIdentity,
+        Snapshot, Source, Widget, body_visible, current_slot, format_remaining, manual_outcome,
+        matching_recent_note, matching_tool, project, running_rows,
     };
     use multi_launcher::dashboard::{DashboardLayout, WidgetRegistry};
     use std::sync::Arc;
+
+    #[test]
+    fn recent_note_receipt_rejects_stale_layout_request_version_and_row() {
+        let slot = SlotIdentity::Id { id: "panel".into(), widget: "recent_notes".into(), occurrence: 0 };
+        let note = Arc::new(Note {
+            title: "Current note".into(), path: "review.md".into(), content: "Original body".into(),
+            tags: Vec::new(), links: Vec::new(), slug: "review".into(), alias: None,
+            aliases: Vec::new(), entity_refs: Vec::new(),
+        });
+        let snapshot = RecentNotesSnapshot {
+            layout: 3, version: 5, request: 7,
+            rows: Ok(std::collections::HashMap::from([(
+                slot.clone(), vec![RecentNoteRow { note: note.clone(), title: note.title.clone(), snippet: String::new() }],
+            )])),
+        };
+        let receipt = RecentNoteOrigin {
+            slot, layout: 3, version: 5, request: 7, epoch: 9, revision: 11,
+            index: 0, mode: NoteOpenMode::Panel, note: note.clone(),
+        };
+        assert!(matching_recent_note(&snapshot, &receipt));
+        let query_row = snapshot.rows.as_ref().unwrap().get(&receipt.slot).unwrap()[0].action(NoteOpenMode::Query).0;
+        let outcome = manual_outcome(&query_row).expect("literal stock query outcome");
+        assert_eq!(super::query_set_outcome_text(&outcome), Some("note open "));
+        for stale in [
+            RecentNoteOrigin { layout: 2, ..receipt.clone() },
+            RecentNoteOrigin { version: 4, ..receipt.clone() },
+            RecentNoteOrigin { request: 6, ..receipt.clone() },
+            RecentNoteOrigin { index: 1, ..receipt.clone() },
+            RecentNoteOrigin {
+                note: Arc::new(Note { content: "Changed body".into(), ..(*note).clone() }),
+                ..receipt
+            },
+        ] {
+            assert!(!matching_recent_note(&snapshot, &stale));
+        }
+    }
 
     #[test]
     fn projection_preserves_stock_manual_tools_and_slot_identity() {

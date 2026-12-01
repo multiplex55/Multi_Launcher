@@ -14,3 +14,13 @@ The egui grid fills the area beneath Search and places the compact New Timer but
 The corrected GPUI candidate built from this checkpoint has executable SHA-256 `03463E150751F1D1A8C1AB5C0B430FD25C46C89C1F473F07FB0D24CFE18C9C8F`. The same fixture and display at 1516 × 937 show the Active Timers tile in its configured third row with New Timer beside the heading. Customize Dashboard remains available as a compact action. Both entry points opened their forms, and the launcher closed cleanly. Unsupported default widgets still leave empty space. Dashboard Editor comparison, mixed spans and compact-window replay remain open.
 
 - [GPUI configured grid](gpui/default-home-reconciled.jpg)
+
+## Recent Notes
+
+On December 1, 2026 the [stock reference](egui/recent-notes.jpg) and [GPUI comparison](gpui/recent-notes.jpg) used dark 1516 × 937 launchers, the same display and a disposable grid with three Recent Notes tiles. The first tile shows two notes with snippets, the second shows one without a snippet, and the third shows one with a snippet. Both Paste Sequence shortcuts were unset. The stock executable SHA-256 was `9931CBAD1438663013A8512019B2103899AA5E5FCCE47457236648324740369E`. The final GPUI executable SHA-256 was `936CD51DFC63B507C292509F7C999809EBC143A12006D3B009E179583263FBE4` over `95e2cedae`.
+
+The captured cards have the same slot order, alias, newest-first note order and configured snippet visibility. GPUI's existing Customize Dashboard action takes a separate row above the grid. Stock initially showed empty cards while Note Search already found both fixture notes. An update through the disposable Notes watcher populated its cards. GPUI populated the configured cards on startup. A separate final GPUI fixture verified all three empty states and their live update when a note arrived.
+
+Panel opened the exact older note while the Dashboard stayed visible. The GPUI editor stayed open while Search showed Hash results and after the query was cleared. Dialog filled `note open active-review` and opened Quick Notes. Query filled the literal `note open ` prefix without opening another editor. The first locked GPUI candidate (SHA-256 `E0464B77126F883A81A04E47227E2501F6DCDCE9C2CB6EF50B221F813BBFF96D`) moved the older note to the top after a checked editor Save. One external append appeared after a subsequent file creation during that replay. The final candidate loaded the same cards and opened Panel and Dialog with both Notes and Omni Search disabled. The direct Dashboard actions remained available and the disabled Notes provider supplied no Search result.
+
+Nextest run `b8451b4a-779b-404e-9190-2c56d974676b` passed all three selected projection, stale activation and Notes owner demand tests.

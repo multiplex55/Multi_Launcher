@@ -6,7 +6,7 @@ use crate::dashboard::dashboard::{DashboardContext, WidgetActivation};
 use crate::plugins::note::Note;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::{sync::Arc, time::SystemTime};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -49,18 +49,106 @@ impl Default for RecentNotesConfig {
     }
 }
 
+impl RecentNotesConfig {
+    pub fn matches_tag(&self, note: &Note) -> bool {
+        self.filter_tag.as_ref().is_none_or(|tag| {
+            note.tags
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(tag))
+        })
+    }
+}
+
 pub struct RecentNotesWidget {
     cfg: RecentNotesConfig,
-    cached: Vec<CachedRecentNote>,
+    cached: Vec<RecentNoteRow>,
     last_notes_version: u64,
 }
 
-#[derive(Clone)]
-struct CachedRecentNote {
-    title: String,
-    slug: String,
-    tags: Vec<String>,
-    snippet: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentNoteRow {
+    pub note: Arc<Note>,
+    pub title: String,
+    pub snippet: String,
+}
+
+pub fn recent_note_modified_ts(note: &Note) -> u64 {
+    note.path
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|age| age.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn project_recent_notes(
+    config: &RecentNotesConfig,
+    notes: &[(Arc<Note>, u64)],
+) -> Vec<RecentNoteRow> {
+    let mut notes: Vec<_> = notes
+        .iter()
+        .filter(|(note, _)| config.matches_tag(note))
+        .collect();
+    notes.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+    notes
+        .into_iter()
+        .take(config.count)
+        .map(|(note, _)| {
+            let body = note
+                .content
+                .lines()
+                .skip_while(|line| line.starts_with("# ") || line.starts_with("Alias:"))
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            let snippet = if body.len() > 120 {
+                let end = body.floor_char_boundary(120);
+                format!("{}…", &body[..end])
+            } else {
+                body.to_owned()
+            };
+            RecentNoteRow {
+                note: note.clone(),
+                title: note.alias.as_ref().unwrap_or(&note.title).clone(),
+                snippet,
+            }
+        })
+        .collect()
+}
+
+impl RecentNoteRow {
+    pub fn action(&self, mode: NoteOpenMode) -> (Action, Option<String>) {
+        match mode {
+            NoteOpenMode::Panel => (
+                Action {
+                    label: self.title.clone(),
+                    desc: "Note".into(),
+                    action: format!("note:open:{}", self.note.slug),
+                    args: None,
+                },
+                None,
+            ),
+            NoteOpenMode::Dialog => (
+                Action {
+                    label: "Notes".into(),
+                    desc: "Note".into(),
+                    action: "note:dialog".into(),
+                    args: None,
+                },
+                Some(format!("note open {}", self.note.slug)),
+            ),
+            NoteOpenMode::Query => (
+                Action {
+                    label: "Open note".into(),
+                    desc: "Note".into(),
+                    action: "query:note open ".into(),
+                    args: None,
+                },
+                Some(format!("note open {}", self.title)),
+            ),
+        }
+    }
 }
 
 impl RecentNotesWidget {
@@ -158,97 +246,19 @@ impl RecentNotesWidget {
         })
     }
 
-    fn modified_ts(note: &Note) -> u64 {
-        note.path
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    }
-
-    fn build_cached_action(&self, note: &CachedRecentNote) -> (Action, Option<String>) {
-        match self.cfg.open_mode {
-            NoteOpenMode::Panel => (
-                Action {
-                    label: note.title.clone(),
-                    desc: "Note".into(),
-                    action: format!("note:open:{}", note.slug),
-                    args: None,
-                },
-                None,
-            ),
-            NoteOpenMode::Dialog => (
-                Action {
-                    label: "Notes".into(),
-                    desc: "Note".into(),
-                    action: "note:dialog".into(),
-                    args: None,
-                },
-                Some(format!("note open {}", note.slug)),
-            ),
-            NoteOpenMode::Query => (
-                Action {
-                    label: "Open note".into(),
-                    desc: "Note".into(),
-                    action: "query:note open ".into(),
-                    args: None,
-                },
-                Some(format!("note open {}", note.title)),
-            ),
-        }
-    }
-
-    fn snippet(note: &Note) -> String {
-        let first_line = note
-            .content
-            .lines()
-            .skip_while(|l| l.starts_with("# ") || l.starts_with("Alias:"))
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or_default();
-        let clean = first_line.trim();
-        if clean.len() > 120 {
-            format!("{}…", &clean[..120])
-        } else {
-            clean.to_string()
-        }
-    }
-
     fn refresh_cache(&mut self, ctx: &DashboardContext<'_>) {
         if self.last_notes_version == ctx.notes_version {
             return;
         }
 
         let snapshot = ctx.data_cache.snapshot();
-        let mut notes_with_ts: Vec<(u64, Note)> = snapshot
+        let notes: Vec<_> = snapshot
             .notes
-            .as_ref()
             .iter()
-            .filter(|note| {
-                self.cfg
-                    .filter_tag
-                    .as_ref()
-                    .is_none_or(|tag| note.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
-            })
-            .map(|note| (Self::modified_ts(note), note.clone()))
+            .filter(|note| self.cfg.matches_tag(note))
+            .map(|note| (Arc::new(note.clone()), recent_note_modified_ts(note)))
             .collect();
-
-        notes_with_ts.sort_by(|a, b| b.0.cmp(&a.0));
-        notes_with_ts.truncate(self.cfg.count);
-
-        self.cached = notes_with_ts
-            .into_iter()
-            .map(|(_, note)| {
-                let snippet = Self::snippet(&note);
-                CachedRecentNote {
-                    title: note.alias.as_ref().unwrap_or(&note.title).clone(),
-                    slug: note.slug,
-                    tags: note.tags,
-                    snippet,
-                }
-            })
-            .collect();
+        self.cached = project_recent_notes(&self.cfg, &notes);
 
         self.last_notes_version = ctx.notes_version;
     }
@@ -289,7 +299,7 @@ impl Widget for RecentNotesWidget {
             .auto_shrink([false; 2])
             .show_rows(ui, row_height, self.cached.len(), |ui, range| {
                 for note in &self.cached[range] {
-                    let (action, query_override) = self.build_cached_action(note);
+                    let (action, query_override) = note.action(self.cfg.open_mode);
                     let mut clicked_row = false;
                     ui.vertical(|ui| {
                         clicked_row |= ui
@@ -304,10 +314,10 @@ impl Widget for RecentNotesWidget {
                                     .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         }
-                        if !note.tags.is_empty() {
+                        if !note.note.tags.is_empty() {
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(format!("#{}", note.tags.join(" #")))
+                                    egui::RichText::new(format!("#{}", note.note.tags.join(" #")))
                                         .small(),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
@@ -332,5 +342,65 @@ impl Widget for RecentNotesWidget {
             self.cfg = cfg;
             self.last_notes_version = u64::MAX;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(slug: &str, tag: &str, alias: Option<&str>, content: String) -> Arc<Note> {
+        Arc::new(Note {
+            title: slug.into(),
+            path: std::path::PathBuf::from(format!("{slug}.md")),
+            content,
+            tags: vec![tag.into()],
+            links: Vec::new(),
+            slug: slug.into(),
+            alias: alias.map(str::to_owned),
+            aliases: Vec::new(),
+            entity_refs: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn recent_note_projection_preserves_order_alias_filter_limit_and_unicode() {
+        let content = format!(
+            "# Title\nAlias: Current Review\n\n{}é follows",
+            "a".repeat(119)
+        );
+        let first = note("first", "REVIEW", Some("Current Review"), content);
+        let second = note("second", "review", None, "Second".into());
+        let excluded = note("excluded", "other", None, "Other".into());
+        let old = note("old", "review", None, String::new());
+        let notes = [
+            (old, 0),
+            (first.clone(), 3),
+            (excluded, 4),
+            (second.clone(), 3),
+        ];
+        let config = RecentNotesConfig {
+            count: 2,
+            filter_tag: Some("Review".into()),
+            ..Default::default()
+        };
+        let rows = project_recent_notes(&config, &notes);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].note, first);
+        assert_eq!(rows[1].note, second);
+        assert_eq!(rows[0].title, "Current Review");
+        assert_eq!(rows[0].snippet, format!("{}…", "a".repeat(119)));
+        assert_eq!(
+            rows[0].action(NoteOpenMode::Panel).0.action,
+            "note:open:first"
+        );
+        assert_eq!(
+            rows[0].action(NoteOpenMode::Dialog).1.as_deref(),
+            Some("note open first")
+        );
+        assert_eq!(
+            rows[0].action(NoteOpenMode::Query).0.action,
+            "query:note open "
+        );
     }
 }

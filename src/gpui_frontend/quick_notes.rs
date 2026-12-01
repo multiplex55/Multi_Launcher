@@ -25,8 +25,8 @@ fn transfer_error_feedback(error: TextareaTransferError) -> String {
     }
 }
 
-fn notes_owner_needed(direct: bool, omni_search: bool, include_notes: bool) -> bool {
-    direct || (omni_search && include_notes)
+fn notes_owner_needed(direct: bool, omni_search: bool, include_notes: bool, dashboard: bool) -> bool {
+    direct || (omni_search && include_notes) || dashboard
 }
 
 fn notes_wake_reprojects(query: &str, omni_allowed: bool) -> bool {
@@ -2624,6 +2624,7 @@ impl RootWindow {
             direct,
             omni,
             self.search_catalog.providers.omni.settings().include_notes,
+            self.dashboard_needs_notes(),
         ) {
             return;
         }
@@ -2673,6 +2674,7 @@ impl RootWindow {
                         if let Some(view) = root.quick_notes_view.clone() {
                             view.update(cx, |view, cx| view.refresh(cx));
                         }
+                        root.refresh_dashboard_recent_notes(true, cx);
                         let query = root.query.read(cx).value().to_string();
                         let omni = super::omni_search::notes_enabled(
                             root.enabled_plugins.as_ref(),
@@ -2854,7 +2856,7 @@ mod tests {
 
     #[test]
     fn omni_notes_owner_and_wake_are_independent_of_direct_gate() {
-        assert!(notes_owner_needed(false, true, true));
+        assert!(notes_owner_needed(false, true, true, false));
         let enabled = HashSet::from(["omni_search".to_owned()]);
         let initially_disabled = HashMap::from([("omni_search".to_owned(), Vec::new())]);
         assert!(!super::super::omni_search::notes_enabled(
@@ -2865,16 +2867,18 @@ mod tests {
         assert!(notes_owner_needed(
             false,
             enabled.contains("omni_search"),
-            true
+            true,
+            false,
         ));
         assert!(super::super::omni_search::notes_enabled(
             Some(&enabled),
             None,
             true
         ));
-        assert!(!notes_owner_needed(false, true, false));
-        assert!(!notes_owner_needed(false, false, true));
-        assert!(notes_owner_needed(true, false, false));
+        assert!(!notes_owner_needed(false, true, false, false));
+        assert!(!notes_owner_needed(false, false, true, false));
+        assert!(notes_owner_needed(true, false, false, false));
+        assert!(notes_owner_needed(false, false, false, true));
         assert!(notes_wake_reprojects("kind:omni o missing", true));
         assert!(!notes_wake_reprojects("o missing", false));
         assert!(!notes_wake_reprojects("= 2+2", true));

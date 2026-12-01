@@ -75,7 +75,10 @@ pub use process_list::ProcessesWidget;
 pub use query_list::QueryListWidget;
 pub use quick_tools::{QuickToolEntry, QuickToolsConfig, QuickToolsWidget, effective_columns};
 pub use recent_commands::RecentCommandsWidget;
-pub use recent_notes::RecentNotesWidget;
+pub use recent_notes::{
+    NoteOpenMode, RecentNoteRow, RecentNotesConfig, RecentNotesWidget, project_recent_notes,
+    recent_note_modified_ts,
+};
 pub use recycle_bin::RecycleBinWidget;
 pub use registry::{WidgetDescriptor, WidgetFactory, WidgetMetadata, WidgetRegistry};
 pub use render::{RefreshMode, TimedCache};

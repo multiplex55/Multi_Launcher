@@ -4,6 +4,6 @@ G23 owns `dashboard-widget-recent_notes`. The `RecentNotesWidget::settings_ui` c
 
 | Criterion | Source-backed behavior |
 | --- | --- |
-| DASH-RECENT-NOTES-01 | Retain configurable count, tag, snippet and Panel/Dialog/Query modes. Use current modified order, title or alias, slug and current cache version. Existing source can leave a literal prefix in Query mode and can slice a Unicode snippet at a byte boundary. Verify both before accepting. |
+| DASH-RECENT-NOTES-01 | Retain configurable count, tag, snippet and Panel/Dialog/Query modes. Use current modified order, title or alias, slug and current cache version. Query fills the literal `note open ` prefix. Truncate snippets at a UTF-8 boundary within the stock 120-byte limit. |
 
-Use one short ASCII test note and explicit Panel or visual inspection. Shared registry tests cover descriptor registration. Native and GPUI remain pending.
+Stock and GPUI now use a shared projection. GPUI renders stored tile settings and checks the current slot, layout, note version and exact note on activation. Windows replay covered all three modes, the empty state, existing editor continuity and the Dashboard with Notes Search disabled. Editing these settings in the GPUI Dashboard Editor and Jump Mode traversal remain open. [Paired Windows evidence](../evidence/visual/dashboard/README.md#recent-notes)
