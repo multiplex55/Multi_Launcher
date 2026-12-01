@@ -72,3 +72,9 @@ The December 1, 2026 stock and GPUI native captures use the same display, unpinn
 The locked GPUI candidate over `97c707e9f` (SHA-256 `D82362051FD56AC5B8675F90DCF790471C036324D4AD20B8E6BF9A9E0BC76800`) accepted direct width input of 1513 after Settings Search. Tab moved to H and accepted 906, retaining exact X and Y. The native window was resized from 642 to 462 physical pixels wide. The four inputs remained visible on one line with separate accessible names. Dock retained both dirty edits in the [attached tuple](gpui/launcher-placement-compact-attached.jpg). Scoped Save changed only `static_size`, to [1513, 906].
 
 Nextest run `db995b91-1260-4382-95c7-a6901629fac0` passed the grouped row navigation, distinct input slots, section row order, and existing checked placement invariants within the selected batch.
+
+## Fixed Cancel footer
+
+On December 1, 2026 the locked GPUI candidate over `550a3288c` (SHA-256 `AC0828595D8F47291E2244E428EBD59ABCA505D09060179CA5740877FE2470AF`) replayed the disposable 1516 × 937 launcher. The [480 × 360 attachment](gpui/fixed-cancel-attached-compact.jpg) and [462 × 392 native window](gpui/fixed-cancel-native-compact.jpg) kept Cancel at the lower left while the form scrolled and scoped Save became visible. The attached resize grip stayed separate. The [stock footer](egui/default-attached.jpg) keeps its whole-editor actions at the same edge. GPUI retains its existing checked scope for each Save.
+
+A scoped Save committed Fuzzy weight 1.2. The following Usage weight draft of 1.75 survived Pop Out and native resize. Native Cancel retired the exact Settings HWND and reopening restored Usage weight 1, with Fuzzy still 1.2. Dock returned to the original attachment. Attached Cancel discarded a second Fuzzy draft of 1.27, and the next typed character went directly to launcher Search. The settings file retained 1.2 and 1. Nextest `f5a73aa9-9dca-4060-8e6b-9c9b9808a9a4` passed all three focused tests.

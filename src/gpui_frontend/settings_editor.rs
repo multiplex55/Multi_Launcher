@@ -12,6 +12,7 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 8192.0,
 };
 pub(super) const FLOATING_WIDTH: f32 = 640.0;
+const SETTINGS_RESIZE_HANDLE_SIZE: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SettingsOpenOrigin {
@@ -648,6 +649,7 @@ impl RootWindow {
             index_busy: transitioning || self.indexed_applications.busy(),
             index_status: self.indexed_applications.status.clone(),
             width: FLOATING_WIDTH,
+            attached: self.settings_editor.presentation == Some(SettingsPresentation::Attached),
             metrics,
             palette,
             settings_owner_focus_handle: self.settings_owner_focus_handle.clone(),
@@ -703,6 +705,7 @@ pub(super) struct SettingsEditorPanel {
     pub index_busy: bool,
     pub index_status: Option<String>,
     pub width: f32,
+    attached: bool,
     pub metrics: multi_launcher::gui::theme::ThemeMetrics,
     pub palette: multi_launcher::gui::theme::SemanticPalette,
     pub settings_owner_focus_handle: FocusHandle,
@@ -824,7 +827,7 @@ impl RenderOnce for SettingsEditorPanel {
                 .when(expanded, |section| section.child(body))
                 .when_some(shared_save, |section, save| section.child(save)))
         });
-        div()
+        let scroll_body = div()
             .id("settings-editor-content")
             .flex()
             .flex_col()
@@ -970,10 +973,24 @@ impl RenderOnce for SettingsEditorPanel {
             .children(
                 self.status
                     .map(|status| Label::new(status).id("settings-save-status")),
-            )
+            );
+        let footer_padding = self.metrics.panel_padding;
+        let resize_clearance = if self.attached { SETTINGS_RESIZE_HANDLE_SIZE } else { 0.0 };
+        let footer = div()
+            .id("settings-editor-footer")
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .border_t_1()
+            .border_color(appearance::to_hsla(self.palette.control_border))
+            .bg(appearance::to_hsla(self.palette.panel_surface))
+            .pl(px(footer_padding))
+            .pr(px(footer_padding + resize_clearance))
+            .py_1()
             .child(
                 Button::new("settings-cancel")
                     .label("Cancel")
+                    .small()
                     .disabled(self.busy)
                     .on_click(move |_, window, app| {
                         let closed_native = cancel_root.update(app, |root, cx| {
@@ -996,7 +1013,17 @@ impl RenderOnce for SettingsEditorPanel {
                             window.remove_window();
                         }
                     }),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .w(px(self.width))
+            .max_w_full()
+            .child(scroll_body)
+            .child(footer)
     }
 }
 
@@ -1152,7 +1179,7 @@ fn floating_frame(
         .absolute()
         .right_0()
         .bottom_0()
-        .size(px(26.0))
+        .size(px(SETTINGS_RESIZE_HANDLE_SIZE))
         .cursor(CursorStyle::ResizeUpLeftDownRight)
         .role(Role::Button)
         .aria_label("Resize Settings window")

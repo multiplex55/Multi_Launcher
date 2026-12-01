@@ -116,3 +116,5 @@ The checked Search & Results and Actions and Feedback nested panes hand the whee
 Launcher Window & Appearance and Search & Results now have separate disclosures and scroll positions with one shared draft and Save. Attached and native Settings Search revealed the correct section throughout Pop Out and Dock. Closing both sections leaves the shared Save available. [Matched placement and shared Save replay](../evidence/visual/settings-main/README.md#gpui-launcher-window-and-search-split)
 
 The four static placement inputs now share one responsive row while preserving their individual typed navigation, accessible names and input state. The matched 642 × 485 native view, 462-pixel resize, and dirty Dock replay verified the retained and scoped Save behavior. [Compact tuple replay](../evidence/visual/settings-main/README.md#compact-static-placement-tuple)
+
+Cancel stays in a fixed lower-left footer for attached and native Settings. Windows replay confirmed that both presentations discard unsaved edits while preserving a previously committed scoped Save. [Compact Cancel replay](../evidence/visual/settings-main/README.md#fixed-cancel-footer)
