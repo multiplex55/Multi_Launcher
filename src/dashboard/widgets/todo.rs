@@ -123,6 +123,27 @@ impl TodoWidget {
         }
     }
 
+    pub fn normalized_config(cfg: TodoWidgetConfig) -> TodoWidgetConfig {
+        migrate_config(cfg)
+    }
+
+    pub fn summary_counts(&self, todos: &[TodoEntry]) -> (usize, usize) {
+        let tags = self.normalized_filter_tags();
+        todos
+            .iter()
+            .filter(|entry| self.priority_match(entry) && self.tags_match(entry, &tags))
+            .fold((0, 0), |(done, total), entry| {
+                (done + usize::from(entry.done), total + 1)
+            })
+    }
+
+    pub fn displayed_entries(&self, todos: &[TodoEntry]) -> Vec<(usize, TodoEntry)> {
+        let mut entries = self.filter_entries(todos, &self.normalized_filter_tags());
+        Self::sort_entries(&mut entries, self.cfg.sort);
+        entries.truncate(self.cfg.count);
+        entries
+    }
+
     pub fn settings_ui(
         ui: &mut egui::Ui,
         value: &mut serde_json::Value,
@@ -353,7 +374,7 @@ impl TodoWidget {
             .collect()
     }
 
-    fn available_tags(todos: &[TodoEntry]) -> Vec<String> {
+    pub fn available_tags(todos: &[TodoEntry]) -> Vec<String> {
         let mut tags: Vec<String> = todos
             .iter()
             .flat_map(|todo| todo.tags.iter())
@@ -392,13 +413,7 @@ impl TodoWidget {
         ctx: &DashboardContext<'_>,
         todos: &[TodoEntry],
     ) -> Option<WidgetAction> {
-        let normalized_filter_tags = self.normalized_filter_tags();
-        let filtered: Vec<&TodoEntry> = todos
-            .iter()
-            .filter(|t| self.priority_match(t) && self.tags_match(t, &normalized_filter_tags))
-            .collect();
-        let done = filtered.iter().filter(|t| t.done).count();
-        let total = filtered.len();
+        let (done, total) = self.summary_counts(todos);
         let remaining = total.saturating_sub(done);
         let show_progress = self.cfg.show_progress;
         let mut action = None;
@@ -575,10 +590,7 @@ impl TodoWidget {
         ctx: &DashboardContext<'_>,
         todos: &[TodoEntry],
     ) -> Option<WidgetAction> {
-        let normalized_filter_tags = self.normalized_filter_tags();
-        let mut entries = self.filter_entries(todos, &normalized_filter_tags);
-        Self::sort_entries(&mut entries, self.cfg.sort);
-        entries.truncate(self.cfg.count);
+        let entries = self.displayed_entries(todos);
 
         if entries.is_empty() {
             ui.label("No todos to show");
@@ -855,6 +867,24 @@ mod tests {
                 entity_refs: Vec::new(),
             },
         ]
+    }
+
+    #[test]
+    fn dashboard_todo_summary_ignores_status_and_rows_retain_source_indices() {
+        let todos = sample_entries();
+        let mut config = TodoWidgetConfig {
+            count: 1,
+            min_priority: 3,
+            filter_tags: vec!["Urg".into()],
+            ..TodoWidgetConfig::default()
+        };
+        let open = TodoWidget::new(config.clone());
+        assert_eq!(open.summary_counts(&todos), (1, 2));
+        assert_eq!(open.displayed_entries(&todos)[0].0, 2);
+        config.status = TodoStatusFilter::Done;
+        let complete = TodoWidget::new(config);
+        assert_eq!(complete.summary_counts(&todos), (1, 2));
+        assert_eq!(complete.displayed_entries(&todos)[0].0, 1);
     }
 
     #[test]

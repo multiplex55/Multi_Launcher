@@ -5324,7 +5324,7 @@ impl RootWindow {
             });
         }
         if let Some(view) = &self.dashboard_editor { view.update(cx, |view, _| view.revoke()); }
-        self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
+        self.invalidate_dashboard_actions();
         if let Some(view) = &self.gesture_editor {
             view.update(cx, |view, _| { if !view.host_popout { view.revoke_enabled_operation(); } });
         }
@@ -18053,7 +18053,7 @@ pub(crate) fn run_foundation_window(
                                     .revoke_if_query_changed(&query_text);
                                 root.external_launch.retire_timer_before_effect();
                                 root.tempfile_clear.retire();
-                                root.dashboard_epoch = root.dashboard_epoch.wrapping_add(1);
+                                root.invalidate_dashboard_actions();
                                 if root.calendar_results.accept_change(&query_text, root.launcher_results.generation) {
                                     root.query_history.synchronize(&query_text);
                                     cx.notify();
@@ -18227,7 +18227,7 @@ pub(crate) fn run_foundation_window(
                             }); });
                         }
                     } else {
-                        root.dashboard_epoch = root.dashboard_epoch.wrapping_add(1);
+                        root.invalidate_dashboard_actions();
                         root.external_launch.retire_on_os_deactivation();
                         root.external_launch.retire_omni_before_effect();
                         root.app_editor.revoke_picker_prelaunch();

@@ -11,6 +11,7 @@ use multi_launcher::dashboard::{
 };
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
+mod todo;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) enum SlotIdentity {
@@ -31,6 +32,7 @@ pub(super) enum SlotIdentity {
 pub(super) enum Widget {
     Timers(ActiveTimersConfig),
     RecentNotes(RecentNotesConfig),
+    Todo(multi_launcher::dashboard::widgets::TodoWidgetConfig),
     QuickTools {
         config: QuickToolsConfig,
         actions: Vec<QuickTool>,
@@ -68,6 +70,7 @@ pub(super) struct UiState {
     recent_notes_request: u64,
     recent_notes_target: Option<(u64, u64)>,
     recent_notes: Option<RecentNotesSnapshot>,
+    todo: todo::UiState,
 }
 
 struct RecentNotesSnapshot {
@@ -180,6 +183,7 @@ fn project(layout: &DashboardLayout) -> Vec<Slot> {
                 "recent_notes" => Widget::RecentNotes(
                     serde_json::from_value(slot.settings.clone()).unwrap_or_default(),
                 ),
+                "todo" => Widget::Todo(todo::configured_card(&slot.settings)),
                 "quick_tools" => {
                     let config: QuickToolsConfig =
                         serde_json::from_value(slot.settings.clone()).unwrap_or_default();
@@ -598,7 +602,25 @@ impl RootWindow {
         )
     }
 
+    pub(super) fn invalidate_dashboard_actions(&mut self) {
+        self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
+        self.dashboard_ui.todo.cancel_pending();
+    }
+
     fn dashboard_action_current(
+        &self,
+        generation: u64,
+        identity: &SlotIdentity,
+        epoch: u64,
+        revision: u64,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.dashboard_scope_current(generation, identity, epoch, revision, window, cx)
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+    }
+
+    fn dashboard_scope_current(
         &self,
         generation: u64,
         identity: &SlotIdentity,
@@ -614,7 +636,6 @@ impl RootWindow {
                 .root_window
                 .is_some_and(|host| host.window_id() == window.window_handle().window_id())
             && window.is_window_active()
-            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             && self.native_window.is_some_and(|native| {
                 current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(
@@ -818,6 +839,10 @@ impl RootWindow {
                 .min_w(px(0.0))
                 .overflow_y_scroll();
             match &slot.widget {
+                Widget::Todo(_) => {
+                    live_slots.insert(slot.identity.clone());
+                    card = card.child(todo::TodoCard::new(cx.weak_entity(), slot.clone(), snapshot.generation, epoch, revision));
+                }
                 Widget::RecentNotes(config) => {
                     live_slots.insert(slot.identity.clone());
                     card = card.child(self.dashboard_recent_notes_tile(slot, config, snapshot.generation, epoch, revision, cx));
@@ -992,6 +1017,7 @@ impl RootWindow {
         self.dashboard_ui
             .slots
             .retain(|key, _| live_slots.contains(key));
+        self.dashboard_ui.todo.retain(&live_slots);
         self.dashboard_ui
             .focuses
             .retain(|key, _| live_focuses.contains(key));

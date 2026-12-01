@@ -24,3 +24,15 @@ The captured cards have the same slot order, alias, newest-first note order and 
 Panel opened the exact older note while the Dashboard stayed visible. The GPUI editor stayed open while Search showed Hash results and after the query was cleared. Dialog filled `note open active-review` and opened Quick Notes. Query filled the literal `note open ` prefix without opening another editor. The first locked GPUI candidate (SHA-256 `E0464B77126F883A81A04E47227E2501F6DCDCE9C2CB6EF50B221F813BBFF96D`) moved the older note to the top after a checked editor Save. One external append appeared after a subsequent file creation during that replay. The final candidate loaded the same cards and opened Panel and Dialog with both Notes and Omni Search disabled. The direct Dashboard actions remained available and the disabled Notes provider supplied no Search result.
 
 Nextest run `b8451b4a-779b-404e-9190-2c56d974676b` passed all three selected projection, stale activation and Notes owner demand tests.
+
+## Todo card
+
+On December 1, 2026 the [stock Open card](egui/todo-open.jpg) and [GPUI Open card](gpui/todo-open.jpg) used the same 1516 × 937 dark launcher, display and disposable layout. The Todo slot was at row 0, column 2. Alpha was open with priority 3 and tag Work. Beta was done with priority 1 and tag Home. Both Paste Sequence shortcuts were unset. The stock executable SHA-256 was `9931CBAD1438663013A8512019B2103899AA5E5FCCE47457236648324740369E`.
+
+The first GPUI executable (SHA-256 `EAD4A56AF18BBD0F3DA6FAE59783CB1F61111C8AF77D70619956F48CCD4CC05A`) failed at startup with Windows exception `0xc00000fd`. The same executable and profile launched when the test removed only the Todo slot. Deferred card rendering and smaller render builders corrected the failure.
+
+The corrected startup executable (SHA-256 `B85078DAE4A977276103B808E8A9E84DFE34B81A9F004AE1E32F78A429078E3F`) matched the stock filter, summary, progress and row grouping. At priority 0 it showed Alpha, one of two done and one remaining. Raising priority to 2 changed the summary to zero of one done. Completing Alpha at priority 0 removed it from the Open list and changed the summary to two of two done. Only Alpha's `done` field changed on disk. Open todos filled Search with `todo` and opened the retained Todo View with both entries.
+
+The final menu correction (SHA-256 `E3E292C61EAF91C41EDBD23D40E62512A6DB622EA377C533A56EBF4BAF02F781`, over `e9e6c70a1`) applied Done after the popup closed. Beta was the only visible row and the summary stayed at one of two done. [Selecting Work with Done still active](gpui/todo-work-done.jpg) left zero of one done and no rows to show. These session filters left the Todo file byte-identical. Stock's per-row Open editor, widget-specific Properties and Jump Mode remain open.
+
+Locked `fast-dev` Nextest run `7347722e-ee6b-4b0f-9d7e-99e31bf644cc` passed both selected library tests. The Dashboard projection test verified totals across status filters and original row indices. The checked toggle test verified exact mutation in both directions, sibling preservation and stale-target refusal.
