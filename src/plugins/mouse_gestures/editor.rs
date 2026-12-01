@@ -236,8 +236,13 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             db.gestures[index].bindings[basis.slot] = updated;
         }
         GestureEdit::Enabled { enabled, .. } => {
-            anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
-            anyhow::ensure!(!enabled || expected.enabled || expected.tokens.is_empty() || !db.gestures.iter().enumerate().any(|(i, row)| i != index && row.enabled && row.dir_mode == DirMode::Four && row.tokens == expected.tokens), "An enabled gesture already uses those directions");
+            if enabled && !expected.enabled && !expected.tokens.is_empty() {
+                let competing = db.gestures.iter().enumerate().any(|(other, row)| {
+                    other != index && row.enabled && row.dir_mode == expected.dir_mode
+                        && row.tokens == expected.tokens
+                });
+                anyhow::ensure!(!competing, "An enabled gesture already uses those directions");
+            }
             db.gestures[index].enabled = enabled;
         }
         GestureEdit::BindingEnabled { binding, enabled, .. } => {
@@ -554,10 +559,23 @@ mod tests {
         conflicting.enabled = false;
         assert_eq!(db.gestures[1], conflicting);
 
-        db.gestures[1].dir_mode = DirMode::Eight;
-        let eight = db.gestures[1].clone();
-        assert!(apply_edit(&mut db, GestureEdit::Enabled { index: 1, expected: eight.clone(), enabled: true }).is_err());
-        assert_eq!(db.gestures[1], eight);
+        // The legacy Eight row still has Four-mode tokens. An enabled row in
+        // another mode does not conflict, and Disable always remains available.
+        let mut eight = conflicting;
+        eight.dir_mode = DirMode::Eight;
+        db.gestures[1] = eight.clone();
+        let set_eight = |expected, enabled| GestureEdit::Enabled { index: 1, expected, enabled };
+        apply_edit(&mut db, set_eight(eight.clone(), true)).unwrap();
+        let mut enabled_eight = eight.clone();
+        enabled_eight.enabled = true;
+        assert_eq!(db.gestures[1], enabled_eight);
+        let mut competing_eight = enabled_eight.clone();
+        competing_eight.label = "Eight-mode duplicate".into();
+        db.gestures.push(competing_eight.clone());
+        apply_edit(&mut db, set_eight(enabled_eight.clone(), false)).unwrap();
+        assert!(apply_edit(&mut db, set_eight(enabled_eight, true)).is_err());
+        assert!(apply_edit(&mut db, set_eight(eight.clone(), true)).is_err());
+        assert_eq!(db.gestures, vec![original, eight, competing_eight]);
     }
 
     #[test]

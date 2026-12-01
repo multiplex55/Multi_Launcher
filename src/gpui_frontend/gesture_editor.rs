@@ -1235,10 +1235,7 @@ impl GestureEditor {
                 view.confirm_delete(index, expected.clone(), None, window, cx);
             }
         })));
-        if row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four {
-            controls = self.render_enablement(controls, index, row, busy, window, cx);
-        }
-        panel.child(controls)
+        panel.child(self.render_enablement(controls, index, row, busy, window, cx))
     }
 
     #[inline(never)]
