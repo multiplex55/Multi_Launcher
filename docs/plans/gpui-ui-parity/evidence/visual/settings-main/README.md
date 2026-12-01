@@ -54,3 +54,7 @@ On December 1, 2026 the locked Windows artifact used for the wheel replay opened
 ### Pinned launcher overlap
 
 A locked Windows candidate built over `7eadd373f` (SHA-256 `4D37B4B26919ED0D850D6218E926F0062491C144AE78B9F2786467F93624A329`) applied the canonical persisted Always on top value to the GPUI launcher. With that value enabled on the disposable display fixture, 642 × 485 native Settings opened as a separate HWND. The pinned launcher covered its title bar and most of its content. The stock egui launcher also covered its 642 × 485 native Settings under the same fixture. Both captures showed the underlying launcher where Settings was covered. Native Settings must stay usable while overlapping the visible launcher, so the runtime candidate was withheld pending a window-level policy that preserves the established independent tool lifecycle.
+
+### Stock placement controls
+
+On December 1, 2026 the same 1516 × 937 dark stock launcher and disposable settings opened attached Settings. Settings Search for `follow mouse` revealed that control inside Launcher Window & Appearance. The [stock placement capture](egui/launcher-placement.jpg) shows Follow mouse, enabled static position, the inline X/Y/W/H tuple, and the fixed whole-editor footer. The settings values were unchanged.
