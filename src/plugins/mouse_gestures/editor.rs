@@ -79,6 +79,7 @@ pub enum GestureEdit {
     Delete { index: usize, expected: GestureEntry },
     DeleteBinding { index: usize, expected: GestureEntry, binding: usize },
     Rename { index: usize, expected: GestureEntry, label: String },
+    DirectionMode { index: usize, expected: GestureEntry, mode: DirMode },
     Tokens { index: usize, expected: GestureEntry, tokens: String },
     Recording { index: usize, expected: GestureEntry, tokens: String, stroke: Vec<[i16; 2]> },
     ClearStroke { index: usize, expected: GestureEntry },
@@ -106,10 +107,12 @@ fn decode(path: &Path, bytes: Option<&[u8]>) -> anyhow::Result<GestureDb> {
     }
 }
 
-fn validate_four_direction_tokens(db: &GestureDb, index: usize, tokens: &str) -> anyhow::Result<()> {
+fn validate_direction_tokens(db: &GestureDb, index: usize, tokens: &str) -> anyhow::Result<()> {
     let row = &db.gestures[index];
-    anyhow::ensure!(row.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
-    anyhow::ensure!(tokens.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')), "Use only U, D, L and R directions");
+    match row.dir_mode {
+        DirMode::Four => anyhow::ensure!(tokens.bytes().all(|c| matches!(c, b'U' | b'D' | b'L' | b'R')), "Use only U, D, L and R directions"),
+        DirMode::Eight => anyhow::ensure!(tokens.bytes().all(|c| matches!(c, b'1'..=b'4' | b'6'..=b'9')), "Use only 1, 2, 3, 4, 6, 7, 8 and 9 directions"),
+    }
     let duplicate = !tokens.is_empty() && row.enabled && db.gestures.iter().enumerate().any(
         |(i, other)| i != index && other.enabled && other.dir_mode == row.dir_mode && other.tokens == tokens,
     );
@@ -123,7 +126,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::DirectionMode { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
@@ -138,9 +141,12 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             anyhow::ensure!(!label.trim().is_empty(), "Gesture name cannot be empty");
             db.gestures[index].label = label;
         }
+        GestureEdit::DirectionMode { mode, .. } => {
+            db.gestures[index].dir_mode = mode;
+        }
         GestureEdit::Tokens { tokens, .. } => {
             let tokens = tokens.trim().to_ascii_uppercase();
-            validate_four_direction_tokens(db, index, &tokens)?;
+            validate_direction_tokens(db, index, &tokens)?;
             if db.gestures[index].tokens != tokens {
                 db.gestures[index].tokens = tokens;
                 db.gestures[index].stroke.clear();
@@ -148,7 +154,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         }
         GestureEdit::Recording { tokens, stroke, .. } => {
             anyhow::ensure!(!tokens.is_empty() && stroke.len() >= 2, "Draw a recognizable gesture first");
-            validate_four_direction_tokens(db, index, &tokens)?;
+            validate_direction_tokens(db, index, &tokens)?;
             crate::mouse_gestures::recorder::apply_recording(&mut db.gestures[index], &tokens, stroke);
         }
         GestureEdit::ClearStroke { .. } => db.gestures[index].stroke.clear(),
@@ -320,6 +326,82 @@ mod tests {
     use super::{apply_edit, BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
+
+    #[test]
+    fn checked_direction_mode_updates_only_the_exact_row_mode() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let row = &mut db.gestures[0];
+        row.label = "Existing imported gesture".into();
+        row.tokens = "LR".into();
+        row.stroke = vec![[0, 0], [20, 0]];
+        row.enabled = false;
+        row.bindings.push(BindingEntry {
+            label: "Existing action".into(),
+            kind: BindingKind::ToggleLauncher,
+            action: String::new(),
+            args: None,
+            enabled: true,
+        });
+        let before = db.clone();
+        let change = |index| GestureEdit::DirectionMode {
+            index,
+            expected: before.gestures[0].clone(),
+            mode: DirMode::Eight,
+        };
+        assert!(apply_edit(&mut db, change(1)).is_err());
+        assert_eq!(db, before);
+        apply_edit(&mut db, change(0)).unwrap();
+        let mut expected = before.clone();
+        expected.gestures[0].dir_mode = DirMode::Eight;
+        assert_eq!(db, expected);
+        assert!(apply_edit(&mut db, change(0)).is_err());
+        assert_eq!(db, expected);
+    }
+
+    #[test]
+    fn eight_way_manual_and_recorded_directions_validate_in_the_current_mode() {
+        let mut db = GestureDb::default();
+        for _ in 0..3 {
+            apply_edit(&mut db, GestureEdit::Add).unwrap();
+        }
+        db.gestures[0].dir_mode = DirMode::Eight;
+        db.gestures[0].stroke = vec![[0, 0], [20, 0]];
+        db.gestures[1].tokens = "9".into();
+        db.gestures[2].dir_mode = DirMode::Eight;
+        db.gestures[2].tokens = "7".into();
+        let before = db.clone();
+        let tokens = |text: &str| GestureEdit::Tokens {
+            index: 0,
+            expected: before.gestures[0].clone(),
+            tokens: text.into(),
+        };
+        for invalid in ["R", "5", "0", "7"] {
+            assert!(apply_edit(&mut db, tokens(invalid)).is_err());
+            assert_eq!(db, before);
+        }
+        apply_edit(&mut db, tokens(" 9 ")).unwrap();
+        assert_eq!(db.gestures[0].tokens, "9");
+        assert!(db.gestures[0].stroke.is_empty());
+
+        let after_manual = db.clone();
+        let stroke = vec![[0, 0], [20, 20]];
+        let recording = |text: &str| GestureEdit::Recording {
+            index: 0,
+            expected: after_manual.gestures[0].clone(),
+            tokens: text.into(),
+            stroke: stroke.clone(),
+        };
+        for invalid in ["D", "5", "7"] {
+            assert!(apply_edit(&mut db, recording(invalid)).is_err());
+            assert_eq!(db, after_manual);
+        }
+        apply_edit(&mut db, recording("3")).unwrap();
+        assert_eq!(db.gestures[0].tokens, "3");
+        assert_eq!(db.gestures[0].stroke, stroke);
+        assert_eq!(db.gestures[1..], before.gestures[1..]);
+    }
 
     #[test]
     fn checked_recording_commits_tokens_and_stroke_together() {

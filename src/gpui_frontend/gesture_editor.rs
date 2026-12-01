@@ -5,11 +5,20 @@ mod bind_action;
 mod query_picker;
 mod recorder;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::mouse_gestures::db::BindingKind;
+use multi_launcher::mouse_gestures::engine::DirMode;
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::mouse_gestures::{BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
+
+fn direction_tokens_hint(mode: DirMode) -> &'static str {
+    match mode {
+        DirMode::Four => "Directions: U D L R",
+        DirMode::Eight => "Directions: 1 2 3 4 6 7 8 9",
+    }
+}
 
 fn binding_enabled_content(
     label: &'static str,
@@ -246,7 +255,7 @@ impl GestureEditor {
             body_scroll: ScrollHandle::new(), collapsed: false, initial_size,
             initial_size_applied: false, return_focus: None, row_enabled_focus: cx.focus_handle(),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Gesture name")),
-            tokens: cx.new(|cx| InputState::new(window, cx).placeholder("Directions: U D L R")),
+            tokens: cx.new(|cx| InputState::new(window, cx).placeholder(direction_tokens_hint(DirMode::Four))),
             binding: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query")),
             execute_label: cx.new(|cx| InputState::new(window, cx).placeholder("Executable binding name")),
@@ -455,7 +464,10 @@ impl GestureEditor {
             self.query.update(cx, |input, cx| input.set_value(binding.map_or("", |item| item.action.as_str()), window, cx));
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Directions | RowProjection::Recording { .. }) {
-            self.tokens.update(cx, |input, cx| input.set_value(&row.tokens, window, cx));
+            self.tokens.update(cx, |input, cx| {
+                input.set_placeholder(direction_tokens_hint(row.dir_mode), window, cx);
+                input.set_value(&row.tokens, window, cx);
+            });
         }
         if matches!(projection, RowProjection::Selection | RowProjection::Execute | RowProjection::Bindings) {
             let executable = self.selected_execute.and_then(|index| row.bindings.get(index));
@@ -763,6 +775,7 @@ impl GestureEditor {
             _ => None,
         };
         let renamed = matches!(edit, Some(GestureEdit::Rename { .. }));
+        let mode_changed = matches!(edit, Some(GestureEdit::DirectionMode { .. }));
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
@@ -863,6 +876,9 @@ impl GestureEditor {
                                     Some(RowProjection::Selection)
                                 } else if let Some(removed) = removed_binding {
                                     view.adjust_binding_selection_after_removal(removed)
+                                } else if mode_changed {
+                                    view.recording_preview = None;
+                                    Some(RowProjection::Directions)
                                 } else if directions {
                                     Some(RowProjection::Directions)
                                 } else if recorded {
@@ -893,6 +909,7 @@ impl GestureEditor {
                                 };
                             }
                             if row_enabled { view.status = Some("Gesture enabled setting saved.".into()); }
+                            if mode_changed { view.status = Some("Direction mode saved.".into()); }
                             if renamed { view.renaming = false; view.rename_draft = None; }
                         }
                         Ok((Ok(_), _)) => {
@@ -1171,7 +1188,8 @@ impl GestureEditor {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let four_way = row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four;
+        let four_way = row.dir_mode == DirMode::Four;
+        panel = panel.child(self.render_direction_mode(index, &row, busy, cx));
         for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (!editable_query(binding) && !editable_executable(binding))) {
             let edit = self.render_existing_binding_edit(index, &row, binding_index, busy, cx);
             let label = if edit.is_some() { binding.label.clone() } else { format!("{} (read-only)", binding.label) };
@@ -1183,12 +1201,11 @@ impl GestureEditor {
                     .child(self.render_remove_binding(index, &row, binding_index, busy, false, cx)),
             );
         }
+        panel = panel.child(self.render_recorder(index, &row, busy, cx));
+        panel = panel.child(self.render_direction_tokens(index, &row, busy, cx));
         if four_way {
-            panel = panel.child(self.render_recorder(index, &row, busy, cx));
-            panel = self.render_directions_and_query(panel, index, &row, busy, cx);
+            panel = self.render_query_bindings(panel, index, &row, busy, cx);
             panel = self.render_executable(panel, index, row, busy, cx);
-        } else {
-            panel = panel.child(Label::new("This direction mode is read-only."));
         }
         panel
     }
@@ -1281,14 +1298,53 @@ impl GestureEditor {
     }
 
     #[inline(never)]
-    fn render_directions_and_query(
+    fn render_direction_mode(
         &self,
-        mut panel: Stateful<Div>,
         index: usize,
         row: &multi_launcher::mouse_gestures::db::GestureEntry,
         busy: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
+        let current = row.dir_mode;
+        let caption = match current { DirMode::Four => "4-way", DirMode::Eight => "8-way" };
+        let expected = row.clone();
+        let mount = self.mount.clone();
+        let weak = cx.entity().downgrade();
+        div().flex().items_center().gap_2()
+            .child(Label::new("Direction mode"))
+            .child(Button::new("gesture-direction-mode").label(caption)
+                .accessibility_label(format!("Direction mode, {caption}"))
+                .disabled(busy || self.dirty(cx))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (mode, label) in [(DirMode::Four, "4-way"), (DirMode::Eight, "8-way")] {
+                        let weak = weak.clone();
+                        let mount = mount.clone();
+                        let expected = expected.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(mode == current)
+                            .on_click(move |_, window, app| {
+                                let _ = weak.update(app, |view, cx| {
+                                    if mode == current || view.dirty(cx) || !mount.is_current()
+                                        || !mount.matches(&view.mount) || view.selected != Some(index)
+                                        || view.selected_basis.as_ref() != Some(&expected)
+                                    { return; }
+                                    view.run(Some(GestureEdit::DirectionMode {
+                                        index, expected: expected.clone(), mode,
+                                    }), window, cx);
+                                });
+                            }));
+                    }
+                    menu
+                }))
+    }
+
+    #[inline(never)]
+    fn render_direction_tokens(
+        &self,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let expected = row.clone();
         let token_mount = self.mount.clone();
         let save_directions = Button::new("gesture-save-tokens").label("Save directions").disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
@@ -1296,11 +1352,25 @@ impl GestureEditor {
             let tokens = view.tokens.read(cx).value().to_string();
             view.run(Some(GestureEdit::Tokens { index, expected: expected.clone(), tokens }), window, cx);
         }));
-        panel = panel.child(div().flex().items_center().gap_2()
+        div().flex().items_center().gap_2()
             .child(div().flex_1().min_w(px(0.0)).child(
-                Input::new(&self.tokens).readonly(busy).aria_label("Four direction tokens"),
+                Input::new(&self.tokens).readonly(busy).aria_label(match row.dir_mode {
+                    DirMode::Four => "Four direction tokens",
+                    DirMode::Eight => "Eight direction tokens",
+                }),
             ))
-            .child(save_directions));
+            .child(save_directions)
+    }
+
+    #[inline(never)]
+    fn render_query_bindings(
+        &self,
+        mut panel: Stateful<Div>,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let binding = self.selected_query;
         let query_mount = self.mount.clone();
         let query_row = row.clone();

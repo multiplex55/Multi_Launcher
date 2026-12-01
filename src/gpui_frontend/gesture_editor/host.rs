@@ -4,15 +4,6 @@ use gpui_kit::base::input::{InputTransferReceipt, ValidatedInputTransfer};
 
 pub(in crate::gpui_frontend) const KEY: &str = "mouse-gestures";
 const INPUT_COUNT: usize = 7;
-const PLACEHOLDERS: [&str; INPUT_COUNT] = [
-    "Gesture name",
-    "Directions: U D L R",
-    "Binding name",
-    "Search query",
-    "Executable binding name",
-    "Absolute executable path",
-    "Arguments",
-];
 type Inputs = [Entity<InputState>; INPUT_COUNT];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,12 +64,12 @@ fn prepare_inputs(source: &Inputs, window: &mut Window, cx: &mut App) -> Inputs 
     std::array::from_fn(|index| {
         let old = source[index].read(cx);
         let value = old.value();
-        let readonly = old.presentation().is_readonly();
+        let presentation = old.presentation();
         cx.new(|cx| {
             let mut input = InputState::new(window, cx)
-                .placeholder(PLACEHOLDERS[index])
+                .placeholder(presentation.placeholder().clone())
                 .default_value(value);
-            input.set_readonly(readonly, cx);
+            input.set_readonly(presentation.is_readonly(), cx);
             input
         })
     })
