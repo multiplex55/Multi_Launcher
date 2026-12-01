@@ -13,15 +13,35 @@ pub(super) const WAIT: &str = "Wait for Search and Launcher settings to finish."
 enum SettingRow {
     Checkbox(Target, Field, &'static str),
     Number(Target, usize, &'static str),
+    NumberGroup(&'static [(Target, usize, &'static str, &'static str)]),
 }
 
 impl SettingRow {
-    fn target(self) -> Target {
+    fn contains(self, target: Target) -> bool {
         match self {
-            Self::Checkbox(target, ..) | Self::Number(target, ..) => target,
+            Self::Checkbox(row_target, ..) | Self::Number(row_target, ..) => row_target == target,
+            Self::NumberGroup(fields) => fields.iter().any(|(field_target, ..)| *field_target == target),
+        }
+    }
+
+    fn number_input(self, target: Target) -> Option<usize> {
+        match self {
+            Self::Number(row_target, input, _) if row_target == target => Some(input),
+            Self::NumberGroup(fields) => fields
+                .iter()
+                .find(|(field_target, ..)| *field_target == target)
+                .map(|(_, input, ..)| *input),
+            _ => None,
         }
     }
 }
+
+const STATIC_GEOMETRY_FIELDS: &[(Target, usize, &str, &str)] = &[
+    (Target::StaticX, 4, "X", "Static position X"),
+    (Target::StaticY, 5, "Y", "Static position Y"),
+    (Target::StaticWidth, 6, "W", "Static window width"),
+    (Target::StaticHeight, 7, "H", "Static window height"),
+];
 
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
@@ -30,7 +50,7 @@ pub(super) enum Projection {
 }
 
 fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
-    use SettingRow::{Checkbox, Number};
+    use SettingRow::{Checkbox, Number, NumberGroup};
     let rows: &[SettingRow] = match projection {
         Projection::Search => &[
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
@@ -45,15 +65,12 @@ fn rendered_settings_rows(projection: Projection, grid: bool, static_geometry: b
         Projection::Launcher => &[
         Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
         Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
-        Number(Target::StaticX, 4, "Static position X"),
-        Number(Target::StaticY, 5, "Static position Y"),
-        Number(Target::StaticWidth, 6, "Static window width"),
-        Number(Target::StaticHeight, 7, "Static window height"),
+        NumberGroup(STATIC_GEOMETRY_FIELDS),
         ],
     };
-    rows.iter().copied().filter(move |row| match row.target() {
-        Target::Columns | Target::Respect => grid,
-        Target::StaticX | Target::StaticY | Target::StaticWidth | Target::StaticHeight => static_geometry,
+    rows.iter().copied().filter(move |row| match row {
+        Number(Target::Columns, ..) | Checkbox(Target::Respect, ..) => grid,
+        NumberGroup(_) => static_geometry,
         _ => true,
     })
 }
@@ -401,12 +418,14 @@ impl SearchSettings {
             _ => return false,
         };
         let rows = rendered_settings_rows(projection, draft.grid, !draft.follow_mouse && draft.static_enabled);
-        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.target() == target) else {
+        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.contains(target)) else {
             return false;
         };
         let focus = match row {
             SettingRow::Checkbox(_, field, _) => self.checkbox_focus.get(&field).cloned(),
-            SettingRow::Number(_, input, _) => Some(self.inputs[input].focus_handle(cx)),
+            SettingRow::Number(..) | SettingRow::NumberGroup(..) => row
+                .number_input(target)
+                .map(|input| self.inputs[input].focus_handle(cx)),
         };
         let Some(focus) = focus else {
             return false;
@@ -1102,6 +1121,35 @@ impl SearchSettings {
                                 Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label),
                             )),
                     ),
+                    SettingRow::NumberGroup(fields) => {
+                        let mut group = div()
+                            .id("settings-static-geometry-row")
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .w_full();
+                        for &(_, index, short_label, accessible_label) in fields {
+                            group = group.child(
+                                div()
+                                    .id(("settings-static-geometry-field", index))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(Label::new(short_label))
+                                    .child(
+                                        div().w(px(76.0)).child(
+                                            Input::new(&self.inputs[index])
+                                                .with_size(Size::Small)
+                                                .readonly(busy)
+                                                .aria_label(accessible_label),
+                                        ),
+                                    ),
+                            );
+                        }
+                        panel.child(group)
+                    }
                     SettingRow::Checkbox(_, field, label) => panel.child(
                         self.render_checkbox(field, label, draft, busy, cx),
                     ),
@@ -1205,11 +1253,36 @@ mod tests {
                 }
                 for (projection, expected) in [(Projection::Search, expected_search), (Projection::Launcher, expected_window)] {
                     let actual: Vec<_> = rendered_settings_rows(projection, grid, static_geometry)
-                        .map(SettingRow::target).collect();
+                        .flat_map(|row| match row {
+                            SettingRow::Checkbox(target, ..) | SettingRow::Number(target, ..) => vec![target],
+                            SettingRow::NumberGroup(fields) => fields.iter().map(|(target, ..)| *target).collect(),
+                        })
+                        .collect();
                     assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn launcher_geometry_targets_share_one_scroll_row_and_keep_distinct_inputs() {
+        use super::{Projection, SettingRow, Target, rendered_settings_rows};
+        use Target::*;
+
+        let rows: Vec<_> = rendered_settings_rows(Projection::Launcher, false, true).collect();
+        for (target, input) in [(StaticX, 4), (StaticY, 5), (StaticWidth, 6), (StaticHeight, 7)] {
+            let found = rows.iter().copied().enumerate()
+                .find(|(_, row)| row.contains(target))
+                .and_then(|(index, row)| row.number_input(target).map(|input| (index, input)));
+            assert_eq!(found, Some((2, input)));
+        }
+        assert_eq!(rows.iter().filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(), 1);
+        assert!(rendered_settings_rows(Projection::Launcher, false, false)
+            .all(|row| !matches!(row, SettingRow::NumberGroup(_))));
+        assert_eq!(
+            rendered_settings_rows(Projection::Search, false, true).filter(|row| matches!(row, SettingRow::NumberGroup(_))).count(),
+            0,
+        );
     }
 
     use super::{
