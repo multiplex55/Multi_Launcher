@@ -20,6 +20,7 @@ pub struct GestureEditorSnapshot {
 pub enum QueryBindingTarget {
     Create { enabled: bool },
     CreateAndShow { enabled: bool },
+    CreateAndExecute { enabled: bool },
     Edit(usize),
 }
 
@@ -109,8 +110,9 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             let (kind, enabled) = match target {
                 QueryBindingTarget::Create { enabled } => (BindingKind::SetQuery, enabled),
                 QueryBindingTarget::CreateAndShow { enabled } => (BindingKind::SetQueryAndShow, enabled),
+                QueryBindingTarget::CreateAndExecute { enabled } => (BindingKind::SetQueryAndExecute, enabled),
                 QueryBindingTarget::Edit(binding) => {
-                    anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| matches!(entry.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)), "Binding changed or is not an editable query binding");
+                    anyhow::ensure!(row.bindings.get(binding).is_some_and(|entry| entry.kind.uses_query()), "Binding changed or is not an editable query binding");
                     row.bindings[binding].label = label;
                     row.bindings[binding].action = query;
                     return Ok(());
@@ -438,6 +440,49 @@ mod tests {
         assert_eq!(binding.label, "Updated");
         assert_eq!(binding.action, "  exact query  ");
         assert!(!binding.enabled);
+    }
+
+    #[test]
+    fn creating_and_editing_query_and_execute_preserves_exact_query_and_binding_state() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let sibling = BindingEntry {
+            label: "Keep query".into(),
+            kind: BindingKind::SetQuery,
+            action: "original".into(),
+            args: None,
+            enabled: true,
+        };
+        db.gestures[0].bindings.push(sibling.clone());
+        let before_add = db.gestures[0].clone();
+        apply_edit(&mut db, GestureEdit::SetQuery {
+            index: 0,
+            expected: before_add.clone(),
+            target: QueryBindingTarget::CreateAndExecute { enabled: false },
+            label: "Open Help".into(),
+            query: "  help  ".into(),
+        }).unwrap();
+        let added = db.gestures[0].clone();
+        assert_eq!(added.bindings[1].action, "  help  ");
+        assert_eq!(added.bindings[1].kind, BindingKind::SetQueryAndExecute);
+        assert!(added.bindings[1].args.is_none() && !added.bindings[1].enabled);
+
+        let edit = |expected| GestureEdit::SetQuery {
+            index: 0,
+            expected,
+            target: QueryBindingTarget::Edit(1),
+            label: "Open Hash".into(),
+            query: "  hash  ".into(),
+        };
+        assert!(apply_edit(&mut db, edit(before_add)).is_err());
+        assert_eq!(db.gestures[0], added);
+        apply_edit(&mut db, edit(added)).unwrap();
+        let bindings = &db.gestures[0].bindings;
+        assert_eq!(bindings[0], sibling);
+        assert_eq!(bindings[1].kind, BindingKind::SetQueryAndExecute);
+        assert_eq!(bindings[1].label, "Open Hash");
+        assert_eq!(bindings[1].action, "  hash  ");
+        assert!(!bindings[1].enabled);
     }
 
     #[test]

@@ -259,21 +259,21 @@ impl BindAction {
         let expected = self.expected.clone();
         let edit = match selected {
             BindingKind::ToggleLauncher => GestureEdit::AddToggleLauncher { index, expected, label, enabled },
-            BindingKind::SetQuery | BindingKind::SetQueryAndShow => {
+            _ => {
+                let target = match selected {
+                    BindingKind::SetQuery => QueryBindingTarget::Create { enabled },
+                    BindingKind::SetQueryAndShow => QueryBindingTarget::CreateAndShow { enabled },
+                    BindingKind::SetQueryAndExecute => QueryBindingTarget::CreateAndExecute { enabled },
+                    _ => return,
+                };
                 let query = self.query.read(cx).value().to_string();
                 if query.trim().is_empty() || query.contains(['\r', '\n']) {
                     self.validation = Some("Enter a nonempty, single-line query.");
                     cx.notify();
                     return;
                 }
-                let target = if selected == BindingKind::SetQueryAndShow {
-                    QueryBindingTarget::CreateAndShow { enabled }
-                } else {
-                    QueryBindingTarget::Create { enabled }
-                };
                 GestureEdit::SetQuery { index, expected, target, label, query }
             }
-            _ => return,
         };
         if let Some(manager) = self.manager.upgrade() {
             let authority = self.authority(cx);
@@ -322,6 +322,7 @@ impl Render for BindAction {
         let types = [
             (BindingKind::SetQuery, "Set query"),
             (BindingKind::SetQueryAndShow, "Set query + show"),
+            (BindingKind::SetQueryAndExecute, "Set query + execute"),
             (BindingKind::ToggleLauncher, "Toggle launcher"),
         ];
         let title = div().flex().items_center().px_2().py_1()
@@ -358,7 +359,7 @@ impl Render for BindAction {
                             });
                         }
                     })))
-            .when(selected != BindingKind::ToggleLauncher, |form| {
+            .when(selected.uses_query(), |form| {
                 form.child(div().flex().items_center().gap_2()
                     .child(div().w(px(48.0)).flex_shrink_0().child(Label::new("Query")))
                     .child(div().flex_1().min_w(px(0.0))
@@ -372,8 +373,11 @@ impl Render for BindAction {
                         *enabled = state == CheckboxState::Checked;
                         cx.notify();
                     });
-                }));
-        if selected != BindingKind::ToggleLauncher {
+                }))
+            .when(selected == BindingKind::SetQueryAndExecute, |form| {
+                form.child(Label::new(QUERY_EXECUTE_SCOPE))
+            });
+        if selected.uses_query() {
             let manager = self.manager.clone();
             let authority = self.authority(cx);
             let index = self.index;

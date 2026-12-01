@@ -138,9 +138,10 @@ enum RowProjection {
 }
 
 fn editable_query(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
-    use multi_launcher::mouse_gestures::db::BindingKind;
-    matches!(binding.kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow)
+    binding.kind.uses_query()
 }
+
+const QUERY_EXECUTE_SCOPE: &str = "Runs the first result only for Hash Generator or Command Help.";
 
 fn editable_executable(binding: &multi_launcher::mouse_gestures::db::BindingEntry) -> bool {
     multi_launcher::plugins::mouse_gestures::gesture_executable(binding).is_some()
@@ -741,7 +742,7 @@ impl GestureEditor {
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
         let new_query = matches!(edit, Some(GestureEdit::SetQuery {
-            target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. },
+            target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. } | QueryBindingTarget::CreateAndExecute { .. },
             ..
         }));
         let row_enabled = matches!(edit, Some(GestureEdit::Enabled { .. }));
@@ -1281,10 +1282,13 @@ impl GestureEditor {
         let query_row = row.clone();
         panel = panel.child(Input::new(&self.binding).readonly(busy).aria_label("Binding name"));
         panel = panel.child(Input::new(&self.query).readonly(busy).aria_label("Set query"));
-        let save_label = if row.bindings[binding_index].kind == multi_launcher::mouse_gestures::db::BindingKind::SetQueryAndShow {
-            "Save Set Query and Show"
-        } else {
-            "Save Set Query"
+        let save_label = match row.bindings[binding_index].kind {
+            BindingKind::SetQueryAndShow => "Save Set Query and Show",
+            BindingKind::SetQueryAndExecute => {
+                panel = panel.child(Label::new(QUERY_EXECUTE_SCOPE));
+                "Save Set Query and Execute"
+            }
+            _ => "Save Set Query",
         };
         panel = panel.child(Button::new("gesture-save-query").label(save_label).disabled(busy).on_click(cx.listener(move |view, _, window, cx| {
             if !query_mount.is_current() || !query_mount.matches(&view.mount) || view.selected != Some(index) || view.selected_basis.as_ref() != Some(&query_row) || view.selected_query != binding { return; }

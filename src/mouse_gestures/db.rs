@@ -24,6 +24,12 @@ pub enum BindingKind {
     ToggleLauncher,
 }
 
+impl BindingKind {
+    pub fn uses_query(self) -> bool {
+        matches!(self, Self::SetQuery | Self::SetQueryAndShow | Self::SetQueryAndExecute)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BindingEntry {
     pub label: String,

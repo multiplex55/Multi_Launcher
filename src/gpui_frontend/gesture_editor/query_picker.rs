@@ -136,7 +136,7 @@ impl QueryPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, append_query_args, matches_filter, query_from_command};
+    use super::{Action, BindingKind, ChoiceState, append_query_args, matches_filter, query_from_command};
 
     #[test]
     fn gesture_query_picker_admits_only_exact_single_line_queries() {
@@ -155,6 +155,24 @@ mod tests {
             assert!(query_from_command(&action).is_none(), "{invalid:?}");
         }
     }
+
+    #[test]
+    fn gesture_query_picker_rechecks_execute_kind_and_enabled_draft() {
+        let choice = |kind, enabled| ChoiceState {
+            category: "hash".into(),
+            filter: String::new(),
+            args: "  option  ".into(),
+            kind,
+            enabled,
+            label: "Current draft".into(),
+            query: "current query".into(),
+        };
+        let execute = BindingKind::SetQueryAndExecute;
+        assert!(execute.uses_query());
+        assert!(choice(execute, false) == choice(execute, false));
+        assert!(choice(execute, false) != choice(BindingKind::SetQueryAndShow, false));
+        assert!(choice(execute, false) != choice(execute, true));
+    }
 }
 
 #[derive(Clone)]
@@ -168,7 +186,7 @@ pub(super) struct QueryFields {
 impl QueryFields {
     fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
         let kind = *self.kind.read(cx);
-        if !matches!(kind, BindingKind::SetQuery | BindingKind::SetQueryAndShow) {
+        if !kind.uses_query() {
             return None;
         }
         Some(ChoiceState {
