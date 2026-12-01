@@ -41,6 +41,103 @@ struct PaintedDraft {
     preview_issue: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewPlacement {
+    row: i32,
+    col: i32,
+    row_span: u8,
+    col_span: u8,
+}
+
+impl PreviewPlacement {
+    fn between(start: (u8, u8), end: (u8, u8)) -> Self {
+        Self {
+            row: i32::from(start.0.min(end.0)),
+            col: i32::from(start.1.min(end.1)),
+            row_span: start.0.abs_diff(end.0) + 1,
+            col_span: start.1.abs_diff(end.1) + 1,
+        }
+    }
+
+    fn from_slot(slot: &PaintedSlot) -> Self {
+        Self {
+            row: slot.row,
+            col: slot.col,
+            row_span: slot.row_span.max(1),
+            col_span: slot.col_span.max(1),
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        let end = |start: i32, span| start.saturating_add(i32::from(span));
+        self.row < end(other.row, other.row_span)
+            && other.row < end(self.row, self.row_span)
+            && self.col < end(other.col, other.col_span)
+            && other.col < end(self.col, self.col_span)
+    }
+
+    fn rejection(self, draft: &PaintedDraft, selected: SlotToken) -> Option<&'static str> {
+        let rows = i32::from(draft.grid.rows);
+        let cols = i32::from(draft.grid.cols);
+        if self.row + i32::from(self.row_span) > rows || self.col + i32::from(self.col_span) > cols
+        {
+            return Some("Placement exceeds the Dashboard grid.");
+        }
+        draft
+            .slots
+            .iter()
+            .filter(|slot| slot.token != selected && slot.row >= 0 && slot.col >= 0)
+            .any(|slot| self.overlaps(Self::from_slot(slot)))
+            .then_some("Placement overlaps another Dashboard slot.")
+    }
+}
+
+fn preview_cell(bounds: Bounds<Pixels>, point: Point<Pixels>, rows: u8, cols: u8) -> (u8, u8) {
+    let offset = point - bounds.origin;
+    let index = |fraction: f32, cells: u8| {
+        (fraction * f32::from(cells)).clamp(0.0, f32::from(cells.saturating_sub(1))) as u8
+    };
+    (
+        index(offset.y / bounds.size.height, rows),
+        index(offset.x / bounds.size.width, cols),
+    )
+}
+
+impl PaintedDraft {
+    fn slot_at(&self, cell: (u8, u8)) -> Option<SlotToken> {
+        let cell = PreviewPlacement::between(cell, cell);
+        self.slots
+            .iter()
+            .rev()
+            .find(|slot| {
+                slot.row >= 0 && slot.col >= 0 && cell.overlaps(PreviewPlacement::from_slot(slot))
+            })
+            .map(|slot| slot.token)
+    }
+}
+
+struct PreviewPointer {
+    authority: HostAuthority,
+    revision: u64,
+    selected: Option<SlotToken>,
+    pressed_slot: Option<SlotToken>,
+    bounds: Bounds<Pixels>,
+    pressed: Point<Pixels>,
+    dragging: bool,
+    preview: Option<(PreviewPlacement, bool)>,
+    _blur: Subscription,
+    _activation: Subscription,
+}
+
+fn preview_selection_is_current(
+    revision: u64,
+    current_revision: u64,
+    selected: Option<SlotToken>,
+    current_selection: Option<SlotToken>,
+) -> bool {
+    revision == current_revision && selected == current_selection
+}
+
 fn adjusted_coordinate(value: i32, delta: i32, minimum: i32) -> i32 {
     value.saturating_add(delta).max(minimum)
 }
@@ -129,6 +226,8 @@ pub(super) struct Editor {
     selected: Option<SlotToken>,
     add_expanded: bool,
     show_preview: bool,
+    preview_pointer: Option<PreviewPointer>,
+    preview_error: Option<&'static str>,
     swap: Option<SlotToken>,
     dirty: bool,
     pub(super) busy: bool,
@@ -173,6 +272,8 @@ impl Editor {
             selected: None,
             add_expanded: false,
             show_preview: false,
+            preview_pointer: None,
+            preview_error: None,
             swap: None,
             dirty: false,
             busy: false,
@@ -227,6 +328,7 @@ impl Editor {
         self.rehosting || self.busy || (self.open && (self.dirty || self.unverified))
     }
     pub(super) fn revoke(&mut self) {
+        self.preview_pointer = None;
         if let Some(lease) = &self.lease {
             lease.store(false, Ordering::Release);
         }
@@ -309,6 +411,7 @@ impl Editor {
         let source = self.mount.clone();
         let target = !self.popout;
         self.transfer_source = Some(authority);
+        self.preview_pointer = None;
         self.rehosting = true;
         let root = self.root.clone();
         window.defer(cx, move |_, app| {
@@ -385,6 +488,8 @@ impl Editor {
         if self.busy {
             return;
         }
+        self.preview_pointer = None;
+        self.preview_error = None;
         let Some(root) = self.root.upgrade() else {
             return;
         };
@@ -658,6 +763,8 @@ impl Editor {
         self.last_closed_mount = Some(self.mount.clone());
         self.last_close_owned_focus = focused;
         self.open = false;
+        self.preview_pointer = None;
+        self.preview_error = None;
         self.owner.retire();
         self.draft = None;
         self.dirty = false;
@@ -688,6 +795,8 @@ impl Editor {
         {
             return;
         }
+        self.preview_pointer = None;
+        self.preview_error = None;
         let Some(draft) = self.draft.clone() else {
             return;
         };
@@ -819,51 +928,171 @@ impl Editor {
         controls
     }
 
-    fn drop_preview_slot(
+    fn begin_preview_pointer(
         &mut self,
+        receipt: &utility_mount::MountReceipt,
+        revision: u64,
         bounds: Bounds<Pixels>,
-        drag: &PreviewDrag,
+        position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_preview_pointer(cx);
         if !self.show_preview
-            || !self.mount_is_current(&drag.receipt)
-            || self.revision != drag.revision
+            || !self.mount_is_current(receipt)
+            || self.revision != revision
+            || self.busy
+            || self.unverified
+            || !self.current(window, cx)
+            || window.has_active_dialog(cx)
             || bounds.size.width <= px(0.0)
             || bounds.size.height <= px(0.0)
+            || !bounds.contains(&position)
         {
             return;
         }
-        let Some(origin) = drag.origin.get() else {
+        let (Some(authority), Some(draft)) = (self.host_authority(cx), self.painted.as_ref())
+        else {
             return;
         };
-        let delta = window.mouse_position() - origin;
-        let Some(draft) = self.painted.as_ref() else {
-            return;
-        };
-        let Some(slot) = draft.slots.iter().find(|slot| slot.token == drag.token) else {
-            return;
-        };
-        let row_span = slot.row_span.max(1);
-        let col_span = slot.col_span.max(1);
-        let row = slot
-            .row
-            .saturating_add(
-                (delta.y / bounds.size.height * f32::from(draft.grid.rows)).round() as i32,
-            )
-            .clamp(0, i32::from(draft.grid.rows.saturating_sub(row_span)));
-        let col = slot
-            .col
-            .saturating_add(
-                (delta.x / bounds.size.width * f32::from(draft.grid.cols)).round() as i32,
-            )
-            .clamp(0, i32::from(draft.grid.cols.saturating_sub(col_span)));
-        if (row, col) == (slot.row, slot.col) {
+        let cell = preview_cell(bounds, position, draft.grid.rows, draft.grid.cols);
+        let pressed_slot = draft.slot_at(cell);
+        if self.selected.is_none() && pressed_slot.is_none() {
             return;
         }
-        self.select_slot(drag.token, &drag.receipt, drag.revision, window, cx);
+        if !self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        let blur = cx.on_focus_out(&self.focus, window, |view, _, _, cx| {
+            view.cancel_preview_pointer(cx)
+        });
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.cancel_preview_pointer(cx);
+            }
+        });
+        self.preview_error = None;
+        self.preview_pointer = Some(PreviewPointer {
+            authority,
+            revision,
+            selected: self.selected,
+            pressed_slot,
+            bounds,
+            pressed: position,
+            dragging: false,
+            preview: None,
+            _blur: blur,
+            _activation: activation,
+        });
+        cx.notify();
+    }
+
+    fn cancel_preview_pointer(&mut self, cx: &mut Context<Self>) {
+        if self.preview_pointer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn update_preview_pointer(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        position: Point<Pixels>,
+        release: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut pointer) = self.preview_pointer.take() else {
+            return;
+        };
+        let valid = self.show_preview
+            && !self.busy
+            && !self.unverified
+            && preview_selection_is_current(
+                pointer.revision,
+                self.revision,
+                pointer.selected,
+                self.selected,
+            )
+            && pointer.bounds == bounds
+            && self.current(window, cx)
+            && pointer.authority.owns(self, window)
+            && self.focus.contains_focused(window, cx)
+            && !window.has_active_dialog(cx);
+        let Some(draft) = self.painted.as_ref().filter(|_| valid) else {
+            cx.notify();
+            return;
+        };
+        let cell = preview_cell(bounds, position, draft.grid.rows, draft.grid.cols);
+        pointer.dragging |= (position - pointer.pressed).magnitude() > 2.0;
+        let selected = draft
+            .slots
+            .iter()
+            .find(|slot| Some(slot.token) == pointer.selected);
+        let placement = if pointer.dragging {
+            let start = preview_cell(bounds, pointer.pressed, draft.grid.rows, draft.grid.cols);
+            selected.map(|_| PreviewPlacement::between(start, cell))
+        } else if release && bounds.contains(&position) {
+            let released_slot = draft.slot_at(cell);
+            if let Some(token) = pointer
+                .pressed_slot
+                .filter(|_| pointer.pressed_slot == released_slot)
+            {
+                self.select_slot(
+                    token,
+                    &pointer.authority.mount,
+                    pointer.revision,
+                    window,
+                    cx,
+                );
+                return;
+            }
+            if pointer.pressed_slot.is_none() && released_slot.is_none() {
+                selected.map(|slot| PreviewPlacement {
+                    row: i32::from(cell.0),
+                    col: i32::from(cell.1),
+                    ..PreviewPlacement::from_slot(slot)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let candidate = placement.zip(selected);
+        let rejection =
+            candidate.and_then(|(placement, slot)| placement.rejection(draft, slot.token));
+        if !release {
+            let next = placement.map(|placement| (placement, rejection.is_some()));
+            let redraw = pointer.preview != next;
+            pointer.preview = next;
+            self.preview_pointer = Some(pointer);
+            if redraw {
+                cx.notify();
+            }
+            return;
+        }
+        let Some((placement, slot)) = candidate else {
+            cx.notify();
+            return;
+        };
+        if let Some(error) = rejection {
+            self.preview_error = Some(error);
+            cx.notify();
+            return;
+        }
+        if placement == PreviewPlacement::from_slot(slot) {
+            cx.notify();
+            return;
+        }
+        let token = slot.token;
         self.edit(window, cx, |draft| {
-            draft.set_placement(drag.token, row, col, row_span, col_span)
+            draft.set_placement(
+                token,
+                placement.row,
+                placement.col,
+                placement.row_span,
+                placement.col_span,
+            )
         });
     }
 
@@ -882,6 +1111,8 @@ impl Editor {
             && self.current(window, cx)
             && !window.has_active_dialog(cx)
         {
+            self.preview_pointer = None;
+            self.preview_error = None;
             self.selected = Some(token);
             cx.notify();
         }
@@ -1052,6 +1283,8 @@ impl Editor {
                     && !window.has_active_dialog(cx)
                 {
                     view.show_preview = !view.show_preview;
+                    view.preview_pointer = None;
+                    view.preview_error = None;
                     cx.notify();
                 }
             }));
@@ -1083,7 +1316,21 @@ impl Editor {
                 receipt: self.mount.clone(),
                 revision: self.revision,
                 disabled: self.busy || self.unverified,
+                placement: self
+                    .preview_pointer
+                    .as_ref()
+                    .and_then(|pointer| pointer.preview),
             });
+            if let Some(error) = self.preview_error {
+                let color = appearance::to_hsla(appearance::current(cx).palette.error);
+                preview = preview.child(
+                    div()
+                        .id("dashboard-editor-preview-placement-error")
+                        .role(Role::Status)
+                        .text_color(color)
+                        .child(error),
+                );
+            }
         }
         preview
     }
@@ -1179,13 +1426,7 @@ struct PreviewGrid {
     receipt: utility_mount::MountReceipt,
     revision: u64,
     disabled: bool,
-}
-
-struct PreviewDrag {
-    token: SlotToken,
-    receipt: utility_mount::MountReceipt,
-    revision: u64,
-    origin: Rc<Cell<Option<Point<Pixels>>>>,
+    placement: Option<(PreviewPlacement, bool)>,
 }
 
 impl RenderOnce for PreviewGrid {
@@ -1197,6 +1438,9 @@ impl RenderOnce for PreviewGrid {
         let bounds = Rc::new(RefCell::new(None));
         let measured = bounds.clone();
         let editor = self.editor.clone();
+        let capture_editor = self.editor.clone();
+        let receipt = self.receipt.clone();
+        let revision = self.revision;
         let mut preview = div()
             .id("dashboard-preview-grid")
             .relative()
@@ -1208,18 +1452,60 @@ impl RenderOnce for PreviewGrid {
             .child(
                 canvas(
                     move |bounds, _, _| *measured.borrow_mut() = Some(bounds),
-                    |_, _, _, _| {},
+                    move |bounds, _, window, _| {
+                        let movement_editor = capture_editor.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = movement_editor.update(app, |view, cx| {
+                                    if event.pressed_button == Some(MouseButton::Left) {
+                                        view.update_preview_pointer(
+                                            bounds,
+                                            event.position,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        view.cancel_preview_pointer(cx);
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let _ = capture_editor.update(app, |view, cx| {
+                                    view.update_preview_pointer(
+                                        bounds,
+                                        event.position,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    },
                 )
                 .absolute()
                 .size_full(),
             )
-            .on_drop(move |drag: &PreviewDrag, window, app| {
-                let Some(bounds) = bounds.borrow().clone() else {
+            .capture_any_mouse_down(move |event, window, app| {
+                if event.button != MouseButton::Left {
                     return;
-                };
-                let _ = editor.update(app, |view, cx| {
-                    view.drop_preview_slot(bounds, drag, window, cx)
-                });
+                }
+                if let Some(bounds) = *bounds.borrow() {
+                    let _ = editor.update(app, |view, cx| {
+                        view.begin_preview_pointer(
+                            &receipt,
+                            revision,
+                            bounds,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    });
+                }
             });
         for row in 1..self.rows {
             preview = preview.child(
@@ -1244,6 +1530,24 @@ impl RenderOnce for PreviewGrid {
         for slot in &self.slots {
             preview = preview.child(self.tile(slot, rows, cols, palette));
         }
+        if let Some((placement, conflict)) = self.placement {
+            let color = appearance::to_hsla(if conflict {
+                palette.error
+            } else {
+                palette.success
+            });
+            preview = preview.child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(placement.col as f32 / cols))
+                    .top(gpui::relative(placement.row as f32 / rows))
+                    .w(gpui::relative(f32::from(placement.col_span) / cols))
+                    .h(gpui::relative(f32::from(placement.row_span) / rows))
+                    .bg(color.opacity(0.3))
+                    .border_2()
+                    .border_color(color),
+            );
+        }
         preview
     }
 }
@@ -1261,12 +1565,6 @@ impl PreviewGrid {
         let receipt = self.receipt.clone();
         let revision = self.revision;
         let token = slot.token;
-        let drag = PreviewDrag {
-            token,
-            receipt: receipt.clone(),
-            revision,
-            origin: Rc::new(Cell::new(None)),
-        };
         let border = if self.selected == Some(token) {
             palette.focus
         } else {
@@ -1294,7 +1592,6 @@ impl PreviewGrid {
         if self.disabled {
             return tile;
         }
-        let origin = drag.origin.clone();
         tile.role(Role::Button)
             .aria_label(format!(
                 "Select {} at row {}, column {}",
@@ -1303,14 +1600,12 @@ impl PreviewGrid {
             .tab_index(0)
             .focus(|style| style.border_color(appearance::to_hsla(palette.focus)))
             .cursor(CursorStyle::PointingHand)
-            .on_mouse_down(MouseButton::Left, move |event, _, _| {
-                origin.set(Some(event.position));
-            })
-            .on_drag(drag, |_, _, _, app| app.new(|_| Empty))
-            .on_click(move |_, window, app| {
-                let _ = editor.update(app, |view, cx| {
-                    view.select_slot(token, &receipt, revision, window, cx)
-                });
+            .on_click(move |event, window, app| {
+                if !matches!(event, ClickEvent::Mouse(_)) {
+                    let _ = editor.update(app, |view, cx| {
+                        view.select_slot(token, &receipt, revision, window, cx)
+                    });
+                }
             })
     }
 }
@@ -1761,7 +2056,10 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{adjusted_coordinate, current_provider};
+    use super::{
+        Bounds, DashboardDraft, PaintedDraft, PaintedSlot, PreviewPlacement, adjusted_coordinate,
+        current_provider, point, preview_cell, preview_selection_is_current, px, size,
+    };
     use multi_launcher::plugin::Plugin;
     use multi_launcher::plugins::settings::SettingsPlugin;
     use std::collections::{HashMap, HashSet};
@@ -1771,6 +2069,94 @@ mod tests {
         assert_eq!(adjusted_coordinate(i32::MAX, 1, 0), i32::MAX);
         assert_eq!(adjusted_coordinate(i32::MIN, -1, 0), 0);
         assert_eq!(adjusted_coordinate(1, -1, 1), 1);
+    }
+
+    #[test]
+    fn dashboard_preview_rectangles_are_inclusive_and_clamp_at_edges() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(90.0), px(120.0)));
+        let first = preview_cell(bounds, point(px(45.0), px(56.0)), 4, 3);
+        let last = preview_cell(bounds, point(px(200.0), px(110.0)), 4, 3);
+        assert_eq!(first, (1, 1));
+        assert_eq!(last, (3, 2));
+        assert_eq!(preview_cell(bounds, point(px(0.0), px(0.0)), 4, 3), (0, 0));
+        let expected = PreviewPlacement {
+            row: 1,
+            col: 1,
+            row_span: 3,
+            col_span: 2,
+        };
+        assert_eq!(PreviewPlacement::between(first, last), expected);
+        assert_eq!(PreviewPlacement::between(last, first), expected);
+    }
+
+    #[test]
+    fn dashboard_preview_rejects_conflicts_and_stale_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dashboard.json");
+        std::fs::write(
+            &path,
+            br#"{"grid":{"rows":4,"cols":3},"slots":[{"widget":"active_timers","row":0,"col":0},{"widget":"quick_tools","row":0,"col":2}]}"#,
+        )
+        .unwrap();
+        let draft = DashboardDraft::load(&path).unwrap();
+        let preview = PaintedDraft {
+            grid: draft.grid().clone(),
+            slots: draft
+                .slots()
+                .iter()
+                .map(|item| PaintedSlot {
+                    token: item.token,
+                    widget: item.slot.widget.clone(),
+                    row: item.slot.row,
+                    col: item.slot.col,
+                    row_span: item.slot.row_span,
+                    col_span: item.slot.col_span,
+                })
+                .collect(),
+            preview_issue: None,
+        };
+        let selected = preview.slots[0].token;
+        let other = preview.slots[1].token;
+        assert_eq!(preview.slot_at((0, 2)), Some(other));
+        assert_eq!(preview.slot_at((1, 1)), None);
+        assert_eq!(
+            PreviewPlacement::between((0, 0), (1, 1)).rejection(&preview, selected),
+            None
+        );
+        assert!(
+            PreviewPlacement::between((0, 0), (1, 2))
+                .rejection(&preview, selected)
+                .is_some()
+        );
+        assert!(
+            PreviewPlacement {
+                row: 3,
+                col: 0,
+                row_span: 2,
+                col_span: 1,
+            }
+            .rejection(&preview, selected)
+            .is_some()
+        );
+        assert!(preview_selection_is_current(
+            7,
+            7,
+            Some(selected),
+            Some(selected)
+        ));
+        assert!(!preview_selection_is_current(
+            7,
+            8,
+            Some(selected),
+            Some(selected)
+        ));
+        assert!(!preview_selection_is_current(
+            7,
+            7,
+            Some(selected),
+            Some(other)
+        ));
+        assert_eq!(draft.slots()[0].slot.row_span, 1);
     }
 
     #[test]

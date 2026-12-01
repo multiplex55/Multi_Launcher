@@ -34,3 +34,19 @@ On November 30, 2026 the locked Windows artifact at `86de271e1` (SHA-256 `632F54
 Edit Settings opened the remembered native Settings window (HWND 59441494). Window Search switched to the owned Character Map witness with Hide After Run enabled. The original launcher (HWND 47254802) was absent from the visible window list before Settings Search `dashboard` and twice Enter opened the separate native Dashboard Editor (HWND 85000508). The launcher stayed hidden and Settings remained open. Rows + and Show preview produced the unsaved 5 × 3 draft. Dock returned that draft and preview to the original launcher, retired only the Editor HWND, and left the exact Settings HWND available. The returned launcher was foreground. Discard and reopen restored 4 × 3, and orderly shutdown left the layout file byte-identical.
 
 The [docked screenshot](gpui/hidden-settings-dirty-docked.jpg) shows the retained grid preview and fixed footer in the compact attachment. The [stock attached baseline](egui/default-attached.jpg) used the saved default 3 × 3 grid. It remains the layout reference for the compact control groups. Direct preview dragging and unexpected native host loss remain open.
+
+## Selected-slot preview baseline
+
+On December 1, 2026 the [stock selected preview](egui/selected-preview.jpg) and [GPUI preview before region placement](gpui/selected-preview-before.jpg) used dark 1516 × 937 launchers, the same display and byte-identical disposable four-row, three-column layouts. Both Paste Sequence shortcuts were unset. Active occupied row 0, column 0 and was selected. Tools occupied row 0, column 2. Recent occupied row 2, column 0. Settings was open alongside the editor in both runs. The stock executable SHA-256 was `9931CBAD1438663013A8512019B2103899AA5E5FCCE47457236648324740369E`. The GPUI baseline was the Recent Notes candidate with SHA-256 `936CD51DFC63B507C292509F7C999809EBC143A12006D3B009E179583263FBE4`.
+
+The stock preview uses square cells and places its placement options above the grid. GPUI has a wide compact grid and explicit position and span controls below it. The stock capture verifies its starting layout and selection. One controller drag inside the stock grid did not produce a verified placement change. Stock source allows the selected slot's replacement rectangle to start from any preview cell. It checks occupied cells and applies the new position and span upon release.
+
+## Checked region placement
+
+The locked GPUI candidate over `cea484b27` (SHA-256 `E5EA11B063E869572B6AEB950F5B676CF103294F57EAFA150FDC8BF70D038A3A`) moved Active from (0, 0) to (1, 1) and expanded it from 1 × 1 to 2 × 2 by dragging across empty cells. A second drag crossed the Tools slot and [reported an overlap](gpui/placement-conflict.jpg) while preserving the valid draft. An empty-cell click moved Active to (0, 0) with its 2 × 2 span still present.
+
+Pop Out preserved the selected Active slot and current draft. A reverse drag in the independent 512 × 452 native editor returned Active to (1, 1) with 2 × 2 spans. Dock retired the exact popup and restored that draft in the original launcher. Explicit Discard closed the editor and left the layout file byte-identical.
+
+The corrected locked build (SHA-256 `07E0C1EE63BCC8DDBFC91781C189D5F2A976DEF2C6629A4BF392C9901741AF84`) verified the [accepted rectangle immediately after moving focus through the attached resize grip](gpui/placement-after-resize.jpg). The file still matched its original SHA-256 while the new rectangle was in the draft. Explicit Save wrote (1, 1), 2 × 2 for Active. The grid and the Tools and Recent slot records were identical to the baseline.
+
+Nextest run `e71411b6-7b26-41f6-bd27-d12160d84b74` passed the two selected geometry and stale-selection tests.
