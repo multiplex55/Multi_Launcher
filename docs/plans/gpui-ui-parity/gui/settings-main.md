@@ -85,6 +85,8 @@ Use paired owned profiles at 1516 × 937 with matching display scale and both Pa
 
 The [matched attached Settings overview and ranking captures](../evidence/visual/settings-main/README.md#matched-attached-overview-and-search-ranking) establish the stock section controls, compact numeric rows, visible checkbox state and footer organization. Preserve the checked Settings Search focus route and scoped Save while reconciling the attached and native form.
 
+Search & Results now uses the stock order for the supported controls, inline numeric inputs, and visible checkbox state. Rendering and typed navigation share the conditional row list. Windows verified that typing after Settings Search reaches the exact weight input, that Grid reveals its supported conditional controls, and that Pop Out and Dock retain the unsaved draft. Scoped Save changed only Fuzzy weight. See the [corrected attached and native captures](../evidence/visual/settings-main/README.md#compact-search--results-replay).
+
 The Search Results section applies the acknowledged Autocomplete, Match Exact, weights, Page Jump and Grid preferences to the current launcher. Page Jump preserves the selected row, while Grid changes update the presentation of current results. Ranking changes refresh ordinary results while preserving Calculator scalar state. Grid Rows and Plugin Opt-Out authoring remain open.
 
 Extend the paired Settings replay with a retained query and known result order. Change one ranking field and Grid, confirm the anchored query stays in place and check the updated rows. Verify Page Jump retains the selected result. Reopen through egui and verify the stored values and untouched layout keys. [Search Results checkpoint](../CHECKPOINTS.md#g06-and-g05-live-search-results-settings)

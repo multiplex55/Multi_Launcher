@@ -1,11 +1,56 @@
 //! Retained Search Results preferences backed by canonical scoped Settings transactions.
 use super::*;
+use gpui_kit::component::{Sizable as _, Size};
+use settings_navigation::Target;
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
 };
 
 pub(super) const WAIT: &str = "Wait for Search Results settings to finish.";
+
+#[derive(Clone, Copy)]
+enum SettingRow {
+    Heading(&'static str),
+    Checkbox(Target, Field, &'static str),
+    Number(Target, usize, &'static str),
+}
+
+impl SettingRow {
+    fn target(self) -> Option<Target> {
+        match self {
+            Self::Heading(_) => None,
+            Self::Checkbox(target, ..) | Self::Number(target, ..) => Some(target),
+        }
+    }
+}
+
+fn rendered_settings_rows(grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
+    use SettingRow::{Checkbox, Heading, Number};
+    [
+        Heading("Search & Results"),
+        Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
+        Number(Target::Fuzzy, 0, "Fuzzy weight"),
+        Number(Target::Usage, 1, "Usage weight"),
+        Checkbox(Target::Exact, Field::MatchExact, "Match exact"),
+        Number(Target::Page, 2, "Page jump"),
+        Checkbox(Target::Grid, Field::GridEnabled, "Display results in grid layout"),
+        Number(Target::Columns, 3, "Grid columns"),
+        Checkbox(Target::Respect, Field::GridRespectCapability, "Respect plugin list/grid capability"),
+        Heading("Launcher Window"),
+        Checkbox(Target::FollowMouse, Field::FollowMouse, "Follow mouse"),
+        Checkbox(Target::StaticPosition, Field::StaticLocationEnabled, "Use static position"),
+        Number(Target::StaticX, 4, "Static position X"),
+        Number(Target::StaticY, 5, "Static position Y"),
+        Number(Target::StaticWidth, 6, "Static window width"),
+        Number(Target::StaticHeight, 7, "Static window height"),
+    ].into_iter().filter(move |row| match row.target() {
+        Some(Target::Columns | Target::Respect) => grid,
+        Some(Target::StaticX | Target::StaticY | Target::StaticWidth | Target::StaticHeight) => static_geometry,
+        _ => true,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
     autocomplete: bool,
@@ -335,55 +380,20 @@ impl SearchSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        use settings_navigation::Target::*;
         if !self.can_focus(target) {
             return false;
         }
-        let grid = self.draft.as_ref().is_some_and(|draft| draft.grid);
-        let placement_focus = match target {
-            FollowMouse => self.checkbox_focus.get(&Field::FollowMouse).cloned(),
-            StaticPosition => self.checkbox_focus.get(&Field::StaticLocationEnabled).cloned(),
-            StaticX => Some(self.inputs[4].focus_handle(cx)),
-            StaticY => Some(self.inputs[5].focus_handle(cx)),
-            StaticWidth => Some(self.inputs[6].focus_handle(cx)),
-            StaticHeight => Some(self.inputs[7].focus_handle(cx)),
-            _ => None,
+        let Some(draft) = &self.draft else {
+            return false;
         };
-        if let Some(focus) = placement_focus {
-            let header = 10 + 3 * usize::from(grid);
-            let index = match target {
-                FollowMouse => header + 1,
-                StaticPosition => header + 2,
-                StaticX => header + 4,
-                StaticY => header + 6,
-                StaticWidth => header + 8,
-                StaticHeight => header + 10,
-                _ => return false,
-            };
-            self.scroll.scroll_to_top_of_item(index);
-            focus.focus(window, cx);
-            cx.notify();
-            return true;
-        }
-        let base = 4 + usize::from(grid);
-        let (index, focus) = match target {
-            Autocomplete => (
-                1,
-                self.checkbox_focus.get(&Field::QueryAutocomplete).cloned(),
-            ),
-            Exact => (2, self.checkbox_focus.get(&Field::MatchExact).cloned()),
-            Grid => (3, self.checkbox_focus.get(&Field::GridEnabled).cloned()),
-            Respect => (
-                4,
-                self.checkbox_focus
-                    .get(&Field::GridRespectCapability)
-                    .cloned(),
-            ),
-            Fuzzy => (base + 1, Some(self.inputs[0].focus_handle(cx))),
-            Usage => (base + 3, Some(self.inputs[1].focus_handle(cx))),
-            Page => (base + 5, Some(self.inputs[2].focus_handle(cx))),
-            Columns => (base + 7, Some(self.inputs[3].focus_handle(cx))),
-            _ => return false,
+        let rows = rendered_settings_rows(draft.grid, !draft.follow_mouse && draft.static_enabled);
+        let Some((index, row)) = rows.enumerate().find(|(_, row)| row.target() == Some(target)) else {
+            return false;
+        };
+        let focus = match row {
+            SettingRow::Checkbox(_, field, _) => self.checkbox_focus.get(&field).cloned(),
+            SettingRow::Number(_, input, _) => Some(self.inputs[input].focus_handle(cx)),
+            SettingRow::Heading(_) => None,
         };
         let Some(focus) = focus else {
             return false;
@@ -981,6 +991,65 @@ fn apply_acknowledged(
     true
 }
 
+impl SearchSettings {
+    fn render_checkbox(&self, field: Field, label: &'static str, draft: &Values, busy: bool, cx: &Context<Self>) -> Checkbox {
+        let checked = match field {
+            Field::QueryAutocomplete => draft.autocomplete,
+            Field::MatchExact => draft.exact,
+            Field::GridEnabled => draft.grid,
+            Field::GridRespectCapability => draft.respect,
+            Field::FollowMouse => draft.follow_mouse,
+            Field::StaticLocationEnabled => displayed_static(draft.follow_mouse, draft.static_enabled),
+            _ => false,
+        };
+        let disabled = busy || (field == Field::StaticLocationEnabled && draft.follow_mouse);
+        let placement = matches!(field, Field::FollowMouse | Field::StaticLocationEnabled);
+        let prefix = if placement { "launcher-placement" } else { "search-setting" };
+        let weak = cx.weak_entity();
+        let mount = self.mount.clone();
+        let palette = appearance::current(cx).palette;
+        Checkbox::new(SharedString::from(format!("{prefix}-{field:?}")))
+            .checked(checked)
+            .when_some(self.checkbox_focus.get(&field), |checkbox, focus| checkbox.track_focus(focus))
+            .disabled(disabled)
+            .accessibility_label(label)
+            .on_change(move |state, _, _, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if view.busy() || !mount.is_current() || !mount.matches(&view.mount) {
+                        return;
+                    }
+                    if let Some(draft) = &mut view.draft {
+                        let checked = state == CheckboxState::Checked;
+                        match field {
+                            Field::QueryAutocomplete => draft.autocomplete = checked,
+                            Field::MatchExact => draft.exact = checked,
+                            Field::GridEnabled => draft.grid = checked,
+                            Field::GridRespectCapability => draft.respect = checked,
+                            Field::FollowMouse => {
+                                if draft.follow_mouse != checked {
+                                    draft.static_enabled = false;
+                                }
+                                draft.follow_mouse = checked;
+                            }
+                            Field::StaticLocationEnabled if !draft.follow_mouse => draft.static_enabled = checked,
+                            _ => {}
+                        }
+                    }
+                    view.status = None;
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(checked).size(px(16.0)).rounded(px(3.0))
+                    .border_1().border_color(appearance::to_hsla(palette.control_border))
+                    .bg(appearance::to_hsla(palette.control_fill))
+                    .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                        .text_color(appearance::to_hsla(palette.primary_text)))
+                    .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                .child(Label::new(label)))
+    }
+}
+
 impl Render for SearchSettings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_pending_controls(window, cx);
@@ -1011,113 +1080,23 @@ impl Render for SearchSettings {
                 if inner_results_consumed_scroll(previous, maximum, delta) {
                     cx.stop_propagation();
                 }
-            })
-            .child(Label::new("Search & Results"));
+            });
         if let Some(draft) = &self.draft {
-            for (field, label, checked) in [
-                (
-                    Field::QueryAutocomplete,
-                    "Enable query autocomplete",
-                    draft.autocomplete,
-                ),
-                (Field::MatchExact, "Match exact", draft.exact),
-                (
-                    Field::GridEnabled,
-                    "Display results in grid layout",
-                    draft.grid,
-                ),
-                (
-                    Field::GridRespectCapability,
-                    "Respect plugin list/grid capability",
-                    draft.respect,
-                ),
-            ] {
-                if field == Field::GridRespectCapability && !draft.grid {
-                    continue;
-                }
-                let weak = cx.entity().downgrade();
-                let mount = self.mount.clone();
-                let Some(focus) = self.checkbox_focus.get(&field).cloned() else {
-                    continue;
+            for row in rendered_settings_rows(draft.grid, !draft.follow_mouse && draft.static_enabled) {
+                panel = match row {
+                    SettingRow::Heading(label) => panel.child(Label::new(label).id(label)),
+                    SettingRow::Number(_, index, label) => panel.child(
+                        div().id(("settings-number-row", index))
+                            .flex().items_center().gap_2()
+                            .child(div().w(px(130.0)).flex_shrink_0().child(Label::new(label)))
+                            .child(div().w(px(76.0)).min_w_0().child(
+                                Input::new(&self.inputs[index]).with_size(Size::Small).readonly(busy).aria_label(label),
+                            )),
+                    ),
+                    SettingRow::Checkbox(_, field, label) => panel.child(
+                        self.render_checkbox(field, label, draft, busy, cx),
+                    ),
                 };
-                panel = panel.child(
-                    Checkbox::new(SharedString::from(format!("search-setting-{field:?}")))
-                        .checked(checked)
-                        .track_focus(&focus)
-                        .disabled(busy)
-                        .accessibility_label(label)
-                        .on_change(move |state, _, _, app| {
-                            let _ = weak.update(app, |view, cx| {
-                                if view.busy() || !mount.is_current() || !mount.matches(&view.mount)
-                                {
-                                    return;
-                                }
-                                if let Some(draft) = &mut view.draft {
-                                    let value = state == CheckboxState::Checked;
-                                    match field {
-                                        Field::QueryAutocomplete => draft.autocomplete = value,
-                                        Field::MatchExact => draft.exact = value,
-                                        Field::GridEnabled => draft.grid = value,
-                                        Field::GridRespectCapability => draft.respect = value,
-                                        _ => {}
-                                    }
-                                }
-                                view.status = None;
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(CheckboxIndicator::new().checked(checked))
-                                .child(Label::new(label)),
-                        ),
-                );
-            }
-            for (index, label) in [
-                (0, "Fuzzy weight"),
-                (1, "Usage weight"),
-                (2, "Page jump"),
-                (3, "Grid columns"),
-            ] {
-                if index == 3 && !draft.grid {
-                    continue;
-                }
-                panel = panel
-                    .child(div().id(SharedString::from(format!("search-setting-label-{index}"))).child(Label::new(label)))
-                    .child(Input::new(&self.inputs[index]).readonly(busy).aria_label(label));
-            }
-            panel = panel.child(Label::new("Launcher Window"));
-            for (field, label, checked, disabled) in [
-                (Field::FollowMouse, "Follow mouse", draft.follow_mouse, false),
-                (Field::StaticLocationEnabled, "Use static position", displayed_static(draft.follow_mouse, draft.static_enabled), draft.follow_mouse),
-            ] {
-                let weak = cx.entity().downgrade();
-                let mount = self.mount.clone();
-                let Some(focus) = self.checkbox_focus.get(&field).cloned() else { continue; };
-                panel = panel.child(Checkbox::new(SharedString::from(format!("launcher-placement-{field:?}")))
-                    .checked(checked).track_focus(&focus).disabled(busy || disabled).accessibility_label(label)
-                    .on_change(move |state, _, _, app| {
-                        let _ = weak.update(app, |view, cx| {
-                            if view.busy() || !mount.is_current() || !mount.matches(&view.mount) { return; }
-                            if let Some(draft) = &mut view.draft {
-                                let checked = state == CheckboxState::Checked;
-                                match field {
-                                    Field::FollowMouse => { if draft.follow_mouse != checked { draft.static_enabled = false; } draft.follow_mouse = checked; },
-                                    Field::StaticLocationEnabled if !draft.follow_mouse => draft.static_enabled = checked,
-                                    _ => {}
-                                }
-                            }
-                            view.status = None;
-                            cx.notify();
-                        });
-                    }).child(div().flex().gap_2().child(CheckboxIndicator::new().checked(checked)).child(Label::new(label))));
-            }
-            if !draft.follow_mouse && draft.static_enabled {
-                for (index, label) in [(4, "Static position X"), (5, "Static position Y"), (6, "Static window width"), (7, "Static window height")] {
-                    panel = panel.child(div().id(SharedString::from(format!("launcher-placement-label-{index}"))).child(Label::new(label))).child(Input::new(&self.inputs[index]).readonly(busy).aria_label(label));
-                }
             }
             panel = panel.child(
                 Button::new("settings-search-save")
@@ -1130,7 +1109,10 @@ impl Render for SearchSettings {
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
             );
         } else if self.reading {
-            panel = panel.child(Label::new("Reading Search Results…"));
+            panel = panel.child(Label::new("Search & Results").id("Search & Results"))
+                .child(Label::new("Reading Search Results…"));
+        } else {
+            panel = panel.child(Label::new("Search & Results").id("Search & Results"));
         }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("settings-search-status"));
@@ -1160,6 +1142,31 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_search_focus_rows_follow_the_rendered_conditional_order() {
+        use super::{SettingRow, Target, rendered_settings_rows};
+        use Target::*;
+
+        let basic = [None, Some(Autocomplete), Some(Fuzzy), Some(Usage), Some(Exact), Some(Page), Some(Grid)];
+        let window = [None, Some(FollowMouse), Some(StaticPosition)];
+        let static_rows = [Some(StaticX), Some(StaticY), Some(StaticWidth), Some(StaticHeight)];
+        for grid in [false, true] {
+            for static_geometry in [false, true] {
+                let mut expected = basic.to_vec();
+                if grid {
+                    expected.extend([Some(Columns), Some(Respect)]);
+                }
+                expected.extend(window);
+                if static_geometry {
+                    expected.extend(static_rows);
+                }
+                let actual: Vec<_> = rendered_settings_rows(grid, static_geometry)
+                    .map(SettingRow::target).collect();
+                assert_eq!(actual, expected, "grid={grid}, static={static_geometry}");
+            }
+        }
+    }
+
     use super::{
         Values, apply_acknowledged, read_settlement_is_current, refresh_policy,
         resolve_count, resolve_float, save_settlement_is_current,
