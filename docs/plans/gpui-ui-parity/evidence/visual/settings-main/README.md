@@ -46,3 +46,7 @@ Collapsing the section and popping out retained both disclosure and draft. Expan
 ## Settings wheel handoff
 
 On December 1, 2026 a locked fast-dev Windows build over `10d50d44b` (SHA-256 `74431C67B6064F7273A04BF07452289F3BE4D13F1971A1EEC40620F7B75F9BD9`) replayed the disposable dark 1516 × 937 fixture. With only Search & Results expanded, four downward wheel strokes at the same point exposed Save Search Settings in the 640 × 395 attachment. The preceding build kept the outer pane stationary and Save clipped under the same replay. A reverse wheel stroke moved back toward the form. The same four-stroke replay in the 642 × 485 native window exposed Save, which was clicked before docking Settings back into the original launcher. Nextest run `86ff05a7-7663-4690-9f3c-30d824ccd971` passed all three focused tests for wheel edges, disclosure retention and focus order.
+
+## Stock Launcher Window & Appearance
+
+On December 1, 2026 the locked Windows artifact used for the wheel replay opened with `--ui=egui` on the equivalent disposable dark fixture. In the 1516 × 937 launcher, Settings → Edit Settings → search for `always on top` → select the result revealed and focused the checked Always on top control. The [stock Launcher Window & Appearance capture](egui/launcher-window-appearance.jpg) shows the separate section, neighboring appearance controls, and fixed Settings footer on the same display. Display scale was matched, with the percentage unrecorded.
