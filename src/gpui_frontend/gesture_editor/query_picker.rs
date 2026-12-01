@@ -36,6 +36,12 @@ struct ChoiceState {
 }
 
 impl QueryPicker {
+    pub(super) fn observe<T: 'static>(&self, cx: &mut Context<T>) {
+        cx.observe(&self.category, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.filter, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.args, |_, _, cx| cx.notify()).detach();
+    }
+
     pub(super) fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut App) -> Self {
         let categories = root.upgrade().map(|root| {
             root.read(cx).search_catalog.command_help_providers.iter()
@@ -62,6 +68,7 @@ impl QueryPicker {
     pub(super) fn render(
         &self,
         fields: QueryFields,
+        disabled: bool,
         can_pick: impl Fn(&mut Window, &mut App) -> bool + Clone + 'static,
         cx: &App,
     ) -> Div {
@@ -79,7 +86,7 @@ impl QueryPicker {
                 let picker = self.clone();
                 let can_pick = can_pick.clone();
                 list = list.child(Button::new(("gesture-binding-query-choice", index))
-                    .label(caption)
+                    .label(caption).disabled(disabled)
                     .on_click(move |_, window, app| {
                         if !can_pick(window, app)
                             || fields.state(&picker, app).as_ref() != Some(state.as_ref())
@@ -101,11 +108,11 @@ impl QueryPicker {
         div().flex().flex_col().gap_2()
             .child(Label::new("Pick a query"))
             .child(div().flex().items_center().gap_2().child(Label::new("Category"))
-                .child(Select::new(&self.category).accessibility_label("Category").placeholder("Select")))
+                .child(Select::new(&self.category).accessibility_label("Category").placeholder("Select").disabled(disabled)))
             .child(div().flex().items_center().gap_2().child(Label::new("Filter"))
-                .child(Input::new(&self.filter).aria_label("Filter")))
+                .child(Input::new(&self.filter).aria_label("Filter").readonly(disabled)))
             .child(div().flex().items_center().gap_2().child(Label::new("Args"))
-                .child(Input::new(&self.args).aria_label("Args")))
+                .child(Input::new(&self.args).aria_label("Args").readonly(disabled)))
             .child(list)
     }
 }

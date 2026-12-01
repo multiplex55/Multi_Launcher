@@ -319,6 +319,7 @@ impl GestureEditor {
     ) -> bool {
         if (self.busy && !self.initial_snapshot_pending)
             || self.rehosting
+            || self.binding_child.is_some()
             || self.recording.is_some()
             || self.renaming
             || self.host_popout == target_popout
@@ -793,6 +794,7 @@ impl GestureEditor {
             || self.rehosting
             || self.lost_host.is_some()
             || self.busy
+            || self.binding_child.is_some()
             || !self.host_native.is_some_and(|native| {
                 native_window_is_valid(native)
                     && self
