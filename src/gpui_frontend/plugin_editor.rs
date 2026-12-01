@@ -7,6 +7,7 @@ use multi_launcher::settings::{
     SearchCapabilitySaveRequest, StatelessPlugin, provider_capability_enabled,
     provider_search_capability_enabled,
 };
+pub(super) mod host;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::PluginEditor;
@@ -27,6 +28,34 @@ enum CloseDecision {
     Ignore,
     Wait,
     Close,
+}
+
+#[derive(Clone)]
+struct EditorHost {
+    mount: utility_mount::MountReceipt,
+    window: WindowId,
+    native: NativeWindow,
+    popout: bool,
+    visibility: RootVisibility,
+    revision: u64,
+}
+
+impl EditorHost {
+    fn current(&self) -> bool {
+        self.mount.is_current()
+            && current_foreground_identity() == Some(self.native.identity)
+            && json_utility::native_host_current(
+                &self.visibility, self.revision, Some(self.native), self.popout,
+            )
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.mount.matches(&other.mount)
+            && self.window == other.window
+            && self.native == other.native
+            && self.popout == other.popout
+            && (self.popout || self.revision == other.revision)
+    }
 }
 
 fn close_decision(
@@ -98,7 +127,15 @@ pub(super) struct PluginEditorView {
     resize_focus: FocusHandle,
     return_focus: Option<FocusHandle>,
     mount_owner: utility_mount::MountOwner,
-    mount: Option<utility_mount::MountReceipt>,
+    mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    transition: Option<host::Transition>,
+    transition_generation: u64,
+    transfer_focus: Option<host::FocusTarget>,
+    scroll: ScrollHandle,
     escape_waiting_for_release: bool,
     _focus_subscriptions: Vec<Subscription>,
     session: u64,
@@ -108,14 +145,148 @@ pub(super) struct PluginEditorView {
     membership_lease: Option<Arc<AtomicBool>>,
     membership_blur: Option<Subscription>,
     membership_active: Option<Subscription>,
+    membership_review: Option<u64>,
+    membership_review_generation: u64,
 }
 
 impl PluginEditorView {
+    pub(super) fn open(&self) -> bool { self.open }
+    pub(super) fn root_handle(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    pub(super) fn popout(&self) -> bool { self.popout }
+    pub(super) fn rehosting(&self) -> bool { self.rehosting }
+    pub(super) fn mount(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    pub(super) fn floating_mount(&self) -> floating_workspace::MountIdentity { plugin_mount_identity(&self.mount) }
+    pub(super) fn host_operation_pending(&self) -> bool { self.pending || self.membership_review.is_some() }
+    pub(super) fn set_popout(&mut self, value: bool) { self.popout = value; }
+    pub(super) fn set_error_from_host(&mut self, value: Option<String>) { self.status = value; }
+    pub(super) fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value {
+            self.transition = None;
+        }
+        cx.notify();
+    }
+
+    fn effect_host(
+        &self,
+        root: &RootWindow,
+        window: &mut Window,
+        cx: &mut App,
+        owner_id: EntityId,
+        allow_review: bool,
+    ) -> Option<EditorHost> {
+        let native = self.native?;
+        let id = window.window_handle().window_id();
+        if !root.plugin_editor.as_ref().is_some_and(|view| view.entity_id() == owner_id)
+            || !self.current_window(window)
+            || !self.tracked_host(root, id, native, self.popout)
+            || !window.is_window_active()
+            || root.restart_admission.is_fenced()
+            || (!allow_review && window.has_active_dialog(cx))
+            || (!self.popout && (
+                !root.floating_workspace.is_mounted(FLOATING_KEY, plugin_mount_identity(&self.mount))
+                || root.action_sheet.is_some()
+                || root.context_favorite_popup.is_some()
+                || root.file_menu_open
+                || root.settings_menu_open
+                || root.help_menu_open
+            ))
+        {
+            return None;
+        }
+        let visibility = root.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let host = EditorHost {
+            mount: self.mount.clone(),
+            window: id,
+            native,
+            popout: self.popout,
+            visibility,
+            revision,
+        };
+        host.current().then_some(host)
+    }
+
+    pub(super) fn native_pending(&self, _: &App) -> bool {
+        self.host_operation_pending() || self.rehosting
+    }
+
+    fn clear_review(&mut self, review: u64, cx: &mut Context<Self>) {
+        if self.membership_review == Some(review) {
+            self.membership_review = None;
+            cx.notify();
+        }
+    }
+
+    fn current_window(&self, window: &Window) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && !self.rehosting
+            && self.native.is_some()
+            && checked_native_window(window).ok().flatten() == self.native
+    }
+
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.mount.is_current() && self.host.window_id() == id && self.popout == popout
+    }
+
+    pub(super) fn matches_native_popup(&self, id: WindowId, native: NativeWindow) -> bool {
+        self.mounted(id, true) && self.native == Some(native) && native_window_is_valid(native)
+    }
+
+    pub(super) fn set_host_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.status = error;
+        cx.notify();
+    }
+
+    pub(super) fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.focus_handle(cx).focus(window, cx);
+    }
+
+    fn replace_host(
+        &mut self,
+        mount: utility_mount::MountReceipt,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        filter: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount = mount;
+        self.host = host;
+        self.native = native;
+        self.filter = filter;
+        cx.subscribe(&self.filter, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        self._focus_subscriptions = vec![
+            cx.on_focus_out(&self.focus, window, |this, _, _, _| {
+                this.escape_waiting_for_release = false;
+            }),
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.escape_waiting_for_release = false;
+                }
+            }),
+        ];
+        cx.notify();
+    }
+
+    pub(super) fn shutdown_host(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self.mount_owner.retire();
+        self.transition = None;
+        self.membership_review = None;
+        self.revoke_membership();
+        self.session = self.session.wrapping_add(1).max(1);
+        self.return_focus = None;
+        cx.notify();
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter plugins"));
         cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         let focus = cx.focus_handle();
+        let mount_owner = utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
         let subscriptions = vec![
             cx.on_focus_out(&focus, window, |this, _, _, _| {
                 this.escape_waiting_for_release = false
@@ -135,8 +306,16 @@ impl PluginEditorView {
             focus,
             resize_focus: cx.focus_handle(),
             return_focus: None,
-            mount_owner: utility_mount::MountOwner::default(),
-            mount: None,
+            mount_owner,
+            mount,
+            host: window.window_handle(),
+            native: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            transition: None,
+            transition_generation: 0,
+            transfer_focus: None,
+            scroll: ScrollHandle::new(),
             escape_waiting_for_release: false,
             _focus_subscriptions: subscriptions,
             session: 0,
@@ -146,11 +325,14 @@ impl PluginEditorView {
             membership_lease: None,
             membership_blur: None,
             membership_active: None,
+            membership_review: None,
+            membership_review_generation: 0,
         }
     }
     pub(super) fn show(
         &mut self,
         return_focus: Option<FocusHandle>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (floating_workspace::MountIdentity, bool) {
         let opening = !self.open;
@@ -160,17 +342,16 @@ impl PluginEditorView {
             self.membership = None;
             self.status = None;
             self.return_focus = return_focus;
-            self.mount = Some(self.mount_owner.attach());
+            self.mount = self.mount_owner.attach();
+            self.rebind_closed_filter(window, cx);
         }
         cx.notify();
-        let mount = self.mount.as_ref().expect("open Plugin Editor owns a mount");
-        (plugin_mount_identity(mount), opening)
+        (plugin_mount_identity(&self.mount), opening)
     }
 
     pub(super) fn floating_mount_is_current(&self, mount: floating_workspace::MountIdentity) -> bool {
-        self.open && self.mount.as_ref().is_some_and(|current| {
-            current.is_current() && plugin_mount_identity(current) == mount
-        })
+        self.open && !self.popout && !self.rehosting && self.mount.is_current()
+            && plugin_mount_identity(&self.mount) == mount
     }
 
     pub(super) fn ensure_floating_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,7 +370,13 @@ impl PluginEditorView {
     }
 
     pub(super) fn pending_message(&self) -> &'static str {
-        self.pending_kind.map(PendingKind::message).unwrap_or("Wait for the plugin operation.")
+        if self.rehosting {
+            "Wait for Plugin Settings to finish changing windows."
+        } else if self.membership_review.is_some() {
+            "Finish reviewing plugin membership before closing."
+        } else {
+            self.pending_kind.map(PendingKind::message).unwrap_or("Wait for the plugin operation.")
+        }
     }
 
     pub(super) fn revoke_membership(&mut self) {
@@ -205,14 +392,11 @@ impl PluginEditorView {
         let root = self.root.clone();
         let owner_id = cx.entity_id();
         let session = self.session;
-        let Some(mount) = self.mount.as_ref().map(plugin_mount_identity) else { return; };
-        let start = root.update(cx, |root, _| {
+        let start = root.update(cx, |root, cx| {
             if !root.plugin_membership_startup_safe || root.plugin_membership_uncertain { return Err("Plugin membership requires a clean startup without plugin directories; close and relaunch to reconcile.".to_owned()); }
-            if !root.plugin_editor.as_ref().is_some_and(|view| view.entity_id() == owner_id) { return Err("Plugin Editor is no longer current.".to_owned()); }
-            if !root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                || !root.floating_workspace.is_mounted(FLOATING_KEY, mount)
-                || !root.floating_workspace_host_is_current()
-            { return Err("Plugin Editor window is no longer current.".into()); }
+            if self.effect_host(root, window, cx, owner_id, false).is_none() {
+                return Err("Plugin Editor window is no longer current.".into());
+            }
             let permit = root.restart_admission.admit().ok_or_else(|| "Application is closing.".to_owned())?;
             let receiver = root.settings_save_workers.begin_plugin_membership_read(root.settings_path.clone())?;
             Ok((receiver, permit))
@@ -252,6 +436,7 @@ impl PluginEditorView {
                     cx.notify();
                 });
                 if root.restart_status.as_deref() == Some("Wait for the plugin membership read.") { root.restart_status = None; }
+                root.recover_plugin_editor_popup(cx);
             });
         }).detach();
         cx.notify();
@@ -301,25 +486,43 @@ impl PluginEditorView {
             Err(PluginMembershipError::ReviewRequired) => {
                 let weak = cx.entity().downgrade();
                 let expected = baseline.clone();
-                let Some(root) = self.root.upgrade() else {
-                    return;
-                };
-                let root = root.read(cx);
-                let Some(native) = root.native_window else {
-                    return;
-                };
-                let visibility = root.root_visibility.clone();
-                let visible_revision = visibility.request_revision.load(Ordering::Acquire);
-                window.open_alert_dialog(cx, move |alert, _, _| { let weak = weak.clone(); let expected = expected.clone();
-                    let visibility = visibility.clone();
+                let owner = cx.entity_id();
+                let host = self.root.update(cx, |root, cx| {
+                    self.effect_host(root, window, cx, owner, false)
+                }).ok().flatten();
+                let Some(host) = host else { return; };
+                self.membership_review_generation = self.membership_review_generation.wrapping_add(1);
+                let review = self.membership_review_generation;
+                self.membership_review = Some(review);
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let close = weak.clone();
+                    let cancel = weak.clone();
+                    let accept = weak.clone();
+                    let expected = expected.clone();
+                    let host = host.clone();
                     let rendered_filter = rendered_filter.clone();
                     alert.title(Label::new("Use an explicit plugin list?"))
                         .description(Label::new(format!("All current built-in plugins will remain enabled except {}. Future installed plugins require explicit enabling. Plugin directories must be empty.", plugin.id())))
                         .confirm().close_button(true).keyboard(true)
-                        .on_ok(move |_, window, app| weak.update(app, |view, cx| {
-                            if !view.open || view.pending || view.session != session || view.request != rendered_request || view.filter.read(cx).value().to_lowercase() != rendered_filter || view.membership.as_ref() != Some(&expected)
-                                || current_foreground_identity() != Some(native.identity)
-                                || !json_utility::native_host_current(&visibility, visible_revision, Some(native), false) { return false; }
+                        .on_cancel(move |_, _, app| {
+                            let _ = cancel.update(app, |view, cx| view.clear_review(review, cx));
+                            true
+                        })
+                        .on_close(move |_, _, app| {
+                            let _ = close.update(app, |view, cx| view.clear_review(review, cx));
+                        })
+                        .on_ok(move |_, window, app| accept.update(app, |view, cx| {
+                            let owner = cx.entity_id();
+                            if view.membership_review != Some(review) || view.pending || view.session != session
+                                || view.request != rendered_request || view.filter.read(cx).value().to_lowercase() != rendered_filter
+                                || view.membership.as_ref() != Some(&expected)
+                                || !view.root.update(cx, |root, cx| {
+                                    view.effect_host(root, window, cx, owner, true).is_some_and(|current| current.matches(&host))
+                                }).unwrap_or(false)
+                            {
+                                return false;
+                            }
+                            view.clear_review(review, cx);
                             window.close_dialog(cx);
                             view.toggle_membership(plugin, enabled, true, session, rendered_request, rendered_filter.clone(), rendered_member, window, cx);
                             false
@@ -361,45 +564,20 @@ impl PluginEditorView {
                 || root.plugin_membership_pending.is_some()
                 || root.external_launch.is_pending()
                 || root.enabled_plugins != baseline.enabled
-                || !root
-                    .plugin_editor
-                    .as_ref()
-                    .is_some_and(|view| view.entity_id() == owner_id)
-                || !root
-                    .root_window
-                    .is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                || !root.external_owner_is_current(Some(&focus), window, cx)
-                || root.restart_admission.is_fenced()
             {
                 return Err("Plugin membership changed or another action is pending.".to_owned());
             }
-            let native = root
-                .native_window
-                .ok_or_else(|| "Launcher window is unavailable.".to_owned())?;
-            let visibility = root.root_visibility.clone();
-            let revision = visibility.request_revision.load(Ordering::Acquire);
-            if current_foreground_identity() != Some(native.identity)
-                || !json_utility::native_host_current(&visibility, revision, Some(native), false)
-            {
-                return Err("Launcher window is no longer current.".to_owned());
-            }
+            let host = self.effect_host(root, window, cx, owner_id, false)
+                .ok_or_else(|| "Plugin Settings window is no longer current.".to_owned())?;
             let permit = root
                 .restart_admission
                 .admit()
                 .ok_or_else(|| "Application is closing.".to_owned())?;
             let admission = root.restart_admission.clone();
             let check_lease = lease.clone();
-            let worker_visibility = visibility.clone();
+            let worker_host = host.clone();
             let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                check_lease.load(Ordering::Acquire)
-                    && !admission.is_fenced()
-                    && current_foreground_identity() == Some(native.identity)
-                    && json_utility::native_host_current(
-                        &worker_visibility,
-                        revision,
-                        Some(native),
-                        false,
-                    )
+                check_lease.load(Ordering::Acquire) && !admission.is_fenced() && worker_host.current()
             });
             root.plugin_membership_pending = Some(plugin);
             root.renew_plugin_membership_projection(cx);
@@ -408,12 +586,10 @@ impl PluginEditorView {
                 root.settings_save_workers.clone(),
                 root.settings_path.clone(),
                 current,
-                native,
-                visibility,
-                revision,
+                host,
             ))
         });
-        let (permit, workers, settings_path, current, native, visibility, visible_revision) =
+        let (permit, workers, settings_path, current, host) =
             match start {
                 Ok(Ok(start)) => start,
                 Ok(Err(error)) => {
@@ -438,22 +614,20 @@ impl PluginEditorView {
         let weak = cx.entity().downgrade();
         window.defer(cx, move |window, app| {
             let _ = weak.update(app, |view, cx| {
-                let root_current = root.upgrade().is_some_and(|root| {
-                    let root = root.read(cx);
+                let root_current = root.update(cx, |root, cx| {
                     root.plugin_editor.as_ref().is_some_and(|mounted| mounted.entity_id() == owner_id)
                         && root.plugin_membership_pending == Some(plugin) && !root.plugin_membership_uncertain
                         && root.enabled_plugins == baseline.enabled && root.settings_path == settings_path
                         && !root.external_launch.is_pending() && !root.restart_admission.is_fenced()
-                        && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
-                        && root.native_window == Some(native) && root.external_owner_is_current(Some(&focus), window, cx)
-                });
+                        && view.effect_host(root, window, cx, owner_id, false)
+                            .is_some_and(|current| current.matches(&host))
+                }).unwrap_or(false);
                 if !receipt_is_current(view.open, view.pending, view.session, view.request, session, request_id)
                     || view.filter.read(cx).value().to_lowercase() != rendered_filter
                     || view.membership.as_ref() != Some(&baseline) || !lease.load(Ordering::Acquire)
                     || !focus.is_focused(window) || !view.owns_focus(window, cx) || !window.is_window_active()
                     || window.has_active_dialog(cx) || !root_current
-                    || current_foreground_identity() != Some(native.identity)
-                    || !json_utility::native_host_current(&visibility, visible_revision, Some(native), false) || !current() {
+                    || !current() {
                     view.pending = false; view.pending_kind = None; view.membership_lease = None; view.membership_blur = None; view.membership_active = None;
                     view.status = Some("Plugin membership save was superseded; try again.".into());
                     let _ = root.update(cx, |root, cx| { if root.plugin_membership_pending == Some(plugin) { root.plugin_membership_pending = None; root.renew_plugin_membership_projection(cx); } if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; } });
@@ -488,6 +662,7 @@ impl PluginEditorView {
                             if root.restart_status.as_deref() == Some(PendingKind::MembershipSave.message()) { root.restart_status = None; }
                             match disposition { Ok(enabled) => { root.enabled_plugins = enabled; root.configure_multi_manager_hotkeys(); root.plugin_membership_pending = None; }, Err(true) => root.plugin_membership_uncertain = true, Err(false) => root.plugin_membership_pending = None }
                             root.renew_plugin_membership_projection(cx); cx.notify();
+                            root.recover_plugin_editor_popup(cx);
                         }
                     });
                 }).detach();
@@ -507,7 +682,7 @@ impl PluginEditorView {
             {
                 return;
             }
-            match close_decision(self.mount.as_ref(), mount, self.pending) {
+            match close_decision(Some(&self.mount), mount, self.native_pending(cx)) {
                 CloseDecision::Ignore => return,
                 CloseDecision::Wait => {
                     self.status = Some(self.pending_message().into());
@@ -519,7 +694,6 @@ impl PluginEditorView {
             let owned_focus = self.owns_focus(window, cx);
             self.open = false;
             self.mount_owner.retire();
-            self.mount = None;
             self.session = self.session.wrapping_add(1).max(1);
             let return_focus = self.return_focus.take();
             root.floating_workspace.unmount(FLOATING_KEY);
@@ -556,9 +730,7 @@ impl PluginEditorView {
         }
         if !held.unwrap_or(self.escape_waiting_for_release) {
             self.escape_waiting_for_release = true;
-            if let Some(mount) = self.mount.as_ref().map(plugin_mount_identity) {
-                self.close(mount, window, cx);
-            }
+            self.request_close(window, cx);
         }
         true
     }
@@ -585,32 +757,8 @@ impl PluginEditorView {
         let root = self.root.clone();
         let owner_id = cx.entity_id();
         let start = root.update(cx, |root, root_cx| {
-            if !root
-                .plugin_editor
-                .as_ref()
-                .is_some_and(|view| view.entity_id() == owner_id)
-                || !root.root_visibility.active.load(Ordering::Acquire)
-                || !root.root_visibility.visible.load(Ordering::Acquire)
-                || !root
-                    .root_window
-                    .is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
-                || !window.is_window_active()
-                || window.has_active_dialog(root_cx)
-                || root.restart_admission.is_fenced()
-                || root.action_sheet.is_some()
-                || root.context_favorite_popup.is_some()
-                || root.file_menu_open
-                || root.settings_menu_open
-                || root.help_menu_open
-            {
-                return Err("Plugin Editor is no longer the active window.".to_owned());
-            }
-            #[cfg(windows)]
-            if !root.native_window.is_some_and(|native| {
-                native_window_is_valid(native)
-                    && current_foreground_identity() == Some(native.identity)
-            }) {
-                return Err("Plugin Editor is no longer the active window.".to_owned());
+            if self.effect_host(root, window, root_cx, owner_id, false).is_none() {
+                return Err("Plugin Settings is no longer the active window.".to_owned());
             }
             let mut providers = root
                 .search_catalog
@@ -791,6 +939,7 @@ impl PluginEditorView {
                     root.refresh_launcher_results_with_viewport(query, false, cx);
                     cx.notify();
                 }
+                root.recover_plugin_editor_popup(cx);
             });
         })
         .detach();
@@ -800,6 +949,9 @@ impl PluginEditorView {
 
 impl Render for PluginEditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.rehosting {
+            return div().size_full().track_focus(&self.focus).into_any_element();
+        }
         let query = self.filter.read(cx).value().to_lowercase();
         let session = self.session;
         let rendered_request = self.request;
@@ -957,6 +1109,28 @@ impl Render for PluginEditorView {
             .gap_2()
             .w_full()
             .p_3()
+            .when(self.popout, |pane| {
+                pane.h_full()
+                    .track_focus(&self.focus)
+                    .key_context("PluginEditorPane")
+                    .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
+                        if view.handle_escape(window, cx, None) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_key_up(cx.listener(|view, event: &KeyUpEvent, _, _| {
+                        if event.keystroke.key == "escape" {
+                            view.escape_waiting_for_release = false;
+                        }
+                    }))
+                    .child(div().flex().justify_end().child(
+                        Button::new("plugin-editor-dock")
+                            .label("Dock")
+                            .small()
+                            .disabled(self.native_pending(cx))
+                            .on_click(cx.listener(|view, _, window, cx| view.native_rehost(window, cx))),
+                    ))
+            })
             .child(Input::new(&self.filter).aria_label("Filter plugins"))
             .child(
                 Button::new("plugin-editor-reload-membership")
@@ -982,8 +1156,10 @@ impl Render for PluginEditorView {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .children(items),
             )
+            .into_any_element()
     }
 }
 
@@ -994,7 +1170,7 @@ pub(super) fn render_current_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.plugin_editor.clone()?;
-    let mount = view.read(cx).mount.as_ref().map(plugin_mount_identity)?;
+    let mount = plugin_mount_identity(&view.read(cx).mount);
     if !root.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx) {
         return None;
     }
@@ -1035,9 +1211,8 @@ impl RootWindow {
         if !state.owns_focus(window, cx) {
             return false;
         }
-        let mount = state.mount.as_ref().map(plugin_mount_identity);
-        if let Some(mount) = mount
-            && self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+        let mount = plugin_mount_identity(&state.mount);
+        if self.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
             && self.floating_workspace_mount_is_current(FLOATING_KEY, mount, cx)
             && self.floating_workspace_host_is_current()
             && !window.has_active_dialog(cx)
@@ -1078,6 +1253,8 @@ impl AttachedFrame {
         let move_down = move_drag.clone();
         let resize_down = resize_drag.clone();
         let close = view.downgrade();
+        let popout = view.downgrade();
+        let busy = view.read(cx).native_pending(cx);
         let escape_action = view.downgrade();
         let escape_down = view.downgrade();
         let escape_up = view.downgrade();
@@ -1111,6 +1288,17 @@ impl AttachedFrame {
                 .tab_stop(true)
                 .on_click(move |_, window, app| {
                     let _ = close.update(app, |view, cx| view.close(mount, window, cx));
+                }))
+            .child(Button::new("plugin-editor-popout")
+                .label("Pop Out")
+                .small()
+                .disabled(busy)
+                .on_click(move |_, window, app| {
+                    let _ = popout.update(app, |view, cx| {
+                        if view.floating_mount_is_current(mount) {
+                            view.native_rehost(window, cx);
+                        }
+                    });
                 }));
         let resize = div()
             .id("plugin-editor-resize")
@@ -1183,7 +1371,7 @@ impl AttachedFrame {
 
 #[cfg(test)]
 mod tests {
-    use super::{CloseDecision, PendingKind, StatelessPlugin, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
+    use super::{CloseDecision, EditorHost, ForegroundIdentity, NativeWindow, PendingKind, RootVisibility, StatelessPlugin, WindowId, close_decision, editable_membership, effective_membership, plugin_mount_identity, receipt_is_current, utility_mount};
     use std::{borrow::Cow, collections::HashSet};
     #[test]
     fn pending_messages_follow_the_actual_operation() {
@@ -1203,6 +1391,35 @@ mod tests {
         let second = owner.attach();
         assert_eq!(close_decision(Some(&second), old, true), CloseDecision::Ignore);
         assert_eq!(close_decision(Some(&second), plugin_mount_identity(&second), false), CloseDecision::Close);
+    }
+
+    #[test]
+    fn effect_host_matches_exact_mount_window_and_presentation() {
+        let owner = utility_mount::MountOwner::default();
+        let host = EditorHost {
+            mount: owner.attach(),
+            window: WindowId::from(41),
+            native: NativeWindow {
+                identity: ForegroundIdentity { hwnd: 42, process_id: 43, thread_id: 44 },
+            },
+            popout: true,
+            visibility: RootVisibility::new(),
+            revision: 10,
+        };
+        let mut other = host.clone();
+        other.revision = 11;
+        assert!(host.matches(&other));
+        other.window = WindowId::from(45);
+        assert!(!host.matches(&other));
+        other.window = host.window;
+        other.popout = false;
+        assert!(!host.matches(&other));
+        let attached = EditorHost { popout: false, ..host.clone() };
+        assert!(!attached.matches(&other));
+        other = host.clone();
+        other.mount = owner.attach();
+        assert!(!host.matches(&other));
+        assert!(!host.mount.is_current());
     }
     #[test]
     fn save_receipt_requires_current_open_session_and_request() {

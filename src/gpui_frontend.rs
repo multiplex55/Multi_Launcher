@@ -2507,6 +2507,9 @@ struct RootWindow {
     external_drop: external_drop::State,
     bookmark_authoring: bookmark_authoring::State,
     plugin_editor: Option<Entity<plugin_editor::PluginEditorView>>,
+    plugin_editor_initial_mount: Option<floating_workspace::MountIdentity>,
+    plugin_editor_popup: Option<utility_mount::UtilityPopup>,
+    plugin_editor_retiring: Vec<RetiringHashWindow>,
     plugin_membership_pending: Option<multi_launcher::settings::StatelessPlugin>,
     plugin_membership_startup_safe: bool,
     plugin_membership_uncertain: bool,
@@ -4980,6 +4983,7 @@ struct RestartSnapshot {
     drafts: RestartDrafts,
     hash_work: HashWork,
     settings_window: Option<(AnyWindowHandle, settings_editor::SettingsShellReceipt)>,
+    plugin_editor_window: Option<(AnyWindowHandle, NativeWindow)>,
     child_windows: Vec<AnyWindowHandle>,
     native_windows: Vec<NativeWindow>,
 }
@@ -4988,6 +4992,7 @@ struct AcceptedRestart {
     context: RestartContext,
     root_window: AnyWindowHandle,
     settings_window: Option<(AnyWindowHandle, settings_editor::SettingsShellReceipt)>,
+    plugin_editor_window: Option<(AnyWindowHandle, NativeWindow)>,
     child_windows: Vec<AnyWindowHandle>,
     native_windows: Vec<NativeWindow>,
     invocation: Arc<invocation::Owner>,
@@ -5311,7 +5316,13 @@ impl RootWindow {
     fn revoke_focus_bound_utility_operations(&mut self, cx: &mut Context<Self>) {
         self.app_editor.revoke_sheet_handoff();
         if let Some(view) = &self.snippets_view { view.update(cx, |view, _| view.revoke_source()); }
-        if let Some(view) = &self.plugin_editor { view.update(cx, |view, _| view.revoke_membership()); }
+        if let Some(view) = &self.plugin_editor {
+            view.update(cx, |view, _| {
+                if !view.popout() {
+                    view.revoke_membership();
+                }
+            });
+        }
         if let Some(view) = &self.dashboard_editor { view.update(cx, |view, _| view.revoke()); }
         self.dashboard_epoch = self.dashboard_epoch.wrapping_add(1);
         if let Some(view) = &self.gesture_editor {
@@ -5387,6 +5398,7 @@ impl RootWindow {
             }
             if !another_menu_open {
                 self.root_menu_action_routed_focus = false;
+                self.schedule_plugin_editor_initial_entry(window, cx);
             }
         }
         cx.notify();
@@ -7524,8 +7536,8 @@ impl RootWindow {
         if self.calculator_search.active {
             return Err(calculator_search::SEARCH_PENDING_STATUS.to_owned());
         }
-        if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) {
-            return Err(self.plugin_editor.as_ref().unwrap().read(cx).pending_message().to_owned());
+        if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).native_pending(cx)) {
+            return Err("Finish the Plugin Settings operation, review or window transition before restarting.".into());
         }
         if self.plugin_membership_uncertain { return Err("Plugin membership needs reconciliation. Close and manually relaunch from Settings.".into()); }
         if self.external_drop.busy() { return Err(external_drop::WAIT.into()); }
@@ -7822,6 +7834,27 @@ impl RootWindow {
             else if cfg!(windows) { return Err("The Mouse Gesture Settings window has no checked native handle.".into()); }
         }
 
+        self.plugin_editor_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.plugin_editor_retiring.is_empty() {
+            return Err("A previous Plugin Settings window has not retired yet.".into());
+        }
+        let plugin_editor_window = if let Some(popup) = &self.plugin_editor_popup {
+            let native = popup.native.filter(|native| {
+                self.plugin_editor.as_ref().is_some_and(|view| {
+                    view.read(cx).matches_native_popup(popup.window.window_id(), *native)
+                })
+            }).ok_or("The Plugin Settings window has no current checked native host.")?;
+            native_windows.push(native);
+            Some((popup.window, native))
+        } else if self.plugin_editor.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.open() && view.popout()
+        }) {
+            return Err("Wait for Plugin Settings to recover its window before restarting.".into());
+        } else {
+            None
+        };
+
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
         self.file_lock_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.file_lock_retiring.is_empty() { return Err("A previous File Lock window has not retired.".to_owned()); }
@@ -7988,6 +8021,7 @@ impl RootWindow {
             },
             hash_work,
             settings_window,
+            plugin_editor_window,
             child_windows,
             native_windows,
         })
@@ -8223,6 +8257,7 @@ impl RootWindow {
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
+        self.drain_plugin_editor_geometry(cx, true);
 
         self.query
             .update(cx, |input, cx| input.set_readonly(true, cx));
@@ -8256,6 +8291,7 @@ impl RootWindow {
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
+        if let Some(view) = &self.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         self.snippets_search.wake.close();
         self.window_search.retire();
         self.file_search_popup_intent.store(false, Ordering::Release); self.file_search_probe.retire();
@@ -8304,6 +8340,7 @@ impl RootWindow {
             context,
             root_window,
             settings_window: snapshot.settings_window,
+            plugin_editor_window: snapshot.plugin_editor_window,
             child_windows: snapshot.child_windows,
             native_windows: snapshot.native_windows,
             invocation: Arc::clone(&self.invocation),
@@ -8386,6 +8423,22 @@ impl RootWindow {
                         .borrow_mut()
                         .replace(format!("could not retire a GPUI utility window: {error}"));
                     break;
+                }
+            }
+            if close_children_error.borrow().is_none()
+                && let Some((handle, native)) = accepted.plugin_editor_window
+            {
+                let closed = handle.update(app, |_, window, _| {
+                    if checked_native_window(window).ok().flatten() != Some(native) {
+                        return false;
+                    }
+                    window.remove_window();
+                    true
+                }).unwrap_or(false);
+                if !closed && native_window_is_valid(native) {
+                    close_children_error.replace(Some(
+                        "could not retire the exact GPUI Plugin Settings window".to_owned(),
+                    ));
                 }
             }
             if close_children_error.borrow().is_none()
@@ -10393,6 +10446,24 @@ impl RootWindow {
         {
             return;
         }
+        if let Some(view) = &self.plugin_editor {
+            let state = view.read(cx);
+            if state.rehosting() {
+                return;
+            }
+            if state.open() && state.popout() {
+                if self.plugin_editor_popup.is_some() {
+                    self.reveal_plugin_editor_popup(window, cx);
+                } else {
+                    self.recover_plugin_editor_popup(cx);
+                }
+                return;
+            }
+        }
+        self.plugin_editor_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.plugin_editor_retiring.is_empty() {
+            return;
+        }
         let view = if let Some(view) = &self.plugin_editor { view.clone() } else {
             let root = cx.entity().downgrade();
             let view = cx.new(|cx| plugin_editor::PluginEditorView::new(window, cx, root));
@@ -10402,20 +10473,40 @@ impl RootWindow {
         let origin = self.root_menu_previous_focus.clone()
             .or_else(|| window.focused(cx))
             .filter(|focus| self.focus_handle.contains(focus, window));
-        let (mount, opening) = view.update(cx, |view, cx| view.show(origin, cx));
+        let (mount, opening) = view.update(cx, |view, cx| view.show(origin, window, cx));
         self.floating_workspace.mount(plugin_editor::FLOATING_KEY, mount);
         self.raise_floating_workspace_window(plugin_editor::FLOATING_KEY, mount, window, cx);
         if opening {
-            let weak = view.downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.floating_mount_is_current(mount) {
-                        view.load_membership(window, cx);
-                    }
-                });
-            });
+            self.plugin_editor_initial_mount = Some(mount);
+            self.schedule_plugin_editor_initial_entry(window, cx);
         }
         cx.notify();
+    }
+
+    fn schedule_plugin_editor_initial_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_menu_open || self.settings_menu_open || self.help_menu_open
+            || self.root_window.is_none_or(|host| host.window_id() != window.window_handle().window_id())
+        {
+            return;
+        }
+        let Some(mount) = self.plugin_editor_initial_mount.take() else { return; };
+        if !self.floating_workspace_mount_is_current(plugin_editor::FLOATING_KEY, mount, cx) {
+            return;
+        }
+        let Some(view) = self.plugin_editor.as_ref() else { return; };
+        let prefers_popup = UtilityToolKey::parse(plugin_editor::host::KEY).ok().is_some_and(|key| {
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
+        });
+        let weak = view.downgrade();
+        window.defer(cx, move |window, app| {
+            let _ = weak.update(app, |view, cx| {
+                if view.floating_mount_is_current(mount)
+                    && (!prefers_popup || !view.request_rehost(true, window, cx))
+                {
+                    view.load_membership(window, cx);
+                }
+            });
+        });
     }
 
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -13525,6 +13616,7 @@ impl RootWindow {
         self.drain_timer_geometry(cx, true);
         self.drain_gesture_geometry(cx, true);
         self.drain_gesture_settings_geometry(cx, true);
+        self.drain_plugin_editor_geometry(cx, true);
         self.drain_xml_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -13553,11 +13645,16 @@ impl RootWindow {
         if let Some(popup) = self.gesture_popup.take() {
             retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
         }
+        retiring_timer.extend(std::mem::take(&mut self.plugin_editor_retiring));
+        if let Some(popup) = self.plugin_editor_popup.take() {
+            retiring_timer.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         if let Some(view) = &self.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
+        if let Some(view) = &self.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
@@ -13669,7 +13766,9 @@ impl RootWindow {
         }
         if self.hash_pin.pending.is_some() { return Some(RootCloseBlocker::HashPinWrite); }
         if self.hash_retiring_windows.iter().any(|window| window.native_window.is_none()) { return Some(RootCloseBlocker::HashRehost); }
-        if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).pending) {
+        if self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).native_pending(cx))
+            || self.plugin_editor_retiring.iter().any(|window| window.native_window.is_none())
+        {
             return Some(RootCloseBlocker::PluginPreferenceSave);
         }
         if self.external_drop.busy() { return Some(RootCloseBlocker::ExternalDrop); }
@@ -16591,6 +16690,9 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.rehosting && view.mounted(window, false) && view.mount_is_current(receipt)
             }),
+            utility_mount::UtilityKind::PluginEditor => self.plugin_editor.as_ref().is_some_and(|view| {
+                view.read(cx).dock_destination_current(receipt, window)
+            }),
             utility_mount::UtilityKind::MouseGestureSettings => self.gesture_settings.as_ref().is_some_and(|view| {
                 view.read(cx).dock_destination_current(receipt, window)
             }),
@@ -17422,12 +17524,14 @@ pub(crate) fn run_foundation_window(
                     root.drain_timer_geometry(cx, true);
                     root.drain_gesture_geometry(cx, true);
                     root.drain_gesture_settings_geometry(cx, true);
+                    root.drain_plugin_editor_geometry(cx, true);
                     root.drain_settings_native_geometry(cx, true);
                     if let Some(view) = &root.snippets_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.quick_notes_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.timer_view { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.gesture_editor { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.gesture_settings { view.update(cx, |view, cx| view.close(cx)); }
+                    if let Some(view) = &root.plugin_editor { view.update(cx, |view, cx| view.shutdown_host(cx)); }
                     if let Some(view) = &root.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = &root.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
                     if let Some(view) = &root.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -17590,6 +17694,9 @@ pub(crate) fn run_foundation_window(
                 external_drop: external_drop::State::default(),
                 bookmark_authoring: bookmark_authoring::State::default(),
                 plugin_editor: None,
+                plugin_editor_initial_mount: None,
+                plugin_editor_popup: None,
+                plugin_editor_retiring: Vec::new(),
                 plugin_membership_pending: None,
                 plugin_membership_startup_safe: initial_plugin_dirs.as_ref().is_none_or(Vec::is_empty),
                 plugin_membership_uncertain: false,
@@ -18416,6 +18523,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_timer_geometry(cx, true);
                         root.drain_gesture_geometry(cx, true);
                         root.drain_gesture_settings_geometry(cx, true);
+                        root.drain_plugin_editor_geometry(cx, true);
                     });
                     hash_wake_signal_for_root_close.close();
                     hash_window_revision_for_root_close.fetch_add(1, Ordering::AcqRel);
@@ -18983,8 +19091,10 @@ pub(crate) fn run_foundation_window(
                                 let dashboard_view = dashboard_receipt.as_ref().and_then(|_| root.dashboard_editor.as_ref()).cloned();
                                 let gesture_settings_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MouseGestureSettings).map(|(mount, _)| mount.clone());
                                 let gesture_settings_view = gesture_settings_receipt.as_ref().and_then(|_| root.gesture_settings.as_ref()).cloned();
+                                let plugin_editor_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PluginEditor).map(|(mount, _)| mount.clone());
+                                let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19051,6 +19161,21 @@ pub(crate) fn run_foundation_window(
                                                 view.focus_host(window, cx);
                                                 view.owns_focus(window, cx)
                                             }) && root.utility_destination_current(kind, &receipt, window_id, cx);
+                                            cx.notify();
+                                        }
+                                    }
+                                } else if let (Some(view), Some(receipt)) = (plugin_editor_view, plugin_editor_receipt) {
+                                    let kind = utility_mount::UtilityKind::PluginEditor;
+                                    if root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx) {
+                                        let mount = view.read(cx).floating_mount();
+                                        let key = plugin_editor::FLOATING_KEY;
+                                        root.floating_workspace.mount(key, mount);
+                                        if root.floating_workspace.raise(key) {
+                                            utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_frame(window, cx))
+                                                && receipt.is_current()
+                                                && root.floating_workspace.is_mounted(key, mount)
+                                                && root.floating_workspace.focused_window() == Some(key)
+                                                && root.utility_destination_current(kind, &receipt, window.window_handle().window_id(), cx);
                                             cx.notify();
                                         }
                                     }

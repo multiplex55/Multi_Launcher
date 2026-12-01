@@ -16,6 +16,7 @@ pub(super) enum UtilityKind {
     Timer,
     MouseGestures,
     MouseGestureSettings,
+    PluginEditor,
     DashboardEditor,
     Settings,
     FileSearch,

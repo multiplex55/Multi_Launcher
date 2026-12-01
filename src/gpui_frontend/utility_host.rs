@@ -1330,8 +1330,111 @@ impl HostedUtility for super::gesture_settings::GestureSettingsEditor {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::plugin_editor::PluginEditorView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::PluginEditor;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = plugin_editor::host::KEY;
+    const TITLE: &'static str = "Plugin Settings";
+    const INITIAL: (f32, f32) = (plugin_editor::FLOATING_DEFAULT_SIZE.width, plugin_editor::FLOATING_DEFAULT_SIZE.height);
+    const MINIMUM: (f32, f32) = (plugin_editor::FLOATING_MIN_SIZE.width, plugin_editor::FLOATING_MIN_SIZE.height);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.plugin_editor.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.plugin_editor_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.plugin_editor_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.plugin_editor_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_plugin_editor_geometry(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let (Some(view), Some(message)) = (&root.plugin_editor, message) {
+            view.update(cx, |view, cx| view.set_host_error(Some(message), cx));
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout {
+            root.floating_workspace.unmount(plugin_editor::FLOATING_KEY);
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(plugin_editor::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let (Some(view), Some(window)) = (&root.plugin_editor, root.root_window) {
+            let view = view.read(cx);
+            if view.mounted(window.window_id(), false) {
+                root.floating_workspace.mount_preserving_focus(plugin_editor::FLOATING_KEY, view.floating_mount());
+                root.remember_host_presentation(Self::KEY, RememberedPresentation::Docked, cx);
+                cx.notify();
+            }
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.plugin_editor.as_ref().is_some_and(|view| !view.read(cx).open()) {
+            root.floating_workspace.unmount(plugin_editor::FLOATING_KEY);
+        } else {
+            root.recover_plugin_editor_popup(cx);
+        }
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn retirement_confirmed(root: &mut RootWindow, _: WindowId, _: Option<NativeWindow>, cx: &mut Context<RootWindow>) {
+        root.recover_plugin_editor_popup(cx);
+    }
+    fn root(&self) -> WeakEntity<RootWindow> { self.root_handle() }
+    fn open(&self) -> bool { self.open() }
+    fn rehosting(&self) -> bool { self.rehosting() }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        self.transfer_source_current(root, window, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool { self.transfer_commit_current(root) }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn accept_dock_visibility_revision(&mut self, revision: u64) { self.record_dock_revision(revision); }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, popout: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_native_transfer(source, popout)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_native_transfer(ticket, source, destination, popout, native, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_native_transfer(ticket, source, destination, popout, native, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.restore_native_transfer(ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, lost: bool, source_native: Option<NativeWindow>, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.recover_lost_native_transfer(ticket, source, restored, lost, source_native, native, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_native_transfer(ticket, source);
+    }
+    fn close_blocked(&self, cx: &App) -> bool { self.native_pending(cx) }
+    fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke_membership(); }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        Self::popup(root).is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.plugin_editor.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool { self.native_close_current(id, cx) }
+    fn activated(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.finish_host_change(window, cx); }
+    fn popout(&self) -> bool { self.popout() }
+    fn fenced(&self) -> bool { self.host_operation_pending() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+        self.replace_native_mount(host, native, cx);
+    }
+    fn set_popout(&mut self, value: bool) { self.set_popout(value); }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.set_rehosting(value, cx); }
+    fn set_error(&mut self, value: Option<String>) { self.set_error_from_host(value); }
+    fn set_geometry_error(&mut self, value: Option<String>) { if value.is_some() { self.set_error_from_host(value); } }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.finish_host_change(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.finish_host_change(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.shutdown_host(cx); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -1655,6 +1758,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::Timer => &mut root.timer_retiring,
         utility_mount::UtilityKind::MouseGestures => &mut root.gesture_retiring,
         utility_mount::UtilityKind::MouseGestureSettings => &mut root.gesture_settings_retiring,
+        utility_mount::UtilityKind::PluginEditor => &mut root.plugin_editor_retiring,
         utility_mount::UtilityKind::DashboardEditor => &mut root.dashboard_editor_retiring,
         utility_mount::UtilityKind::Settings => &mut root.settings_host.retiring,
     }
@@ -2044,6 +2148,20 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.start_hosted_rehost::<dashboard_editor::Editor>(popout, Some(gesture), source, None, None, cx);
+    }
+
+    pub(super) fn drain_plugin_editor_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::plugin_editor::PluginEditorView>(cx, detach);
+    }
+
+    pub(super) fn start_plugin_editor_rehost(
+        &mut self,
+        popout: bool,
+        gesture: hash_dock::Gesture,
+        source: utility_mount::MountReceipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_hosted_rehost::<super::plugin_editor::PluginEditorView>(popout, Some(gesture), source, None, None, cx);
     }
 
     pub(super) fn start_gesture_settings_rehost(
