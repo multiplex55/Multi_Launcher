@@ -28,7 +28,6 @@ impl SettingRow {
 fn rendered_settings_rows(grid: bool, static_geometry: bool) -> impl Iterator<Item = SettingRow> {
     use SettingRow::{Checkbox, Heading, Number};
     [
-        Heading("Search & Results"),
         Checkbox(Target::Autocomplete, Field::QueryAutocomplete, "Enable query autocomplete"),
         Number(Target::Fuzzy, 0, "Fuzzy weight"),
         Number(Target::Usage, 1, "Usage weight"),
@@ -1109,10 +1108,7 @@ impl Render for SearchSettings {
                     .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
             );
         } else if self.reading {
-            panel = panel.child(Label::new("Search & Results").id("Search & Results"))
-                .child(Label::new("Reading Search Results…"));
-        } else {
-            panel = panel.child(Label::new("Search & Results").id("Search & Results"));
+            panel = panel.child(Label::new("Reading Search Results…"));
         }
         if let Some(status) = &self.status {
             panel = panel.child(Label::new(status.clone()).id("settings-search-status"));
@@ -1147,7 +1143,7 @@ mod tests {
         use super::{SettingRow, Target, rendered_settings_rows};
         use Target::*;
 
-        let basic = [None, Some(Autocomplete), Some(Fuzzy), Some(Usage), Some(Exact), Some(Page), Some(Grid)];
+        let basic = [Some(Autocomplete), Some(Fuzzy), Some(Usage), Some(Exact), Some(Page), Some(Grid)];
         let window = [None, Some(FollowMouse), Some(StaticPosition)];
         let static_rows = [Some(StaticX), Some(StaticY), Some(StaticWidth), Some(StaticHeight)];
         for grid in [false, true] {

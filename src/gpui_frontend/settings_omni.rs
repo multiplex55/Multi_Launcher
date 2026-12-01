@@ -347,8 +347,7 @@ impl Render for SettingsOmni {
             .id("settings-omni")
             .flex()
             .flex_col()
-            .gap_2()
-            .child(Label::new("Omni Search"));
+            .gap_2();
         if let Some(values) = self.draft.as_ref() {
             let checked = [
                 values.include_apps,

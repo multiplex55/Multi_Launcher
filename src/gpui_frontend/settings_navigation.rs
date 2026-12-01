@@ -1,5 +1,6 @@
 //! Scoped transient Settings search and navigation to mounted controls.
 use super::*;
+use settings_editor::MainSection;
 use multi_launcher::settings_editor::catalog::{SettingsCatalog, ids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,17 +78,15 @@ impl Target {
                 | Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY | Self::StaticWidth | Self::StaticHeight
         )
     }
-}
 
-fn section_scroll_item(target: Target) -> usize {
-    if target == Target::LauncherHotkey {
-        1
-    } else if target.search_section() {
-        2
-    } else if target == Target::OmniCategories {
-        4
-    } else {
-        3
+    fn main_section(self) -> Option<MainSection> {
+        match self {
+            Self::DashboardEditor => None,
+            Self::LauncherHotkey => Some(MainSection::Hotkeys),
+            Self::OmniCategories => Some(MainSection::Omni),
+            target if target.search_section() => Some(MainSection::SearchResults),
+            _ => Some(MainSection::ActionsFeedback),
+        }
     }
 }
 
@@ -130,6 +129,20 @@ fn navigation_receipt_current(
         && issued_query == current_query
 }
 
+#[derive(Default)]
+struct DeliverySerial(u64);
+
+impl DeliverySerial {
+    fn issue(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(1).max(1);
+        self.0
+    }
+
+    fn is_current(&self, serial: u64) -> bool {
+        serial != 0 && self.0 == serial
+    }
+}
+
 pub(super) struct SettingsNavigation {
     root: WeakEntity<RootWindow>,
     host: settings_editor::SettingsHostOwner,
@@ -140,6 +153,7 @@ pub(super) struct SettingsNavigation {
     _sub: Subscription,
     _watchers: Vec<Subscription>,
     query_epoch: u64,
+    delivery_serial: DeliverySerial,
     enter_latched: bool,
     focus: FocusHandle,
     results_focus: HashMap<Target, FocusHandle>,
@@ -187,6 +201,7 @@ impl SettingsNavigation {
             _sub: sub,
             _watchers: watchers,
             query_epoch: 0,
+            delivery_serial: DeliverySerial::default(),
             enter_latched: false,
             focus: cx.focus_handle(),
             results_focus: HashMap::new(),
@@ -329,8 +344,9 @@ impl SettingsNavigation {
         let epoch = self.query_epoch;
         let query = self.input.read(cx).value().to_string();
         let focus = self.input.focus_handle(cx);
-        window.defer(cx, move |window, app| {
-            navigate(root, weak, receipt, frame_mount, issued, epoch, query, target, focus, window, app)
+        let serial = self.delivery_serial.issue();
+        window.on_next_frame(move |window, app| {
+            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, query, target, focus, window, app)
         });
         true
     }
@@ -354,22 +370,7 @@ impl SettingsNavigation {
             .into_iter()
             .filter_map(|entry| {
                 let target = Target::from_id(entry.id.as_str())?;
-                let available = if target == Target::DashboardEditor {
-                    root.settings_dashboard_action_available(cx)
-                } else if target == Target::OmniCategories {
-                    root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus())
-                } else if target == Target::LauncherHotkey {
-                    root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus())
-                } else if target.search_section() {
-                    root.settings_search
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).can_focus(target))
-                } else {
-                    root.settings_actions
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).can_focus(target))
-                };
-                (available && seen.insert(target)).then(|| (target, entry.label.clone()))
+                (target_available(root, target, cx) && seen.insert(target)).then(|| (target, entry.label.clone()))
             })
             .collect()
     }
@@ -382,6 +383,7 @@ fn navigate(
     frame_mount: floating_workspace::MountIdentity,
     issued: utility_mount::MountReceipt,
     epoch: u64,
+    serial: u64,
     expected_query: String,
     target: Target,
     focus: FocusHandle,
@@ -398,7 +400,7 @@ fn navigate(
         return;
     };
     let nav_state = nav.read(app);
-    if !navigation_receipt_current(
+    if !nav_state.delivery_serial.is_current(serial) || !navigation_receipt_current(
         &issued,
         &nav_state.mount,
         epoch,
@@ -417,24 +419,7 @@ fn navigate(
         return;
     }
     let state = root_entity.read(app);
-    let target_live = if target == Target::DashboardEditor {
-        state.settings_dashboard_action_available(app)
-    } else if target == Target::OmniCategories {
-        state.settings_omni.as_ref().is_some_and(|view| view.read(app).can_focus())
-    } else if target == Target::LauncherHotkey {
-        state.settings_hotkey.as_ref().is_some_and(|view| view.read(app).can_focus())
-    } else if target.search_section() {
-        state
-            .settings_search
-            .as_ref()
-            .is_some_and(|view| view.read(app).can_focus(target))
-    } else {
-        state
-            .settings_actions
-            .as_ref()
-            .is_some_and(|view| view.read(app).can_focus(target))
-    };
-    if !target_live
+    if !target_available(state, target, app)
         || !state.settings_operation_visible_current(
             &receipt,
             nav.entity_id(),
@@ -459,78 +444,104 @@ fn navigate(
         return;
     }
     focus.focus(window, app);
-    window.defer(app, move |window, app| {
-        let Some(nav) = weak.upgrade() else {
-            return;
-        };
-        let _ = root.update(app, |root, cx| {
-            let valid = root.settings_editor.is_current(frame_mount)
-                && root.settings_editor.shell_receipt().is_some_and(|shell| {
-                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
-                })
-                && root
-                    .settings_navigation
-                    .as_ref()
-                    .is_some_and(|current| current.entity_id() == nav.entity_id())
-                && !root.restart_admission.is_fenced()
-                && !window.has_active_dialog(cx)
-                && window.is_window_active()
-                && focus.is_focused(window)
-                && root.settings_interaction_current(window, cx);
-            if !valid
-                || !root.settings_operation_visible_current(
-                    &receipt,
-                    nav.entity_id(),
-                    &nav.read(cx).mount,
-                    epoch,
-                    window.window_handle().window_id(),
-                    cx,
-                )
-            {
-                return;
-            }
+    let section = target.main_section();
+    let revision = root_entity.update(app, |root, cx| {
+        if let Some(section) = section && root.settings_editor.reveal_section(section) {
+            window.refresh();
+            cx.notify();
+        }
+        root.settings_editor.disclosure_revision()
+    });
+    let delivery = NavigationDelivery { root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, section, revision };
+    window.on_next_frame(move |window, app| delivery.deliver(2, window, app));
+}
+
+struct NavigationDelivery {
+    root: WeakEntity<RootWindow>,
+    weak: WeakEntity<SettingsNavigation>,
+    receipt: settings_editor::SettingsOperationReceipt,
+    frame_mount: floating_workspace::MountIdentity,
+    issued: utility_mount::MountReceipt,
+    epoch: u64,
+    serial: u64,
+    expected_query: String,
+    target: Target,
+    focus: FocusHandle,
+    section: Option<MainSection>,
+    revision: u64,
+}
+
+impl NavigationDelivery {
+    fn deliver(self, retries: u8, window: &mut Window, app: &mut App) {
+        let Some(nav) = self.weak.upgrade() else { return; };
+        let wait_for_render = self.root.update(app, |root, cx| {
+            let modal_open = window.has_active_dialog(cx);
             let state = nav.read(cx);
-            if !navigation_receipt_current(
-                &issued,
-                &state.mount,
-                epoch,
-                state.query_epoch,
-                &expected_query,
-                state.input.read(cx).value().as_str(),
-            ) || !state
-                .catalog
-                .search(&expected_query)
-                .iter()
-                .any(|entry| Target::from_id(entry.id.as_str()) == Some(target))
+            let window_id = window.window_handle().window_id();
+            if !root.settings_editor.is_current(self.frame_mount)
+                || root.settings_navigation.as_ref().is_none_or(|current| current.entity_id() != nav.entity_id())
+                || root.restart_admission.is_fenced()
+                || modal_open
+                || !window.is_window_active()
+                || !self.focus.is_focused(window)
+                || !state.delivery_serial.is_current(self.serial)
+                || !root.settings_interaction_current(window, cx)
+                || !root.settings_operation_visible_current(&self.receipt, nav.entity_id(), &state.mount, self.epoch, window_id, cx)
+                || !navigation_receipt_current(
+                    &self.issued, &state.mount, self.epoch, state.query_epoch,
+                    &self.expected_query, state.input.read(cx).value().as_str(),
+                )
+                || !state.catalog.search(&self.expected_query).iter()
+                    .any(|entry| Target::from_id(entry.id.as_str()) == Some(self.target))
+                || !target_available(root, self.target, cx)
             {
-                return;
+                return false;
             }
-            if target == Target::DashboardEditor {
-                if root.settings_dashboard_action_available(cx) {
-                    root.settings_dashboard_focus_handle.focus(window, cx);
-                }
-                return;
+            let Some(section) = self.section else {
+                root.settings_dashboard_focus_handle.focus(window, cx);
+                return false;
+            };
+            if root.settings_editor.disclosure_revision() != self.revision || !root.settings_editor.section_expanded(section) {
+                return false;
             }
-            let focused = if target == Target::OmniCategories {
-                root.settings_omni.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx)))
-            } else if target == Target::LauncherHotkey {
-                root.settings_hotkey.as_ref().is_some_and(|view| view.update(cx, |view, cx| view.focus_control(window, cx)))
-            } else if target.search_section() {
-                root.settings_search.as_ref().is_some_and(|view| {
-                    view.update(cx, |view, cx| view.focus_control(target, window, cx))
-                })
-            } else {
-                root.settings_actions.as_ref().is_some_and(|view| {
-                    view.update(cx, |view, cx| view.focus_control(target, window, cx))
-                })
+            if !root.settings_editor.disclosure_rendered(window_id, self.revision) {
+                return true;
+            }
+            let Some(item) = section.scroll_item(|section| root.settings_section_present(section)) else { return false; };
+            let focused = match section {
+                MainSection::Hotkeys => root.settings_hotkey.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
+                MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::ActionsFeedback => root.settings_actions.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
+                MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
             };
             if focused {
-                root.settings_panel_scroll
-                    .scroll_to_top_of_item(section_scroll_item(target));
+                root.settings_panel_scroll.scroll_to_top_of_item(item);
                 cx.notify();
             }
-        });
-    });
+            false
+        }).unwrap_or(false);
+        if wait_for_render && retries > 0 {
+            window.on_next_frame(move |window, app| self.deliver(retries - 1, window, app));
+        }
+    }
+}
+
+fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
+    match target.main_section() {
+        None => root.settings_dashboard_action_available(cx),
+        Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ActionsFeedback) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+    }
 }
 
 impl Render for SettingsNavigation {
@@ -589,6 +600,7 @@ impl Render for SettingsNavigation {
                     .tab_stop(true)
                     .track_focus(&focus)
                     .on_click(move |_, window, app| {
+                        if window.has_active_dialog(app) || !window.is_window_active() { return; }
                         let Some(nav) = weak.upgrade() else { return; };
                         let section = nav.entity_id();
                         let Some(root_entity) = root.upgrade() else { return; };
@@ -608,19 +620,22 @@ impl Render for SettingsNavigation {
                         ) {
                             return;
                         }
-                        navigate(
-                            root.clone(),
-                            weak.clone(),
-                            receipt,
-                            frame_mount,
-                            issued.clone(),
-                            epoch,
-                            expected_query.clone(),
-                            target,
-                            focus.clone(),
-                            window,
-                            app,
-                        )
+                        let current = nav.read(app);
+                        if !navigation_receipt_current(
+                            &issued, &current.mount, epoch, current.query_epoch, &expected_query,
+                            current.input.read(app).value().as_str(),
+                        ) || !target_available(root_entity.read(app), target, app) {
+                            return;
+                        }
+                        let serial = nav.update(app, |view, _| view.delivery_serial.issue());
+                        let root = root.clone();
+                        let weak = weak.clone();
+                        let issued = issued.clone();
+                        let expected_query = expected_query.clone();
+                        let focus = focus.clone();
+                        window.on_next_frame(move |window, app| {
+                            navigate(root, weak, receipt, frame_mount, issued, epoch, serial, expected_query, target, focus, window, app);
+                        });
                     }),
             );
         }
@@ -630,9 +645,21 @@ impl Render for SettingsNavigation {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, current_provider, navigation_receipt_current, section_scroll_item};
+    use super::{DeliverySerial, MainSection, Target, current_provider, navigation_receipt_current};
     use multi_launcher::plugin::Plugin;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn settings_navigation_new_intent_supersedes_same_query_delivery() {
+        let mut serial = DeliverySerial::default();
+        assert!(!serial.is_current(0));
+        let first = serial.issue();
+        assert!(serial.is_current(first));
+        let newest = serial.issue();
+        assert!(!serial.is_current(first));
+        assert!(serial.is_current(newest));
+    }
+
     #[test]
     fn preserve_command_catalog_maps_to_actions_control() {
         assert_eq!(Target::from_id(multi_launcher::settings_editor::catalog::ids::ACTIONS_PRESERVE_COMMAND), Some(Target::PreserveCommand));
@@ -742,9 +769,13 @@ mod tests {
 
     #[test]
     fn typed_target_scroll_indexes_match_floating_settings_body_children() {
-        assert_eq!(section_scroll_item(Target::LauncherHotkey), 1);
-        assert_eq!(section_scroll_item(Target::Autocomplete), 2);
-        assert_eq!(section_scroll_item(Target::PreserveCommand), 3);
-        assert_eq!(section_scroll_item(Target::OmniCategories), 4);
+        let target_scroll_item = |target: Target| target.main_section().and_then(|section| section.scroll_item(|_| true));
+        assert_eq!(target_scroll_item(Target::LauncherHotkey), Some(2));
+        assert_eq!(target_scroll_item(Target::Autocomplete), Some(3));
+        assert_eq!(target_scroll_item(Target::StaticY), Some(3));
+        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(4));
+        assert_eq!(target_scroll_item(Target::OmniCategories), Some(5));
+        assert_eq!(target_scroll_item(Target::DashboardEditor), None);
+        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(3));
     }
 }

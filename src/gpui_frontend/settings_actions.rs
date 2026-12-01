@@ -253,21 +253,21 @@ impl ActionsSettings {
             return false;
         }
         let (index, focus) = match target {
-            PreserveCommand => (1, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
+            PreserveCommand => (0, self.checkbox_focus.get(&Field::PreserveCommand).cloned()),
             ClearQuery => (
-                2,
+                1,
                 self.checkbox_focus.get(&Field::ClearQueryAfterRun).cloned(),
             ),
-            HideWindow => (3, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
-            RequireConfirmDestructive => (4, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
-            ClipboardHideAfterApply => (5, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
-            Toasts => (6, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
+            HideWindow => (2, self.checkbox_focus.get(&Field::HideAfterRun).cloned()),
+            RequireConfirmDestructive => (3, self.checkbox_focus.get(&Field::RequireConfirmDestructive).cloned()),
+            ClipboardHideAfterApply => (4, self.checkbox_focus.get(&Field::ClipboardModifyHideAfterApply).cloned()),
+            Toasts => (5, self.checkbox_focus.get(&Field::EnableToasts).cloned()),
             Inline => (
-                7,
+                6,
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
-            ErrorToasts => (8, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
-            Duration => (10, Some(self.duration.focus_handle(cx))),
+            ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
+            Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
@@ -880,8 +880,7 @@ impl Render for ActionsSettings {
                 if inner_results_consumed_scroll(previous, maximum, delta) {
                     cx.stop_propagation();
                 }
-            })
-            .child(Label::new("Actions and Feedback"));
+            });
         if let Some(draft) = &self.draft {
             for (field, label, checked) in [
                 (Field::PreserveCommand, "Preserve command after run", draft.preserve),
