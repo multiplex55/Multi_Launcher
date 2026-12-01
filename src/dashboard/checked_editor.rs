@@ -1,6 +1,6 @@
 //! Checked, unsanitized Dashboard editor transactions.
 use super::config::{DashboardConfig, GridConfig, SlotConfig, dashboard_config_transaction_guard};
-use super::widgets::WidgetRegistry;
+use super::widgets::{NoteOpenMode, RecentNotesConfig, WidgetRegistry};
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
 use std::collections::BTreeMap;
@@ -162,6 +162,14 @@ pub struct DashboardDraft {
     committed_unverified: bool,
 }
 
+pub enum RecentNotesProperty {
+    Count(usize),
+    FilterTag(String),
+    ShowSnippet(bool),
+    OpenMode(NoteOpenMode),
+    Reset,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SaveError {
     Conflict,
@@ -245,6 +253,72 @@ impl DashboardDraft {
     pub fn set_grid(&mut self, grid: GridConfig) {
         self.grid_changed |= self.grid != grid;
         self.grid = grid;
+    }
+
+    pub fn set_recent_notes_property(
+        &mut self,
+        token: SlotToken,
+        property: RecentNotesProperty,
+    ) -> anyhow::Result<bool> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.token == token)
+            .ok_or_else(|| anyhow::anyhow!("Dashboard slot changed"))?;
+        anyhow::ensure!(
+            slot.slot.widget == "recent_notes",
+            "Recent Notes slot changed"
+        );
+        let raw = slot.raw.get("settings", 6);
+        if matches!(property, RecentNotesProperty::Reset) {
+            let updated = to_raw_value(&RecentNotesConfig::default())?;
+            let settings = serde_json::from_str(updated.get())?;
+            if slot.slot.settings == settings {
+                return Ok(false);
+            }
+            slot.slot.settings = settings;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+            return Ok(true);
+        }
+        let mut settings = match raw {
+            None => RawObject::new(),
+            Some(value) if value.get() == "null" => RawObject::new(),
+            Some(value) => unique_object(value.get().as_bytes())?,
+        };
+        let changes = match property {
+            RecentNotesProperty::Count(count) => {
+                anyhow::ensure!((1..=50).contains(&count), "Show between 1 and 50 notes.");
+                vec![("count", to_raw_value(&count)?)]
+            }
+            RecentNotesProperty::FilterTag(tag) => {
+                let tag = tag.trim();
+                vec![(
+                    "filter_tag",
+                    to_raw_value(&(!tag.is_empty()).then_some(tag))?,
+                )]
+            }
+            RecentNotesProperty::ShowSnippet(show) => vec![("show_snippet", to_raw_value(&show)?)],
+            RecentNotesProperty::OpenMode(mode) => vec![("open_mode", to_raw_value(&mode)?)],
+            RecentNotesProperty::Reset => unreachable!(),
+        };
+        let mut changed = false;
+        for (key, value) in changes {
+            if settings
+                .get(key)
+                .is_none_or(|current| current.get() != value.get())
+            {
+                settings.insert(key.into(), value);
+                changed = true;
+            }
+        }
+        if changed {
+            let updated = to_raw_value(&settings)?;
+            slot.slot.settings = serde_json::from_str(updated.get())?;
+            slot.raw.set("settings", 6, Some(updated), &slot_defaults());
+            self.slots_changed = true;
+        }
+        Ok(changed)
     }
 
     pub fn set_placement(
@@ -577,8 +651,104 @@ impl DashboardDraft {
 
 #[cfg(test)]
 mod tests {
-    use super::{DashboardDraft, SaveError};
-    use crate::dashboard::widgets::WidgetRegistry;
+    use super::{DashboardDraft, RecentNotesProperty, SaveError};
+    use crate::dashboard::widgets::{NoteOpenMode, WidgetRegistry};
+
+    #[test]
+    fn recent_notes_fields_preserve_positional_slot_and_unknown_settings_until_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        let original =
+            r#"{"slots":[["notes","recent_notes",0,0,1,1,{"opaque":{ "x": [1,2] },"count":2}],"#;
+        let sibling = r#"{"widget":"timers", "row":1,"col":1,"opaque":[1, 2]}"#;
+        let original = format!("{original}{sibling}]}}");
+        std::fs::write(&path, &original).unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        let wrong = draft.slots()[1].token;
+        assert!(
+            draft
+                .set_recent_notes_property(wrong, RecentNotesProperty::Count(3))
+                .is_err()
+        );
+        assert!(
+            draft
+                .set_recent_notes_property(token, RecentNotesProperty::Count(51))
+                .is_err()
+        );
+        assert!(
+            draft
+                .set_recent_notes_property(token, RecentNotesProperty::Count(3))
+                .unwrap()
+        );
+        assert!(
+            draft
+                .set_recent_notes_property(
+                    token,
+                    RecentNotesProperty::FilterTag("  Science  ".into())
+                )
+                .unwrap()
+        );
+        assert!(
+            draft
+                .set_recent_notes_property(token, RecentNotesProperty::ShowSnippet(false))
+                .unwrap()
+        );
+        assert!(
+            draft
+                .set_recent_notes_property(
+                    token,
+                    RecentNotesProperty::OpenMode(NoteOpenMode::Query)
+                )
+                .unwrap()
+        );
+        assert!(
+            !draft
+                .set_recent_notes_property(token, RecentNotesProperty::FilterTag("Science".into()))
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        draft.save(|| true).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(sibling));
+        assert!(saved.contains(r#"{ "x": [1,2] }"#));
+        let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(value["slots"][0][2], 0);
+        assert_eq!(value["slots"][0][6]["count"], 3);
+        assert_eq!(value["slots"][0][6]["filter_tag"], "Science");
+        assert_eq!(value["slots"][0][6]["show_snippet"], false);
+        assert_eq!(value["slots"][0][6]["open_mode"], "query");
+        draft
+            .set_recent_notes_property(token, RecentNotesProperty::Reset)
+            .unwrap();
+        assert!(draft.slots()[0].slot.settings.get("opaque").is_none());
+        assert_eq!(draft.slots()[0].slot.settings["count"], 5);
+    }
+
+    #[test]
+    fn recent_notes_malformed_settings_require_explicit_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dashboard.json");
+        std::fs::write(
+            &path,
+            r#"{"slots":[{"widget":"recent_notes","row":0,"col":0,"settings":[1,2]}]}"#,
+        )
+        .unwrap();
+        let mut draft = DashboardDraft::load(&path).unwrap();
+        let token = draft.slots()[0].token;
+        assert!(
+            draft
+                .set_recent_notes_property(token, RecentNotesProperty::Count(3))
+                .is_err()
+        );
+        assert_eq!(draft.slots()[0].slot.settings, serde_json::json!([1, 2]));
+        assert!(
+            draft
+                .set_recent_notes_property(token, RecentNotesProperty::Reset)
+                .unwrap()
+        );
+        assert_eq!(draft.slots()[0].slot.settings["open_mode"], "panel");
+    }
 
     #[test]
     fn raw_slots_keep_unknown_fields_and_swap_exact_tokens() {

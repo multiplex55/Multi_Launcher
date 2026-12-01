@@ -1,0 +1,731 @@
+use super::*;
+use gpui_kit::EntityInputHandler;
+use gpui_kit::component::{Sizable as _, Size};
+use multi_launcher::dashboard::checked_editor::RecentNotesProperty;
+use multi_launcher::dashboard::widgets::{NoteOpenMode, RecentNotesConfig};
+
+const MODES: [(NoteOpenMode, &str); 3] = [
+    (NoteOpenMode::Panel, "Open note panel"),
+    (NoteOpenMode::Dialog, "Open note dialog"),
+    (NoteOpenMode::Query, "Fill query only"),
+];
+
+pub(super) struct Fields {
+    token: SlotToken,
+    mount: utility_mount::MountReceipt,
+    tag: Entity<InputState>,
+    mode: Entity<SelectState<Vec<String>>>,
+    _tag_event: Subscription,
+    _mode_event: Subscription,
+}
+
+#[derive(IntoElement)]
+pub(super) struct Properties {
+    pub(super) editor: WeakEntity<Editor>,
+    pub(super) disabled: bool,
+}
+
+impl RenderOnce for Properties {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.editor
+            .update(app, |editor, cx| {
+                editor.recent_notes_properties(self.disabled, cx)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+pub(super) struct Transfer {
+    ticket: u64,
+    source: utility_mount::MountReceipt,
+    revision: u64,
+    token: SlotToken,
+    tag: Entity<InputState>,
+    focused: bool,
+    source_scroll: ScrollHandle,
+    source_offset: Point<Pixels>,
+    prepared: Option<(
+        utility_mount::MountReceipt,
+        Entity<InputState>,
+        InputTransferReceipt,
+    )>,
+}
+
+fn new_tag(value: String, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).default_value(value))
+}
+
+fn transfer_error(error: TextareaTransferError) -> String {
+    format!("Could not move the Recent Notes tag input. {error:?}")
+}
+
+impl Editor {
+    fn recent_notes_config(
+        &self,
+        token: SlotToken,
+    ) -> Option<Result<RecentNotesConfig, serde_json::Error>> {
+        let draft = self.draft.as_ref()?.try_lock().ok()?;
+        let slot = &draft.slots().iter().find(|slot| slot.token == token)?.slot;
+        if slot.widget != "recent_notes" {
+            return None;
+        }
+        Some(if slot.settings.is_null() {
+            Ok(RecentNotesConfig::default())
+        } else {
+            serde_json::from_value(slot.settings.clone())
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn schedule_recent_notes_fields(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = self.selected else {
+            self.recent_notes_fields = None;
+            return;
+        };
+        if self
+            .recent_notes_fields
+            .as_ref()
+            .is_some_and(|fields| fields.token == token && self.mount_is_current(&fields.mount))
+        {
+            return;
+        }
+        let mount = self.mount.clone();
+        let revision = self.revision;
+        let weak = cx.weak_entity();
+        window.defer(cx, move |window, app| {
+            let _ = weak.update(app, |view, cx| {
+                if view.mount_is_current(&mount)
+                    && view.selected == Some(token)
+                    && view.revision == revision
+                {
+                    view.sync_recent_notes_fields(window, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    fn sync_recent_notes_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rehosting || self.busy {
+            return;
+        }
+        if let Some(fields) = self.recent_notes_fields.as_ref()
+            && self.selected == Some(fields.token)
+            && self.mount_is_current(&fields.mount)
+        {
+            return;
+        }
+        self.recent_notes_fields = None;
+        if let Some(token) = self.selected
+            && let Some(config) = self.recent_notes_config(token)
+        {
+            let config = config.unwrap_or_default();
+            let tag = new_tag(config.filter_tag.unwrap_or_default(), window, cx);
+            self.install_recent_notes_fields(token, config.open_mode, tag, window, cx);
+        }
+    }
+
+    fn install_recent_notes_fields(
+        &mut self,
+        token: SlotToken,
+        open_mode: NoteOpenMode,
+        tag: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mount = self.mount.clone();
+        let tag_mount = mount.clone();
+        let mode_mount = mount.clone();
+        let mode = cx.new(|cx| {
+            SelectState::new(
+                MODES
+                    .iter()
+                    .map(|(_, text)| (*text).to_owned())
+                    .collect::<Vec<_>>(),
+                MODES
+                    .iter()
+                    .position(|(mode, _)| *mode == open_mode)
+                    .map(IndexPath::new),
+                window,
+                cx,
+            )
+        });
+        let tag_event = cx.subscribe_in(
+            &tag,
+            window,
+            move |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change)
+                    && view
+                        .recent_notes_fields
+                        .as_ref()
+                        .is_some_and(|fields| fields.tag == *input)
+                {
+                    let tag = input.read(cx).value().to_string();
+                    view.apply_recent_notes_property(
+                        token,
+                        &tag_mount,
+                        RecentNotesProperty::FilterTag(tag),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let mode_event = cx.subscribe_in(
+            &mode,
+            window,
+            move |view, source, event: &SelectEvent<Vec<String>>, window, cx| {
+                if matches!(event, SelectEvent::Confirm(_))
+                    && view
+                        .recent_notes_fields
+                        .as_ref()
+                        .is_some_and(|fields| fields.mode == *source)
+                    && let Some(label) = source.read(cx).selected_value()
+                    && let Some((mode, _)) = MODES.iter().find(|(_, text)| *text == label.as_str())
+                {
+                    view.apply_recent_notes_property(
+                        token,
+                        &mode_mount,
+                        RecentNotesProperty::OpenMode(*mode),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        self.recent_notes_fields = Some(Fields {
+            token,
+            mount,
+            tag,
+            mode,
+            _tag_event: tag_event,
+            _mode_event: mode_event,
+        });
+    }
+
+    fn apply_recent_notes_property(
+        &mut self,
+        token: SlotToken,
+        mount: &utility_mount::MountReceipt,
+        property: RecentNotesProperty,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy
+            || self.unverified
+            || self.rehosting
+            || !self.mount_is_current(mount)
+            || self.selected != Some(token)
+            || !self.current(window, cx)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.set_recent_notes_property(token, property, cx);
+    }
+
+    fn set_recent_notes_property(
+        &mut self,
+        token: SlotToken,
+        property: RecentNotesProperty,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.draft.clone() else {
+            return false;
+        };
+        let result = draft
+            .lock()
+            .map_err(|_| "Dashboard draft unavailable".to_owned())
+            .and_then(|mut draft| {
+                draft
+                    .set_recent_notes_property(token, property)
+                    .map_err(|error| error.to_string())
+            });
+        let accepted = match result {
+            Ok(changed) => {
+                if changed {
+                    self.preview_pointer = None;
+                    self.dirty = true;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.status = None;
+                }
+                true
+            }
+            Err(error) => {
+                self.status = Some(error);
+                false
+            }
+        };
+        cx.notify();
+        accepted
+    }
+
+    fn review_recent_notes_reset(
+        &mut self,
+        token: SlotToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected != Some(token)
+            || self.busy
+            || self.unverified
+            || !self.current(window, cx)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(authority) = self.host_authority(cx) else {
+            return;
+        };
+        let revision = self.revision;
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let authority = authority.clone();
+            let weak = weak.clone();
+            alert
+                .title(Label::new("Reset widget settings"))
+                .description(Label::new(
+                    "Restore the default settings for the selected widget.",
+                ))
+                .confirm()
+                .close_button(true)
+                .keyboard(true)
+                .on_ok(move |_, window, app| {
+                    weak.update(app, |view, cx| {
+                        if view.selected != Some(token)
+                            || view.unverified
+                            || !view.review_is_current(&authority, revision, window, cx)
+                        {
+                            return false;
+                        }
+                        if !view.set_recent_notes_property(token, RecentNotesProperty::Reset, cx) {
+                            return false;
+                        }
+                        view.recent_notes_fields = None;
+                        view.schedule_recent_notes_fields(window, cx);
+                        true
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    #[inline(never)]
+    pub(super) fn recent_notes_properties(
+        &self,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let fields = self.recent_notes_fields.as_ref().filter(|fields| {
+            self.selected == Some(fields.token) && self.mount_is_current(&fields.mount)
+        })?;
+        let token = fields.token;
+        let mount = fields.mount.clone();
+        let result = self.recent_notes_config(token)?;
+        let revision = self.revision;
+        let disabled = disabled || self.rehosting || !self.mount_is_current(&mount);
+        let reset = Button::new("dashboard-recent-notes-reset")
+            .small()
+            .label("Reset to defaults")
+            .disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.mount_is_current(&mount) && view.revision == revision {
+                    view.review_recent_notes_reset(token, window, cx);
+                }
+            }));
+        let panel = div()
+            .id("dashboard-recent-notes-settings")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Settings"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Widget: recent_notes"))
+                    .child(reset),
+            );
+        let config = match result {
+            Ok(config) => config,
+            Err(_) => return Some(
+                panel
+                    .child(Label::new(
+                        "Recent Notes settings are invalid. Reset to defaults to edit this widget.",
+                    ))
+                    .into_any_element(),
+            ),
+        };
+        let mount = fields.mount.clone();
+        let less = mount.clone();
+        let more = mount.clone();
+        let toggle = mount.clone();
+        let snippet_editor = cx.weak_entity();
+        let colors = appearance::current(cx).palette;
+        let count = config.count.clamp(1, 50);
+        let show = config.show_snippet;
+        Some(
+            panel
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new("Show"))
+                        .child(
+                            Button::new("dashboard-recent-notes-count-down")
+                                .small()
+                                .label("−")
+                                .accessibility_label("Show fewer notes")
+                                .disabled(disabled || count <= 1)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.revision == revision {
+                                        view.apply_recent_notes_property(
+                                            token,
+                                            &less,
+                                            RecentNotesProperty::Count(count.saturating_sub(1)),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(Label::new(config.count.to_string()))
+                        .child(
+                            Button::new("dashboard-recent-notes-count-up")
+                                .small()
+                                .label("+")
+                                .accessibility_label("Show more notes")
+                                .disabled(disabled || count >= 50)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.revision == revision {
+                                        view.apply_recent_notes_property(
+                                            token,
+                                            &more,
+                                            RecentNotesProperty::Count(count + 1),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                        .child(Label::new("notes")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new("Filter by tag"))
+                        .child(
+                            div().flex_1().min_w(px(0.0)).child(
+                                Input::new(&fields.tag)
+                                    .with_size(Size::Small)
+                                    .aria_label("Filter by tag")
+                                    .readonly(disabled),
+                            ),
+                        ),
+                )
+                .child(
+                    Checkbox::new("dashboard-recent-notes-snippet")
+                        .accessibility_label("Show snippet")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    CheckboxIndicator::new()
+                                        .checked(show)
+                                        .size(px(16.0))
+                                        .rounded(px(3.0))
+                                        .border_1()
+                                        .border_color(appearance::to_hsla(colors.control_border))
+                                        .when(show, |indicator| {
+                                            indicator
+                                                .bg(appearance::to_hsla(colors.accent))
+                                                .text_color(appearance::to_hsla(
+                                                    colors.primary_text,
+                                                ))
+                                        }),
+                                )
+                                .child(Label::new("Show snippet")),
+                        )
+                        .checked(show)
+                        .disabled(disabled)
+                        .on_change(move |checked, _, window, app| {
+                            let _ = snippet_editor.update(app, |view, cx| {
+                                if view.revision == revision {
+                                    view.apply_recent_notes_property(
+                                        token,
+                                        &toggle,
+                                        RecentNotesProperty::ShowSnippet(
+                                            checked == CheckboxState::Checked,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }),
+                )
+                .child(
+                    div().w(px(190.0)).child(
+                        Select::new(&fields.mode)
+                            .accessibility_label("Open mode")
+                            .disabled(disabled),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn recent_notes_tag_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.recent_notes_fields
+            .as_ref()
+            .is_some_and(|fields| fields.tag.focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn recent_notes_tag_is_composing(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.recent_notes_fields.as_ref().is_some_and(|fields| {
+            fields
+                .tag
+                .update(cx, |tag, cx| tag.marked_text_range(window, cx).is_some())
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn focus_recent_notes_after_transfer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.schedule_recent_notes_fields(window, cx);
+        if std::mem::take(&mut self.recent_notes_tag_focused)
+            && let Some(fields) = self.recent_notes_fields.as_ref()
+            && self.mount_is_current(&fields.mount)
+        {
+            fields.tag.focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus_host(window, cx);
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn recent_notes_begin_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+        _cx: &mut Context<Self>,
+    ) -> Result<Option<u64>, String> {
+        let Some(fields) = self.recent_notes_fields.as_ref() else {
+            return Ok(None);
+        };
+        if !self.mount_is_current(source)
+            || !source.matches(&fields.mount)
+            || self.selected != Some(fields.token)
+        {
+            return Err("The Recent Notes tag editor changed before rehosting.".into());
+        }
+        if !self
+            .recent_notes_config(fields.token)
+            .is_some_and(|config| config.is_ok())
+        {
+            return Ok(None);
+        }
+        let focused = self.recent_notes_tag_focused;
+        self.recent_notes_transfer_id = self.recent_notes_transfer_id.wrapping_add(1);
+        let ticket = self.recent_notes_transfer_id;
+        self.recent_notes_transfer = Some(Transfer {
+            ticket,
+            source: source.clone(),
+            revision: self.revision,
+            token: fields.token,
+            tag: fields.tag.clone(),
+            focused,
+            source_scroll: self.body_scroll.clone(),
+            source_offset: self.body_scroll.offset(),
+            prepared: None,
+        });
+        Ok(Some(ticket))
+    }
+
+    pub(in crate::gpui_frontend) fn recent_notes_prepare_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if ticket.is_none() {
+            return Ok(());
+        }
+        if !self.mount_is_current(destination)
+            || self.host.window_id() != window.window_handle().window_id()
+        {
+            return Err("The Recent Notes destination changed.".into());
+        }
+        let transfer = self
+            .recent_notes_transfer
+            .as_mut()
+            .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
+            .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
+        let tag = new_tag(transfer.tag.read(cx).value().to_string(), window, cx);
+        let receipt = transfer
+            .tag
+            .read(cx)
+            .preflight_transfer_to(tag.read(cx))
+            .map_err(transfer_error)?;
+        transfer.prepared = Some((destination.clone(), tag, receipt));
+        Ok(())
+    }
+
+    pub(in crate::gpui_frontend) fn recent_notes_commit_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if ticket.is_none() {
+            return Ok(());
+        }
+        let transfer = self
+            .recent_notes_transfer
+            .as_ref()
+            .filter(|transfer| {
+                Some(transfer.ticket) == ticket
+                    && transfer.source.matches(source)
+                    && transfer.revision == self.revision
+                    && self.selected == Some(transfer.token)
+            })
+            .ok_or_else(|| "The selected Recent Notes slot changed.".to_owned())?;
+        let token = transfer.token;
+        let source_tag = transfer.tag.clone();
+        let focused = transfer.focused;
+        let offset = transfer.source_offset;
+        let config = self
+            .recent_notes_config(token)
+            .and_then(Result::ok)
+            .ok_or_else(|| "The Recent Notes slot changed.".to_owned())?;
+        let (_, tag, receipt) = self
+            .recent_notes_transfer
+            .as_mut()
+            .and_then(|transfer| transfer.prepared.take())
+            .filter(|(mount, _, _)| mount.matches(destination) && self.mount_is_current(mount))
+            .ok_or_else(|| "The prepared Recent Notes window changed.".to_owned())?;
+        let receipt = source_tag
+            .read(cx)
+            .validate_transfer_to(tag.read(cx), receipt)
+            .map_err(transfer_error)?;
+        source_tag
+            .update(cx, |source, cx| {
+                tag.update(cx, |target, cx| {
+                    target.apply_prevalidated_transfer_from(source, receipt, cx)
+                })
+            })
+            .map_err(transfer_error)?;
+        self.install_recent_notes_fields(token, config.open_mode, tag.clone(), window, cx);
+        // The interim destination can prepaint before the tag has been mounted and
+        // clamp the source handle against its shorter body. Install a fresh handle
+        // only with the settled fields, so prepaint clamps against the full body.
+        self.body_scroll = ScrollHandle::new();
+        self.body_scroll.set_offset(offset);
+        if focused {
+            tag.focus_handle(cx).focus(window, cx);
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpui_frontend) fn recent_notes_restore_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if ticket.is_none() {
+            return Ok(());
+        }
+        if !self.mount_is_current(restored) {
+            return Err("The restored Recent Notes window changed.".into());
+        }
+        let transfer = self
+            .recent_notes_transfer
+            .as_ref()
+            .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
+            .ok_or_else(|| "The Recent Notes transfer changed.".to_owned())?;
+        let token = transfer.token;
+        let config = self
+            .recent_notes_config(token)
+            .and_then(Result::ok)
+            .ok_or_else(|| "The Recent Notes slot changed.".to_owned())?;
+        let tag = transfer.tag.clone();
+        let focused = transfer.focused;
+        let source_scroll = transfer.source_scroll.clone();
+        let source_offset = transfer.source_offset;
+        if let Some(fields) = self.recent_notes_fields.as_ref()
+            && fields.tag != tag
+        {
+            let receipt = fields
+                .tag
+                .read(cx)
+                .preflight_transfer_to(tag.read(cx))
+                .and_then(|receipt| {
+                    fields
+                        .tag
+                        .read(cx)
+                        .validate_transfer_to(tag.read(cx), receipt)
+                })
+                .map_err(transfer_error)?;
+            fields
+                .tag
+                .update(cx, |source, cx| {
+                    tag.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
+                    })
+                })
+                .map_err(transfer_error)?;
+        }
+        self.install_recent_notes_fields(token, config.open_mode, tag.clone(), window, cx);
+        self.body_scroll = source_scroll;
+        self.body_scroll.set_offset(source_offset);
+        if focused {
+            tag.focus_handle(cx).focus(window, cx);
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpui_frontend) fn recent_notes_recover_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        if ticket.is_none() {
+            return Ok(false);
+        }
+        if self
+            .recent_notes_fields
+            .as_ref()
+            .is_some_and(|fields| self.mount_is_current(&fields.mount))
+        {
+            return Ok(true);
+        }
+        self.recent_notes_prepare_transfer(ticket, source, destination, window, cx)?;
+        self.recent_notes_commit_transfer(ticket, source, destination, window, cx)?;
+        Ok(true)
+    }
+}

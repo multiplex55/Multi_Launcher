@@ -4,6 +4,7 @@ use gpui_kit::base::Selectable;
 use multi_launcher::dashboard::checked_editor::{DashboardDraft, SaveError, SlotToken};
 use multi_launcher::dashboard::widgets::WidgetRegistry;
 use multi_launcher::plugin::Plugin;
+mod recent_notes_properties;
 
 pub(super) const FLOATING_KEY: floating_workspace::FloatingWindowKey =
     floating_workspace::FloatingWindowKey::DashboardEditor;
@@ -224,6 +225,11 @@ pub(super) struct Editor {
     draft: Option<Arc<Mutex<DashboardDraft>>>,
     painted: Option<PaintedDraft>,
     selected: Option<SlotToken>,
+    recent_notes_fields: Option<recent_notes_properties::Fields>,
+    recent_notes_transfer: Option<recent_notes_properties::Transfer>,
+    recent_notes_transfer_id: u64,
+    recent_notes_tag_focused: bool,
+    recent_notes_pointer_focus: Option<bool>,
     add_expanded: bool,
     show_preview: bool,
     preview_pointer: Option<PreviewPointer>,
@@ -270,6 +276,11 @@ impl Editor {
             draft: None,
             painted: None,
             selected: None,
+            recent_notes_fields: None,
+            recent_notes_transfer: None,
+            recent_notes_transfer_id: 0,
+            recent_notes_tag_focused: false,
+            recent_notes_pointer_focus: None,
             add_expanded: false,
             show_preview: false,
             preview_pointer: None,
@@ -396,8 +407,19 @@ impl Editor {
         self.open && self.mount.is_current() && self.host.window_id() == id && self.popout == popout
     }
 
-    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn request_rehost(
+        &mut self,
+        previous_tag_focus: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.busy || !self.current(window, cx) || window.has_active_dialog(cx) {
+            return false;
+        }
+        if self.recent_notes_tag_is_composing(window, cx) {
+            self.status =
+                Some("Finish composing the Recent Notes tag before changing windows.".into());
+            cx.notify();
             return false;
         }
         let Some(authority) = self.host_authority(cx) else {
@@ -410,6 +432,8 @@ impl Editor {
         };
         let source = self.mount.clone();
         let target = !self.popout;
+        self.recent_notes_tag_focused =
+            previous_tag_focus.unwrap_or_else(|| self.recent_notes_tag_has_focus(window, cx));
         self.transfer_source = Some(authority);
         self.preview_pointer = None;
         self.rehosting = true;
@@ -426,6 +450,7 @@ impl Editor {
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         if !value {
+            self.recent_notes_transfer = None;
             self.transfer_source = None;
             self.settings_origin = None;
             if std::mem::take(&mut self.load_after_rehost) {
@@ -530,6 +555,7 @@ impl Editor {
                         view.painted = None;
                         view.draft = Some(Arc::new(Mutex::new(draft)));
                         view.selected = None;
+                        view.recent_notes_fields = None;
                         view.swap = None;
                         view.dirty = false;
                         view.unverified = false;
@@ -866,6 +892,7 @@ impl Editor {
                         match outcome {
                             Ok(()) => {
                                 view.selected = None;
+                                view.recent_notes_fields = None;
                                 view.swap = None;
                                 view.dirty = true;
                                 view.revision = view.revision.wrapping_add(1);
@@ -1114,6 +1141,7 @@ impl Editor {
             self.preview_pointer = None;
             self.preview_error = None;
             self.selected = Some(token);
+            self.schedule_recent_notes_fields(window, cx);
             cx.notify();
         }
     }
@@ -1665,6 +1693,12 @@ impl Render for Editor {
             panel = panel.child(self.slot_list(slots, disabled, cx));
             if let Some(item) = slots.iter().find(|slot| Some(slot.token) == self.selected) {
                 panel = panel.child(self.slot_controls(item, disabled, cx));
+                if item.widget == "recent_notes" {
+                    panel = panel.child(recent_notes_properties::Properties {
+                        editor: cx.weak_entity(),
+                        disabled,
+                    });
+                }
             }
         }
         if let Some(status) = &self.status {
@@ -1704,13 +1738,29 @@ impl Render for Editor {
                             ),
                     )
                     .child(
-                        Button::new("dashboard-editor-host")
-                            .small()
-                            .label(if self.popout { "Dock" } else { "Pop Out" })
-                            .disabled(self.busy || self.rehosting)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.request_rehost(window, cx);
-                            })),
+                        div()
+                            .id("dashboard-editor-host-focus")
+                            .capture_any_mouse_down(cx.listener(
+                                |view, event: &MouseDownEvent, window, cx| {
+                                    if event.button == MouseButton::Left {
+                                        view.recent_notes_pointer_focus =
+                                            Some(view.recent_notes_tag_has_focus(window, cx));
+                                    }
+                                },
+                            ))
+                            .child(
+                                Button::new("dashboard-editor-host")
+                                    .small()
+                                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                                    .disabled(self.busy || self.rehosting)
+                                    .on_click(cx.listener(|view, event, window, cx| {
+                                        let previous_focus = view
+                                            .recent_notes_pointer_focus
+                                            .take()
+                                            .filter(|_| matches!(event, ClickEvent::Mouse(_)));
+                                        view.request_rehost(previous_focus, window, cx);
+                                    })),
+                            ),
                     )
                     .child(
                         Button::new("dashboard-editor-close")
@@ -2043,7 +2093,7 @@ impl RootWindow {
         let weak = view.downgrade();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |view, cx| {
-                if prefers_popup && view.request_rehost(window, cx) {
+                if prefers_popup && view.request_rehost(None, window, cx) {
                     view.load_after_rehost = true;
                 } else {
                     view.load(window, cx);

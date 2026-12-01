@@ -1199,6 +1199,22 @@ impl HostedUtility for dashboard_editor::Editor {
                 && Self::popup(root).is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native))
         })
     }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.recent_notes_begin_transfer(source, cx)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.recent_notes_prepare_transfer(ticket, source, destination, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.recent_notes_commit_transfer(ticket, source, destination, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.recent_notes_restore_transfer(ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, lost: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        if !lost { return Ok(false); }
+        self.recent_notes_recover_transfer(ticket, source, destination, window, cx)
+    }
     fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
         if self.mounted(id, true) && self.blocks_close() {
             self.status = Some(dashboard_editor::WAIT.into());
@@ -1209,10 +1225,11 @@ impl HostedUtility for dashboard_editor::Editor {
     }
     fn close_blocked(&self, _: &App) -> bool { self.blocks_close() }
     fn activation_lost(&mut self, _: &mut Context<Self>) { self.revoke(); }
-    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         self.host = host;
         self.host_native = native;
         self.mount = self.owner.attach();
+        if !self.rehosting { self.schedule_recent_notes_fields(window, cx); }
         cx.notify();
     }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
@@ -1221,8 +1238,8 @@ impl HostedUtility for dashboard_editor::Editor {
     }
     fn set_error(&mut self, value: Option<String>) { self.status = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { if value.is_some() { self.status = value; } }
-    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
-    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_recent_notes_after_transfer(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_recent_notes_after_transfer(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn shutdown(&mut self, _: &mut Context<Self>) { self.retire_host(); }
     fn pinned(_: &RootWindow) -> bool { false }

@@ -50,3 +50,15 @@ Pop Out preserved the selected Active slot and current draft. A reverse drag in 
 The corrected locked build (SHA-256 `07E0C1EE63BCC8DDBFC91781C189D5F2A976DEF2C6629A4BF392C9901741AF84`) verified the [accepted rectangle immediately after moving focus through the attached resize grip](gpui/placement-after-resize.jpg). The file still matched its original SHA-256 while the new rectangle was in the draft. Explicit Save wrote (1, 1), 2 × 2 for Active. The grid and the Tools and Recent slot records were identical to the baseline.
 
 Nextest run `e71411b6-7b26-41f6-bd27-d12160d84b74` passed the two selected geometry and stale-selection tests.
+
+## Recent Notes Properties
+
+On December 1, 2026 the [stock Properties reference](egui/recent-notes-properties.jpg) used the dark 1516 × 937 launcher and the same display as the earlier captures. Both Paste Sequence shortcuts were unset. The disposable four-row, three-column layout contained Active, Tools and Recent. Recent showed two notes with snippets and Open note panel selected. The third fixture note was available below the configured count. The launcher's Notes watcher populated the tile after an update to the newest note. The selected stock settings put count, tag, snippet and mode under the slot list. Reset to defaults opened a separate Reset widget settings confirmation.
+
+The first GPUI executable (SHA-256 `AB6EB9695DA2B306A8E2C707BC195B7A50D2DB642829D52A4553BB6F4AA1E581`) completed a no-selection Pop Out and Dock. Selecting Recent Notes terminated the process, with Windows Application Error recording `0xc000041d`. Deferred field initialization and separate form rendering corrected the first-open failure. The [matched final GPUI form](gpui/recent-notes-properties.jpg) uses the same disposable notes, initial count, tag, snippet and mode settings.
+
+The corrected selection build (SHA-256 `F8BBFA6D64870E1F3AADA156FBEAA116B90B392A081D856DA1DC7B5AD07BCF27`) verified attached tag editing, direct native typing at the retained caret, Undo and Redo, and the first key reaching the same tag after Dock. Save wrote count 1, tag `urgent`, Show snippet off and Fill query only. The opaque settings member, both neighboring slots and the Recent slot placement were unchanged. The live tile showed only Fresh Urgent and its tag. Its click filled the literal `note open ` prefix. Canceling Reset preserved the current settings. Confirming Reset restored the defaults in the draft. Discard left the saved layout byte-identical.
+
+The final scroll correction (SHA-256 `636C6BF07086494D90EB87436FBBF63045494782390BBCDB2FA7815781A4CB41`, over `0d54ef6bd`) kept the active tag and lower controls visible when popping out. After Dock, the [same focused tag stayed in view](gpui/recent-notes-properties-docked.jpg) and the next key was inserted at its previous caret. The exact popup retired and Discard verified the original layout hash.
+
+Nextest run `2df33ebc-7ae4-41a8-9097-bc09f14864dc` passed both selected checks for positional slots, opaque settings preservation and explicit Reset of malformed settings.
