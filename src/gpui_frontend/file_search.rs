@@ -3,6 +3,7 @@ use super::*;
 use gpui_kit::{KeyUpEvent, base::Selectable};
 use multi_launcher::file_search::{
     coordinator::SearchCoordinator,
+    matching::filename_match_quality_label,
     model::{
         ContentFileResult, ContentMatch, FileKind, FileSearchResultKey, FilenameResult, PathIdentity,
         SearchBackend, SearchDiagnostic, SearchEvent, SearchId, SearchKind, SearchResult, SearchStatus,
@@ -2345,21 +2346,51 @@ impl FileSearchView {
     }
 
     #[inline(never)]
+    fn filename_columns(name: SharedString, directory: SharedString, quality: SharedString) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_w(px(0.0))
+            .gap_2()
+            .child(Self::filename_cell(name).flex_basis(px(0.0)).flex_grow(3.0))
+            .child(Self::filename_cell(directory).flex_basis(px(0.0)).flex_grow(5.0))
+            .child(Self::filename_cell(quality).w(px(96.0)).flex_shrink_0())
+            .into_any_element()
+    }
+
+    fn filename_cell(value: SharedString) -> Div {
+        div().min_w(px(0.0)).text_ellipsis().child(value)
+    }
+
+    #[inline(never)]
     fn render_search_results(&self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let generation = self.generation;
         let active = self.active;
         let refinement_revision = self.refinement.revision();
-        let rows = if self.kind == SearchKind::Filename {
+        let filename_mode = self.kind == SearchKind::Filename;
+        let show_filename_header = filename_mode && !visible.is_empty();
+        let rows = if filename_mode {
             visible.map(|position| {
                 let index = self.refinement.original_index(position);
                 let row = &self.results[index];
                 let row_focus = self.filename_focus.get(&index).cloned();
                 let label = format!("{}  —  {}", row.file_name, row.path.display());
+                let directory = row.parent_directory.as_ref()
+                    .map(|directory| directory.display().to_string()).unwrap_or_default();
                 let button = Button::new(SharedString::from(format!(
                     "file-search-result-{generation}-{index}"
                 )))
                 .accessibility_label(format!("File search result: {label}"))
-                .label(label)
+                .ghost()
+                .w_full()
+                .min_w(px(0.0))
+                .px_2()
+                .child(Self::filename_columns(
+                    row.file_name.clone().into(),
+                    directory.into(),
+                    filename_match_quality_label(row.match_quality).into(),
+                ))
                 .tab_stop(true)
                 .selected(self.selected == Some(index))
                 .when_some(row_focus, |button, focus| button.track_focus(&focus))
@@ -2430,6 +2461,22 @@ impl FileSearchView {
             .max_h(px(300.0))
             .overflow_y_scroll()
             .track_scroll(&self.results_scroll)
+            .when(show_filename_header, |table| {
+                table.child(
+                    div()
+                        .id("file-search-filename-columns")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Self::filename_columns(
+                            "Name".into(),
+                            "Directory".into(),
+                            "Match quality".into(),
+                        )),
+                )
+            })
             .children(rows)
             .vertical_scrollbar(&self.results_scroll)
             .into_any_element()

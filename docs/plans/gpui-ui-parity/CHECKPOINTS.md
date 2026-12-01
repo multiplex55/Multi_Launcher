@@ -3040,3 +3040,7 @@ The [paired Windows replay](evidence/visual/file-search/README.md#stock-ordinary
 ## P1.04 File Search exact row menus and clipboard
 
 The [paired Windows replay](evidence/visual/file-search/README.md#stock-row-menu-clipboard-reference) verified an exact row selected over a different prior selection, Escape isolation, original matching line, Unicode filename and path copies, exact Hash handoff, attached stacking and outside dismissal through Filter. Six locked cases passed before the stacking correction and all three selected cases passed on the final source. The stock test's clipboard backup failed and the previous text could not be restored. The GPUI replay started and ended with an independently verified empty clipboard. The remaining Stage 3 visual reconciliation is the ordinary Filename table and Preview action placement. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)
+
+## P1.04 File Search ordinary layout and Stage 3
+
+The [paired Windows replay](evidence/visual/file-search/README.md#stock-filename-table-and-preview-grouping) verified Filename columns in both hosts and at compact attached size, checked row actions and independent Preview action placement, Dock and Return. The locked executable and all five focused tests passed. Ordinary File Search and Preview reached Stage 3. Advanced column and preference controls, secondary commands and the remaining original G07 criteria stay open. Continue with P1.05 Favorites. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)
