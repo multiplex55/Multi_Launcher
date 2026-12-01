@@ -639,14 +639,6 @@ impl HostedUtility for super::file_search::FileSearchView {
         match mode {
             RememberedPresentation::Popout => {
                 root.floating_workspace.unmount(file_search::FLOATING_KEY);
-                let detached = root.root_window.is_some_and(|host| {
-                    root.file_search.as_ref().is_some_and(|view| {
-                        view.read(cx).detached_inline_preview(host.window_id(), cx).is_some()
-                    })
-                });
-                if detached {
-                    root.root_scroll.scroll_to_top_of_item(root.file_search_scroll_item());
-                }
             }
             RememberedPresentation::Docked => {
                 if root.sync_file_search_workspace_mount(cx).is_some() {

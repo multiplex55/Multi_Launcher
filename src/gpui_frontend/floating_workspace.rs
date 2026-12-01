@@ -36,6 +36,7 @@ pub(super) enum FloatingWindowKey {
     MouseGestureSettings,
     DashboardEditor,
     FileSearch,
+    FilePreview,
     TimerFinished,
 }
 
@@ -174,10 +175,10 @@ impl FloatingWorkspace {
     fn update_mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) -> bool {
         let index = self.window_index(key).unwrap_or_else(|| {
             let stagger = self.windows.len() as f32 * 24.0;
-            let (x, y) = if key == FloatingWindowKey::FileSearch {
-                (16.0, 12.0)
-            } else {
-                (20.0 + stagger, 20.0 + stagger)
+            let (x, y) = match key {
+                FloatingWindowKey::FileSearch => (16.0, 12.0),
+                FloatingWindowKey::FilePreview => (36.0, 32.0),
+                _ => (20.0 + stagger, 20.0 + stagger),
             };
             self.windows.push(FloatingWindowState {
                 key,

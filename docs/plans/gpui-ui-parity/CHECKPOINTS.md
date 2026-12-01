@@ -3020,3 +3020,7 @@ The [paired Windows replay](evidence/visual/file-search/README.md#verified-gpui-
 ## P1.04 Attached File Search workspace
 
 The [paired compact Windows replay](evidence/visual/file-search/README.md#attached-workspace-reference) verifies the independent frame, checked move and resize, persisted compact size, collapse, retained Hash and File Search, parent Dock with an existing native Preview, and exact inline Preview from a scrolled result. The final locked build and seven focused tests passed. The next checkpoint is independent Preview Dock and Pop Out, retaining the exact File Search owner and document.
+
+## P1.04 Independent File Preview Dock and Pop Out
+
+The [paired Windows replay](evidence/visual/file-search/README.md#independent-preview-dock-reference) verifies child Dock from visible and hidden launchers, exact parent retention, a loaded round trip, parent Dock keeping the separate attached Preview, and retained Preview across an unrelated hide and reveal. The locked build and eight targeted tests passed. Common File Search scope and picker controls remain on the Stage 3 path before the next priority.

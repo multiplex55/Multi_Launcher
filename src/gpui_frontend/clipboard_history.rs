@@ -1209,11 +1209,6 @@ impl RootWindow {
     }
     pub(super) fn clipboard_scroll_item(&self, host: WindowId, cx: &App) -> usize {
         let mut index = self.file_search_scroll_item();
-        index += usize::from(
-            self.file_search
-                .as_ref()
-                .is_some_and(|view| view.read(cx).root_slot_occupied()),
-        );
         #[cfg(windows)]
         {
             index += usize::from(

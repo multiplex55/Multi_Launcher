@@ -1022,11 +1022,6 @@ impl Render for RegexWorkspace {
 impl RootWindow {
     pub(super) fn scroll_to_regex(&self, cx: &App) {
         let index = self.file_search_scroll_item()
-            + usize::from(
-                self.file_search
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).root_slot_occupied()),
-            )
             + usize::from(self.downloads_triage_open(cx))
             + usize::from(
                 self.plugin_editor

@@ -3707,10 +3707,11 @@ fn intercept_root_pane_escape(
         return handled;
     }
     let view = state.file_search.clone();
-    let detached = view.as_ref().is_some_and(|view| view.read(cx)
-        .detached_inline_preview(window.window_handle().window_id(), cx).is_some_and(|child| child.read(cx).owns_focus(window, cx)));
+    let preview_owned = state.attached_file_preview(cx).is_some_and(|(preview, _)| {
+        preview.read(cx).owns_focus(window, cx)
+    });
     let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, Some(receipt.held))));
-    if detached && handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
+    if preview_owned && handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
     handled
 }
 
@@ -5181,7 +5182,7 @@ async fn restore_root_search_focus_after_hash_close(
                         if may_leave_focus || view.read(cx).inspect_is_focused(window) {
                             let restored = view.update(cx, |view, cx| view.restore_receipt_focus(&receipt, cx.entity_id(), window, cx));
                             if restored {
-                                let index = root.file_search_scroll_item() + usize::from(root.file_search.as_ref().is_some_and(|view| view.read(cx).root_slot_occupied()));
+                                let index = root.file_search_scroll_item();
                                 root.root_scroll.scroll_to_top_of_item(index);
                             }
                             restored
@@ -5697,6 +5698,8 @@ impl RootWindow {
                     .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search::FLOATING_KEY => self
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                file_search_preview::FLOATING_KEY => self
+                    .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
@@ -6012,6 +6015,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                file_search_preview::FLOATING_KEY => {
+                    if let Some((view, _)) = self.attached_file_preview(cx) {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6050,6 +6058,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | file_search::FLOATING_KEY
+                | file_search_preview::FLOATING_KEY
         )
             || !self.floating_workspace_mount_is_current(key, mount, cx)
             || !self.floating_workspace_host_is_current()
@@ -6151,6 +6160,11 @@ impl RootWindow {
             }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            file_search_preview::FLOATING_KEY => {
+                if let Some((view, _)) = self.attached_file_preview(cx) {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6385,6 +6399,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            file_search_preview::FLOATING_KEY => {
+                if let Some((view, _)) = self.attached_file_preview(cx) {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -6559,6 +6578,11 @@ impl RootWindow {
                 dashboard_editor::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, dashboard_editor::DEFAULT_SIZE),
             )),
+            file_search_preview::FLOATING_KEY => Some((
+                file_search_preview::FLOATING_MIN_SIZE,
+                file_search_preview::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, file_search_preview::FLOATING_DEFAULT_SIZE),
+            )),
             file_search::FLOATING_KEY => Some((
                 file_search::FLOATING_MIN_SIZE,
                 file_search::FLOATING_MAX_SIZE,
@@ -6653,6 +6677,8 @@ impl RootWindow {
                 .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search::FLOATING_KEY => self
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            file_search_preview::FLOATING_KEY => self
+                .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
@@ -6683,8 +6709,12 @@ impl RootWindow {
         preferred.width = preferred.width.clamp(minimum.width, maximum.width);
         preferred.height = preferred.height.clamp(minimum.height, maximum.height);
         self.floating_workspace.set_preferred_size(key, preferred);
-        if key == file_search::FLOATING_KEY && preferred != before {
-            self.save_file_search_attached_size(preferred, cx);
+        if preferred != before {
+            match key {
+                file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
+                file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
+                _ => {}
+            }
         }
         cx.notify();
         true
@@ -6747,13 +6777,17 @@ impl RootWindow {
             }
         }
         if self.floating_workspace.finish_capture(capture.payload) {
-            if capture.payload.window == file_search::FLOATING_KEY
-                && capture.payload.kind == floating_workspace::PointerKind::Resize
-                && self.floating_workspace.is_mounted(capture.payload.window, capture.payload.mount)
+            let key = capture.payload.window;
+            if capture.payload.kind == floating_workspace::PointerKind::Resize
+                && self.floating_workspace.is_mounted(key, capture.payload.mount)
             {
-                let size = self.floating_workspace.preferred_size(capture.payload.window, file_search::FLOATING_DEFAULT_SIZE);
+                let size = self.floating_workspace.preferred_size(key, capture.starting_size());
                 if size != capture.starting_size() {
-                    self.save_file_search_attached_size(size, cx);
+                    match key {
+                        file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
+                        file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
+                        _ => {}
+                    }
                 }
             }
             cx.notify();
@@ -6791,6 +6825,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | file_search::FLOATING_KEY
+            | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => {
                 self.finish_floating_workspace_pointer_capture(event, cx)
             }
@@ -6889,6 +6924,11 @@ impl RootWindow {
             Some(floating_workspace::FloatingWindowKey::DashboardEditor) => {
                 if let Some(view) = &self.dashboard_editor {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(file_search_preview::FLOATING_KEY) => {
+                if let Some((view, _)) = self.attached_file_preview(cx) {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
             Some(file_search::FLOATING_KEY) => {
@@ -10479,7 +10519,7 @@ impl RootWindow {
             view
         };
         view.update(cx, |view, cx| view.show(window, cx));
-        let index = self.file_search_scroll_item() + usize::from(self.file_search.as_ref().is_some_and(|view| view.read(cx).root_slot_occupied()));
+        let index = self.file_search_scroll_item();
         self.root_scroll.scroll_to_top_of_item(index);
         self.query_history.reset();
         cx.notify();
@@ -14575,6 +14615,7 @@ impl Render for RootWindow {
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
+        let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
@@ -14984,20 +15025,6 @@ impl Render for RootWindow {
             self.favorites_panel(root_controls_width, metrics, palette, cx)
                 .map(|panel| div().flex_shrink_0().child(panel)),
         );
-        if let Some(view) = self.file_search.as_ref() {
-            let state = view.read(cx);
-            if let Some(child) = self.root_window.and_then(|root| state.detached_inline_preview(root.window_id(), cx)) {
-                let escape_view = view.downgrade();
-                root_scroll = root_scroll.child(div().id("detached-file-search-preview").key_context("FileSearchPane")
-                    .capture_action(cx.listener(move |root, _: &gpui_kit::base::input::Escape, window, cx| {
-                        if root.pane_escape_latched { cx.stop_propagation(); return; }
-                        if escape_view.update(cx, |view, cx| view.handle_escape(window, cx, None)).unwrap_or(false) {
-                            root.pane_escape_latched = true; cx.stop_propagation();
-                        }
-                    }))
-                    .flex_shrink_0().w_full().child(child));
-            }
-        }
         #[cfg(windows)]
         if let Some(view) = self.downloads_triage.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
@@ -15055,6 +15082,7 @@ impl Render for RootWindow {
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_file_search_frame.is_some()
+            || floating_file_preview_frame.is_some()
         {
             let scroll = self.root_scroll.clone();
             let owner = cx.entity().downgrade();
@@ -15140,6 +15168,7 @@ impl Render for RootWindow {
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
+        let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
             if key == floating_workspace::HASH_GENERATOR_WINDOW
@@ -15214,6 +15243,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == gesture_settings::FLOATING_KEY
                 && let Some(frame) = floating_gesture_settings_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == file_search_preview::FLOATING_KEY
+                && let Some(frame) = floating_file_preview_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if let Some(frame) = floating_note_frames.remove(&key) {
@@ -16708,7 +16741,8 @@ impl RootWindow {
             }),
             utility_mount::UtilityKind::FileSearch => self.file_search.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
-                view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current()
+                (view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current())
+                    || view.preview_dock_destination(receipt, window, cx).is_some()
             }),
             utility_mount::UtilityKind::Json => self.json_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
@@ -19123,7 +19157,15 @@ pub(crate) fn run_foundation_window(
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
-                                let file_search_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileSearch).and_then(|_| root.file_search.as_ref()).cloned();
+                                let file_search_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileSearch)
+                                    .map(|(receipt, _)| receipt);
+                                let file_search_view = file_search_receipt.and_then(|receipt| {
+                                    root.file_search.as_ref().filter(|view| view.read(cx).mount_receipt().matches(receipt)).cloned()
+                                });
+                                let file_preview_view = file_search_receipt.and_then(|receipt| {
+                                    root.file_search.as_ref()?.read(cx)
+                                        .preview_dock_destination(receipt, window.window_handle().window_id(), cx)
+                                });
                                 let json_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Json).and_then(|_| root.json_view.as_ref()).cloned();
                                 let xml_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Xml).and_then(|_| root.xml_view.as_ref()).cloned();
                                 let regex_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Regex).and_then(|_| root.regex_view.as_ref()).cloned();
@@ -19284,6 +19326,20 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = file_search_view {
                                     root.raise_file_search_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.host_focus_is_exact(window, cx) });
+                                } else if let (Some(view), Some(receipt)) = (file_preview_view, file_search_receipt) {
+                                    if let Some((staged, mount)) = root.sync_file_preview_workspace(cx)
+                                        && staged.entity_id() == view.entity_id()
+                                        && root.floating_workspace.raise(file_search_preview::FLOATING_KEY)
+                                    {
+                                        let focused = view.update(cx, |preview, cx| {
+                                            preview.focus(window, cx);
+                                            preview.document_focus_is_exact(window)
+                                        });
+                                        utility_focus_delivered = focused
+                                            && root.floating_workspace.is_mounted(file_search_preview::FLOATING_KEY, mount)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::FileSearch, receipt, window.window_handle().window_id(), cx);
+                                        cx.notify();
+                                    }
                                 } else if let (Some(view), Some(receipt)) = (clipboard_modify_view, clipboard_modify_receipt) {
                                     if let Some((key, mount)) = root.sync_clipboard_modify_workspace_mount(&receipt, cx) {
                                         if root.floating_workspace.is_mounted(key, mount)
@@ -19454,14 +19510,14 @@ pub(crate) fn run_foundation_window(
                                     root.retire_search_jump_mode();
                                     root.cancel_docked_hash_preview();
                                     root.window_search.retire(); root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
-                                    if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| { view.retire_inline_preview(cx); }); }
+                                    if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                                 },
                             );
                         } else {
                             let _ = root_view.update(&mut *cx, |root, cx| {
                                 root.window_search.retire();
                                 root.file_search_popup_intent.store(false, Ordering::Release); root.file_search_probe.retire(); root.tempfile_search.retire(); root.tempfile_clear.retire();
-                                if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| { view.retire_inline_preview(cx); }); }
+                                if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.park_attached_preview_actions(cx)); }
                             });
                         }
                     }

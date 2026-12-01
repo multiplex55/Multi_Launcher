@@ -2700,7 +2700,6 @@ impl RootWindow {
         if let Some(root) = self.root_window {
             if self.json_view.as_ref().is_some_and(|v| v.read(cx).is_mounted_in(root.window_id(), false)) {
                 let index = self.file_search_scroll_item()
-                    + usize::from(self.file_search.as_ref().is_some_and(|v| v.read(cx).root_slot_occupied()))
                     + usize::from(self.downloads_triage_open(cx))
                     + usize::from(self.plugin_editor.as_ref().is_some_and(|v| v.read(cx).open))
                     + usize::from(self.activity_view.as_ref().is_some_and(|v| v.read(cx).open)) + 1;
@@ -2780,11 +2779,6 @@ impl RootWindow {
         panel_stack::promote(&mut self.panel_stack, Panel::XmlToolkitDialog);
         let index =
             self.file_search_scroll_item()
-                + usize::from(
-                    self.file_search
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).root_slot_occupied()),
-                )
                 + usize::from(self.downloads_triage_open(cx))
                 + usize::from(
                     self.plugin_editor

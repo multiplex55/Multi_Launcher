@@ -1701,6 +1701,7 @@ fn floating_owner_has_focus(
             .is_some_and(|view| view.read(cx).owns_floating_focus(window, cx)),
         floating_workspace::FloatingWindowKey::DashboardEditor => root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search::FLOATING_KEY => root.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        file_search_preview::FLOATING_KEY => root.attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::TimerFinished => {
             root.timer_finished.owns_focus(window, cx)

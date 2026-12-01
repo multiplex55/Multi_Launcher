@@ -2620,6 +2620,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | file_search::FLOATING_KEY
+            | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
         };
         let mut panel = div()
@@ -3899,6 +3900,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | file_search::FLOATING_KEY
+            | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
         };
         if let Some(source) = quick_parent.as_ref() {
