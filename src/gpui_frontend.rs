@@ -4979,6 +4979,7 @@ struct RestartDrafts {
 struct RestartSnapshot {
     drafts: RestartDrafts,
     hash_work: HashWork,
+    settings_window: Option<(AnyWindowHandle, settings_editor::SettingsShellReceipt)>,
     child_windows: Vec<AnyWindowHandle>,
     native_windows: Vec<NativeWindow>,
 }
@@ -4986,6 +4987,7 @@ struct RestartSnapshot {
 struct AcceptedRestart {
     context: RestartContext,
     root_window: AnyWindowHandle,
+    settings_window: Option<(AnyWindowHandle, settings_editor::SettingsShellReceipt)>,
     child_windows: Vec<AnyWindowHandle>,
     native_windows: Vec<NativeWindow>,
     invocation: Arc<invocation::Owner>,
@@ -7693,6 +7695,10 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        let settings_window = self.settings_restart_window()?;
+        if let Some((_, receipt)) = &settings_window {
+            native_windows.push(receipt.native);
+        }
         if let Some(view) = self.file_search.clone() {
             for (host, native) in view.update(cx, |view, cx| view.preview_windows_for_restart(cx))? {
                 child_windows.push(host); native_windows.push(native);
@@ -7943,6 +7949,7 @@ impl RootWindow {
                 plugin_editor_open: self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).open),
             },
             hash_work,
+            settings_window,
             child_windows,
             native_windows,
         })
@@ -8111,6 +8118,9 @@ impl RootWindow {
         self.restart_admission
             .try_accept(snapshot.hash_work)
             .map_err(restart_blocker_message)?;
+        if let Some((_, receipt)) = &snapshot.settings_window {
+            self.settings_host.accept_restart_retirement(receipt.clone());
+        }
         self.gesture_wake.close();
         if let Some(owner) = &self.gesture_owner { owner.fence(); }
         drop(gesture_reservation);
@@ -8200,6 +8210,7 @@ impl RootWindow {
         Ok(AcceptedRestart {
             context,
             root_window,
+            settings_window: snapshot.settings_window,
             child_windows: snapshot.child_windows,
             native_windows: snapshot.native_windows,
             invocation: Arc::clone(&self.invocation),
@@ -8220,7 +8231,7 @@ impl RootWindow {
     ) {
         if let Some(session) = accepted.timer_session.clone() {
             if let Err(error) = cx.background_executor().spawn(async move { session.shutdown() }).await {
-                let _ = root.update(cx, |root, cx| { root.restart_status = Some(format!("Egui restart stopped because Timer teardown failed: {error}")); cx.notify(); });
+                let _ = root.update(cx, |root, cx| { root.abort_settings_restart_retirement(cx); root.restart_status = Some(format!("Egui restart stopped because Timer teardown failed: {error}")); cx.notify(); });
                 return;
             }
         }
@@ -8229,7 +8240,7 @@ impl RootWindow {
             match state {
                 Ok(None) | Ok(Some((true, None))) => break,
                 Ok(Some((_, Some(error)))) => {
-                    let _ = root.update(cx, |root, cx| { root.restart_status = Some(format!("Egui restart stopped because GPUI teardown failed: {error}. No new process was started. Close and rerun with {}.", Frontend::Egui.selector_argument())); cx.notify(); });
+                    let _ = root.update(cx, |root, cx| { root.abort_settings_restart_retirement(cx); root.restart_status = Some(format!("Egui restart stopped because GPUI teardown failed: {error}. No new process was started. Close and rerun with {}.", Frontend::Egui.selector_argument())); cx.notify(); });
                     return;
                 },
                 Ok(Some((false, None))) => {},
@@ -8257,6 +8268,7 @@ impl RootWindow {
 
         if let Err(error) = teardown {
             let _ = root.update(cx, |root, cx| {
+                root.abort_settings_restart_retirement(cx);
                 root.restart_status = Some(format!(
                     "Egui restart stopped because GPUI teardown failed: {error}. No new process was started. GPUI remains open; copy any unsaved text, then close and rerun with {}.",
                     Frontend::Egui.selector_argument()
@@ -8283,10 +8295,39 @@ impl RootWindow {
                     break;
                 }
             }
+            if close_children_error.borrow().is_none()
+                && let Some((handle, receipt)) = &accepted.settings_window
+            {
+                let retired = handle.update(app, |_, window, app| {
+                    if checked_native_window(window).ok().flatten() != Some(receipt.native) {
+                        return false;
+                    }
+                    let current = root.update(app, |root, _| {
+                        root.settings_restart_window().is_ok_and(|current| {
+                            current.is_some_and(|(_, current)| current.matches_exact(receipt))
+                        })
+                    });
+                    if current.unwrap_or(false) {
+                        window.remove_window();
+                        return true;
+                    }
+                    false
+                });
+                if !retired.unwrap_or(false)
+                    && !root.update(app, |root, _| {
+                        root.settings_restart_window_retired(receipt)
+                    }).unwrap_or(false)
+                {
+                    close_children_error.replace(Some(
+                        "could not retire the exact GPUI Settings window".to_owned(),
+                    ));
+                }
+            }
         });
         let close_children = close_children_error.into_inner().map_or(Ok(()), Err);
         if let Err(error) = close_children {
             let _ = root.update(cx, |root, cx| {
+                root.abort_settings_restart_retirement(cx);
                 root.restart_status = Some(format!(
                     "Egui restart stopped because a GPUI utility window could not be closed: {error}. No new process was started. GPUI remains open; copy any unsaved text, then close and rerun with {}.",
                     Frontend::Egui.selector_argument()
@@ -8297,6 +8338,7 @@ impl RootWindow {
         }
         if !wait_for_native_retirement(cx, &child_native_windows).await {
             let _ = root.update(cx, |root, cx| {
+                root.abort_settings_restart_retirement(cx);
                 root.restart_status = Some(format!(
                     "Egui restart stopped because a utility window did not retire. No new process was started. GPUI remains open; copy any unsaved text, then close and rerun with {}.",
                     Frontend::Egui.selector_argument()
@@ -8304,6 +8346,23 @@ impl RootWindow {
                 cx.notify();
             });
             return;
+        }
+        if let Some((_, receipt)) = &accepted.settings_window {
+            let settled = root.update(cx, |root, cx| {
+                if root.settings_restart_window_retired(receipt) {
+                    root.settings_host.take_native_current(receipt);
+                    return true;
+                }
+                root.abort_settings_restart_retirement(cx);
+                root.restart_status = Some(
+                    "Egui restart stopped because the retired Settings window no longer matched its checked host. No new process was started.".to_owned(),
+                );
+                cx.notify();
+                false
+            });
+            if !settled.unwrap_or(false) {
+                return;
+            }
         }
 
         let root_window = accepted.root_window;

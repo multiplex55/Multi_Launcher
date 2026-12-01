@@ -228,6 +228,7 @@ pub(super) struct State {
     pending: Option<PendingTransition>,
     native: Option<NativeHost>,
     recovery: Option<LostNativeRecovery>,
+    restart_retirement: Option<settings_editor::SettingsShellReceipt>,
     cold_popout: Option<ColdPopoutIntent>,
     pub(super) retiring: Vec<RetiringHashWindow>,
 }
@@ -239,6 +240,29 @@ pub(super) struct LostNativeRecovery {
 }
 
 impl State {
+    pub(super) fn accept_restart_retirement(
+        &mut self,
+        receipt: settings_editor::SettingsShellReceipt,
+    ) {
+        self.restart_retirement = Some(receipt);
+    }
+
+    fn release_restart_retirement(
+        &mut self,
+        is_live: impl FnOnce(NativeWindow) -> bool,
+    ) -> Option<settings_editor::SettingsShellReceipt> {
+        self.restart_retirement.take().filter(|receipt| !is_live(receipt.native))
+    }
+
+    fn restart_owns_close(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+        window: WindowId,
+    ) -> bool {
+        receipt.window == window
+            && self.restart_retirement.as_ref().is_some_and(|accepted| accepted.matches_exact(receipt))
+    }
+
     pub(super) fn transition_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -863,6 +887,56 @@ fn settings_input_transfer_error(error: TextareaTransferError) -> String {
 }
 
 impl RootWindow {
+    pub(super) fn abort_settings_restart_retirement(&mut self, cx: &mut Context<Self>) {
+        if let Some(receipt) = self.settings_host.release_restart_retirement(native_window_is_valid)
+            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(&receipt))
+        {
+            self.settings_native_window_closed(&receipt, receipt.window, cx);
+        }
+    }
+
+    pub(super) fn settings_restart_window_retired(
+        &self,
+        receipt: &settings_editor::SettingsShellReceipt,
+    ) -> bool {
+        self.settings_host.restart_owns_close(receipt, receipt.window)
+            && self.settings_host.native_host_current(receipt, receipt.window)
+            && self.settings_editor.shell_receipt().is_some_and(|current| current.matches_exact(receipt))
+            && !native_window_is_valid(receipt.native)
+    }
+
+    pub(super) fn settings_restart_window(
+        &self,
+    ) -> Result<Option<(AnyWindowHandle, settings_editor::SettingsShellReceipt)>, &'static str> {
+        if self.settings_host.transition_pending()
+            || self.settings_host.recovery_pending()
+            || self.settings_host.cold_popout().is_some()
+            || !self.settings_host.retiring.is_empty()
+        {
+            return Err("Wait for the Settings window transition or retirement to finish before restarting.");
+        }
+        let stale = "The Settings window has no current checked native host. Close or Dock Settings and retry the egui restart.";
+        let receipt = self.settings_editor.shell_receipt();
+        let Some(host) = self.settings_host.native.as_ref() else {
+            if receipt.is_some_and(|receipt| {
+                receipt.presentation == settings_editor::SettingsPresentation::Popout
+            }) {
+                return Err(stale);
+            }
+            return Ok(None);
+        };
+        let receipt = receipt.ok_or(stale)?;
+        if !self.settings_editor.open
+            || receipt.presentation != settings_editor::SettingsPresentation::Popout
+            || !receipt.is_current(&self.settings_editor)
+            || !host.current(&receipt, host.window.window_id())
+            || !native_window_is_valid(receipt.native)
+        {
+            return Err(stale);
+        }
+        Ok(Some((host.window, receipt)))
+    }
+
     pub(super) fn settings_popup_content_owns_focus(
         &self,
         window: &Window,
@@ -2068,6 +2142,10 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings_host.retiring.retain(|retiring| retiring.window.window_id() != window);
+        if self.settings_host.restart_owns_close(receipt, window) {
+            // Keep ownership available for ordinary loss recovery if teardown fails.
+            return;
+        }
         let staged_candidate = self.settings_host.transition().is_some_and(|pending| {
             pending.receipt.mount.matches(receipt.mount())
                 && pending.candidate.as_ref().is_some_and(|candidate| {
@@ -2442,7 +2520,7 @@ mod tests {
     };
     use crate::gpui_frontend::{
         ForegroundIdentity, NativeWindow, WindowId,
-        settings_editor::{SettingsEditorState, SettingsPresentation},
+        settings_editor::{SettingsEditorState, SettingsPresentation, SettingsShellReceipt},
     };
 
     #[test]
@@ -2517,6 +2595,48 @@ mod tests {
         assert_ne!(first.generation, second.generation);
         assert!(state.abort(&first).is_none());
         assert!(state.pending_matches(&second));
+    }
+
+    #[test]
+    fn restart_close_authority_requires_the_admitted_shell_and_window() {
+        let mut editor = SettingsEditorState::default();
+        editor.attach(
+            WindowId::from(41),
+            NativeWindow {
+                identity: ForegroundIdentity { hwnd: 42, process_id: 43, thread_id: 44 },
+            },
+        );
+        let attached = editor.shell_receipt().expect("attached receipt");
+        let admitted = SettingsShellReceipt::candidate(
+            &attached, WindowId::from(45), attached.native(), SettingsPresentation::Popout,
+        );
+        let unrelated = SettingsShellReceipt::candidate(
+            &admitted, WindowId::from(46), admitted.native(), SettingsPresentation::Popout,
+        );
+        let replacement = SettingsShellReceipt::candidate(
+            &admitted,
+            admitted.window,
+            NativeWindow {
+                identity: ForegroundIdentity { hwnd: 51, process_id: 43, thread_id: 44 },
+            },
+            SettingsPresentation::Popout,
+        );
+        let mut state = State::default();
+        assert!(!state.restart_owns_close(&admitted, admitted.window));
+        state.accept_restart_retirement(admitted.clone());
+        assert!(state.restart_owns_close(&admitted, admitted.window));
+        assert!(!state.restart_owns_close(&admitted, unrelated.window));
+        assert!(!state.restart_owns_close(&unrelated, unrelated.window));
+        assert!(!state.restart_owns_close(&replacement, admitted.window));
+        assert!(state.release_restart_retirement(|_| true).is_none());
+        assert!(!state.restart_owns_close(&admitted, admitted.window));
+        state.accept_restart_retirement(admitted.clone());
+        let lost = state.release_restart_retirement(|native| {
+            assert!(native == admitted.native());
+            false
+        }).expect("lost admitted receipt for ordinary recovery");
+        assert!(lost.matches_exact(&admitted));
+        assert!(!state.restart_owns_close(&lost, lost.window));
     }
 
     #[test]

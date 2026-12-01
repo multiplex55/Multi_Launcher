@@ -118,3 +118,5 @@ Launcher Window & Appearance and Search & Results now have separate disclosures 
 The four static placement inputs now share one responsive row while preserving their individual typed navigation, accessible names and input state. The matched 642 × 485 native view, 462-pixel resize, and dirty Dock replay verified the retained and scoped Save behavior. [Compact tuple replay](../evidence/visual/settings-main/README.md#compact-static-placement-tuple)
 
 Cancel stays in a fixed lower-left footer for attached and native Settings. Windows replay confirmed that both presentations discard unsaved edits while preserving a previously committed scoped Save. [Compact Cancel replay](../evidence/visual/settings-main/README.md#fixed-cancel-footer)
+
+The existing File restart includes the admitted native Settings window in checked retirement. Windows verified dirty refusal, cancel with the same live Settings window, and a confirmed restart into stock on the same profile. [Native Settings retirement replay](../evidence/visual/settings-main/README.md#existing-file-restart-with-native-settings-open)
