@@ -124,6 +124,39 @@ pub(super) struct SelectionReceipt {
     pub content_key: Option<FileSearchResultKey>,
 }
 
+impl SelectionReceipt {
+    fn same_result(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.search == other.search
+            && self.generation == other.generation
+            && self.index == other.index
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.content_key == other.content_key
+    }
+}
+
+fn installed_preview_source_current(
+    installed_source: Option<&SelectionReceipt>,
+    current_child: bool,
+    raw_row: Option<&SelectionReceipt>,
+    source: &SelectionReceipt,
+) -> bool {
+    current_child
+        && installed_source.is_some_and(|installed| installed.same_result(source))
+        && raw_row.is_some_and(|row| row.same_result(source))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultResultAction { Explorer, Preview }
+
+fn default_result_action(kind: SearchKind) -> DefaultResultAction {
+    match kind {
+        SearchKind::Filename => DefaultResultAction::Explorer,
+        SearchKind::Content => DefaultResultAction::Preview,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ContentRow {
     path: PathBuf,
@@ -184,10 +217,11 @@ fn typed_source(
 }
 
 #[derive(Clone)]
-enum PreviewReturnRole { Toolbar, Content(FileSearchResultKey), Other }
+enum PreviewReturnRole { Open, Toolbar, Content(FileSearchResultKey), Other }
 
 struct PopupPreviewReturn {
-    selection: SelectionReceipt,
+    source: SelectionReceipt,
+    selection_revision: u64,
     host: AnyWindowHandle,
     native: NativeWindow,
     mount: utility_mount::MountReceipt,
@@ -218,6 +252,7 @@ impl PopupPreviewReturn {
 
 pub(super) struct FileSearchView {
     pub open: bool,
+    owner: EntityId,
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) admission: Arc<RestartAdmission>,
     settings: FileSearchSettings,
@@ -245,9 +280,12 @@ pub(super) struct FileSearchView {
     folder_size_focus: FocusHandle,
     file_lock_focus: FocusHandle,
     explorer_focus: FocusHandle,
+    open_focus: FocusHandle,
     preview_focus: FocusHandle,
+    filename_focus: HashMap<usize, FocusHandle>,
     content_focus: HashMap<FileSearchResultKey, FocusHandle>,
     preview: Option<Entity<file_search_preview::FileSearchPreview>>,
+    preview_source: Option<SelectionReceipt>,
     preview_popup: Option<AnyWindowHandle>,
     preview_geometry: Option<utility_host::ShellGeometry>,
     preview_host_pending: bool,
@@ -331,6 +369,7 @@ impl FileSearchView {
         let form = form::SearchForm::new(&settings);
         let mut view = Self {
             open: true,
+            owner: cx.entity_id(),
             popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, mount_owner, mount_receipt, host, native,
             outer_scroll: ScrollHandle::new(),
@@ -348,9 +387,12 @@ impl FileSearchView {
             folder_size_focus: cx.focus_handle(),
             file_lock_focus: cx.focus_handle(),
             explorer_focus,
+            open_focus: cx.focus_handle(),
             preview_focus: cx.focus_handle(),
+            filename_focus: HashMap::new(),
             content_focus: HashMap::new(),
             preview: None,
+            preview_source: None,
             preview_popup: None,
             preview_geometry: None,
             preview_host_pending: false,
@@ -410,7 +452,9 @@ impl FileSearchView {
         self.folder_size_focus = cx.focus_handle();
         self.file_lock_focus = cx.focus_handle();
         self.explorer_focus = cx.focus_handle();
+        self.open_focus = cx.focus_handle();
         self.preview_focus = cx.focus_handle();
+        self.filename_focus.clear();
         self.content_focus.clear();
         if let PreviewReturnRole::Content(key) = &self.preview_return_role {
             self.content_focus.insert(key.clone(), cx.focus_handle());
@@ -502,6 +546,7 @@ impl FileSearchView {
             if let Some(child) = self.preview.clone() {
                 let mount = self.mount_receipt.clone();
                 let focus = if self.preview_popup.is_none() && self.popout { None } else { match &self.preview_return_role {
+                    PreviewReturnRole::Open => Some(self.open_focus.clone()),
                     PreviewReturnRole::Toolbar => Some(self.preview_focus.clone()),
                     PreviewReturnRole::Content(key) => self.content_focus.get(key).cloned(),
                     PreviewReturnRole::Other => None,
@@ -544,9 +589,7 @@ impl FileSearchView {
     }
 
     fn invalidate(&mut self, message: &str, cx: &mut Context<Self>) {
-        self.explorer_authority.store(false, Ordering::Release);
-        self.retire_preview(cx);
-        self.content_focus.clear();
+        self.set_page(0, cx);
         self.generation = self.generation.wrapping_add(1).max(1);
         if self.active.take().is_some() {
             self.coordinator.cancel_and_retire();
@@ -560,7 +603,6 @@ impl FileSearchView {
         self.content_files = 0;
         self.content_total_matches = 0;
         self.content_occurrences.clear();
-        self.set_page(0, cx);
         self.truncated = false;
         self.backend = None;
         self.status = message.to_owned();
@@ -660,6 +702,7 @@ impl FileSearchView {
 
     fn detach_preview(&mut self, cx: &mut Context<Self>) -> Option<RetiringHashWindow> {
         self.preview_dock = None;
+        self.preview_source = None;
         if let Some(sample) = self.take_preview_geometry(true) {
             let root = self.root.clone();
             cx.spawn(async move |_, cx| {
@@ -691,12 +734,30 @@ impl FileSearchView {
         cx.notify();
     }
 
-    fn set_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
-        if self.selected == selected { return; }
+    fn update_selection(&mut self, selected: Option<usize>) -> bool {
+        if self.selected == selected { return false; }
         self.retire_explorer();
-        self.retire_preview(cx);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.selected = selected;
+        true
+    }
+
+    fn set_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        if self.update_selection(selected) {
+            self.retire_preview(cx);
+        }
+    }
+
+    fn set_refined_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        if !self.update_selection(selected) { return; }
+        if let Some(child) = self.preview.as_ref().filter(|_| {
+            self.preview_source.as_ref().is_some_and(|source| selected.is_none_or(|index| index == source.index))
+        }) {
+            child.update(cx, |child, _| child.revoke_effect_lease());
+        } else {
+            // A native candidate that has not installed its document still needs a live row.
+            self.retire_preview(cx);
+        }
     }
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
@@ -737,6 +798,11 @@ impl FileSearchView {
         ) {
             return None;
         }
+        self.raw_row_receipt(owner, index)
+    }
+
+    fn raw_row_receipt(&self, owner: EntityId, index: usize) -> Option<SelectionReceipt> {
+        let search = self.active?;
         match self.kind {
             SearchKind::Filename => {
                 let row = self.results.get(index)?;
@@ -753,8 +819,17 @@ impl FileSearchView {
     }
 
     pub(super) fn preview_is_current(&self, child: EntityId, receipt: &SelectionReceipt) -> bool {
-        self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child)
-            && self.receipt_is_current(receipt, receipt.owner)
+        self.open && installed_preview_source_current(
+            self.preview_source.as_ref(),
+            self.preview.as_ref().is_some_and(|preview| preview.entity_id() == child),
+            self.raw_row_receipt(self.owner, receipt.index).as_ref(),
+            receipt,
+        )
+    }
+
+    fn install_preview(&mut self, preview: Entity<file_search_preview::FileSearchPreview>, cx: &App) {
+        self.preview_source = Some(preview.read(cx).receipt().clone());
+        self.preview = Some(preview);
     }
 
     pub(super) fn preview_entity(&self, cx: &App) -> Option<Entity<file_search_preview::FileSearchPreview>> {
@@ -887,6 +962,7 @@ impl FileSearchView {
     }
 
     fn preview_role_for_focus(&self, focus: &FocusHandle) -> PreviewReturnRole {
+        if &self.open_focus == focus { return PreviewReturnRole::Open; }
         if &self.preview_focus == focus { return PreviewReturnRole::Toolbar; }
         self.content_focus.iter().find_map(|(key, candidate)| (candidate == focus).then(|| PreviewReturnRole::Content(key.clone())))
             .unwrap_or(PreviewReturnRole::Other)
@@ -911,7 +987,7 @@ impl FileSearchView {
             || current_foreground_identity() != Some(native.identity) { return; }
         if let Some(preview) = self.preview.as_ref().cloned() {
             let child = preview.read(cx);
-            if child.receipt() != &receipt || child.host() != host.window_id() || !child.scope_current() { return; }
+            if !child.receipt().same_result(&receipt) || child.host() != host.window_id() || !child.scope_current() { return; }
             self.preview_return_role = self.preview_role_for_focus(&return_focus);
             preview.update(cx, |child, cx| { child.retarget_return(return_focus); child.expand_and_focus(window, cx); });
             let root = self.root.clone();
@@ -946,7 +1022,7 @@ impl FileSearchView {
         let mount = owner.attach();
         let preview = cx.new(|cx| file_search_preview::FileSearchPreview::new(parent, root_weak, receipt, return_focus, return_scroll,
             host, found, owner, mount, visibility, Some(native), self.admission.clone(), self.mount_receipt.clone(), false, cx));
-        self.preview = Some(preview.clone());
+        self.install_preview(preview.clone(), cx);
         preview.update(cx, |preview, cx| { preview.focus(window, cx); preview.load(request, permit, cx); });
         cx.notify();
     }
@@ -1145,7 +1221,7 @@ impl FileSearchView {
         let Some(root) = self.root.upgrade() else { return; };
         if !root.read(cx).external_owner_is_current(Some(&return_focus), window, cx) { return; }
         if let (Some(popup), Some(child)) = (self.preview_popup, self.preview.clone()) {
-            if child.read(cx).receipt() != &receipt || !child.read(cx).scope_current() { return; }
+            if !child.read(cx).receipt().same_result(&receipt) || !child.read(cx).scope_current() { return; }
             let Some(native) = child.read(cx).native() else { return; };
             let parent_mount = self.mount_receipt.clone();
             let action_mount = child.read(cx).action_receipt();
@@ -1325,7 +1401,7 @@ impl FileSearchView {
                     }
                     view.preview_host_pending = false;
                     view.preview_return_role = role;
-                    view.preview = Some(child.clone());
+                    view.install_preview(child.clone(), cx);
                     view.preview_popup = Some(popup);
                     view.preview_geometry = binding.take();
                     if let Some(error) = geometry_error {
@@ -1372,7 +1448,9 @@ impl FileSearchView {
             && self.native == Some(target.native)
             && checked_hash_popup_visible(target.native)
             && root_visible
-            && self.receipt_is_current(&target.selection, cx.entity_id())
+            && self.selection_revision == target.selection_revision
+            && self.raw_row_receipt(self.owner, target.source.index)
+                .is_some_and(|row| row.same_result(&target.source))
     }
 
     fn popup_return_host_current(&self, target: &PopupPreviewReturn, cx: &mut Context<Self>) -> bool {
@@ -1389,7 +1467,8 @@ impl FileSearchView {
         let target = {
             let child = preview.read(cx);
             (|| {
-                let child_current = child.scope_current()
+                let child_current = self.preview_is_current(preview.entity_id(), child.receipt())
+                    && child.scope_current()
                     && child.owns_focus(window, cx)
                     && window.is_window_active()
                     && child.native().is_some_and(|native| {
@@ -1401,12 +1480,17 @@ impl FileSearchView {
                     Some(root.read(cx).root_visibility.request_revision.load(Ordering::Acquire))
                 };
                 Some(PopupPreviewReturn {
-                    selection: child.receipt().clone(),
+                    source: child.receipt().clone(),
+                    selection_revision: self.selection_revision,
                     host: self.host,
                     native: self.native?,
                     mount: self.mount_receipt.clone(),
                     root_visibility_revision,
-                    focus: child.return_focus.clone()?,
+                    focus: if self.preview_source_is_selected(child.receipt()) {
+                        child.return_focus.clone()?
+                    } else {
+                        self.term.focus_handle(cx)
+                    },
                     baseline: child.return_baseline.clone()?,
                 })
             })()
@@ -1487,11 +1571,13 @@ impl FileSearchView {
         let view = preview.read(cx);
         let owns_focus = view.owns_focus(window, cx);
         let same_host = view.host() == window.window_handle().window_id() && view.scope_current();
-        let current = self.receipt_is_current(view.receipt(), cx.entity_id());
-        let return_focus = view.return_focus.clone();
+        let current = self.preview_is_current(child, view.receipt());
+        let source_selected = self.preview_source_is_selected(view.receipt());
+        let return_focus = if source_selected { view.return_focus.clone() } else { Some(self.term.focus_handle(cx)) };
         let return_scroll = view.return_scroll;
         let child_focus = window.focused(cx);
         preview.update(cx, |view, _| view.retire());
+        self.preview_source = None;
         self.preview = None;
         if owns_focus && same_host && current && self.popout && window.is_window_active() && !window.has_active_dialog(cx) {
             let root = self.root.clone();
@@ -1517,7 +1603,7 @@ impl FileSearchView {
                     && !root.restart_admission.is_fenced()
             });
             if valid {
-                self.outer_scroll.set_offset(return_scroll);
+                if source_selected { self.outer_scroll.set_offset(return_scroll); }
                 if let Some(return_focus) = return_focus { return_focus.focus(window, cx); }
             }
         }
@@ -1526,6 +1612,10 @@ impl FileSearchView {
 
     pub(super) fn receipt_is_current(&self, receipt: &SelectionReceipt, owner: EntityId) -> bool {
         self.selected_receipt(owner).as_ref() == Some(receipt)
+    }
+
+    fn preview_source_is_selected(&self, source: &SelectionReceipt) -> bool {
+        self.selected_receipt(self.owner).is_some_and(|receipt| receipt.same_result(source))
     }
 
     pub(super) fn restore_receipt_focus(
@@ -1642,6 +1732,18 @@ impl FileSearchView {
         });
     }
 
+    fn open_default_result(&mut self, receipt: SelectionReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.form_gesture_current(&self.mount_receipt, window, cx)
+            || !self.receipt_is_current(&receipt, cx.entity_id())
+        {
+            return;
+        }
+        match default_result_action(self.kind) {
+            DefaultResultAction::Explorer => self.open_selected_in_explorer(receipt, window, cx),
+            DefaultResultAction::Preview => self.open_preview(receipt, window, cx),
+        }
+    }
+
     fn begin_explorer(&mut self, receipt: SelectionReceipt, visibility: RootVisibility, revision: u64,
         native: Option<NativeWindow>, permit: EffectPermit, cx: &mut Context<Self>) {
         if self.explorer_pending { return; }
@@ -1737,9 +1839,12 @@ impl FileSearchView {
     }
 
     fn set_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.explorer_authority.store(false, Ordering::Release);
+        if !self.update_selection(None) {
+            self.retire_explorer();
+        }
+        self.retire_preview(cx);
         self.page = page;
-        self.set_selection(None, cx);
+        self.filename_focus.clear();
         self.content_focus.clear();
         self.results_scroll.set_offset(point(px(0.0), px(0.0)));
     }
@@ -1987,6 +2092,7 @@ impl FileSearchView {
             .gap_2()
             .children(self.render_match_options(cx))
             .children(self.render_search_run_actions(cx))
+            .children(self.render_search_result_controls(selected_receipt.as_ref(), cx))
             .children(
                 self.render_search_file_actions(selected_receipt.as_ref(), cx)
                     .into_iter()
@@ -1995,6 +2101,52 @@ impl FileSearchView {
             .children(self.render_search_open_actions(selected_receipt, cx))
             .when(self.popout, |toolbar| toolbar.children(self.render_search_window_actions(cx)))
             .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_search_result_controls(
+        &self,
+        selected: Option<&SelectionReceipt>,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let generation = self.generation;
+        let mount = self.mount_receipt.clone();
+        let open_mount = mount.clone();
+        let can_clear = self.running() || self.active.is_some() || self.preview.is_some()
+            || !self.filter.read(cx).value().is_empty();
+        let can_open = selected.is_some() && match default_result_action(self.kind) {
+            DefaultResultAction::Explorer => !self.explorer_pending,
+            DefaultResultAction::Preview => !self.preview_host_pending,
+        };
+        let selected = selected.cloned();
+        let blocked = self.rehosting || self.form.picker_pending;
+        [
+            Button::new("file-search-clear-results")
+                .tab_stop(true)
+                .label("Clear results")
+                .disabled(blocked || !can_clear)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.generation == generation && view.form_gesture_current(&mount, window, cx) {
+                        view.invalidate("Ready — 0 results", cx);
+                        view.reset_refinement_before_search(window, cx);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+            Button::new("file-search-open-default")
+                .tab_stop(true)
+                .track_focus(&self.open_focus)
+                .label("Open")
+                .disabled(blocked || !can_open)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if open_mount.is_current() && open_mount.matches(&view.mount_receipt)
+                        && let Some(receipt) = selected.clone()
+                    {
+                        view.open_default_result(receipt, window, cx);
+                    }
+                }))
+                .into_any_element(),
+        ]
     }
 
     #[inline(never)]
@@ -2193,6 +2345,7 @@ impl FileSearchView {
             visible.map(|position| {
                 let index = self.refinement.original_index(position);
                 let row = &self.results[index];
+                let row_focus = self.filename_focus.get(&index).cloned();
                 let label = format!("{}  —  {}", row.file_name, row.path.display());
                 let button = Button::new(SharedString::from(format!(
                     "file-search-result-{generation}-{index}"
@@ -2201,7 +2354,8 @@ impl FileSearchView {
                 .label(label)
                 .tab_stop(true)
                 .selected(self.selected == Some(index))
-                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
+                .when_some(row_focus, |button, focus| button.track_focus(&focus))
+                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, event: &ClickEvent, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
                     if this.refinement.rendered_index_matches(refinement_revision, position, index) && mounted_search_row_current(
                         &mount, this.open,
                         this.generation,
@@ -2212,6 +2366,12 @@ impl FileSearchView {
                         this.visible_rows(),
                     ) {
                         this.select_row(index, cx);
+                        if let Some(focus) = this.filename_focus.get(&index) {
+                            focus.focus(window, cx);
+                        }
+                        if event.click_count() == 2 && let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                            this.open_default_result(receipt, window, cx);
+                        }
                     }
                 }) });
                 div().flex_shrink_0().child(button)
@@ -2231,7 +2391,7 @@ impl FileSearchView {
                     .accessibility_label(format!("Content match: {label}"))
                     .label(label).tab_stop(true).selected(self.selected == Some(index))
                     .when_some(row_focus, |button, focus| button.track_focus(&focus))
-                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
+                    .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, event: &ClickEvent, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
                         if this.kind == SearchKind::Content && this.refinement.rendered_index_matches(refinement_revision, position, index)
                             && mounted_search_row_current(&mount, this.open, this.generation, this.active,
                             generation, active, position, this.visible_rows())
@@ -2239,6 +2399,9 @@ impl FileSearchView {
                             this.select_row(index, cx);
                             if let Some(focus) = this.content_focus.get(&key) {
                                 focus.focus(window, cx);
+                            }
+                            if event.click_count() == 2 && let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                                this.open_default_result(receipt, window, cx);
                             }
                         }
                     }) });
@@ -2274,10 +2437,14 @@ impl Render for FileSearchView {
         let end = visible.end;
         let shown = self.refinement.count(self.row_count());
         let page_revision = self.page_revision();
-        if self.kind == SearchKind::Content {
-            for position in visible.clone() {
-                let row = &self.content_rows[self.refinement.original_index(position)];
-                self.content_focus.entry(row.key.clone()).or_insert_with(|| cx.focus_handle());
+        for position in visible.clone() {
+            let index = self.refinement.original_index(position);
+            match self.kind {
+                SearchKind::Filename => { self.filename_focus.entry(index).or_insert_with(|| cx.focus_handle()); }
+                SearchKind::Content => {
+                    let row = &self.content_rows[index];
+                    self.content_focus.entry(row.key.clone()).or_insert_with(|| cx.focus_handle());
+                }
             }
         }
         let selected_receipt = self.selected_receipt(cx.entity_id());
@@ -2296,16 +2463,20 @@ impl Render for FileSearchView {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held && !this.rehosting {
-                    if this.kind == SearchKind::Content {
-                        let focused = this.visible_rows().map(|position| this.refinement.original_index(position))
-                            .find(|index| this.content_rows.get(*index).is_some_and(|row|
-                                this.content_focus.get(&row.key).is_some_and(|focus| focus.is_focused(window))));
-                        if let Some(index) = focused {
-                            this.select_row(index, cx);
-                            if let Some(receipt) = this.selected_receipt(cx.entity_id()) {
-                                window.prevent_default(); cx.stop_propagation();
-                                this.open_preview(receipt, window, cx); return;
-                            }
+                    let focused = this.visible_rows().map(|position| this.refinement.original_index(position))
+                        .find(|&index| {
+                            let focus = match this.kind {
+                                SearchKind::Filename => this.filename_focus.get(&index),
+                                SearchKind::Content => this.content_rows.get(index)
+                                    .and_then(|row| this.content_focus.get(&row.key)),
+                            };
+                            focus.is_some_and(|focus| focus.is_focused(window))
+                        });
+                    if let Some(index) = focused {
+                        this.select_row(index, cx);
+                        if let Some(receipt) = this.selected_receipt(cx.entity_id()) {
+                            window.prevent_default(); cx.stop_propagation();
+                            this.open_default_result(receipt, window, cx); return;
                         }
                     }
                 }
@@ -2345,11 +2516,6 @@ impl Render for FileSearchView {
                 format!("Filter shows {shown} of {} returned {}", self.row_count(),
                     if self.kind == SearchKind::Filename { "results" } else { "matches" }),
             ).id("file-search-refinement-count")))
-            .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
-            .when_some(selected_path, |pane, path| {
-                pane.child(Label::new("Selected result"))
-                    .child(Label::new(path).id("file-search-selected-path"))
-            })
             .when(shown > MOUNTED_ROWS, |pane| {
                 pane.child(
                     div()
@@ -2386,6 +2552,11 @@ impl Render for FileSearchView {
                 )
             })
             .child(self.render_search_results(visible, cx))
+            .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
+            .when_some(selected_path, |pane, path| {
+                pane.child(Label::new("Selected result"))
+                    .child(Label::new(path).id("file-search-selected-path"))
+            })
     }
 }
 
@@ -2792,6 +2963,44 @@ mod typed_tests {
         assert!(!current(true, 5, 4, true, true));
         assert!(!current(true, 4, 4, false, true));
         assert!(!current(true, 4, 4, true, false));
+    }
+
+    #[test]
+    fn ordinary_file_search_open_uses_the_stock_action_for_each_mode() {
+        use super::{DefaultResultAction, default_result_action};
+        use multi_launcher::file_search::model::SearchKind;
+        assert_eq!(default_result_action(SearchKind::Filename), DefaultResultAction::Explorer);
+        assert_eq!(default_result_action(SearchKind::Content), DefaultResultAction::Preview);
+    }
+
+    #[test]
+    fn installed_preview_keeps_its_result_but_never_reads_a_different_raw_row() {
+        use super::{SelectionReceipt, installed_preview_source_current};
+        use gpui_kit::EntityId;
+        use multi_launcher::file_search::model::{FileKind, FileSearchResultKey, PathIdentity, SearchId};
+        let path = PathBuf::from("owned/exact.txt");
+        let key = FileSearchResultKey::Content { path: PathIdentity::from_path(&path),
+            line_number: 2, byte_start: 1, byte_end: 2, occurrence: 0 };
+        let original = SelectionReceipt { owner: EntityId::from(3), search: SearchId(11), generation: 6,
+            selection_revision: 7, index: 1, path, kind: FileKind::File, content_key: Some(key) };
+        let refined = SelectionReceipt { selection_revision: 8, ..original.clone() };
+        assert_ne!(original, refined);
+        assert!(installed_preview_source_current(Some(&original), true, Some(&refined), &original));
+        assert!(!installed_preview_source_current(None, true, Some(&refined), &original));
+        assert!(!installed_preview_source_current(Some(&original), false, Some(&refined), &original));
+        assert!(!installed_preview_source_current(Some(&original), true, None, &original));
+        for different in [
+            SelectionReceipt { owner: EntityId::from(4), ..refined.clone() },
+            SelectionReceipt { search: SearchId(12), ..refined.clone() },
+            SelectionReceipt { generation: 7, ..refined.clone() },
+            SelectionReceipt { index: 2, ..refined.clone() },
+            SelectionReceipt { path: PathBuf::from("owned/different.txt"), ..refined.clone() },
+            SelectionReceipt { kind: FileKind::Directory, ..refined.clone() },
+            SelectionReceipt { content_key: None, ..refined.clone() },
+        ] {
+            assert!(!installed_preview_source_current(Some(&original), true, Some(&different), &original));
+            assert!(!installed_preview_source_current(Some(&original), true, Some(&different), &different));
+        }
     }
 
     #[test]

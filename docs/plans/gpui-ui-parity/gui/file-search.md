@@ -54,7 +54,11 @@ Bare `fs` starts in Filename and Global for a new session. A mode-only action se
 
 ## Result refinement and request flags
 
-Result Filter uses the same literal matching in GPUI and egui. It narrows already returned results, leaves the running backend and completed totals intact, and restores the exact prior selection on Clear when available. GPUI retains the Filter input and history across hosts. Case-sensitive and Include hidden use the next submitted search and stay with the current File Search session. Stock keeps a loaded Preview when the result filter hides its source. GPUI currently closes it and retires the row's actions. [Paired Windows refinement and request replay](../evidence/visual/file-search/README.md#gpui-refinement-replay)
+Result Filter uses the same literal matching in GPUI and egui. It narrows already returned results, leaves the running backend and completed totals intact, and restores the exact prior selection on Clear when available. GPUI retains the Filter input and history across hosts. Case-sensitive and Include hidden use the next submitted search and stay with the current File Search session. [Paired Windows refinement and request replay](../evidence/visual/file-search/README.md#gpui-refinement-replay)
+
+## Ordinary Open and Clear results
+
+Open, focused-row Enter and double-click share one checked route. A Filename result reveals its file in Explorer or opens its directory. A Content match opens its exact independent Preview. Filter can hide a source row and retire its row actions while the installed Preview keeps the document. Clear results retires that Preview and clears Filter, results and selection while retaining the Search draft. [Paired Windows action and Preview replay](../evidence/visual/file-search/README.md#stock-ordinary-result-actions)
 
 ## Remembered Dock and Pop Out
 

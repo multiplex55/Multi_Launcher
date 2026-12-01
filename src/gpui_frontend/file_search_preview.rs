@@ -213,8 +213,11 @@ impl FileSearchPreview {
     }
     pub(super) fn effect_pending(&self) -> bool { self.pending }
     pub(super) fn load_receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
-    pub(super) fn suspend_actions(&mut self) {
+    pub(super) fn revoke_effect_lease(&self) {
         if let Some(lease) = &self.effect_lease { lease.store(false, Ordering::Release); }
+    }
+    pub(super) fn suspend_actions(&mut self) {
+        self.revoke_effect_lease();
         self.action_owner.retire();
         self.focus_guard = None; self.activation_guard = None;
     }
@@ -256,7 +259,7 @@ impl FileSearchPreview {
                else { self.current_root_revision().is_some() })
     }
     pub(super) fn retire(&mut self) {
-        if let Some(lease) = &self.effect_lease { lease.store(false, Ordering::Release); }
+        self.revoke_effect_lease();
         self.action_owner.retire(); self.host_owner.retire(); self.owner.retire(); self.state.clear(); self.rendered.clear();
     }
     fn start_action(&mut self, action: PreviewAction, issuing: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {

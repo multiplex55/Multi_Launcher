@@ -261,7 +261,7 @@ impl FileSearchView {
         let page = selected
             .and_then(|index| self.refinement.position(index))
             .map_or(0, |index| index / MOUNTED_ROWS);
-        self.set_selection(selected, cx);
+        self.set_refined_selection(selected, cx);
         self.page = page;
         self.results_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
