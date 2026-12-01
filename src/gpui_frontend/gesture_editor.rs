@@ -8,7 +8,7 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::mouse_gestures::db::BindingKind;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::mouse_gestures::{ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
+use multi_launcher::plugins::mouse_gestures::{BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
 
 fn binding_enabled_content(
@@ -578,21 +578,40 @@ impl GestureEditor {
         if self.mount.is_current() && self.current(window, cx) && window.has_active_dialog(cx) { self.name.focus_handle(cx).focus(window, cx); }
     }
 
-    fn open_query_binding(&mut self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_binding(&mut self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, basis: Option<BindingEditBasis>, window: &mut Window, cx: &mut Context<Self>) {
         if self.binding_child.is_some() || self.busy || self.dirty(cx) || !self.current(window, cx)
             || window.has_active_dialog(cx) || self.selected != Some(index)
             || self.selected_basis.as_ref() != Some(&expected)
+            || basis.as_ref().is_some_and(|basis| !self.existing_binding_current(index, &expected, basis))
         {
             return;
         }
         let owner = cx.weak_entity();
         let root = self.root.clone();
         let mount = self.mount.clone();
-        let child = cx.new(|cx| bind_action::BindAction::new(owner, root, mount, index, expected, self.host_popout, window, cx));
+        let beside = if basis.is_some() && !self.host_popout {
+            root.upgrade().and_then(|root| {
+                let root = root.read(cx);
+                let available = root.root_body_viewport
+                    .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+                let preferred = root.floating_workspace.preferred_size(FLOATING_KEY, FLOATING_DEFAULT_SIZE);
+                root.floating_workspace.fitted_rect(FLOATING_KEY, preferred, available).map(|rect| rect.fitted)
+            })
+        } else { None };
+        let child = cx.new(|cx| bind_action::BindAction::new(owner, root, mount, index, expected, basis, beside, self.host_popout, window, cx));
         let input = child.read(cx).label.clone();
         self.binding_child = Some(child);
         input.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn existing_binding_current(&self, index: usize, expected: &multi_launcher::mouse_gestures::db::GestureEntry, basis: &BindingEditBasis) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            self.owner.editor_snapshot_is_current(snapshot)
+                && snapshot.database.gestures.get(index) == Some(expected)
+                && snapshot.database.gestures.iter().filter(|row| *row == expected).take(2).count() == 1
+                && basis.is_current(expected)
+        })
     }
 
     fn binding_child_current(&self, child: EntityId, mount: &utility_mount::MountReceipt, window: &Window, cx: &App) -> bool {
@@ -657,7 +676,7 @@ impl GestureEditor {
         if self.selected != Some(index) {
             self.select(index, window, cx);
         }
-        self.open_query_binding(index, row, window, cx);
+        self.open_binding(index, row, None, window, cx);
     }
 
     fn confirm_delete(&self, index: usize, expected: multi_launcher::mouse_gestures::db::GestureEntry, binding: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -717,6 +736,12 @@ impl GestureEditor {
                 || !save.window_current(window, cx)
                 || (native_child.is_none() && !self.current(window, cx))
             { return; }
+            match (&save.basis, &edit) {
+                (Some(captured), Some(GestureEdit::EditBinding { index, expected, basis, .. }))
+                    if captured == basis && self.existing_binding_current(*index, expected, basis) => {}
+                (None, Some(GestureEdit::SetQuery { .. } | GestureEdit::Execute { .. } | GestureEdit::AddToggleLauncher { .. })) => {}
+                _ => return,
+            }
         } else if !self.current(window, cx) { return; }
         self.cancel_recording(cx);
         let Some(root) = self.root.upgrade() else { return; };
@@ -741,6 +766,10 @@ impl GestureEditor {
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
         let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: ExecuteBindingTarget::Create { .. }, .. }));
+        let binding_edit = match &edit {
+            Some(GestureEdit::EditBinding { basis, .. }) => Some((basis.slot, basis.entry.kind)),
+            _ => None,
+        };
         let new_query = matches!(edit, Some(GestureEdit::SetQuery {
             target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. } | QueryBindingTarget::CreateAndExecute { .. },
             ..
@@ -765,11 +794,13 @@ impl GestureEditor {
         let receipt = self.begin_operation(native, revision);
         let effect_host = receipt.host.clone();
         let child_lease = binding_save.as_ref().and_then(|save| save.lease.clone());
+        let binding_child_save = binding_save.is_some();
         self.status = None;
         let host = self.host;
         let task = cx.background_executor().spawn(async move {
             let durable_settings = (!row_enabled).then(|| multi_launcher::settings::Settings::read_mouse_gesture_preferences(&settings_path));
             let current = || effect_host.mount.is_current()
+                && (!binding_child_save || !admission.is_fenced())
                 && native_child.map_or_else(|| effect_host.native_is_foreground(&visibility), |native| {
                     !admission.is_fenced() && effect_host.effect_authority.load(Ordering::Acquire)
                         && native_window_is_valid(effect_host.native)
@@ -794,7 +825,11 @@ impl GestureEditor {
                     if row_enabled { view.enable_lease = None; view.enable_blur = None; view.enable_active = None; }
                     match outcome {
                         Ok((Ok(mut snapshot), durable)) if view.owner.editor_snapshot_is_current(&snapshot) => {
-                            binding_saved = binding_save.is_some();
+                            binding_saved = binding_save.as_ref().is_some_and(|save| {
+                                view.binding_child.as_ref().is_some_and(|child| {
+                                    child.entity_id() == save.id && child.read(cx).matches_save(save)
+                                })
+                            });
                             if let Some(durable) = durable {
                                 view.settings_baseline_valid = durable.is_ok();
                                 match durable { Ok((enabled, practice)) => { snapshot.enabled = enabled; snapshot.practice_mode = practice; view.settings_error = None; }, Err(error) => view.settings_error = Some(format!("Could not read Mouse Gestures settings: {error}")) }
@@ -832,6 +867,16 @@ impl GestureEditor {
                                 } else if recorded {
                                     view.recording_preview = None;
                                     Some(RowProjection::Recording { label_changed })
+                                } else if let Some((slot, kind)) = binding_edit.filter(|_| binding_saved) {
+                                    if kind.uses_query() {
+                                        view.selected_query = Some(slot);
+                                        Some(RowProjection::Query)
+                                    } else if kind == BindingKind::Execute {
+                                        view.selected_execute = Some(slot);
+                                        Some(RowProjection::Execute)
+                                    } else {
+                                        None
+                                    }
                                 } else if new_query {
                                     view.selected_query = view.selected_basis.as_ref().and_then(|row| row.bindings.len().checked_sub(1));
                                     Some(RowProjection::Query)
@@ -1125,10 +1170,13 @@ impl GestureEditor {
     ) -> Stateful<Div> {
         let four_way = row.dir_mode == multi_launcher::mouse_gestures::engine::DirMode::Four;
         for (binding_index, binding) in row.bindings.iter().enumerate().filter(|(_, binding)| !four_way || (!editable_query(binding) && !editable_executable(binding))) {
+            let edit = self.render_existing_binding_edit(index, &row, binding_index, busy, cx);
+            let label = if edit.is_some() { binding.label.clone() } else { format!("{} (read-only)", binding.label) };
             panel = panel.child(
                 div().id(SharedString::from(format!("gesture-unsupported-{index}-{binding_index}")))
                     .flex().flex_wrap().items_center().gap_2()
-                    .child(Label::new(format!("{} (read-only)", binding.label)))
+                    .child(Label::new(label))
+                    .when_some(edit, |row, edit| row.child(edit))
                     .child(self.render_remove_binding(index, &row, binding_index, busy, false, cx)),
             );
         }
@@ -1255,13 +1303,13 @@ impl GestureEditor {
         let query_row = row.clone();
         panel = panel.child(Button::new("gesture-bind-query").label("Bind action").disabled(busy || self.dirty(cx)).on_click(cx.listener(move |view, _, window, cx| {
                 if query_mount.is_current() && query_mount.matches(&view.mount) && view.selected == Some(index) && view.selected_basis.as_ref() == Some(&query_row) {
-                    view.open_query_binding(index, query_row.clone(), window, cx);
+                    view.open_binding(index, query_row.clone(), None, window, cx);
                 }
         })));
         for (binding_index, entry) in row.bindings.iter().enumerate().filter(|(_, item)| editable_query(item)) {
             let mount = self.mount.clone();
             let expected = row.clone();
-            panel = panel.child(Button::new(("gesture-query-binding", binding_index))
+            let choice = Button::new(("gesture-query-binding", binding_index))
                 .label(entry.label.clone()).selected(binding == Some(binding_index)).disabled(busy || self.dirty(cx))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if !view.busy && !view.dirty(cx) && mount.is_current() && mount.matches(&view.mount)
@@ -1274,7 +1322,9 @@ impl GestureEditor {
                         view.project_pending_row(window, cx);
                         cx.notify();
                     }
-                })));
+                }));
+            panel = panel.child(div().flex().items_center().gap_2().child(choice)
+                .when_some(self.render_existing_binding_edit(index, row, binding_index, busy, cx), |row, edit| row.child(edit)));
         }
         let Some(binding_index) = binding else { return panel; };
         panel = self.render_binding_actions(panel, index, row, binding_index, busy, cx);
@@ -1340,6 +1390,26 @@ impl GestureEditor {
         ))
     }
 
+    fn render_existing_binding_edit(
+        &self,
+        index: usize,
+        row: &multi_launcher::mouse_gestures::db::GestureEntry,
+        slot: usize,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let basis = BindingEditBasis::capture(row, slot)?;
+        let expected = row.clone();
+        let mount = self.mount.clone();
+        Some(Button::new(("gesture-edit-binding", slot)).label("Edit")
+            .disabled(busy || self.dirty(cx))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount) {
+                    view.open_binding(index, expected.clone(), Some(basis.clone()), window, cx);
+                }
+            })))
+    }
+
     fn render_remove_binding(
         &self,
         index: usize,
@@ -1380,7 +1450,7 @@ impl GestureEditor {
         for (binding, label) in choices {
             let mount = self.mount.clone();
             let expected = row.clone();
-            panel = panel.child(Button::new(("gesture-execute-binding", binding.map_or(0, |index| index + 1)))
+            let choice = Button::new(("gesture-execute-binding", binding.map_or(0, |index| index + 1)))
                 .label(label)
                 .selected(self.selected_execute == binding)
                 .disabled(busy || self.dirty(cx))
@@ -1395,7 +1465,10 @@ impl GestureEditor {
                         view.project_pending_row(window, cx);
                         cx.notify();
                     }
-                })));
+                }));
+            let edit = binding.and_then(|slot| self.render_existing_binding_edit(index, row, slot, busy, cx));
+            panel = panel.child(div().flex().items_center().gap_2().child(choice)
+                .when_some(edit, |row, edit| row.child(edit)));
         }
         panel
     }

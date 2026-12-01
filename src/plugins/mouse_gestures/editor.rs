@@ -30,6 +30,39 @@ pub enum ExecuteBindingTarget {
     Edit(usize),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingEditBasis {
+    pub slot: usize,
+    pub entry: BindingEntry,
+}
+
+impl BindingEditBasis {
+    pub fn capture(row: &GestureEntry, slot: usize) -> Option<Self> {
+        let entry = row.bindings.get(slot)?;
+        let basis = Self { slot, entry: entry.clone() };
+        basis.is_current(row).then_some(basis)
+    }
+
+    pub fn is_current(&self, row: &GestureEntry) -> bool {
+        if row.dir_mode != DirMode::Four || row.bindings.get(self.slot) != Some(&self.entry)
+            || row.bindings.iter().filter(|entry| *entry == &self.entry).take(2).count() != 1
+            || !super::gpui_binding_supported(&self.entry)
+            || self.entry.label.contains(['\r', '\n'])
+        {
+            return false;
+        }
+        self.entry.kind != BindingKind::Execute
+            || self.entry.args.as_deref().is_none_or(|args| !args.contains(['\r', '\n']))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BindingEditPayload {
+    Query(String),
+    Execute { target: String, args: Option<String> },
+    Toggle,
+}
+
 #[derive(Clone, Debug)]
 pub enum GestureEdit {
     Add,
@@ -42,6 +75,7 @@ pub enum GestureEdit {
     SetQuery { index: usize, expected: GestureEntry, target: QueryBindingTarget, label: String, query: String },
     AddToggleLauncher { index: usize, expected: GestureEntry, label: String, enabled: bool },
     Execute { index: usize, expected: GestureEntry, binding: ExecuteBindingTarget, label: String, target: String, args: Option<String> },
+    EditBinding { index: usize, expected: GestureEntry, basis: BindingEditBasis, label: String, payload: BindingEditPayload, enabled: bool },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
     BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
 }
@@ -79,7 +113,7 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         return Ok(());
     }
     let (index, expected) = match &edit {
-        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
+        GestureEdit::Delete { index, expected } | GestureEdit::DeleteBinding { index, expected, .. } | GestureEdit::Rename { index, expected, .. } | GestureEdit::Tokens { index, expected, .. } | GestureEdit::Recording { index, expected, .. } | GestureEdit::ClearStroke { index, expected } | GestureEdit::SetQuery { index, expected, .. } | GestureEdit::AddToggleLauncher { index, expected, .. } | GestureEdit::Execute { index, expected, .. } | GestureEdit::EditBinding { index, expected, .. } | GestureEdit::Enabled { index, expected, .. } | GestureEdit::BindingEnabled { index, expected, .. } => (*index, expected.clone()),
         GestureEdit::Add => unreachable!(),
     };
     anyhow::ensure!(db.gestures.get(index) == Some(&expected), "Gesture changed; reload before saving");
@@ -153,6 +187,29 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
             } else {
                 row.bindings.push(candidate);
             }
+        }
+        GestureEdit::EditBinding { basis, label, payload, enabled, .. } => {
+            anyhow::ensure!(db.gestures.iter().filter(|row| *row == &expected).take(2).count() == 1
+                && basis.is_current(&db.gestures[index]), "Binding changed or is ambiguous; reload before saving");
+            anyhow::ensure!(!label.trim().is_empty() && !label.contains(['\r', '\n']), "Enter a single-line binding name");
+            let mut updated = basis.entry;
+            match payload {
+                BindingEditPayload::Query(query) if updated.kind.uses_query() => {
+                    anyhow::ensure!(!query.trim().is_empty() && !query.contains(['\r', '\n']), "Query must be a nonempty single line");
+                    updated.action = query;
+                }
+                BindingEditPayload::Execute { target, args } if updated.kind == BindingKind::Execute => {
+                    anyhow::ensure!(args.as_deref().is_none_or(|args| !args.contains(['\r', '\n'])), "Arguments must use a single line");
+                    updated.action = target;
+                    updated.args = args;
+                    anyhow::ensure!(super::gesture_executable(&updated).is_some(), "Choose an ordinary absolute local executable");
+                }
+                BindingEditPayload::Toggle if updated.kind == BindingKind::ToggleLauncher => {}
+                _ => anyhow::bail!("Binding type changed; reopen the editor"),
+            }
+            updated.label = label;
+            updated.enabled = enabled;
+            db.gestures[index].bindings[basis.slot] = updated;
         }
         GestureEdit::Enabled { enabled, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
@@ -242,7 +299,7 @@ impl GpuiGestureOwner {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_edit, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
+    use super::{apply_edit, BindingEditBasis, BindingEditPayload, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
 
@@ -509,6 +566,73 @@ mod tests {
         assert_eq!(bindings[1].label, "Open Hash");
         assert_eq!(bindings[1].action, "  hash  ");
         assert!(!bindings[1].enabled);
+    }
+
+    #[test]
+    fn checked_binding_child_edit_updates_exact_slot_and_preserves_unowned_fields() {
+        for kind in [
+            BindingKind::SetQuery, BindingKind::SetQueryAndShow,
+            BindingKind::SetQueryAndExecute, BindingKind::ToggleLauncher,
+            #[cfg(windows)]
+            BindingKind::Execute,
+        ] {
+            let mut db = GestureDb::default();
+            apply_edit(&mut db, GestureEdit::Add).unwrap();
+            let sibling = BindingEntry {
+                label: "Sibling".into(), kind: BindingKind::SetQuery,
+                action: "sibling".into(), args: None, enabled: true,
+            };
+            let existing = BindingEntry {
+                label: "Original".into(), kind, enabled: false,
+                action: if kind == BindingKind::Execute { r"C:\Apps\sample.exe".into() } else { "old value".into() },
+                args: Some("original arguments".into()),
+            };
+            db.gestures[0].tokens = "L".into();
+            db.gestures[0].stroke = vec![[1, 2]];
+            db.gestures[0].bindings = vec![sibling.clone(), existing.clone(), sibling];
+            let before = db.gestures[0].clone();
+            let basis = BindingEditBasis::capture(&before, 1).unwrap();
+            let payload = match kind {
+                BindingKind::Execute => BindingEditPayload::Execute {
+                    target: r"C:\Apps\other.exe".into(), args: Some("new arguments".into()),
+                },
+                BindingKind::ToggleLauncher => BindingEditPayload::Toggle,
+                _ => BindingEditPayload::Query("  exact query  ".into()),
+            };
+            let edit = GestureEdit::EditBinding {
+                index: 0, expected: before.clone(), basis, label: "Updated".into(), payload, enabled: true,
+            };
+            let mut changed = db.clone();
+            changed.gestures[0].bindings.swap(0, 1);
+            assert!(apply_edit(&mut changed, edit.clone()).is_err());
+            let mut ambiguous = db.clone();
+            ambiguous.gestures.push(before.clone());
+            assert!(apply_edit(&mut ambiguous, edit.clone()).is_err());
+            ambiguous.gestures[0].bindings.push(existing.clone());
+            assert!(BindingEditBasis::capture(&ambiguous.gestures[0], 1).is_none());
+
+            apply_edit(&mut db, edit).unwrap();
+            let updated = &db.gestures[0].bindings[1];
+            assert_eq!(updated.kind, kind);
+            assert_eq!(updated.label, "Updated");
+            assert!(updated.enabled);
+            match kind {
+                BindingKind::Execute => {
+                    assert_eq!(updated.action, r"C:\Apps\other.exe");
+                    assert_eq!(updated.args.as_deref(), Some("new arguments"));
+                }
+                BindingKind::ToggleLauncher => {
+                    assert_eq!(updated.action, existing.action);
+                    assert_eq!(updated.args, existing.args);
+                }
+                _ => {
+                    assert_eq!(updated.action, "  exact query  ");
+                    assert_eq!(updated.args, existing.args);
+                }
+            }
+            db.gestures[0].bindings[1] = existing;
+            assert_eq!(db.gestures[0], before);
+        }
     }
 
     #[test]

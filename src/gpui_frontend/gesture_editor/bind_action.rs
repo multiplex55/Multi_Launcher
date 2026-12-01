@@ -12,6 +12,7 @@ pub(super) struct SaveAuthority {
     window: WindowId,
     pub(super) native: Option<NativeWindow>,
     pub(super) lease: Option<Arc<AtomicBool>>,
+    pub(super) basis: Option<BindingEditBasis>,
     focus: FocusHandle,
 }
 
@@ -56,6 +57,7 @@ pub(super) struct BindAction {
     pub(super) mount: utility_mount::MountReceipt,
     index: usize,
     expected: GestureEntry,
+    basis: Option<BindingEditBasis>,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
     parent: AnyWindowHandle,
@@ -136,10 +138,33 @@ impl BindAction {
         mount: utility_mount::MountReceipt,
         index: usize,
         expected: GestureEntry,
+        basis: Option<BindingEditBasis>,
+        beside: Option<floating_workspace::FloatingRect>,
         inherit_native: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let kind = basis.as_ref().map_or(BindingKind::Execute, |basis| basis.entry.kind);
+        let enabled = basis.as_ref().is_none_or(|basis| basis.entry.enabled);
+        let label = basis.as_ref().map_or("", |basis| basis.entry.label.as_str());
+        let action = basis.as_ref().map_or("", |basis| basis.entry.action.as_str());
+        let args = basis.as_ref().and_then(|basis| basis.entry.args.as_deref()).unwrap_or_default();
+        let requested = if basis.is_some() {
+            let width = window.viewport_size().width.as_f32();
+            let fallback = (width - DEFAULT_WIDTH - 18.0).max(0.0);
+            let x = beside.map_or(fallback, |parent| {
+                let right = parent.x + parent.width + 16.0;
+                let left = parent.x - DEFAULT_WIDTH - 16.0;
+                if right + DEFAULT_WIDTH <= width { right } else if left >= 0.0 { left } else { fallback }
+            });
+            floating_workspace::FloatingRect {
+                x, y: beside.map_or(16.0, |parent| parent.y), width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT,
+            }
+        } else {
+            floating_workspace::FloatingRect {
+                x: 18.0, y: 336.0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT,
+            }
+        };
         let view = Self {
             manager,
             mount,
@@ -153,19 +178,15 @@ impl BindAction {
             host_error: None,
             scroll: ScrollHandle::new(),
             inherit_native,
-            label: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
-            query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query")),
-            target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
-            execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
-            kind: cx.new(|_| BindingKind::Execute),
-            enabled: cx.new(|_| true),
+            label: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name").default_value(label.to_owned())),
+            query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query").default_value(if kind.uses_query() { action.to_owned() } else { String::new() })),
+            target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path").default_value(if kind == BindingKind::Execute { action.to_owned() } else { String::new() })),
+            execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments").default_value(if kind == BindingKind::Execute { args.to_owned() } else { String::new() })),
+            kind: cx.new(|_| kind),
+            enabled: cx.new(|_| enabled),
             picker: query_picker::QueryPicker::new(root, window, cx),
-            requested: floating_workspace::FloatingRect {
-                x: 18.0,
-                y: 336.0,
-                width: DEFAULT_WIDTH,
-                height: DEFAULT_HEIGHT,
-            },
+            basis,
+            requested,
             drag: None,
             validation: None,
         };
@@ -198,6 +219,7 @@ impl BindAction {
             window: self.native.as_ref().map_or(self.parent.window_id(), |host| host.window.window_id()),
             native: self.native.as_ref().map(|host| host.native),
             lease: self.native.as_ref().map(|host| host.lease.clone()),
+            basis: self.basis.clone(),
             focus: self.focus.clone(),
         }
     }
@@ -245,10 +267,18 @@ impl BindAction {
     }
 
     pub(super) fn finish_save(&mut self, authority: SaveAuthority, cx: &mut Context<Self>) {
-        let current = self.authority(cx);
-        if current.window != authority.window || current.id != authority.id || !current.mount.matches(&authority.mount) { return; }
+        if cx.entity_id() != authority.id || !self.matches_save(&authority) { return; }
         self.retire_native(Retirement::Close, cx);
         self.dismiss_parent(cx);
+    }
+
+    pub(super) fn matches_save(&self, authority: &SaveAuthority) -> bool {
+        self.mount.is_current() && self.mount.matches(&authority.mount) && self.basis == authority.basis
+            && match &self.native {
+                Some(host) => host.window.window_id() == authority.window && Some(host.native) == authority.native
+                    && authority.lease.as_ref().is_some_and(|lease| Arc::ptr_eq(&host.lease, lease)),
+                None => self.parent.window_id() == authority.window && authority.native.is_none(),
+            }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,7 +293,26 @@ impl BindAction {
         let enabled = *self.enabled.read(cx);
         let index = self.index;
         let expected = self.expected.clone();
-        let edit = match selected {
+        let edit = if let Some(basis) = &self.basis {
+            if selected != basis.entry.kind { return; }
+            let payload = match selected {
+                BindingKind::Execute => {
+                    let target = self.target.read(cx).value();
+                    let args = self.execute_args.read(cx).value();
+                    let original = basis.entry.args.as_deref();
+                    let args = if args.as_str() == original.unwrap_or_default() {
+                        original.map(str::to_owned)
+                    } else {
+                        let trimmed = args.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                    };
+                    BindingEditPayload::Execute { target: target.trim().to_owned(), args }
+                }
+                BindingKind::ToggleLauncher => BindingEditPayload::Toggle,
+                _ => BindingEditPayload::Query(self.query.read(cx).value().to_string()),
+            };
+            GestureEdit::EditBinding { index, expected, basis: basis.clone(), label, payload, enabled }
+        } else { match selected {
             BindingKind::ToggleLauncher => GestureEdit::AddToggleLauncher { index, expected, label, enabled },
             BindingKind::Execute => {
                 let target = self.target.read(cx).value();
@@ -290,18 +339,30 @@ impl BindAction {
                 }
                 GestureEdit::SetQuery { index, expected, target, label, query }
             }
-        };
+        }};
         if let Some(manager) = self.manager.upgrade() {
             let authority = self.authority(cx);
             self.validation = None;
-            manager.update(cx, |manager, cx| {
+            let stale = manager.update(cx, |manager, cx| {
                 if manager.binding_parent_current(authority.id, &self.mount, cx) && authority.window_current(window, cx)
-                    && manager.selected == Some(index) && manager.selected_basis.as_ref() == Some(&self.expected)
                     && !manager.dirty(cx) && !manager.busy
                 {
-                    manager.run_checked(Some(edit), Some(authority), window, cx);
+                    let row_current = manager.selected == Some(index) && manager.selected_basis.as_ref() == Some(&self.expected);
+                    if let Some(basis) = &self.basis
+                        && (!row_current || !manager.existing_binding_current(index, &self.expected, basis))
+                    {
+                        return true;
+                    }
+                    if row_current {
+                        manager.run_checked(Some(edit), Some(authority), window, cx);
+                    }
                 }
+                false
             });
+            if stale {
+                self.host_error = None;
+                self.validation = Some("This binding changed. Close this editor and reload Mouse Gestures.");
+            }
         }
         cx.notify();
     }
@@ -334,6 +395,7 @@ impl Render for BindAction {
         let selected = *self.kind.read(cx);
         let enabled = *self.enabled.read(cx);
         let kind = self.kind.clone();
+        let editing = self.basis.is_some();
         let enabled_control = self.enabled.clone();
         let types = [
             (BindingKind::Execute, "Execute"),
@@ -367,9 +429,9 @@ impl Render for BindAction {
                 .child(RadioGroup::horizontal("gesture-binding-type").min_w(px(0.0))
                     .children(types.iter().map(|(_, label)| *label))
                     .selected_index(types.iter().position(|(kind, _)| *kind == selected))
-                    .disabled(disabled)
+                    .disabled(disabled || editing)
                     .on_change(move |index, _, app| {
-                        if let Some((selected, _)) = types.get(*index) {
+                        if !editing && let Some((selected, _)) = types.get(*index) {
                             kind.update(app, |kind, cx| {
                                 *kind = *selected;
                                 cx.notify();
@@ -424,6 +486,7 @@ impl Render for BindAction {
                     let editor = manager.read(app);
                     editor.binding_parent_current(authority.id, &authority.mount, app) && authority.window_current(window, app)
                         && editor.selected == Some(index) && editor.selected_basis.as_ref() == Some(&expected)
+                        && authority.basis.as_ref().is_none_or(|basis| editor.existing_binding_current(index, &expected, basis))
                         && !editor.busy && !editor.dirty(app)
                 }),
                 cx,
