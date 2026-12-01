@@ -13,3 +13,7 @@ Disabling Search capability while Hash remained enabled removed the generated re
 After the final disable, explicit egui opened the same GPUI-written profile and showed the unchecked Hash membership and checked unavailable Search control.
 
 Nextest run `46af0af8-5db5-4bd0-8ea1-0b6fd1f56f73` passed checked persistence, installed identity, disabled catalog retention and provisional Search projection within the six selected tests.
+
+## Stock native Plugin Settings
+
+The locked `AB1398ED2CB593C3226B5DBE97328324ABDC2C002304B5A0BFE2A0E11A639F65` artifact used the same dark 1516 × 937 launcher and a disposable profile with Hash enabled. Pop Out from the stock plugin frame opened a separate [542 × 472 native Plugin Settings window](egui/hash-enabled-native.jpg). It retained Filter `hash`, checked Hash membership and checked Search capability. Dock retired the native window and returned to the same filtered row in the attachment.
