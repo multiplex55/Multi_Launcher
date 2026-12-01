@@ -1,4 +1,4 @@
-use crate::file_search::model::{FilenameMatchMode, FilenameRank, TextMatchRange};
+use crate::file_search::model::{ContentMatch, FileKind, FilenameMatchMode, FilenameRank, TextMatchRange};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use std::path::Path;
@@ -11,6 +11,43 @@ pub fn literal_contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     let haystack: String = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
     let needle: String = needle.chars().flat_map(|c| c.to_lowercase()).collect();
     haystack.contains(&needle)
+}
+
+pub fn filename_match_quality_label(rank: FilenameRank) -> &'static str {
+    match rank {
+        FilenameRank::ExactFilename => "Exact",
+        FilenameRank::FilenameStartsWith => "Prefix",
+        FilenameRank::FilenameContains => "Filename",
+        FilenameRank::FullPathContains => "Path",
+    }
+}
+
+/// A literal display filter for results already returned by the search backend.
+#[derive(Default, PartialEq, Eq)]
+pub struct ResultRefinement(String);
+
+impl ResultRefinement {
+    pub fn new(query: &str) -> Self {
+        Self(query.trim().chars().flat_map(char::to_lowercase).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        text.chars().flat_map(char::to_lowercase).collect::<String>().contains(&self.0)
+    }
+
+    pub fn filename_matches(&self, name: &str, parent: &str, path: &Path, kind: FileKind, quality: FilenameRank) -> bool {
+        self.is_empty() || self.matches(name) || self.matches(parent) || self.matches(&path.display().to_string())
+            || self.matches(&format!("{kind:?}")) || self.matches(filename_match_quality_label(quality))
+    }
+
+    pub fn content_matches(&self, path: &Path, found: &ContentMatch) -> bool {
+        self.is_empty() || self.matches(&path.display().to_string())
+            || self.matches(&found.line_number.to_string()) || self.matches(&found.line)
+    }
 }
 
 pub fn rank_filename_match(

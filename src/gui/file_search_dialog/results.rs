@@ -135,13 +135,7 @@ pub fn content_group_presentation(
 }
 
 pub fn format_match_quality(rank: FilenameMatchQuality) -> String {
-    match rank {
-        FilenameRank::ExactFilename => "Exact",
-        FilenameRank::FilenameStartsWith => "Prefix",
-        FilenameRank::FilenameContains => "Filename",
-        FilenameRank::FullPathContains => "Path",
-    }
-    .to_owned()
+    crate::file_search::matching::filename_match_quality_label(rank).to_owned()
 }
 
 pub const DEFAULT_FILENAME_COLUMNS: &[FileSearchColumn] = &[
@@ -514,7 +508,7 @@ pub fn row_matches_refinement(
     row: &crate::gui::file_search_dialog::FileSearchResultRow,
     query: &str,
 ) -> bool {
-    let query = query.trim();
+    let query = crate::file_search::matching::ResultRefinement::new(query);
     if query.is_empty() {
         return true;
     }
@@ -526,32 +520,12 @@ pub fn row_matches_refinement(
             kind,
             match_quality,
             ..
-        } => {
-            let fields = [
-                display_filename.clone(),
-                parent_directory_display.clone(),
-                path.display().to_string(),
-                format!("{kind:?}"),
-                format_match_quality(*match_quality),
-            ];
-            fields.iter().any(|text| {
-                crate::file_search::matching::literal_contains_case_insensitive(text, query)
-            })
-        }
+        } => query.filename_matches(display_filename, parent_directory_display, path, *kind, *match_quality),
         crate::gui::file_search_dialog::FileSearchRowPayload::Content {
             path,
             content_match,
             ..
-        } => {
-            let fields = [
-                path.display().to_string(),
-                content_match.line_number.to_string(),
-                content_match.line.clone(),
-            ];
-            fields.iter().any(|text| {
-                crate::file_search::matching::literal_contains_case_insensitive(text, query)
-            })
-        }
+        } => query.content_matches(path, content_match),
         crate::gui::file_search_dialog::FileSearchRowPayload::ContentGroupHeader { .. } => false,
     }
 }

@@ -13,6 +13,7 @@ use multi_launcher::file_search::{
 
 mod floating;
 mod form;
+mod refinement;
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
     MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
@@ -116,6 +117,7 @@ pub(super) struct SelectionReceipt {
     pub owner: EntityId,
     pub search: SearchId,
     pub generation: u64,
+    selection_revision: u64,
     pub index: usize,
     pub path: PathBuf,
     pub kind: FileKind,
@@ -128,7 +130,7 @@ struct ContentRow {
     key: FileSearchResultKey,
     found: ContentMatch,
     heading: String,
-    first_in_file: bool,
+    group_start: usize,
 }
 
 fn match_excerpt(found: &ContentMatch) -> String {
@@ -150,13 +152,14 @@ fn append_content_rows(rows: &mut Vec<ContentRow>, occurrences: &mut HashMap<(Pa
     let identity = PathIdentity::from_path(&file.path);
     let heading = format!("{} — {} · {} matches{}", file.file_name, file.path.display(), file.total_matches,
         if file.truncated { " (per-file limit reached)" } else { "" });
-    for (index, found) in file.matches.into_iter().enumerate() {
+    let group_start = rows.len();
+    for found in file.matches {
         let count = occurrences.entry((identity.clone(), found.line_number, found.byte_start, found.byte_end)).or_default();
         let occurrence = *count;
         *count = count.saturating_add(1);
         let key = FileSearchResultKey::Content { path: identity.clone(), line_number: found.line_number,
             byte_start: found.byte_start, byte_end: found.byte_end, occurrence };
-        rows.push(ContentRow { path: file.path.clone(), key, found, heading: heading.clone(), first_in_file: index == 0 });
+        rows.push(ContentRow { path: file.path.clone(), key, found, heading: heading.clone(), group_start });
     }
 }
 
@@ -234,6 +237,8 @@ pub(super) struct FileSearchView {
     resize_focus: FocusHandle,
     coordinator: SearchCoordinator,
     term: Entity<InputState>,
+    filter: Entity<InputState>,
+    refinement: refinement::Refinement,
     form: form::SearchForm,
     focus: FocusHandle,
     calculate_focus: FocusHandle,
@@ -268,6 +273,7 @@ pub(super) struct FileSearchView {
     content_occurrences: HashMap<(PathIdentity, usize, usize, usize), usize>,
     kind: SearchKind,
     selected: Option<usize>,
+    selection_revision: u64,
     page: usize,
     results_scroll: ScrollHandle,
     truncated: bool,
@@ -284,6 +290,7 @@ impl FileSearchView {
         native: Option<NativeWindow>,
     ) -> Self {
         let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
+        let filter = refinement::input(window, cx);
         let focus = cx.focus_handle();
         let explorer_focus = cx.focus_handle();
         let mut subscriptions = vec![
@@ -321,7 +328,8 @@ impl FileSearchView {
         let mount_owner = utility_mount::MountOwner::default();
         let mount_receipt = mount_owner.attach();
         let host = window.window_handle();
-        Self {
+        let form = form::SearchForm::new(&settings);
+        let mut view = Self {
             open: true,
             popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             activation_revision: Arc::new(AtomicU64::new(0)), pending_popup_typed: None, mount_owner, mount_receipt, host, native,
@@ -332,7 +340,9 @@ impl FileSearchView {
             coordinator: SearchCoordinator::from_settings(settings.clone()),
             settings,
             term,
-            form: form::SearchForm::default(),
+            filter,
+            refinement: refinement::Refinement::default(),
+            form,
             focus,
             calculate_focus: cx.focus_handle(),
             folder_size_focus: cx.focus_handle(),
@@ -366,11 +376,15 @@ impl FileSearchView {
             content_occurrences: HashMap::new(),
             kind: SearchKind::Filename,
             selected: None,
+            selection_revision: 0,
             page: 0,
             results_scroll: ScrollHandle::new(),
             truncated: false,
             _subscriptions: subscriptions,
-        }
+        };
+        let subscription = view.subscribe_refinement(cx);
+        view._subscriptions.push(subscription);
+        view
     }
 
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt { self.mount_receipt.clone() }
@@ -382,6 +396,7 @@ impl FileSearchView {
         let roots = self.directory_draft(cx);
         let term = cx.new(|cx| InputState::new(window, cx).placeholder("Search text"));
         term.update(cx, |input, cx| input.set_value(term_value, window, cx));
+        self.replace_refinement_input(window, cx);
         if self.rehosting {
             term.update(cx, |input, cx| input.set_readonly(true, cx));
         }
@@ -429,6 +444,7 @@ impl FileSearchView {
                 }
             }));
         }
+        subscriptions.push(self.subscribe_refinement(cx));
         self._subscriptions = subscriptions;
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -479,6 +495,7 @@ impl FileSearchView {
     pub(super) fn set_host_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         self.rehosting = value;
         self.term.update(cx, |input, cx| input.set_readonly(value, cx));
+        self.filter.update(cx, |input, cx| input.set_readonly(value, cx));
         self.set_directory_readonly(value, cx);
         if !value {
             self.refresh_global_roots(cx);
@@ -500,6 +517,12 @@ impl FileSearchView {
     }
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
         if !self.open || self.rehosting || self.form.picker_pending || self.preview_host_pending || self.explorer_pending || self.admission.is_fenced() || self.popout == popout || !self.mount_receipt.is_current() { return; }
+        let filter = self.filter.read(cx);
+        if filter.preflight_transfer_to(filter).is_err() {
+            self.presentation_error = Some("Finish editing the result filter before moving File Search.".into());
+            cx.notify();
+            return;
+        }
         let Some(root) = self.root.upgrade() else { return; };
         if self.preview.as_ref().is_some_and(|child| child.read(cx).effect_pending())
             || root.read(cx).external_launch.auxiliary_effect_pending() { self.status = "Wait for the Preview action to finish.".into(); cx.notify(); return; }
@@ -533,6 +556,7 @@ impl FileSearchView {
         self.validating = false;
         self.results.clear();
         self.content_rows.clear();
+        self.refinement.reset_results();
         self.content_files = 0;
         self.content_total_matches = 0;
         self.content_occurrences.clear();
@@ -663,9 +687,16 @@ impl FileSearchView {
 
     fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
         self.explorer_authority.store(false, Ordering::Release);
-        if self.selected != Some(index) { self.retire_preview(cx); }
-        self.selected = Some(index);
+        self.set_selection(Some(index), cx);
         cx.notify();
+    }
+
+    fn set_selection(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
+        if self.selected == selected { return; }
+        self.retire_explorer();
+        self.retire_preview(cx);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.selected = selected;
     }
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
@@ -693,6 +724,7 @@ impl FileSearchView {
 
     fn selected_receipt(&self, owner: EntityId) -> Option<SelectionReceipt> {
         let index = self.selected?;
+        let position = self.refinement.position(index)?;
         let search = self.active?;
         if !current_row(
             self.open,
@@ -700,7 +732,7 @@ impl FileSearchView {
             self.active,
             self.generation,
             Some(search),
-            index,
+            position,
             self.visible_rows(),
         ) {
             return None;
@@ -709,12 +741,12 @@ impl FileSearchView {
             SearchKind::Filename => {
                 let row = self.results.get(index)?;
                 matches!(row.kind, FileKind::File | FileKind::Directory).then(|| SelectionReceipt {
-                    owner, search, generation: self.generation, index, path: row.path.clone(), kind: row.kind, content_key: None,
+                    owner, search, generation: self.generation, selection_revision: self.selection_revision, index, path: row.path.clone(), kind: row.kind, content_key: None,
                 })
             }
             SearchKind::Content => {
                 let row = self.content_rows.get(index)?;
-                Some(SelectionReceipt { owner, search, generation: self.generation, index,
+                Some(SelectionReceipt { owner, search, generation: self.generation, selection_revision: self.selection_revision, index,
                     path: row.path.clone(), kind: FileKind::File, content_key: Some(row.key.clone()) })
             }
         }
@@ -1696,16 +1728,19 @@ impl FileSearchView {
 
     fn visible_rows(&self) -> std::ops::Range<usize> {
         let start = self.page.saturating_mul(MOUNTED_ROWS);
-        let end = start.saturating_add(MOUNTED_ROWS).min(self.row_count());
+        let end = start.saturating_add(MOUNTED_ROWS).min(self.refinement.count(self.row_count()));
         start..end
+    }
+
+    fn page_revision(&self) -> (u64, u64, usize) {
+        (self.generation, self.refinement.revision(), self.page)
     }
 
     fn set_page(&mut self, page: usize, cx: &mut Context<Self>) {
         self.explorer_authority.store(false, Ordering::Release);
         self.page = page;
-        self.retire_preview(cx);
+        self.set_selection(None, cx);
         self.content_focus.clear();
-        self.selected = None;
         self.results_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
@@ -1754,6 +1789,7 @@ impl FileSearchView {
         let generation = self.generation;
         let SearchSource { term, scope, roots, kind, expected_root } = source;
         let settings = self.settings.clone();
+        let options = self.form.match_options;
         let task = cx.background_executor().spawn(async move {
             let preferences = settings.ui_preferences.clone();
             let explicit = expected_root.is_some().then(|| roots.first().cloned()).flatten();
@@ -1764,8 +1800,8 @@ impl FileSearchView {
                 kind,
                 scope,
                 custom_roots: roots,
-                case_sensitive: settings.case_sensitive,
-                include_hidden: settings.include_hidden_files,
+                case_sensitive: options.case_sensitive,
+                include_hidden: options.include_hidden,
                 excluded_directory_names: settings.excluded_directory_names.clone(),
                 settings: &settings,
                 preferences: &preferences,
@@ -1789,6 +1825,7 @@ impl FileSearchView {
                             false
                         }
                         Ok(request) => {
+                            this.reset_refinement_before_search(window, cx);
                             if let Some(explicit) = explicit {
                                 this.form.scope = RootScope::Directory;
                                 this.restore_directory_rows(vec![explicit], window, cx);
@@ -1832,6 +1869,7 @@ impl FileSearchView {
         }
         let events = self.coordinator.drain_current_events_bounded(EVENT_BATCH);
         let changed = !events.is_empty();
+        let previous_count = self.row_count();
         for event in events {
             match event {
                 SearchEvent::Started { backend, .. } => {
@@ -1878,13 +1916,14 @@ impl FileSearchView {
                     };
                     self.status = match self.kind {
                         SearchKind::Filename => format!("Completed{backend} · {} results{limit}", self.row_count()),
-                        SearchKind::Content => format!("Completed{backend} · {} matching files · {} of {} matches shown{limit}",
+                        SearchKind::Content => format!("Completed{backend} · {} matching files · {} of {} matches returned{limit}",
                             self.content_files, self.content_rows.len(), self.content_total_matches),
                     };
                 }
                 SearchEvent::Cancelled { .. } => {
                     self.invalidate("Search cancelled.", cx);
-                    break;
+                    cx.notify();
+                    return false;
                 }
                 SearchEvent::Failed { error, .. } => {
                     self.status = format!("Search failed: {error}")
@@ -1892,6 +1931,7 @@ impl FileSearchView {
             }
         }
         if changed {
+            self.refinement.append(previous_count, self.kind, &self.results, &self.content_rows);
             cx.notify();
         }
         self.coordinator.active_status() == SearchStatus::Running
@@ -1945,6 +1985,7 @@ impl FileSearchView {
             .flex()
             .flex_wrap()
             .gap_2()
+            .children(self.render_match_options(cx))
             .children(self.render_search_run_actions(cx))
             .children(
                 self.render_search_file_actions(selected_receipt.as_ref(), cx)
@@ -2144,17 +2185,14 @@ impl FileSearchView {
     }
 
     #[inline(never)]
-    fn render_search_results(&self, start: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_search_results(&self, visible: std::ops::Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let generation = self.generation;
         let active = self.active;
+        let refinement_revision = self.refinement.revision();
         let rows = if self.kind == SearchKind::Filename {
-            self
-            .results
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(MOUNTED_ROWS)
-            .map(|(index, row)| {
+            visible.map(|position| {
+                let index = self.refinement.original_index(position);
+                let row = &self.results[index];
                 let label = format!("{}  —  {}", row.file_name, row.path.display());
                 let button = Button::new(SharedString::from(format!(
                     "file-search-result-{generation}-{index}"
@@ -2164,13 +2202,13 @@ impl FileSearchView {
                 .tab_stop(true)
                 .selected(self.selected == Some(index))
                 .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
-                    if mounted_search_row_current(
+                    if this.refinement.rendered_index_matches(refinement_revision, position, index) && mounted_search_row_current(
                         &mount, this.open,
                         this.generation,
                         this.active,
                         generation,
                         active,
-                        index,
+                        position,
                         this.visible_rows(),
                     ) {
                         this.select_row(index, cx);
@@ -2180,7 +2218,10 @@ impl FileSearchView {
             })
             .collect::<Vec<_>>()
         } else {
-            self.content_rows.iter().enumerate().skip(start).take(MOUNTED_ROWS).map(|(index, row)| {
+            let mut previous_group = None;
+            visible.map(|position| {
+                let index = self.refinement.original_index(position);
+                let row = &self.content_rows[index];
                 let key = row.key.clone();
                 let row_focus = self.content_focus.get(&key).cloned();
                 let path = row.path.clone();
@@ -2191,8 +2232,9 @@ impl FileSearchView {
                     .label(label).tab_stop(true).selected(self.selected == Some(index))
                     .when_some(row_focus, |button, focus| button.track_focus(&focus))
                     .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
-                        if this.kind == SearchKind::Content && mounted_search_row_current(&mount, this.open, this.generation, this.active,
-                            generation, active, index, this.visible_rows())
+                        if this.kind == SearchKind::Content && this.refinement.rendered_index_matches(refinement_revision, position, index)
+                            && mounted_search_row_current(&mount, this.open, this.generation, this.active,
+                            generation, active, position, this.visible_rows())
                             && this.content_rows.get(index).is_some_and(|row| row.key == key && row.path == path) {
                             this.select_row(index, cx);
                             if let Some(focus) = this.content_focus.get(&key) {
@@ -2200,7 +2242,8 @@ impl FileSearchView {
                             }
                         }
                     }) });
-                let heading = (row.first_in_file || index == start).then(|| row.heading.clone());
+                let heading = (previous_group != Some(row.group_start)).then(|| row.heading.clone());
+                previous_group = Some(row.group_start);
                 div().flex_shrink_0().flex().flex_col()
                     .when_some(heading, |row, heading| {
                         row.child(Label::new(heading).id(("file-search-content-heading", index)))
@@ -2229,8 +2272,11 @@ impl Render for FileSearchView {
         let visible = self.visible_rows();
         let start = visible.start;
         let end = visible.end;
+        let shown = self.refinement.count(self.row_count());
+        let page_revision = self.page_revision();
         if self.kind == SearchKind::Content {
-            for row in self.content_rows.iter().skip(start).take(MOUNTED_ROWS) {
+            for position in visible.clone() {
+                let row = &self.content_rows[self.refinement.original_index(position)];
                 self.content_focus.entry(row.key.clone()).or_insert_with(|| cx.focus_handle());
             }
         }
@@ -2250,9 +2296,10 @@ impl Render for FileSearchView {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter" && event.keystroke.modifiers == Modifiers::default()
                     && !event.is_held && !this.rehosting {
-                    let focused = this.visible_rows().find(|index| this.content_rows.get(*index).is_some_and(|row|
-                        this.content_focus.get(&row.key).is_some_and(|focus| focus.is_focused(window))));
                     if this.kind == SearchKind::Content {
+                        let focused = this.visible_rows().map(|position| this.refinement.original_index(position))
+                            .find(|index| this.content_rows.get(*index).is_some_and(|row|
+                                this.content_focus.get(&row.key).is_some_and(|focus| focus.is_focused(window))));
                         if let Some(index) = focused {
                             this.select_row(index, cx);
                             if let Some(receipt) = this.selected_receipt(cx.entity_id()) {
@@ -2290,15 +2337,20 @@ impl Render for FileSearchView {
             .child(self.render_search_fields())
             .child(self.render_scope_roots(cx))
             .child(self.render_action_toolbar(selected_receipt, cx))
+            .child(self.render_result_refinement(cx))
             .when_some(self.presentation_error.clone(), |pane, error| pane.child(Label::new(error)))
             .when_some(self.geometry_error.clone(), |pane, error| pane.child(Label::new(error)))
             .child(Label::new(if self.explorer_pending { "Opening in Explorer…".to_owned() } else { self.status.clone() }).id("file-search-status"))
+            .when(self.refinement.active(), |pane| pane.child(Label::new(
+                format!("Filter shows {shown} of {} returned {}", self.row_count(),
+                    if self.kind == SearchKind::Filename { "results" } else { "matches" }),
+            ).id("file-search-refinement-count")))
             .children(self.file_lock_error.as_ref().map(|(_, message)| Label::new(message.clone())))
             .when_some(selected_path, |pane, path| {
                 pane.child(Label::new("Selected result"))
                     .child(Label::new(path).id("file-search-selected-path"))
             })
-            .when(self.row_count() > MOUNTED_ROWS, |pane| {
+            .when(shown > MOUNTED_ROWS, |pane| {
                 pane.child(
                     div()
                         .flex()
@@ -2308,7 +2360,7 @@ impl Render for FileSearchView {
                                 .tab_stop(true)
                                 .label("Previous page")
                                 .disabled(self.page == 0)
-                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
+                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision || this.page == 0 { return; }
                                     this.set_page(this.page.saturating_sub(1), cx);
                                     cx.notify();
                                 }) }),
@@ -2317,15 +2369,15 @@ impl Render for FileSearchView {
                             "Results {}–{} of {}",
                             start + 1,
                             end,
-                            self.row_count()
+                            shown
                         )))
                         .child(
                             Button::new("file-search-next-page")
                                 .tab_stop(true)
                                 .label("Next page")
-                                .disabled(end >= self.row_count())
-                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting { return; }
-                                    if (this.page + 1) * MOUNTED_ROWS < this.row_count() {
+                                .disabled(end >= shown)
+                                .on_click({ let mount = self.mount_receipt.clone(); cx.listener(move |this, _, window, cx| { if !mount.is_current() || !this.is_mounted_in(window.window_handle().window_id(), this.popout) || this.rehosting || this.page_revision() != page_revision { return; }
+                                    if (this.page + 1) * MOUNTED_ROWS < this.refinement.count(this.row_count()) {
                                         this.set_page(this.page + 1, cx);
                                         cx.notify();
                                     }
@@ -2333,7 +2385,7 @@ impl Render for FileSearchView {
                         ),
                 )
             })
-            .child(self.render_search_results(start, cx))
+            .child(self.render_search_results(visible, cx))
     }
 }
 
@@ -2794,7 +2846,7 @@ mod typed_tests {
             assert_eq!(row.found, found);
             assert!(matches!(&row.key, FileSearchResultKey::Content { occurrence, .. } if *occurrence == index));
         }
-        assert!(rows[0].first_in_file && !rows[1].first_in_file && rows[2].first_in_file);
+        assert_eq!(rows.iter().map(|row| row.group_start).collect::<Vec<_>>(), [0, 0, 2, 2]);
     }
 
     #[test]

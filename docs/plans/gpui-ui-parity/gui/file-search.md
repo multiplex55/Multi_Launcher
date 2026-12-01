@@ -52,6 +52,10 @@ Quoted `fs content "term" "C:\Owned Corpus"` and the stock aliases take the term
 
 Bare `fs` starts in Filename and Global for a new session. A mode-only action selects Filename or Content. A typed search without a root uses the live scope and retained roots. A quoted explicit root replaces the Directory draft after validation. The attached and native forms share one editable root list, and the real Windows folder picker appends the checked selection or retains the current draft and results on Cancel. [Paired Windows scope and picker replay](../evidence/visual/file-search/README.md#global-and-directory-form-reference)
 
+## Result refinement and request flags
+
+Result Filter uses the same literal matching in GPUI and egui. It narrows already returned results, leaves the running backend and completed totals intact, and restores the exact prior selection on Clear when available. GPUI retains the Filter input and history across hosts. Case-sensitive and Include hidden use the next submitted search and stay with the current File Search session. Stock keeps a loaded Preview when the result filter hides its source. GPUI currently closes it and retires the row's actions. [Paired Windows refinement and request replay](../evidence/visual/file-search/README.md#gpui-refinement-replay)
+
 ## Remembered Dock and Pop Out
 
 Bare `fs` and admitted quoted searches use the same remembered presentation. Dock and Pop Out keep the active request, draft, results, selection and existing Preview. A native Preview keeps its window. An attached Preview stays in its own launcher frame and can Pop Out directly or by an explicit promotion from popup File Search. A separate File Search popup remains available with the root hidden and supports checked Explorer, Preview and Hash for the exact selection. Inherited Hash close can return to the exact parent and action. Automatic restore of a minimized Hash destination and independent multiple instances remain open. [Focused lifecycle evidence](../CHECKPOINTS.md#g07-remembered-file-search-dock-and-pop-out) · [Retained Preview promotion checkpoint](../CHECKPOINTS.md#g07-explicit-retained-preview-pop-out)

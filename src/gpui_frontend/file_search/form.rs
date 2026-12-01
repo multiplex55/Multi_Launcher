@@ -1,8 +1,10 @@
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::file_search::request::resolve_valid_roots;
 
 pub(super) struct SearchForm {
     pub(super) scope: RootScope,
+    pub(super) match_options: MatchOptions,
     roots: Vec<DirectoryRow>,
     next_row: u64,
     picker_attempt: u64,
@@ -12,16 +14,26 @@ pub(super) struct SearchForm {
     global_expanded: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct MatchOptions {
+    pub(super) case_sensitive: bool,
+    pub(super) include_hidden: bool,
+}
+
 struct DirectoryRow {
     id: u64,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
 
-impl Default for SearchForm {
-    fn default() -> Self {
+impl SearchForm {
+    pub(super) fn new(settings: &FileSearchSettings) -> Self {
         Self {
             scope: RootScope::Global,
+            match_options: MatchOptions {
+                case_sensitive: settings.case_sensitive,
+                include_hidden: settings.include_hidden_files,
+            },
             roots: Vec::new(),
             next_row: 0,
             picker_attempt: 0,
@@ -44,6 +56,56 @@ fn picker_delivery_current(
 }
 
 impl FileSearchView {
+    #[inline(never)]
+    pub(super) fn render_match_options(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let options = self.form.match_options;
+        [
+            self.render_match_option("file-search-case-sensitive", "Case-sensitive", options.case_sensitive,
+                |options| &mut options.case_sensitive, cx),
+            self.render_match_option("file-search-include-hidden", "Include hidden", options.include_hidden,
+                |options| &mut options.include_hidden, cx),
+        ]
+    }
+
+    #[inline(never)]
+    fn render_match_option(&self, id: &'static str, label: &'static str, checked: bool,
+        option: fn(&mut MatchOptions) -> &mut bool, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mount = self.mount_receipt.clone();
+        let weak = cx.entity().downgrade();
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let indicator = CheckboxIndicator::new()
+            .checked(checked)
+            .size(px(16.0))
+            .flex_shrink_0()
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(theme.input)
+            .when(checked, |indicator| indicator.bg(theme.accent).text_color(theme.accent_foreground))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if checked { "✓" } else { "" })
+            .into_any_element();
+        Checkbox::new(id).accessibility_label(label).checked(checked)
+            .rounded(px(3.0)).border_1().border_color(gpui::transparent_black())
+            .focus_visible(move |style| style.border_color(ring))
+            .disabled(self.rehosting || self.form.picker_pending)
+            .on_change(move |state, _, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    if !view.form_gesture_current(&mount, window, cx) { return; }
+                    let enabled = option(&mut view.form.match_options);
+                    if *enabled != checked { return; }
+                    *enabled = state == CheckboxState::Checked;
+                    view.invalidate("Search options changed. Search again.", cx);
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(indicator).child(Label::new(label)))
+            .into_any_element()
+    }
     pub(super) fn directory_draft(&self, cx: &App) -> Vec<PathBuf> {
         self.form
             .roots
