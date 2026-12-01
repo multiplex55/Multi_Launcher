@@ -492,7 +492,7 @@ fn settings_to_config(settings: &MouseGestureSettings, plugin_enabled: bool) -> 
 static SERVICE: OnceCell<Mutex<MouseGestureRuntime>> = OnceCell::new();
 
 mod editor;
-pub use editor::{GestureEdit, GestureEditorSnapshot, QueryBindingTarget};
+pub use editor::{ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, QueryBindingTarget};
 
 /// Supported local application target and its unmodified stock argument string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

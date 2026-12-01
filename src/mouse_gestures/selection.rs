@@ -14,6 +14,11 @@ pub fn append_query_args(query: &str, add_args: &str) -> String {
     }
 }
 
+pub fn picked_execute_args<'a>(saved_args: Option<&'a str>, add_args: &'a str) -> &'a str {
+    let extra = add_args.trim();
+    if extra.is_empty() { saved_args.unwrap_or_default() } else { extra }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GestureFocusArgs {
     pub label: String,

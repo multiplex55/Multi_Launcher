@@ -66,6 +66,8 @@ pub(super) struct BindAction {
     inherit_native: bool,
     pub(super) label: Entity<InputState>,
     query: Entity<InputState>,
+    target: Entity<InputState>,
+    execute_args: Entity<InputState>,
     kind: Entity<BindingKind>,
     enabled: Entity<bool>,
     picker: query_picker::QueryPicker,
@@ -153,7 +155,9 @@ impl BindAction {
             inherit_native,
             label: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query")),
-            kind: cx.new(|_| BindingKind::SetQuery),
+            target: cx.new(|cx| InputState::new(window, cx).placeholder("Absolute executable path")),
+            execute_args: cx.new(|cx| InputState::new(window, cx).placeholder("Arguments")),
+            kind: cx.new(|_| BindingKind::Execute),
             enabled: cx.new(|_| true),
             picker: query_picker::QueryPicker::new(root, window, cx),
             requested: floating_workspace::FloatingRect {
@@ -174,6 +178,8 @@ impl BindAction {
     fn observe_fields(&self, cx: &mut Context<Self>) {
         cx.observe(&self.label, |_, _, cx| cx.notify()).detach();
         cx.observe(&self.query, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.target, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.execute_args, |_, _, cx| cx.notify()).detach();
         self.picker.observe(cx);
     }
 
@@ -259,6 +265,16 @@ impl BindAction {
         let expected = self.expected.clone();
         let edit = match selected {
             BindingKind::ToggleLauncher => GestureEdit::AddToggleLauncher { index, expected, label, enabled },
+            BindingKind::Execute => {
+                let target = self.target.read(cx).value();
+                let args = self.execute_args.read(cx).value();
+                let args = args.trim();
+                let args = (!args.is_empty()).then(|| args.to_owned());
+                GestureEdit::Execute {
+                    index, expected, binding: ExecuteBindingTarget::Create { enabled },
+                    label: label.trim().to_owned(), target: target.trim().to_owned(), args,
+                }
+            }
             _ => {
                 let target = match selected {
                     BindingKind::SetQuery => QueryBindingTarget::Create { enabled },
@@ -320,6 +336,7 @@ impl Render for BindAction {
         let kind = self.kind.clone();
         let enabled_control = self.enabled.clone();
         let types = [
+            (BindingKind::Execute, "Execute"),
             (BindingKind::SetQuery, "Set query"),
             (BindingKind::SetQueryAndShow, "Set query + show"),
             (BindingKind::SetQueryAndExecute, "Set query + execute"),
@@ -365,6 +382,17 @@ impl Render for BindAction {
                     .child(div().flex_1().min_w(px(0.0))
                         .child(Input::new(&self.query).readonly(disabled).aria_label("Search query"))))
             })
+            .when(selected == BindingKind::Execute, |form| {
+                form.children([
+                    ("gesture-binding-action-label", "Action", "Executable path", &self.target),
+                    ("gesture-binding-args-label", "Args", "Binding arguments", &self.execute_args),
+                ].into_iter().map(|(label_id, label, aria_label, input)| {
+                    div().flex().items_center().gap_2()
+                        .child(div().w(px(48.0)).flex_shrink_0().child(Label::new(label).id(label_id)))
+                        .child(div().flex_1().min_w(px(0.0))
+                            .child(Input::new(input).readonly(disabled).aria_label(aria_label)))
+                }))
+            })
             .child(Checkbox::new("gesture-binding-draft-enabled").checked(enabled).disabled(disabled)
                 .accessibility_label("Enabled")
                 .child(binding_enabled_content("Enabled", enabled, palette))
@@ -377,7 +405,7 @@ impl Render for BindAction {
             .when(selected == BindingKind::SetQueryAndExecute, |form| {
                 form.child(Label::new(QUERY_EXECUTE_SCOPE))
             });
-        if selected.uses_query() {
+        if selected != BindingKind::ToggleLauncher {
             let manager = self.manager.clone();
             let authority = self.authority(cx);
             let index = self.index;
@@ -386,6 +414,8 @@ impl Render for BindAction {
                 query_picker::QueryFields {
                     label: self.label.clone(),
                     query: self.query.clone(),
+                    target: self.target.clone(),
+                    execute_args: self.execute_args.clone(),
                     kind: self.kind.clone(),
                     enabled: self.enabled.clone(),
                 },

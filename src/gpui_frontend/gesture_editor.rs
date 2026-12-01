@@ -8,7 +8,7 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::radio::RadioGroup;
 use multi_launcher::mouse_gestures::db::BindingKind;
 use multi_launcher::plugin::Plugin;
-use multi_launcher::plugins::mouse_gestures::{GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
+use multi_launcher::plugins::mouse_gestures::{ExecuteBindingTarget, GestureEdit, GestureEditorSnapshot, GpuiGestureOwner, QueryBindingTarget};
 use multi_launcher::settings::{ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value};
 
 fn binding_enabled_content(
@@ -740,7 +740,7 @@ impl GestureEditor {
         let directions = matches!(edit, Some(GestureEdit::Tokens { .. }));
         let recorded = matches!(edit, Some(GestureEdit::Recording { .. }));
         let execute = matches!(edit, Some(GestureEdit::Execute { .. }));
-        let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: None, .. }));
+        let new_execute = matches!(edit, Some(GestureEdit::Execute { binding: ExecuteBindingTarget::Create { .. }, .. }));
         let new_query = matches!(edit, Some(GestureEdit::SetQuery {
             target: QueryBindingTarget::Create { .. } | QueryBindingTarget::CreateAndShow { .. } | QueryBindingTarget::CreateAndExecute { .. },
             ..
@@ -1426,7 +1426,8 @@ impl GestureEditor {
             let existing = executable.and_then(|index| row.bindings.get(index)).and_then(|item| item.args.as_deref());
             let args = if raw_args == existing.unwrap_or("") { existing.map(str::to_owned) }
                 else { let trimmed = raw_args.trim(); (!trimmed.is_empty()).then(|| trimmed.to_owned()) };
-            view.run(Some(GestureEdit::Execute { index, expected: row.clone(), binding: executable, label, target, args }), window, cx);
+            let binding = executable.map_or(ExecuteBindingTarget::Create { enabled: true }, ExecuteBindingTarget::Edit);
+            view.run(Some(GestureEdit::Execute { index, expected: row.clone(), binding, label, target, args }), window, cx);
         })));
         panel
     }

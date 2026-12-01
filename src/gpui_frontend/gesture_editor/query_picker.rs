@@ -1,11 +1,12 @@
-//! Command-backed choices for the private Bind Action query draft.
+//! Checked command and saved application choices for Bind Action drafts.
 use super::*;
 use gpui_kit::component::select::{Select, SelectState};
-use multi_launcher::mouse_gestures::selection::append_query_args;
+use multi_launcher::mouse_gestures::selection::{append_query_args, picked_execute_args};
 
 #[derive(Clone)]
 pub(super) struct QueryPicker {
     pub(super) category: Entity<SelectState<Vec<String>>>,
+    pub(super) saved_category: Entity<SelectState<Vec<String>>>,
     pub(super) filter: Entity<InputState>,
     pub(super) args: Entity<InputState>,
     result_scroll: ScrollHandle,
@@ -34,29 +35,34 @@ struct ChoiceState {
     enabled: bool,
     label: String,
     query: String,
+    target: String,
+    execute_args: String,
+    saved_revision: Option<u64>,
 }
 
 impl QueryPicker {
     pub(super) fn observe<T: 'static>(&self, cx: &mut Context<T>) {
         cx.observe(&self.category, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.saved_category, |_, _, cx| cx.notify()).detach();
         cx.observe(&self.filter, |_, _, cx| cx.notify()).detach();
         cx.observe(&self.args, |_, _, cx| cx.notify()).detach();
     }
 
     pub(super) fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut App) -> Self {
-        Self::with_category(root, None, window, cx)
+        Self::with_category(root, None, false, window, cx)
     }
 
     pub(super) fn prepare_for_window(&self, window: &mut Window, cx: &mut App) -> Self {
         let selected = self.category.read(cx).selected_value().cloned();
-        let mut picker = Self::with_category(self.root.clone(), selected, window, cx);
+        let saved_selected = self.saved_category.read(cx).selected_value().is_some();
+        let mut picker = Self::with_category(self.root.clone(), selected, saved_selected, window, cx);
         picker.filter = super::bind_action::copy_input(&self.filter, "", window, cx);
         picker.args = super::bind_action::copy_input(&self.args, "", window, cx);
         picker.result_scroll = self.result_scroll.clone();
         picker
     }
 
-    fn with_category(root: WeakEntity<RootWindow>, selected: Option<String>, window: &mut Window, cx: &mut App) -> Self {
+    fn with_category(root: WeakEntity<RootWindow>, selected: Option<String>, saved_selected: bool, window: &mut Window, cx: &mut App) -> Self {
         let categories = root.upgrade().map(|root| {
             root.read(cx).search_catalog.command_help_providers.iter()
                 .filter(|provider| provider.commands.iter().any(|action| query_from_command(action).is_some()))
@@ -67,6 +73,9 @@ impl QueryPicker {
             .map(|index| IndexPath::default().row(index));
         Self {
             category: cx.new(|cx| SelectState::new(categories, index, window, cx)),
+            saved_category: cx.new(|cx| SelectState::new(
+                vec!["app".into()], saved_selected.then(|| IndexPath::default().row(0)), window, cx,
+            )),
             filter: cx.new(|cx| InputState::new(window, cx)),
             args: cx.new(|cx| InputState::new(window, cx)),
             result_scroll: ScrollHandle::new(),
@@ -74,7 +83,12 @@ impl QueryPicker {
         }
     }
 
-    fn choices(&self, category: &str, cx: &App) -> Vec<Action> {
+    fn choices(&self, category: &str, kind: BindingKind, cx: &App) -> Vec<Action> {
+        if kind == BindingKind::Execute {
+            return self.root.upgrade().filter(|_| category == "app")
+                .map(|root| root.read(cx).search_catalog.canonical_saved.to_vec())
+                .unwrap_or_default();
+        }
         self.root.upgrade().and_then(|root| {
             root.read(cx).search_catalog.command_help_providers.iter()
                 .find(|provider| provider.name == category)
@@ -89,12 +103,13 @@ impl QueryPicker {
         can_pick: impl Fn(&mut Window, &mut App) -> bool + Clone + 'static,
         cx: &App,
     ) -> Div {
+        let execute = *fields.kind.read(cx) == BindingKind::Execute;
         let mut list = div().id("gesture-binding-query-choices")
             .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll().track_scroll(&self.result_scroll);
         if let Some(state) = fields.state(self, cx) {
             let state = Arc::new(state);
-            for (index, action) in self.choices(&state.category, cx).into_iter().enumerate() {
-                if query_from_command(&action).is_none() || !matches_filter(&action, &state.filter) {
+            for (index, action) in self.choices(&state.category, state.kind, cx).into_iter().enumerate() {
+                if !matches_filter(&action, &state.filter) || picker_value(&action, state.kind, &state.args).is_none() {
                     continue;
                 }
                 let caption = format!("{} - {}", action.label, action.desc);
@@ -107,31 +122,51 @@ impl QueryPicker {
                     .on_click(move |_, window, app| {
                         if !can_pick(window, app)
                             || fields.state(&picker, app).as_ref() != Some(state.as_ref())
-                            || picker.choices(&state.category, app).get(index) != Some(&action)
+                            || picker.choices(&state.category, state.kind, app).get(index) != Some(&action)
                         {
                             return;
                         }
-                        let Some(query) = query_from_command(&action) else { return; };
-                        let value = append_query_args(query, &state.args);
-                        if value.contains(['\r', '\n']) {
-                            return;
+                        let Some(value) = picker_value(&action, state.kind, &state.args) else { return; };
+                        match value {
+                            PickerValue::Query(query) => fields.query.update(app, |input, cx| input.set_value(&query, window, cx)),
+                            PickerValue::Execute(args) => {
+                                fields.target.update(app, |input, cx| input.set_value(&action.action, window, cx));
+                                fields.execute_args.update(app, |input, cx| input.set_value(&args, window, cx));
+                            }
                         }
                         fields.label.update(app, |input, cx| input.set_value(&action.label, window, cx));
-                        fields.query.update(app, |input, cx| input.set_value(&value, window, cx));
                         picker.args.update(app, |input, cx| input.set_value("", window, cx));
                     }));
             }
         }
         div().flex().flex_col().gap_2()
-            .child(Label::new("Pick a query"))
+            .child(Label::new(if execute { "Pick an action" } else { "Pick a query" }))
             .child(div().flex().items_center().gap_2().child(Label::new("Category"))
-                .child(Select::new(&self.category).accessibility_label("Category").placeholder("Select").disabled(disabled)))
+                .child(Select::new(if execute { &self.saved_category } else { &self.category })
+                    .accessibility_label("Category").placeholder("Select").disabled(disabled)))
             .child(div().flex().items_center().gap_2().child(Label::new("Filter"))
                 .child(Input::new(&self.filter).aria_label("Filter").readonly(disabled)))
             .child(div().flex().items_center().gap_2().child(Label::new("Args"))
                 .child(Input::new(&self.args).aria_label("Args").readonly(disabled)))
             .child(list)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickerValue {
+    Query(String),
+    Execute(String),
+}
+
+fn picker_value(action: &Action, kind: BindingKind, extra: &str) -> Option<PickerValue> {
+    if kind == BindingKind::Execute {
+        external_launch::gesture_saved_command(action)?;
+        let args = picked_execute_args(action.args.as_deref(), extra);
+        return (!action.label.contains(['\r', '\n']) && !args.contains(['\r', '\n']))
+            .then(|| PickerValue::Execute(args.to_owned()));
+    }
+    let value = append_query_args(query_from_command(action)?, extra);
+    (!value.contains(['\r', '\n'])).then_some(PickerValue::Query(value))
 }
 
 #[cfg(test)]
@@ -166,6 +201,9 @@ mod tests {
             enabled,
             label: "Current draft".into(),
             query: "current query".into(),
+            target: "current action".into(),
+            execute_args: String::new(),
+            saved_revision: None,
         };
         let execute = BindingKind::SetQueryAndExecute;
         assert!(execute.uses_query());
@@ -173,12 +211,31 @@ mod tests {
         assert!(choice(execute, false) != choice(BindingKind::SetQueryAndShow, false));
         assert!(choice(execute, false) != choice(execute, true));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn gesture_execute_picker_copies_saved_or_override_arguments() {
+        use super::{PickerValue, picker_value};
+        let mut action = Action {
+            label: "Saved tool".into(), desc: String::new(),
+            action: r"C:\Tools\sample.exe".into(), args: Some(" fixture.txt ".into()),
+        };
+        let kind = BindingKind::Execute;
+        assert_eq!(picker_value(&action, kind, "  "), Some(PickerValue::Execute(" fixture.txt ".into())));
+        assert_eq!(picker_value(&action, kind, r#"  "different fixture.txt"  "#),
+            Some(PickerValue::Execute(r#""different fixture.txt""#.into())));
+        assert!(picker_value(&action, kind, "one\ntwo").is_none());
+        action.action = r"C:\Tools\sample.lnk".into();
+        assert!(picker_value(&action, kind, "").is_none());
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct QueryFields {
     pub label: Entity<InputState>,
     pub query: Entity<InputState>,
+    pub target: Entity<InputState>,
+    pub execute_args: Entity<InputState>,
     pub kind: Entity<BindingKind>,
     pub enabled: Entity<bool>,
 }
@@ -186,17 +243,22 @@ pub(super) struct QueryFields {
 impl QueryFields {
     fn state(&self, picker: &QueryPicker, cx: &App) -> Option<ChoiceState> {
         let kind = *self.kind.read(cx);
-        if !kind.uses_query() {
+        let execute = kind == BindingKind::Execute;
+        if !kind.uses_query() && !execute {
             return None;
         }
+        let category = if execute { &picker.saved_category } else { &picker.category };
         Some(ChoiceState {
-            category: picker.category.read(cx).selected_value()?.clone(),
+            category: category.read(cx).selected_value()?.clone(),
             filter: picker.filter.read(cx).value().to_string(),
             args: picker.args.read(cx).value().to_string(),
             kind,
             enabled: *self.enabled.read(cx),
             label: self.label.read(cx).value().to_string(),
             query: self.query.read(cx).value().to_string(),
+            target: self.target.read(cx).value().to_string(),
+            execute_args: self.execute_args.read(cx).value().to_string(),
+            saved_revision: if execute { Some(picker.root.upgrade()?.read(cx).search_catalog.canonical_revision) } else { None },
         })
     }
 }

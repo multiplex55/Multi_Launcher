@@ -135,11 +135,7 @@ fn apply_action_pick(editor: &mut BindingEditor, act: &crate::actions::Action, a
     } else {
         editor.kind = BindingKind::Execute;
         editor.action = act.action.clone();
-        editor.args = if add_args.trim().is_empty() {
-            act.args.clone().unwrap_or_default()
-        } else {
-            add_args.trim().to_string()
-        };
+        editor.args = crate::mouse_gestures::selection::picked_execute_args(act.args.as_deref(), add_args).to_owned();
     }
     editor.label = act.label.clone();
     editor.add_args.clear();

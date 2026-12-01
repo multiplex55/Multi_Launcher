@@ -24,6 +24,12 @@ pub enum QueryBindingTarget {
     Edit(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ExecuteBindingTarget {
+    Create { enabled: bool },
+    Edit(usize),
+}
+
 #[derive(Clone, Debug)]
 pub enum GestureEdit {
     Add,
@@ -35,7 +41,7 @@ pub enum GestureEdit {
     ClearStroke { index: usize, expected: GestureEntry },
     SetQuery { index: usize, expected: GestureEntry, target: QueryBindingTarget, label: String, query: String },
     AddToggleLauncher { index: usize, expected: GestureEntry, label: String, enabled: bool },
-    Execute { index: usize, expected: GestureEntry, binding: Option<usize>, label: String, target: String, args: Option<String> },
+    Execute { index: usize, expected: GestureEntry, binding: ExecuteBindingTarget, label: String, target: String, args: Option<String> },
     Enabled { index: usize, expected: GestureEntry, enabled: bool },
     BindingEnabled { index: usize, expected: GestureEntry, binding: usize, enabled: bool },
 }
@@ -134,10 +140,11 @@ fn apply_edit(db: &mut GestureDb, edit: GestureEdit) -> anyhow::Result<()> {
         GestureEdit::Execute { binding, label, target, args, .. } => {
             anyhow::ensure!(expected.dir_mode == DirMode::Four, "Only Four direction gestures can be edited here");
             anyhow::ensure!(!label.trim().is_empty(), "Binding name cannot be empty");
-            let candidate = BindingEntry { label, kind: BindingKind::Execute, action: target, args, enabled: true };
+            let enabled = matches!(binding, ExecuteBindingTarget::Create { enabled: true });
+            let candidate = BindingEntry { label, kind: BindingKind::Execute, action: target, args, enabled };
             anyhow::ensure!(super::gesture_executable(&candidate).is_some(), "Choose an ordinary absolute local executable");
             let row = &mut db.gestures[index];
-            if let Some(binding) = binding {
+            if let ExecuteBindingTarget::Edit(binding) = binding {
                 let existing = row.bindings.get_mut(binding).ok_or_else(|| anyhow::anyhow!("Binding changed"))?;
                 anyhow::ensure!(super::gesture_executable(existing).is_some(), "Binding changed or is not a supported executable");
                 existing.label = candidate.label;
@@ -235,7 +242,7 @@ impl GpuiGestureOwner {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_edit, GestureEdit, QueryBindingTarget};
+    use super::{apply_edit, ExecuteBindingTarget, GestureEdit, QueryBindingTarget};
     use crate::mouse_gestures::db::{BindingEntry, BindingKind, GestureDb};
     use crate::mouse_gestures::engine::DirMode;
 
@@ -329,7 +336,7 @@ mod tests {
         db.gestures[0].stroke = vec![[1, 2]];
         db.gestures[0].bindings.push(BindingEntry { label: "query".into(), kind: BindingKind::SetQuery, action: "hello".into(), args: None, enabled: true });
         let before = db.gestures[0].clone();
-        let edit = GestureEdit::Execute { index: 0, expected: before.clone(), binding: None,
+        let edit = GestureEdit::Execute { index: 0, expected: before.clone(), binding: ExecuteBindingTarget::Create { enabled: true },
             label: "app".into(), target: r"C:\Tools\app.exe".into(), args: Some(r#"--name "two words""#.into()) };
         apply_edit(&mut db, edit.clone()).unwrap();
         assert!(apply_edit(&mut db, edit).is_err());
@@ -341,10 +348,29 @@ mod tests {
         let expected = db.gestures[0].clone();
         db.gestures[0].bindings[1].enabled = false;
         let disabled = db.gestures[0].clone();
-        assert!(apply_edit(&mut db, GestureEdit::Execute { index: 0, expected, binding: Some(1), label: "new".into(), target: r"C:\Tools\other.exe".into(), args: None }).is_err());
-        apply_edit(&mut db, GestureEdit::Execute { index: 0, expected: disabled, binding: Some(1), label: "new".into(), target: r"C:\Tools\other.exe".into(), args: None }).unwrap();
+        assert!(apply_edit(&mut db, GestureEdit::Execute { index: 0, expected, binding: ExecuteBindingTarget::Edit(1), label: "new".into(), target: r"C:\Tools\other.exe".into(), args: None }).is_err());
+        apply_edit(&mut db, GestureEdit::Execute { index: 0, expected: disabled, binding: ExecuteBindingTarget::Edit(1), label: "new".into(), target: r"C:\Tools\other.exe".into(), args: None }).unwrap();
         assert!(!db.gestures[0].bindings[1].enabled);
         assert_eq!(db.gestures[0].bindings[0], before.bindings[0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_execute_creation_persists_disabled_and_exact_arguments() {
+        let mut db = GestureDb::default();
+        apply_edit(&mut db, GestureEdit::Add).unwrap();
+        let expected = db.gestures[0].clone();
+        let edit = |target: &str| GestureEdit::Execute {
+            index: 0, expected: expected.clone(), binding: ExecuteBindingTarget::Create { enabled: false },
+            label: "Saved tool".into(), target: target.into(), args: Some(r#""different fixture.txt""#.into()),
+        };
+        assert!(apply_edit(&mut db, edit(r"C:\Tools\sample.lnk")).is_err());
+        assert_eq!(db.gestures[0], expected);
+        apply_edit(&mut db, edit(r"C:\Tools\sample.exe")).unwrap();
+        assert_eq!(db.gestures[0].bindings[0], BindingEntry {
+            label: "Saved tool".into(), kind: BindingKind::Execute, action: r"C:\Tools\sample.exe".into(),
+            args: Some(r#""different fixture.txt""#.into()), enabled: false,
+        });
     }
 
     #[test]

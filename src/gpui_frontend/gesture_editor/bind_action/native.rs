@@ -28,6 +28,9 @@ enum FieldFocus {
     Label,
     Query,
     Category,
+    SavedCategory,
+    Target,
+    ExecuteArgs,
     Filter,
     Args,
     Window,
@@ -36,6 +39,8 @@ enum FieldFocus {
 struct Transfer {
     label: Entity<InputState>,
     query: Entity<InputState>,
+    target: Entity<InputState>,
+    execute_args: Entity<InputState>,
     picker: query_picker::QueryPicker,
     focus: FieldFocus,
 }
@@ -116,6 +121,9 @@ impl BindAction {
             FieldFocus::Label => self.label.focus_handle(cx),
             FieldFocus::Query => self.query.focus_handle(cx),
             FieldFocus::Category => self.picker.category.focus_handle(cx),
+            FieldFocus::SavedCategory => self.picker.saved_category.focus_handle(cx),
+            FieldFocus::Target => self.target.focus_handle(cx),
+            FieldFocus::ExecuteArgs => self.execute_args.focus_handle(cx),
             FieldFocus::Filter => self.picker.filter.focus_handle(cx),
             FieldFocus::Args => self.picker.args.focus_handle(cx),
             FieldFocus::Window => self.focus.clone(),
@@ -126,7 +134,10 @@ impl BindAction {
     fn focused_field(&self, window: &Window, cx: &App) -> FieldFocus {
         if self.label.focus_handle(cx).is_focused(window) { FieldFocus::Label }
         else if self.query.focus_handle(cx).is_focused(window) { FieldFocus::Query }
+        else if self.target.focus_handle(cx).is_focused(window) { FieldFocus::Target }
+        else if self.execute_args.focus_handle(cx).is_focused(window) { FieldFocus::ExecuteArgs }
         else if self.picker.category.focus_handle(cx).contains_focused(window, cx) { FieldFocus::Category }
+        else if self.picker.saved_category.focus_handle(cx).contains_focused(window, cx) { FieldFocus::SavedCategory }
         else if self.picker.filter.focus_handle(cx).is_focused(window) { FieldFocus::Filter }
         else if self.picker.args.focus_handle(cx).is_focused(window) { FieldFocus::Args }
         else { FieldFocus::Window }
@@ -142,7 +153,7 @@ impl BindAction {
         let revision = root.read(cx).root_visibility.request_revision.load(Ordering::Acquire);
         let Some(source) = checked_native_window(window).ok().flatten() else { return; };
         if current_foreground_identity() != Some(source.identity) { return; }
-        let inputs = [&self.label, &self.query, &self.picker.filter, &self.picker.args];
+        let inputs = [&self.label, &self.query, &self.target, &self.execute_args, &self.picker.filter, &self.picker.args];
         if inputs.iter().any(|field| field.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())) {
             self.host_error = Some("Finish the active field composition before changing windows.".into());
             cx.notify();
@@ -226,6 +237,8 @@ impl BindAction {
                                 }
                                 child.label = fields.label.clone();
                                 child.query = fields.query.clone();
+                                child.target = fields.target.clone();
+                                child.execute_args = fields.execute_args.clone();
                                 child.picker = fields.picker.clone();
                                 child.observe_fields(cx);
                                 child.pending = None;
@@ -305,13 +318,15 @@ impl Transfer {
     fn prepare(child: &BindAction, focus: FieldFocus, window: &mut Window, cx: &mut App) -> Result<Self, String> {
         let label = copy_input(&child.label, "Binding name", window, cx);
         let query = copy_input(&child.query, "Search query", window, cx);
+        let target = copy_input(&child.target, "Absolute executable path", window, cx);
+        let execute_args = copy_input(&child.execute_args, "Arguments", window, cx);
         let picker = child.picker.prepare_for_window(window, cx);
-        Ok(Self { label, query, picker, focus })
+        Ok(Self { label, query, target, execute_args, picker, focus })
     }
 
     fn apply(&self, child: &BindAction, cx: &mut App) -> Result<(), String> {
-        let sources = [&child.label, &child.query, &child.picker.filter, &child.picker.args];
-        let destinations = [&self.label, &self.query, &self.picker.filter, &self.picker.args];
+        let sources = [&child.label, &child.query, &child.target, &child.execute_args, &child.picker.filter, &child.picker.args];
+        let destinations = [&self.label, &self.query, &self.target, &self.execute_args, &self.picker.filter, &self.picker.args];
         let pairs = sources.into_iter().zip(destinations).map(|(source, destination)| {
             let old = source.read(cx);
             let new = destination.read(cx);
