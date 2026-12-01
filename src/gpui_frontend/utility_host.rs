@@ -2894,7 +2894,9 @@ impl RootWindow {
                         if let Some(target) = checked_geometry_target(native) {
                             // The native show path bypasses GPUI's deferred hidden-window placement.
                             let geometry = geometry.or_else(|| {
-                                if !requires_checked_native_host(T::KIND) {
+                                if !requires_checked_native_host(T::KIND)
+                                    && T::KIND != utility_mount::UtilityKind::FileSearch
+                                {
                                     return None;
                                 }
                                 native_window_metrics(target, 1.0).ok().flatten()

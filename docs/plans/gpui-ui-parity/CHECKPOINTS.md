@@ -3012,3 +3012,7 @@ Paired Windows replay used the exact same two seeded pins in separate profiles. 
 ## G05 Grid pin targeting and feedback
 
 With Alpha selected in the Windows Grid, right-clicking Bravo pinned only Bravo's exact target and query. An intervening external pin edit made the open menu stale. Unpin refused that receipt and preserved the externally written bytes. Reopening the menu and choosing Unpin removed the exact record and showed success. Individual pin operations now deliver in-app feedback from both surfaces with a recovery message that applies to either one. The locked build passed in 36.33 seconds, SHA-256 `BEEBDA018F379D0440AFCB7CEE19BEB9106411BBCCEA43DD74007367A9AFEE41`.
+
+## P1.04 File Search first render and native Preview
+
+The [paired Windows replay](evidence/visual/file-search/README.md#verified-gpui-replay) verifies bare and quoted Content Search opening, exact pointer selection and Enter, native first-show dimensions, ownership through parent Dock and checked Preview return. The accepted source change reduces toolbar stack use, fixes Preview's accessibility identities and moves native visibility and activation outside the GPUI App borrow. The shared attached frame is the next File Search checkpoint. Preview-specific Dock and the remaining File Search controls still belong to G07.

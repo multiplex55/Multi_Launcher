@@ -365,23 +365,39 @@ impl FileSearchPreview {
 
 impl Render for FileSearchPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut pane = div().id("file-search-preview-document").track_focus(&self.document_focus).flex().flex_col().gap_2()
+        let mut pane = div().id("file-search-preview-document")
+            .role(Role::Document)
+            .aria_label("File Search Preview document")
+            .track_focus(&self.document_focus)
+            .flex().flex_col().gap_2()
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers == Modifiers::default() && view.document_focus.is_focused(window)
                     && view.navigate(&event.keystroke.key, cx) {
                     window.prevent_default(); cx.stop_propagation();
                 }
             }))
-            .child(Label::new("Preview"))
-            .child(Label::new(self.receipt.path.display().to_string()));
+            .child(Label::new("Preview").id("file-search-preview-heading"))
+            .child(Label::new(self.receipt.path.display().to_string()).id("file-search-preview-path"));
         match &self.state.state {
-            PreviewLoadingState::Idle | PreviewLoadingState::Loading { .. } => { pane = pane.child(Label::new("Loading preview…")); }
-            PreviewLoadingState::Failed { error, .. } => { pane = pane.child(Label::new(format!("Could not load preview: {error}"))); }
+            PreviewLoadingState::Idle | PreviewLoadingState::Loading { .. } => {
+                pane = pane.child(Label::new("Loading preview…").id("file-search-preview-loading"));
+            }
+            PreviewLoadingState::Failed { error, .. } => {
+                pane = pane.child(Label::new(format!("Could not load preview: {error}")).id("file-search-preview-load-error"));
+            }
             PreviewLoadingState::Loaded { preview, .. } => {
-                if let Some(error) = &preview.error { pane = pane.child(Label::new(format!("Could not load preview: {}", error.message))); }
-                if let Some(unsupported) = &preview.binary_or_unsupported { pane = pane.child(Label::new(unsupported.reason.clone())); }
-                for warning in &preview.warnings { pane = pane.child(Label::new(warning.clone())); }
-                if self.found.is_some() && !self.match_present { pane = pane.child(Label::new("The selected match is no longer present in the loaded file.")); }
+                if let Some(error) = &preview.error {
+                    pane = pane.child(Label::new(format!("Could not load preview: {}", error.message)).id("file-search-preview-read-error"));
+                }
+                if let Some(unsupported) = &preview.binary_or_unsupported {
+                    pane = pane.child(Label::new(unsupported.reason.clone()).id("file-search-preview-unsupported"));
+                }
+                for (index, warning) in preview.warnings.iter().enumerate() {
+                    pane = pane.child(Label::new(warning.clone()).id(("file-search-preview-warning", index)));
+                }
+                if self.found.is_some() && !self.match_present {
+                    pane = pane.child(Label::new("The selected match is no longer present in the loaded file.").id("file-search-preview-stale-match"));
+                }
                 let mut lines = div().id("file-search-preview-lines").flex().flex_col().max_h(px(360.0)).overflow_y_scroll().track_scroll(&self.scroll);
                 let coverage = if preview.metadata.is_directory { "Directory" } else if self.found.is_some()
                     && matches!(preview.coverage, PreviewCoverage::Complete | PreviewCoverage::MatchContextOnly) { "Match context" } else { match preview.coverage {
@@ -390,13 +406,15 @@ impl Render for FileSearchPreview {
                     PreviewCoverage::Unsupported => "Unsupported", PreviewCoverage::ReadError => "Read error",
                 }};
                 pane = pane.child(Label::new(format!("{coverage} · {} bytes{}", preview.metadata.len_bytes,
-                    if preview.metadata.readonly { " · read-only" } else { "" })));
+                    if preview.metadata.readonly { " · read-only" } else { "" })).id("file-search-preview-coverage"));
                 if !preview.lines.is_empty() {
                     lines = lines.child(Label::new(format!("Lines {}–{} · {} loaded · Column {}",
-                        self.rendered.first().map_or(0, |row| row.0), self.rendered.last().map_or(0, |row| row.0), preview.lines.len(), self.column_offset + 1)));
+                        self.rendered.first().map_or(0, |row| row.0), self.rendered.last().map_or(0, |row| row.0), preview.lines.len(), self.column_offset + 1))
+                        .id("file-search-preview-visible-range"));
                 }
                 for (number, segments) in &self.rendered {
-                    let mut row = div().flex().gap_1().child(Label::new(format!("{number}")));
+                    let mut row = div().id(("file-search-preview-line", *number)).flex().gap_1()
+                        .child(Label::new(format!("{number}")).id("line-number"));
                     for (text, matched) in segments {
                         row = row.child(div().when(*matched, |segment| segment.bg(rgb(0x8d6b13))).child(text.clone()));
                     }
@@ -426,7 +444,9 @@ impl Render for FileSearchPreview {
                             parent.close_preview_if_action(child_id, &receipt, true, window, cx)); }); }
                 }
             })).child(pane);
-        if let Some(message) = &self.feedback { pane = pane.child(Label::new(message.clone())); }
+        if let Some(message) = &self.feedback {
+            pane = pane.child(Label::new(message.clone()).id("file-search-preview-action-feedback"));
+        }
         let parent = self.parent.clone();
         let owner = cx.entity_id();
         let explorer_receipt = self.action_mount.clone();
