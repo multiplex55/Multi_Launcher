@@ -54,7 +54,7 @@ struct EditorTransfer {
     pairs: [InputPair<InputTransferReceipt>; INPUT_COUNT],
 }
 
-fn input_error(error: TextareaTransferError) -> String {
+pub(super) fn input_error(error: TextareaTransferError) -> String {
     match error {
         TextareaTransferError::CompositionActive => {
             "Finish the active Mouse Gestures field composition before changing windows."
@@ -158,7 +158,7 @@ impl EditorTransfer {
     }
 }
 
-fn apply_pair(
+pub(super) fn apply_pair(
     source: &Entity<InputState>,
     destination: &Entity<InputState>,
     receipt: ValidatedInputTransfer,
@@ -871,6 +871,9 @@ impl GestureEditor {
         self.effect_authority.store(false, Ordering::Release);
         self.revoke_enabled_operation();
         self.cancel_recording(cx);
+        if let Some(child) = self.binding_child.take() {
+            child.update(cx, |child, cx| child.discard_host(cx));
+        }
         if self.renaming {
             self.rename_draft = self
                 .selected

@@ -587,7 +587,7 @@ impl GestureEditor {
         let owner = cx.weak_entity();
         let root = self.root.clone();
         let mount = self.mount.clone();
-        let child = cx.new(|cx| bind_action::BindAction::new(owner, root, mount, index, expected, window, cx));
+        let child = cx.new(|cx| bind_action::BindAction::new(owner, root, mount, index, expected, self.host_popout, window, cx));
         let input = child.read(cx).label.clone();
         self.binding_child = Some(child);
         input.focus_handle(cx).focus(window, cx);
@@ -595,8 +595,18 @@ impl GestureEditor {
     }
 
     fn binding_child_current(&self, child: EntityId, mount: &utility_mount::MountReceipt, window: &Window, cx: &App) -> bool {
+        self.binding_parent_current(child, mount, cx) && self.current(window, cx)
+    }
+
+    fn binding_parent_current(&self, child: EntityId, mount: &utility_mount::MountReceipt, cx: &App) -> bool {
         self.binding_child.as_ref().is_some_and(|current| current.entity_id() == child)
-            && mount.is_current() && mount.matches(&self.mount) && self.current(window, cx)
+            && self.open && !self.rehosting && self.lost_host.is_none()
+            && mount.is_current() && mount.matches(&self.mount)
+            && self.host_native.is_some_and(|native| native_window_is_valid(native)
+                && self.root.upgrade().is_some_and(|root| {
+                    let root = root.read(cx);
+                    !root.restart_admission.is_fenced() && self.host_is_tracked(root, native)
+                }))
     }
 
     fn dismiss_binding_child(&mut self, child: EntityId, restore: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
@@ -695,17 +705,24 @@ impl GestureEditor {
     fn run_checked(
         &mut self,
         edit: Option<GestureEdit>,
-        binding_save: Option<(EntityId, Option<FocusHandle>)>,
+        binding_save: Option<bind_action::SaveAuthority>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.pending_projection.is_some() || !self.current(window, cx) || window.has_active_dialog(cx) { return; }
+        if self.busy || self.pending_projection.is_some() || window.has_active_dialog(cx) { return; }
+        let native_child = binding_save.as_ref().and_then(|save| save.native);
+        if let Some(save) = &binding_save {
+            if !self.binding_parent_current(save.id, &save.mount, cx)
+                || !save.window_current(window, cx)
+                || (native_child.is_none() && !self.current(window, cx))
+            { return; }
+        } else if !self.current(window, cx) { return; }
         self.cancel_recording(cx);
         let Some(root) = self.root.upgrade() else { return; };
         let root = root.read(cx);
         let Some(permit) = root.restart_admission.admit() else { return; };
         let Some(native) = self.host_native else { return; };
-        if checked_native_window(window).ok().flatten() != Some(native) { return; }
+        if checked_native_window(window).ok().flatten() != Some(native_child.unwrap_or(native)) { return; }
         let visibility = root.root_visibility.clone();
         let admission = root.restart_admission.clone();
         let settings_path = root.settings_path.clone();
@@ -746,11 +763,18 @@ impl GestureEditor {
         } else { None };
         let receipt = self.begin_operation(native, revision);
         let effect_host = receipt.host.clone();
+        let child_lease = binding_save.as_ref().and_then(|save| save.lease.clone());
         self.status = None;
         let host = self.host;
         let task = cx.background_executor().spawn(async move {
             let durable_settings = (!row_enabled).then(|| multi_launcher::settings::Settings::read_mouse_gesture_preferences(&settings_path));
-            let current = || effect_host.mount.is_current() && effect_host.native_is_foreground(&visibility)
+            let current = || effect_host.mount.is_current()
+                && native_child.map_or_else(|| effect_host.native_is_foreground(&visibility), |native| {
+                    !admission.is_fenced() && effect_host.effect_authority.load(Ordering::Acquire)
+                        && native_window_is_valid(effect_host.native)
+                        && child_lease.as_ref().is_some_and(|lease| lease.load(Ordering::Acquire))
+                        && checked_hash_popup_visible(native) && current_foreground_identity() == Some(native.identity)
+                })
                 && enabled_lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire) && !admission.is_fenced());
             let result = match edit {
                 Some(edit) => owner.commit_editor(&snapshot.ok_or_else(|| anyhow::anyhow!("Reload the gesture list first"))?, edit, current),
@@ -831,6 +855,7 @@ impl GestureEditor {
                             view.status = Some(error.to_string());
                         }
                     }
+                    if let Some(child) = &view.binding_child { child.update(cx, |_, cx| cx.notify()); }
                     cx.notify();
                     view.wake_lost_recovery(cx);
                     Some((add_rename, binding_saved))
@@ -847,8 +872,10 @@ impl GestureEditor {
                         return;
                     }
                     view.project_pending_row(window, cx);
-                    if binding_saved && let Some((child, restore)) = binding_save {
-                        view.dismiss_binding_child(child, restore, window, cx);
+                    if binding_saved && let Some(save) = binding_save {
+                        if let Some(child) = view.binding_child.as_ref().filter(|child| child.entity_id() == save.id).cloned() {
+                            window.defer(cx, move |_, app| child.update(app, |child, cx| child.finish_save(save, cx)));
+                        }
                     }
                     if add_rename && view.root.upgrade().is_some_and(|root| {
                         receipt.host.native_is_foreground(&root.read(cx).root_visibility)
@@ -953,7 +980,9 @@ impl Render for GestureEditor {
             });
         }
         if self.binding_child.as_ref().is_some_and(|child| !child.read(cx).mount.matches(&self.mount)) {
-            self.binding_child = None;
+            if let Some(child) = self.binding_child.take() {
+                child.update(cx, |child, cx| child.discard_host(cx));
+            }
         }
         let busy = self.busy || self.pending_projection.is_some() || self.binding_child.is_some();
         if self.host_popout {
@@ -984,7 +1013,7 @@ impl Render for GestureEditor {
         panel = panel.child(toolbar).child(split);
         panel = self.render_preferences(panel, busy, cx);
         let panel = self.render_feedback(panel, busy, cx);
-        if let Some(child) = &self.binding_child {
+        if let Some(child) = self.binding_child.as_ref().filter(|child| child.read(cx).attached()) {
             panel.child(deferred(
                 anchored().position(point(px(0.0), px(0.0))).child(child.clone()),
             ).with_priority(gpui_kit::base::POPUP_PRIORITY - 1))

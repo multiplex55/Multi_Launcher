@@ -2,11 +2,41 @@
 use super::*;
 use gpui_kit::base::FocusTrapElement;
 use multi_launcher::mouse_gestures::db::GestureEntry;
+mod native;
+use native::{NativeHost, PendingHost, Retirement};
+
+#[derive(Clone)]
+pub(super) struct SaveAuthority {
+    pub(super) id: EntityId,
+    pub(super) mount: utility_mount::MountReceipt,
+    window: WindowId,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) lease: Option<Arc<AtomicBool>>,
+    focus: FocusHandle,
+}
+
+impl SaveAuthority {
+    pub(super) fn window_current(&self, window: &Window, cx: &App) -> bool {
+        self.window == window.window_handle().window_id() && window.is_window_active()
+            && self.focus.contains_focused(window, cx)
+            && self.native.is_none_or(|native| {
+                self.lease.as_ref().is_some_and(|lease| lease.load(Ordering::Acquire))
+                    && checked_native_window(window).ok().flatten() == Some(native)
+                    && checked_hash_popup_visible(native)
+                    && current_foreground_identity() == Some(native.identity)
+            })
+    }
+}
 
 const DEFAULT_WIDTH: f32 = 560.0;
 const DEFAULT_HEIGHT: f32 = 600.0;
 const MIN_WIDTH: f32 = 320.0;
 const MIN_HEIGHT: f32 = 240.0;
+
+pub(super) fn copy_input(source: &Entity<InputState>, placeholder: &'static str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let value = source.read(cx).value();
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
+}
 
 #[derive(Clone, Copy)]
 enum DragKind {
@@ -28,6 +58,12 @@ pub(super) struct BindAction {
     expected: GestureEntry,
     focus: FocusHandle,
     restore: Option<FocusHandle>,
+    parent: AnyWindowHandle,
+    native: Option<NativeHost>,
+    pending: Option<PendingHost>,
+    host_error: Option<String>,
+    scroll: ScrollHandle,
+    inherit_native: bool,
     pub(super) label: Entity<InputState>,
     query: Entity<InputState>,
     kind: Entity<BindingKind>,
@@ -98,6 +134,7 @@ impl BindAction {
         mount: utility_mount::MountReceipt,
         index: usize,
         expected: GestureEntry,
+        inherit_native: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -108,6 +145,12 @@ impl BindAction {
             expected,
             focus: cx.focus_handle(),
             restore: window.focused(cx),
+            parent: window.window_handle(),
+            native: None,
+            pending: None,
+            host_error: None,
+            scroll: ScrollHandle::new(),
+            inherit_native,
             label: cx.new(|cx| InputState::new(window, cx).placeholder("Binding name")),
             query: cx.new(|cx| InputState::new(window, cx).placeholder("Search query")),
             kind: cx.new(|_| BindingKind::SetQuery),
@@ -124,13 +167,36 @@ impl BindAction {
         };
         cx.observe(&view.kind, |_, _, cx| cx.notify()).detach();
         cx.observe(&view.enabled, |_, _, cx| cx.notify()).detach();
-        cx.observe(&view.label, |_, _, cx| cx.notify()).detach();
-        cx.observe(&view.query, |_, _, cx| cx.notify()).detach();
-        view.picker.observe(cx);
+        view.observe_fields(cx);
         view
     }
 
-    fn escape(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn observe_fields(&self, cx: &mut Context<Self>) {
+        cx.observe(&self.label, |_, _, cx| cx.notify()).detach();
+        cx.observe(&self.query, |_, _, cx| cx.notify()).detach();
+        self.picker.observe(cx);
+    }
+
+    pub(super) fn attached(&self) -> bool {
+        self.native.is_none()
+    }
+
+    pub(super) fn discard_host(&mut self, cx: &mut Context<Self>) {
+        self.pending = None;
+        self.retire_native(Retirement::ParentLost, cx);
+    }
+
+    fn authority(&self, cx: &Context<Self>) -> SaveAuthority {
+        SaveAuthority {
+            id: cx.entity_id(), mount: self.mount.clone(),
+            window: self.native.as_ref().map_or(self.parent.window_id(), |host| host.window.window_id()),
+            native: self.native.as_ref().map(|host| host.native),
+            lease: self.native.as_ref().map(|host| host.lease.clone()),
+            focus: self.focus.clone(),
+        }
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.contains_focused(window, cx)
             && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
         {
@@ -139,18 +205,48 @@ impl BindAction {
         }
     }
 
-    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
+        let authority = self.authority(cx);
+        if !authority.window_current(window, cx) { return; }
         if let Some(manager) = self.manager.upgrade() {
             let child = cx.entity().entity_id();
-            manager.update(cx, |manager, cx| {
-                if !manager.busy && manager.binding_child_current(child, &self.mount, window, cx) {
-                    manager.dismiss_binding_child(child, self.restore.clone(), window, cx);
-                }
-            });
+            let current = manager.read(cx);
+            if current.busy || !current.binding_parent_current(child, &self.mount, cx) { return; }
+            if self.native.is_some() {
+                self.retire_native(Retirement::Close, cx);
+                self.dismiss_parent(cx);
+            } else {
+                manager.update(cx, |manager, cx| {
+                    if manager.binding_child_current(child, &self.mount, window, cx) {
+                        manager.dismiss_binding_child(child, self.restore.clone(), window, cx);
+                    }
+                });
+            }
         }
     }
 
+    fn dismiss_parent(&self, cx: &mut Context<Self>) {
+        let Some(manager) = self.manager.upgrade() else { return; };
+        let id = cx.entity_id();
+        let restore = self.restore.clone();
+        let parent = self.parent;
+        cx.defer(move |app| {
+            let _ = update_kit_window_content(parent, &manager, app, |manager, window, cx| {
+                manager.dismiss_binding_child(id, restore, window, cx);
+            });
+        });
+    }
+
+    pub(super) fn finish_save(&mut self, authority: SaveAuthority, cx: &mut Context<Self>) {
+        let current = self.authority(cx);
+        if current.window != authority.window || current.id != authority.id || !current.mount.matches(&authority.mount) { return; }
+        self.retire_native(Retirement::Close, cx);
+        self.dismiss_parent(cx);
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() { return; }
         let label = self.label.read(cx).value().to_string();
         if label.trim().is_empty() {
             self.validation = Some("Enter a binding name.");
@@ -180,14 +276,14 @@ impl BindAction {
             _ => return,
         };
         if let Some(manager) = self.manager.upgrade() {
-            let child = cx.entity().entity_id();
+            let authority = self.authority(cx);
             self.validation = None;
             manager.update(cx, |manager, cx| {
-                if manager.binding_child_current(child, &self.mount, window, cx)
+                if manager.binding_parent_current(authority.id, &self.mount, cx) && authority.window_current(window, cx)
                     && manager.selected == Some(index) && manager.selected_basis.as_ref() == Some(&self.expected)
                     && !manager.dirty(cx) && !manager.busy
                 {
-                    manager.run_checked(Some(edit), Some((child, self.restore.clone())), window, cx);
+                    manager.run_checked(Some(edit), Some(authority), window, cx);
                 }
             });
         }
@@ -197,13 +293,26 @@ impl BindAction {
 
 impl Render for BindAction {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let native = self.native.is_some();
+        if self.authority(cx).window != window.window_handle().window_id() {
+            return Empty.into_any_element();
+        }
+        if self.inherit_native {
+            self.inherit_native = false;
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, app| {
+                let _ = weak.update(app, |child, cx| child.request_rehost(window, cx));
+            });
+        }
         let viewport = window.viewport_size();
         let available = AppliedWindowSize { width: viewport.width.as_f32(), height: viewport.height.as_f32() };
-        let fitted = floating_workspace::fit_rect(self.requested, available);
+        let fitted = if native {
+            floating_workspace::FloatingRect { x: 0.0, y: 0.0, width: available.width, height: available.height }
+        } else { floating_workspace::fit_rect(self.requested, available) };
         let rect = floating_workspace::FittedFloatingRect { requested: self.requested, fitted };
         let palette = appearance::current(cx).palette;
-        let disabled = self.manager.upgrade().is_none_or(|manager| manager.read(cx).busy);
-        let status = self.validation.map(str::to_owned).or_else(|| {
+        let disabled = self.pending.is_some() || self.manager.upgrade().is_none_or(|manager| manager.read(cx).busy);
+        let status = self.host_error.clone().or_else(|| self.validation.map(str::to_owned)).or_else(|| {
             self.manager.upgrade().and_then(|manager| manager.read(cx).status.clone())
         });
         let selected = *self.kind.read(cx);
@@ -218,11 +327,14 @@ impl Render for BindAction {
         let title = div().flex().items_center().px_2().py_1()
             .child(div().flex_1().child(Label::new("Bind action"))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |child, event: &MouseDownEvent, _, cx| {
-                    if !disabled {
+                    if !disabled && !native {
                         child.drag = Some(Drag { kind: DragKind::Move, origin: event.position, rect: fitted });
                         cx.stop_propagation();
                     }
                 })))
+            .child(Button::new("gesture-binding-child-rehost").label(if native { "Dock" } else { "Pop Out" })
+                .small().disabled(disabled)
+                .on_click(cx.listener(|child, _, window, cx| child.request_rehost(window, cx))))
             .child(Button::new("gesture-binding-child-close").label("Close").small().disabled(disabled)
                 .on_click(cx.listener(|child, _, window, cx| child.close(window, cx))));
         let mut form = div().flex().flex_col().flex_shrink_0().gap_2().p_2()
@@ -263,8 +375,7 @@ impl Render for BindAction {
                 }));
         if selected != BindingKind::ToggleLauncher {
             let manager = self.manager.clone();
-            let child = cx.entity().entity_id();
-            let mount = self.mount.clone();
+            let authority = self.authority(cx);
             let index = self.index;
             let expected = self.expected.clone();
             form = form.child(self.picker.render(
@@ -277,7 +388,7 @@ impl Render for BindAction {
                 disabled,
                 move |window, app| manager.upgrade().is_some_and(|manager| {
                     let editor = manager.read(app);
-                    editor.binding_child_current(child, &mount, window, app)
+                    editor.binding_parent_current(authority.id, &authority.mount, app) && authority.window_current(window, app)
                         && editor.selected == Some(index) && editor.selected_basis.as_ref() == Some(&expected)
                         && !editor.busy && !editor.dirty(app)
                 }),
@@ -289,7 +400,7 @@ impl Render for BindAction {
                 .on_click(cx.listener(|child, _, window, cx| child.save(window, cx))))
             .child(Button::new("gesture-binding-child-cancel").label("Cancel").disabled(disabled)
                 .on_click(cx.listener(|child, _, window, cx| child.close(window, cx))))
-            .child(div().id("gesture-binding-child-resize").absolute().right_0().bottom_0()
+            .when(!native, |footer| footer.child(div().id("gesture-binding-child-resize").absolute().right_0().bottom_0()
                 .size(px(26.0)).flex().items_center().justify_center()
                 .role(Role::Button).aria_label("Resize Bind action")
                 .bg(appearance::to_hsla(palette.panel_surface))
@@ -301,10 +412,10 @@ impl Render for BindAction {
                         child.drag = Some(Drag { kind: DragKind::Resize, origin: event.position, rect: fitted });
                         cx.stop_propagation();
                     }
-                })));
+                }))));
         let body = div().flex().flex_col().flex_1().min_h(px(0.0))
             .child(div().id("gesture-binding-child-scroll").flex().flex_col()
-                .flex_1().min_h(px(0.0)).overflow_y_scroll().child(form))
+                .flex_1().min_h(px(0.0)).overflow_y_scroll().track_scroll(&self.scroll).child(form))
             .when_some(status, |body, status| body.child(Label::new(status)))
             .child(footer);
         div().id("gesture-binding-child-layer").w(viewport.width).h(viewport.height).relative().occlude()
@@ -322,5 +433,6 @@ impl Render for BindAction {
                 appearance::current(cx).metrics.corner_radius, title, body,
             ))
             .focus_trap("gesture-binding-child-focus", &self.focus)
+            .into_any_element()
     }
 }

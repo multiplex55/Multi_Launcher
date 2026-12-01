@@ -5,9 +5,10 @@ use multi_launcher::mouse_gestures::selection::append_query_args;
 
 #[derive(Clone)]
 pub(super) struct QueryPicker {
-    category: Entity<SelectState<Vec<String>>>,
-    filter: Entity<InputState>,
-    args: Entity<InputState>,
+    pub(super) category: Entity<SelectState<Vec<String>>>,
+    pub(super) filter: Entity<InputState>,
+    pub(super) args: Entity<InputState>,
+    result_scroll: ScrollHandle,
     root: WeakEntity<RootWindow>,
 }
 
@@ -43,16 +44,32 @@ impl QueryPicker {
     }
 
     pub(super) fn new(root: WeakEntity<RootWindow>, window: &mut Window, cx: &mut App) -> Self {
+        Self::with_category(root, None, window, cx)
+    }
+
+    pub(super) fn prepare_for_window(&self, window: &mut Window, cx: &mut App) -> Self {
+        let selected = self.category.read(cx).selected_value().cloned();
+        let mut picker = Self::with_category(self.root.clone(), selected, window, cx);
+        picker.filter = super::bind_action::copy_input(&self.filter, "", window, cx);
+        picker.args = super::bind_action::copy_input(&self.args, "", window, cx);
+        picker.result_scroll = self.result_scroll.clone();
+        picker
+    }
+
+    fn with_category(root: WeakEntity<RootWindow>, selected: Option<String>, window: &mut Window, cx: &mut App) -> Self {
         let categories = root.upgrade().map(|root| {
             root.read(cx).search_catalog.command_help_providers.iter()
                 .filter(|provider| provider.commands.iter().any(|action| query_from_command(action).is_some()))
                 .map(|provider| provider.name.clone())
                 .collect::<Vec<_>>()
         }).unwrap_or_default();
+        let index = selected.and_then(|selected| categories.iter().position(|category| *category == selected))
+            .map(|index| IndexPath::default().row(index));
         Self {
-            category: cx.new(|cx| SelectState::new(categories, None, window, cx)),
+            category: cx.new(|cx| SelectState::new(categories, index, window, cx)),
             filter: cx.new(|cx| InputState::new(window, cx)),
             args: cx.new(|cx| InputState::new(window, cx)),
+            result_scroll: ScrollHandle::new(),
             root,
         }
     }
@@ -73,7 +90,7 @@ impl QueryPicker {
         cx: &App,
     ) -> Div {
         let mut list = div().id("gesture-binding-query-choices")
-            .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll();
+            .flex().flex_col().gap_1().max_h(px(160.0)).overflow_y_scroll().track_scroll(&self.result_scroll);
         if let Some(state) = fields.state(self, cx) {
             let state = Arc::new(state);
             for (index, action) in self.choices(&state.category, cx).into_iter().enumerate() {
