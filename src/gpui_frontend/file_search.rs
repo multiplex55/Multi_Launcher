@@ -14,6 +14,7 @@ use multi_launcher::file_search::{
 mod floating;
 mod form;
 mod refinement;
+mod row_menu;
 pub(super) use floating::{
     DEFAULT_SIZE as FLOATING_DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE as FLOATING_MAX_SIZE,
     MIN_SIZE as FLOATING_MIN_SIZE, render_current_frame,
@@ -251,6 +252,7 @@ impl PopupPreviewReturn {
 }
 
 pub(super) struct FileSearchView {
+    row_menu: row_menu::RowMenuState,
     pub open: bool,
     owner: EntityId,
     pub(super) root: WeakEntity<RootWindow>,
@@ -381,6 +383,7 @@ impl FileSearchView {
             term,
             filter,
             refinement: refinement::Refinement::default(),
+            row_menu: row_menu::RowMenuState::default(),
             form,
             focus,
             calculate_focus: cx.focus_handle(),
@@ -623,7 +626,7 @@ impl FileSearchView {
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
-        self.open && ((!self.popout && (self.title_focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)))
+        self.open && (self.row_menu.owns_focus(window, cx) || (!self.popout && (self.title_focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)))
             || self.focus.contains_focused(window, cx) || (self.preview_popup.is_none()
             && self.preview.as_ref().is_some_and(|child| {
                 let child = child.read(cx);
@@ -638,6 +641,7 @@ impl FileSearchView {
 
     pub(super) fn retire_explorer(&self) {
         self.explorer_authority.store(false, Ordering::Release);
+        self.row_menu.revoke_copy();
     }
 
     fn track_retiring_preview(&mut self, popup: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) -> Option<Arc<HashWakeSignal>> {
@@ -1802,6 +1806,10 @@ impl FileSearchView {
         cx: &mut Context<Self>,
         held: Option<bool>,
     ) -> bool {
+        if self.row_menu.owns_focus(window, cx) {
+            self.escape_waiting_for_release = true;
+            return false;
+        }
         if !self.owns_focus(window, cx) || self.rehosting || self.form.picker_pending || self.admission.is_fenced() {
             return false;
         }
@@ -2374,7 +2382,7 @@ impl FileSearchView {
                         }
                     }
                 }) });
-                div().flex_shrink_0().child(button)
+                self.render_row_menu_target(button, position, index, cx)
             })
             .collect::<Vec<_>>()
         } else {
@@ -2411,7 +2419,8 @@ impl FileSearchView {
                     .when_some(heading, |row, heading| {
                         row.child(Label::new(heading).id(("file-search-content-heading", index)))
                     })
-                    .child(button)
+                    .child(self.render_row_menu_target(button, position, index, cx))
+                    .into_any_element()
             }).collect::<Vec<_>>()
         };
         div()
@@ -2428,7 +2437,8 @@ impl FileSearchView {
 }
 
 impl Render for FileSearchView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_menu = self.render_row_menu(window, cx);
         if self.file_lock_error.as_ref().is_some_and(|(receipt, _)| !self.receipt_is_current(receipt, cx.entity_id())) {
             self.file_lock_error = None;
         }
@@ -2557,6 +2567,8 @@ impl Render for FileSearchView {
                 pane.child(Label::new("Selected result"))
                     .child(Label::new(path).id("file-search-selected-path"))
             })
+            .children(self.row_menu_feedback(cx))
+            .children(row_menu)
     }
 }
 

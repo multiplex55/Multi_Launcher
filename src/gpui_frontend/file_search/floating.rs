@@ -34,6 +34,30 @@ impl FileSearchView {
             .then(|| identity(&self.mount_receipt))
     }
 
+    pub(super) fn raise_attached_row_menu(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.popout {
+            return true;
+        }
+        let (Some(mount), Some(root)) = (self.floating_mount_identity(), self.root.upgrade()) else {
+            return false;
+        };
+        let owner = cx.entity_id();
+        let host = window.window_handle().window_id();
+        root.update(cx, |root, cx| {
+            // This listener already owns the mutable File Search view.
+            if root.file_search.as_ref().is_none_or(|view| view.entity_id() != owner)
+                || root.root_window.is_none_or(|window| window.window_id() != host)
+                || !root.floating_workspace_host_is_current()
+                || !root.floating_workspace.is_mounted(KEY, mount)
+                || !root.floating_workspace.raise(KEY)
+            {
+                return false;
+            }
+            cx.notify();
+            true
+        })
+    }
+
     pub(in crate::gpui_frontend) fn resize_focused(&self, window: &Window) -> bool {
         !self.collapsed && self.resize_focus.is_focused(window)
     }

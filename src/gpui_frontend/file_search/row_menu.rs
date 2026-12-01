@@ -1,0 +1,521 @@
+use super::*;
+
+#[derive(Clone)]
+struct RowMenuReceipt {
+    serial: u64,
+    mount: utility_mount::MountReceipt,
+    projection: (u64, u64, usize),
+    row: SelectionReceipt,
+}
+
+impl RowMenuReceipt {
+    fn is_current(
+        &self,
+        serial: u64,
+        mount: &utility_mount::MountReceipt,
+        projection: (u64, u64, usize),
+        row: Option<&SelectionReceipt>,
+    ) -> bool {
+        self.serial == serial
+            && self.mount.is_current()
+            && self.mount.matches(mount)
+            && self.projection == projection
+            && row == Some(&self.row)
+    }
+}
+
+struct RowMenu {
+    receipt: RowMenuReceipt,
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    focus: FocusHandle,
+    _dismiss: Subscription,
+}
+
+#[derive(Default)]
+pub(super) struct RowMenuState {
+    serial: u64,
+    open: Option<RowMenu>,
+    copy: Option<RowCopy>,
+    feedback: Option<(RowMenuReceipt, String)>,
+}
+
+struct RowCopy {
+    lease: Arc<AtomicBool>,
+    _blur: Subscription,
+    _activation: Subscription,
+}
+
+impl RowMenuState {
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|menu| menu.focus.contains_focused(window, cx))
+    }
+
+    pub(super) fn revoke_copy(&self) {
+        if let Some(copy) = &self.copy {
+            copy.lease.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyField {
+    FullPath,
+    Filename,
+    MatchingLine,
+}
+
+impl CopyField {
+    fn payload(self, path: &std::path::Path, matching_line: Option<&str>) -> Option<String> {
+        match self {
+            Self::FullPath => Some(path.display().to_string()),
+            Self::Filename => multi_launcher::file_search::actions::copied_filename(path),
+            Self::MatchingLine => matching_line.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Preview,
+    Explorer,
+    FileUsers,
+    FolderSize,
+    Copy(CopyField),
+    Hash,
+}
+
+impl FileSearchView {
+    fn row_menu_current(&self, receipt: &RowMenuReceipt, owner: EntityId) -> bool {
+        receipt.is_current(
+            self.row_menu.serial,
+            &self.mount_receipt,
+            self.page_revision(),
+            self.selected_receipt(owner).as_ref(),
+        )
+    }
+
+    #[inline(never)]
+    pub(super) fn render_row_menu_target(
+        &self,
+        button: impl IntoElement,
+        position: usize,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mount = self.mount_receipt.clone();
+        let projection = self.page_revision();
+        let search = self.active;
+        div()
+            .flex_shrink_0()
+            .child(button)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    if view.active != search
+                        || view.page_revision() != projection
+                        || !view.visible_rows().contains(&position)
+                        || !view
+                            .refinement
+                            .rendered_index_matches(projection.1, position, index)
+                        || !view.form_gesture_current(&mount, window, cx)
+                        || !view.raise_attached_row_menu(window, cx)
+                    {
+                        return;
+                    }
+                    view.select_row(index, cx);
+                    let Some(row) = view.selected_receipt(cx.entity_id()) else {
+                        return;
+                    };
+                    let Some(row_focus) = view.row_focus(&row) else {
+                        return;
+                    };
+                    row_focus.focus(window, cx);
+                    view.open_row_menu(row, row_focus, event.position, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn row_focus(&self, row: &SelectionReceipt) -> Option<FocusHandle> {
+        match &row.content_key {
+            Some(key) => self.content_focus.get(key),
+            None => self.filename_focus.get(&row.index),
+        }
+        .cloned()
+    }
+
+    fn open_row_menu(
+        &mut self,
+        row: SelectionReceipt,
+        return_focus: FocusHandle,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.row_menu.serial = self.row_menu.serial.wrapping_add(1);
+        let receipt = RowMenuReceipt {
+            serial: self.row_menu.serial,
+            mount: self.mount_receipt.clone(),
+            projection: self.page_revision(),
+            row,
+        };
+        let plain_file = receipt.row.kind == FileKind::File && receipt.row.content_key.is_none();
+        let directory = receipt.row.kind == FileKind::Directory;
+        let choices = [
+            ("Preview", Choice::Preview, true),
+            ("Open file or directory", Choice::Explorer, true),
+            ("Reveal in Explorer", Choice::Explorer, true),
+            (
+                "Inspect file users…",
+                Choice::FileUsers,
+                cfg!(windows) && plain_file,
+            ),
+            ("Analyze folder size…", Choice::FolderSize, directory),
+            ("Copy full path", Choice::Copy(CopyField::FullPath), true),
+            (
+                "Copy filename",
+                Choice::Copy(CopyField::Filename),
+                CopyField::Filename
+                    .payload(&receipt.row.path, None)
+                    .is_some(),
+            ),
+            ("Calculate hash", Choice::Hash, plain_file),
+            (
+                "Copy matching line",
+                Choice::Copy(CopyField::MatchingLine),
+                receipt.row.content_key.is_some(),
+            ),
+        ];
+        let selected = Rc::new(RefCell::new(None));
+        let clicked = selected.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            choices.into_iter().filter(|(_, _, show)| *show).fold(
+                menu,
+                |menu, (label, choice, _)| {
+                    let clicked = clicked.clone();
+                    menu.item(PopupMenuItem::new(label).on_click(move |_, _, _| {
+                        *clicked.borrow_mut() = Some(choice);
+                    }))
+                },
+            )
+        });
+        let focus = menu.focus_handle(cx);
+        let weak = cx.entity().downgrade();
+        let serial = receipt.serial;
+        let dismiss = window.subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+            let _ = weak.update(cx, |view, cx| {
+                if view
+                    .row_menu
+                    .open
+                    .as_ref()
+                    .is_none_or(|menu| menu.receipt.serial != serial)
+                {
+                    return;
+                }
+                let Some(menu) = view.row_menu.open.take() else {
+                    return;
+                };
+                let choice = selected.borrow_mut().take();
+                let return_focus = return_focus.clone();
+                let restore_focus =
+                    menu.focus.contains_focused(window, cx) || return_focus.is_focused(window);
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if !restore_focus
+                            || !view.row_menu_current(&menu.receipt, cx.entity_id())
+                            || !view.is_mounted_in(window.window_handle().window_id(), view.popout)
+                            || !window.is_window_active()
+                            || !window.focused(cx).is_none_or(|focus| {
+                                focus == return_focus || menu.focus.contains(&focus, window)
+                            })
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                        let Some(choice) = choice else {
+                            return;
+                        };
+                        let weak = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if return_focus.is_focused(window)
+                                    && view.row_menu_current(&menu.receipt, cx.entity_id())
+                                    && view.form_gesture_current(&menu.receipt.mount, window, cx)
+                                {
+                                    view.run_row_menu_choice(
+                                        choice,
+                                        menu.receipt,
+                                        return_focus,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        });
+                    });
+                });
+                cx.notify();
+            });
+        });
+        focus.focus(window, cx);
+        self.row_menu.open = Some(RowMenu {
+            receipt,
+            position,
+            menu,
+            focus,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    #[inline(never)]
+    pub(super) fn render_row_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.row_menu.open.as_ref()?;
+        if self.rehosting
+            || !self.row_menu_current(&menu.receipt, cx.entity_id())
+            || !self.is_mounted_in(window.window_handle().window_id(), self.popout)
+            || !window.is_window_active()
+        {
+            self.row_menu.open = None;
+            return None;
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .anchor(Anchor::TopLeft)
+                    .child(menu.menu.clone()),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+            .into_any_element(),
+        )
+    }
+
+    pub(super) fn row_menu_feedback(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (receipt, message) = self.row_menu.feedback.as_ref()?;
+        self.row_menu_current(receipt, cx.entity_id())
+            .then(|| Label::new(message.clone()).into_any_element())
+    }
+
+    fn run_row_menu_choice(
+        &mut self,
+        choice: Choice,
+        receipt: RowMenuReceipt,
+        row_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match choice {
+            Choice::Preview => self.open_preview(receipt.row, window, cx),
+            Choice::Explorer => self.open_selected_in_explorer(receipt.row, window, cx),
+            Choice::FileUsers => self.inspect_file_users(receipt.row, window, cx),
+            Choice::FolderSize => self.analyze_selected(receipt.row, window, cx),
+            Choice::Hash => self.calculate_selected(receipt.row, window, cx),
+            Choice::Copy(field) => self.copy_row_field(field, receipt, row_focus, window, cx),
+        }
+    }
+
+    fn copy_row_field(
+        &mut self,
+        field: CopyField,
+        receipt: RowMenuReceipt,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matching_line = receipt.row.content_key.as_ref().and_then(|key| {
+            self.content_rows
+                .get(receipt.row.index)
+                .filter(|row| &row.key == key)
+                .map(|row| row.found.line.as_str())
+        });
+        let Some(payload) = field.payload(&receipt.row.path, matching_line) else {
+            return;
+        };
+        let (Some(root), Some(native), Some(permit)) =
+            (self.root.upgrade(), self.native, self.admission.admit())
+        else {
+            return;
+        };
+        let visibility = root.read(cx).root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let popout = self.popout;
+        let lease = Arc::new(AtomicBool::new(true));
+        let admitted = root.update(cx, |root, cx| {
+            if !root.external_owner_is_current(Some(&focus), window, cx)
+                || root.clipboard_modify_startup.pending
+                || root
+                    .clipboard_modify_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).blocks_close())
+                || !root
+                    .external_launch
+                    .begin_auxiliary_effect(lease.clone(), true)
+            {
+                return false;
+            }
+            if let Some(modify) = &root.clipboard_modify_view {
+                modify.update(cx, |view, cx| {
+                    view.retire_read_for_effect();
+                    cx.notify();
+                });
+            }
+            true
+        });
+        if !admitted {
+            self.row_menu.feedback =
+                Some((receipt, "Another clipboard action is still active.".into()));
+            cx.notify();
+            return;
+        }
+        let blur = lease.clone();
+        let activation = lease.clone();
+        self.row_menu.copy = Some(RowCopy {
+            lease: lease.clone(),
+            _blur: cx.on_blur(&focus, window, move |_, _, _| {
+                blur.store(false, Ordering::Release)
+            }),
+            _activation: cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    activation.store(false, Ordering::Release);
+                }
+            }),
+        });
+        let admission = self.admission.clone();
+        let worker_lease = lease.clone();
+        let mount = receipt.mount.clone();
+        let task = cx.background_executor().spawn(async move {
+            super::super::external_launch::copy_if_current(
+                &multi_launcher::clipboard_modify::ArboardClipboardBackend,
+                &payload,
+                &|| {
+                    worker_lease.load(Ordering::Acquire)
+                        && mount.is_current()
+                        && !admission.is_fenced()
+                        && json_utility::native_host_current(
+                            &visibility,
+                            revision,
+                            Some(native),
+                            popout,
+                        )
+                        && current_foreground_identity() == Some(native.identity)
+                },
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                root.external_launch.finish_auxiliary_effect(&lease);
+                if root.launcher_search_error.as_deref()
+                    == Some(clipboard_modify_view::LAUNCHER_EFFECT_WAIT)
+                {
+                    root.launcher_search_error = None;
+                }
+                if let Some(view) = &root.clipboard_modify_view {
+                    view.update(cx, |view, cx| view.launcher_effect_settled(cx));
+                }
+                if root.restart_status.as_deref() == Some(file_search_preview::WAIT) {
+                    root.restart_status = None;
+                }
+                cx.notify();
+            });
+            let _ = weak.update(cx, |view, cx| {
+                view.row_menu.copy = None;
+                if lease.load(Ordering::Acquire) && view.row_menu_current(&receipt, cx.entity_id())
+                {
+                    view.row_menu.feedback = Some((
+                        receipt,
+                        result
+                            .err()
+                            .unwrap_or_else(|| "Copied to clipboard.".into()),
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CopyField, RowMenuReceipt};
+    use crate::gpui_frontend::file_search::SelectionReceipt;
+    use crate::gpui_frontend::utility_mount::MountOwner;
+    use gpui_kit::EntityId;
+    use multi_launcher::file_search::model::{FileKind, SearchId};
+    use std::path::Path;
+
+    #[test]
+    fn file_search_row_menu_requires_latest_exact_row_projection_and_mount() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let row = SelectionReceipt {
+            owner: EntityId::from(5),
+            search: SearchId(7),
+            generation: 3,
+            selection_revision: 4,
+            index: 1,
+            path: "fixtures/Beta.txt".into(),
+            kind: FileKind::File,
+            content_key: None,
+        };
+        let menu = RowMenuReceipt {
+            serial: 8,
+            mount: mount.clone(),
+            projection: (3, 2, 0),
+            row: row.clone(),
+        };
+        assert!(menu.is_current(8, &mount, (3, 2, 0), Some(&row)));
+        assert!(!menu.is_current(9, &mount, (3, 2, 0), Some(&row)));
+        assert!(!menu.is_current(8, &mount, (3, 2, 1), Some(&row)));
+        assert!(!menu.is_current(8, &mount, (3, 3, 0), Some(&row)));
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), None));
+        let reselected = SelectionReceipt {
+            selection_revision: 6,
+            ..row.clone()
+        };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&reselected)));
+        let adjacent = SelectionReceipt {
+            index: 0,
+            path: "fixtures/Alpha.txt".into(),
+            ..row.clone()
+        };
+        assert!(!menu.is_current(8, &mount, (3, 2, 0), Some(&adjacent)));
+        let remount = owner.attach();
+        assert!(!menu.is_current(8, &remount, (3, 2, 0), Some(&row)));
+    }
+
+    #[test]
+    fn file_search_row_menu_copy_uses_original_path_filename_and_full_line() {
+        let path = Path::new("fixtures/Béta space.txt");
+        let line = format!("  {} Ω\t  ", "needle".repeat(100));
+        assert_eq!(
+            CopyField::FullPath.payload(path, None).unwrap(),
+            path.display().to_string()
+        );
+        assert_eq!(
+            CopyField::Filename.payload(path, None).as_deref(),
+            Some("Béta space.txt")
+        );
+        assert_eq!(
+            CopyField::MatchingLine
+                .payload(path, Some(&line))
+                .as_deref(),
+            Some(line.as_str())
+        );
+        assert_eq!(CopyField::MatchingLine.payload(path, None), None);
+    }
+}
