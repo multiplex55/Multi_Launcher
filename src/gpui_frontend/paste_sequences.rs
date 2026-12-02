@@ -1765,10 +1765,24 @@ impl Render for PasteSequencesView {
             return Empty.into_any_element();
         }
         if std::mem::take(&mut self.reset_after_removal) {
+            // Replacing the draft also replaces its focused input. Preserve
+            // editor focus only while this exact host still owns foreground.
+            let native = if self.popout {
+                self.native
+            } else {
+                self.root.upgrade().and_then(|root| root.read(cx).native_window)
+            };
+            let restore_editor_focus = self.focus.contains_focused(window, cx)
+                && window.is_window_active()
+                && !window.has_active_dialog(cx)
+                && native.is_some_and(|native| current_foreground_identity() == Some(native.identity));
             self.draft = DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
             self.watch_draft_inputs(cx);
             self.last_editor_focus = None;
             self.restore_focus = None;
+            if restore_editor_focus {
+                self.draft.name.focus_handle(cx).focus(window, cx);
+            }
         }
         if std::mem::take(&mut self.restore_start_chord_after_save) {
             let chord = self.draft.source.hotkey.as_ref().map_or("", HotkeyChord::as_str);
