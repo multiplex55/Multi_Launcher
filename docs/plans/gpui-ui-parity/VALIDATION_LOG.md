@@ -1271,6 +1271,18 @@ The same artifact reopened in GPUI. Ctrl+Shift+E presented the actual fallback c
 
 Locked Nextest `5475df19-fd28-406b-9cd3-5efcc646ee80` built in 27 min 14 s and passed all ten selected cases across the library and launcher in 0.823 s. The cases cover exact post-join startup retirement, dual-worker shutdown, inert configuration, shared delivery and loss cleanup, and preserved launcher and Quick Help polling ownership.
 
+## P1.07 GPUI unarmed Ctrl+V policy
+
+On December 2, 2026 the initial locked build took 7 min 30 s. A reviewed correction fenced the acknowledged snapshot at the admitted Settings write and excluded the unfenced MultiManager workspace source. The corrected artifact built in 2 min 15 s (SHA-256 `4D1E9670F9D3757984E0147B474F33BB5D591A9753304C35A52EB148594859BF`). Three separate disposable profiles kept the Paste Sequences Next and Cancel shortcuts unset.
+
+- The bounded profile acknowledged Available at startup. The actual launcher Settings editor saved Ctrl+Alt+Shift+F10 over Ctrl+Alt+Shift+F8 and reported it active. The exact canonical save read back F10 and logged a second Available acknowledgement. The old synthetic chord left the launcher in place. Two 120 ms presses of the replacement moved focus from the exact launcher HWND 7736910 to the owned Explorer HWND 593416 and back. Trace SHA-256 `FA42A41AA2A4DACC032CD315F14D281245A177764EAD7C3CD2BBA2A2E4448328`.
+- The second profile held a synthetic saved sequence with a configured Ctrl+V Start. It acknowledged Conflict while that route stayed inactive. Trace SHA-256 `8F96C33A959DBB920043C00BE21859254C2DE3DE1C64495D4BFD085ABB69B0FE`.
+- The third profile enabled MultiManager and acknowledged Unknown with an unfenced-source reason. Trace SHA-256 `D2C66634E13DB655376517E3538D4668BD8C026ABF870F63736556DCBBF4835B`.
+
+All three exited 0 with one observer retirement each and no warning, error or panic in their traces. Each saved sequence store stayed unchanged. The replay sent no Ctrl+V, armed no session and performed no clipboard write. Startup settlement is a snapshot. The next Start checkpoint must corroborate canonical source data anew before a checked lease can arm.
+
+Locked Nextest `9af1cbe8-dec7-4955-ae68-0c1b51f8a44f` built in 17 min 38 s and passed all eight selected tests in 0.658 s. The batch covers the stock reservation rules, saved binding conflicts, unavailable sources, exact observer and revision invalidation, and fencing once before the launcher Settings write and Apply.
+
 ## P0.10 Windows MultiManager source changes and adoption
 
 On December 1, 2026 the locked fast-dev candidate over `ab4ed98a1` with the Settings section split (SHA-256 `F9E8B53B3F09B619C3B98FAB113926377EAD4020C41FCC9AE8DDE6A2F80A24DD`) opened the disposable Alpha workspace and expanded its saved binding snapshot. The row showed `Binding marker Alpha · HWND 0 · unknown executable`. Auto-save, exit Save, startup Auto-reconnect, MultiManager hotkey runtime, and both Paste Sequence shortcuts were disabled for this replay.

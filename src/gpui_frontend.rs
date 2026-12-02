@@ -18945,6 +18945,11 @@ pub(crate) fn run_foundation_window(
             let dock_mount_generation = Arc::clone(&hash_mount_generation_for_dock);
             let startup_revision = visibility.request_revision.load(Ordering::Acquire);
             cx.spawn(async move |cx| {
+                let policy_owner = invocation_for_run.clone();
+                let policy_admission = restart_admission_for_hotkey.clone();
+                cx.background_executor().spawn(async move {
+                    invocation_reconfigure::settle_passive_policy(&policy_owner, &app_data_root_for_hotkey, &settings_path_for_hotkey, &policy_admission);
+                }).detach();
                 let mut event_rx: Receiver<()> = event_rx;
                 let mut return_target = initial_return_target;
                 let startup_turn = invocation_for_run.turn();

@@ -5,6 +5,8 @@ use multi_launcher::hotkey::reconfiguration::{
     HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
 };
 use multi_launcher::settings::Settings;
+use multi_launcher::paste_sequence::{SequenceHotkeyBinding, SequenceStore, PASTE_SEQUENCES_FILE};
+use multi_launcher::paste_sequence::admission::{PhysicalPasteAvailability, PhysicalPastePolicy, physical_paste_bridge};
 
 fn exact_launcher_leaf(
     prepared: &Option<String>,
@@ -52,6 +54,84 @@ struct RouteDependencies {
     stock: crate::HotkeyRouteDependencies,
     jump_enabled: bool,
     jump: JumpModeChord,
+}
+
+fn saved_bindings(root: &std::path::Path, settings: &Settings) -> Result<Vec<SequenceHotkeyBinding>, Error> {
+    if settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence")) {
+        return Ok(Vec::new());
+    }
+    SequenceStore::new(root.join(PASTE_SEQUENCES_FILE))
+        .load()
+        .map(|snapshot| snapshot.hotkey_bindings())
+        .map_err(|error| Error::Validation(error.to_string()))
+}
+
+#[derive(PartialEq)]
+struct PassivePolicySources {
+    routes: crate::HotkeyRouteDependencies,
+    bindings: Vec<SequenceHotkeyBinding>,
+    availability: PhysicalPasteAvailability,
+}
+
+fn passive_policy_sources(settings: &Settings, bindings: Vec<SequenceHotkeyBinding>) -> Result<PassivePolicySources, &'static str> {
+    if settings.radial.enabled
+        || settings.experimental_jump_mode_enabled
+        || settings.enabled_plugins.as_ref().is_none_or(|plugins| {
+            plugins.contains("mkmacro") || plugins.contains("MultiManager")
+        })
+    {
+        return Err("unfenced configured sources");
+    }
+    let radial = crate::RadialDocument::starter();
+    let (routes, sequences, _) = crate::resolve_hotkey_route_reservations(settings, &radial, None, Some(&bindings))
+        .map_err(|_| "canonical route validation failed")?;
+    Ok(PassivePolicySources {
+        routes: crate::HotkeyRouteDependencies::from_routes(settings, &routes, &sequences),
+        bindings,
+        availability: crate::physical_paste_availability(settings, &radial, None, &sequences),
+    })
+}
+
+pub(super) fn settle_passive_policy(
+    owner: &invocation::Owner,
+    root: &multi_launcher::platform::app_data::AppDataRoot,
+    settings_path: &str,
+    admission: &RestartAdmission,
+) {
+    let bridge = physical_paste_bridge();
+    let revision = bridge.route_revision();
+    let Some(observer_epoch) = bridge.live_observer_epoch() else {
+        tracing::info!(availability = "unknown", cause = "observer unavailable", acknowledged = false, "GPUI physical paste policy settlement");
+        return;
+    };
+    let Some(active) = owner.active_routes() else { return; };
+    let result = Settings::with_current(settings_path, |settings, recheck| {
+        let read_sources = |settings: &Settings| {
+            let bindings = saved_bindings(root.path(), settings).map_err(|_| "saved bindings unreadable")?;
+            passive_policy_sources(settings, bindings)
+        };
+        let (availability, cause) = match read_sources(settings) {
+            Ok(sources) => {
+                let latest = recheck().map_err(|_| "Settings recheck failed".to_owned())?;
+                match read_sources(&latest) {
+                    Ok(check) if check == sources && active.1 == sources.routes.launcher
+                        && active.2 == sources.routes.help => (sources.availability, "canonical sources matched"),
+                    _ => (PhysicalPasteAvailability::Unknown, "canonical sources or polling routes changed"),
+                }
+            }
+            Err(cause) => (PhysicalPasteAvailability::Unknown, cause),
+        };
+        let class = match availability {
+            PhysicalPasteAvailability::Unknown => "unknown",
+            PhysicalPasteAvailability::Available => "available",
+            PhysicalPasteAvailability::Conflict { .. } => "conflict",
+        };
+        let policy = PhysicalPastePolicy { revision, availability };
+        let acknowledged = owner.acknowledge_physical_paste_policy(active, observer_epoch, &policy, admission);
+        Ok((class, cause, acknowledged))
+    });
+    let (availability, cause, acknowledged) = result.unwrap_or(("unknown", "Settings unreadable", false));
+    tracing::info!(availability, cause, acknowledged, "GPUI physical paste policy settlement");
 }
 
 pub(super) struct Runtime {
@@ -251,22 +331,7 @@ impl Runtime {
         };
         let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(self.root.path())
             .map_err(|error| Error::Validation(error.to_string()))?;
-        let bindings = if settings
-            .enabled_plugins
-            .as_ref()
-            .is_some_and(|plugins| !plugins.contains("paste_sequence"))
-        {
-            Vec::new()
-        } else {
-            multi_launcher::paste_sequence::SequenceStore::new(
-                self.root
-                    .path()
-                    .join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
-            )
-            .load()
-            .map_err(|error| Error::Validation(error.to_string()))?
-            .hotkey_bindings()
-        };
+        let bindings = saved_bindings(self.root.path(), settings)?;
         let (routes, sequences, _) = crate::resolve_hotkey_route_reservations(
             settings,
             &radial,
@@ -433,6 +498,7 @@ impl Runtime {
                             request_id: prepared.id,
                             generation: HotkeyRuntimeGeneration(generation),
                         });
+                        settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
                     }
                     Ok(Some(_)) => {
                         let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(
@@ -473,8 +539,49 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_launcher_leaf, launcher_only_candidate};
+    use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
+    use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
     use multi_launcher::settings::Settings;
+
+    #[test]
+    fn passive_policy_uses_stock_conflicts_and_requires_bounded_sources() {
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        assert_eq!(
+            passive_policy_sources(&settings, Vec::new()).unwrap().availability,
+            PhysicalPasteAvailability::Available,
+        );
+        settings.hotkey = Some("Ctrl+V".into());
+        assert_eq!(
+            passive_policy_sources(&settings, Vec::new()).unwrap().availability,
+            PhysicalPasteAvailability::Conflict { owner: "launcher toggle".into() },
+        );
+        settings.hotkey = Some("F2".into());
+        let directory = tempfile::tempdir().unwrap();
+        let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let id = snapshot.upsert(SequenceDraft {
+            id: None,
+            name: "Saved start fixture".into(),
+            hotkey: Some(HotkeyChord::new("Ctrl+V").unwrap()),
+            mode: PlaybackMode::Automatic,
+            delay_ms: 0,
+            steps: vec![Step::LiteralText { text: "fixture".into() }],
+        }).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let bindings = saved_bindings(directory.path(), &settings).unwrap();
+        assert_eq!(
+            passive_policy_sources(&settings, bindings).unwrap().availability,
+            PhysicalPasteAvailability::Conflict { owner: format!("Paste Sequence {}", id.get()) },
+        );
+        settings.enabled_plugins = None;
+        assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
+        settings.enabled_plugins = Some(["MultiManager".to_owned()].into_iter().collect());
+        assert_eq!(passive_policy_sources(&settings, Vec::new()).err(), Some("unfenced configured sources"));
+    }
 
     #[test]
     fn launcher_candidate_rejects_other_route_changes() {

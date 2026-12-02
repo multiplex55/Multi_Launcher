@@ -133,8 +133,33 @@ impl Owner {
     fn stop_polling(&self) -> Result<(), String> {
         let mut state = self.installed.lock().map_err(|_| "hotkey owner lock poisoned".to_owned())?;
         self.revision.fetch_add(1, Ordering::AcqRel);
-        if let Some(mut installed) = state.take() { installed.listener.stop_checked()?; }
+        if let Some(mut installed) = state.take() {
+            #[cfg(windows)]
+            multi_launcher::paste_sequence::admission::physical_paste_bridge().invalidate_route_policy();
+            installed.listener.stop_checked()?;
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn acknowledge_physical_paste_policy(
+        &self,
+        expected: (u64, Hotkey, Option<Hotkey>),
+        observer_epoch: u64,
+        policy: &multi_launcher::paste_sequence::admission::PhysicalPastePolicy,
+        admission: &RestartAdmission,
+    ) -> bool {
+        let Ok(installed) = self.installed.lock() else { return false; };
+        let Some(active) = installed.as_ref() else { return false; };
+        let current = (active.revision, active.launcher.hotkey(), active.quick_help.as_ref().map(|trigger| trigger.hotkey()));
+        if current != expected || self.revision.load(Ordering::Acquire) != active.revision {
+            return false;
+        }
+        let Ok(passive) = self.passive.lock() else { return false; };
+        matches!(*passive, PassiveObserver::Live(_)) && admission.claim_if_unfenced(|| {
+            multi_launcher::paste_sequence::admission::physical_paste_bridge()
+                .acknowledge_observed_route_policy(policy, observer_epoch)
+        }).unwrap_or(false)
     }
 
     #[cfg(windows)]
@@ -149,13 +174,17 @@ impl Owner {
         let mut installed = self.installed.lock().map_err(|_| (false, "hotkey owner lock poisoned".to_owned()))?;
         if installed.as_ref().is_none_or(|active| active.revision != expected) { return Err((false, "hotkey generation changed".into())); }
         let active = installed.as_ref().ok_or_else(|| (false, "hotkey owner unavailable".to_owned()))?;
+        let replace_generation = || {
+            multi_launcher::paste_sequence::admission::physical_paste_bridge().invalidate_route_policy();
+            self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        };
         let claim = active.launcher.with_publication_guard(|launcher_pending| {
             if let Some(help) = &active.quick_help {
                 help.with_publication_guard(|help_pending| {
-                    if launcher_pending || help_pending { None } else { claim_current(&|| self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1)) }
+                    if launcher_pending || help_pending { None } else { claim_current(&replace_generation) }
                 })
             } else if launcher_pending { Ok(None) }
-            else { Ok(claim_current(&|| self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1))) }
+            else { Ok(claim_current(&replace_generation)) }
         }).map_err(|error| (false, error))?.map_err(|error| (false, error))?;
         let Some(next) = claim else { return Ok(None); };
         let mut previous = installed.take().ok_or_else(|| (false, "hotkey owner unavailable".to_owned()))?;

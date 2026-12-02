@@ -66,6 +66,8 @@ pub(crate) struct SessionCapabilities {
 #[derive(Default)]
 struct State {
     observer_live: bool,
+    observer_epoch: u64,
+    observer_qualified_policy: bool,
     route_policy: PhysicalPasteAvailability,
     session: Option<Session>,
     capabilities: SessionCapabilities,
@@ -196,6 +198,7 @@ impl PasteAdmissionBridge {
     }
     fn suspend_policy(state: &mut State, armed: &AtomicBool, escape_epoch: &AtomicU64) {
         state.route_policy = PhysicalPasteAvailability::Unknown;
+        state.observer_qualified_policy = false;
         if state.capabilities.paste {
             armed.store(false, Ordering::Release);
             escape_epoch.store(0, Ordering::Release);
@@ -206,11 +209,25 @@ impl PasteAdmissionBridge {
         }
     }
     pub fn acknowledge_route_policy(&self, policy: &PhysicalPastePolicy) -> bool {
+        self.acknowledge_policy(policy, None)
+    }
+
+    pub fn live_observer_epoch(&self) -> Option<u64> {
+        let state = self.state.lock().ok()?;
+        state.observer_live.then_some(state.observer_epoch)
+    }
+
+    pub fn acknowledge_observed_route_policy(&self, policy: &PhysicalPastePolicy, observer_epoch: u64) -> bool {
+        self.acknowledge_policy(policy, Some(observer_epoch))
+    }
+
+    fn acknowledge_policy(&self, policy: &PhysicalPastePolicy, observer_epoch: Option<u64>) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
         if self.route_revision() != policy.revision
             || self.source_publications.load(Ordering::Acquire) != 0
+            || observer_epoch.is_some_and(|epoch| !state.observer_live || state.observer_epoch != epoch)
         {
             return false;
         }
@@ -218,6 +235,7 @@ impl PasteAdmissionBridge {
             Self::suspend_policy(&mut state, &self.armed, &self.escape_epoch);
         }
         state.route_policy = policy.availability.clone();
+        state.observer_qualified_policy = observer_epoch.is_some();
         true
     }
     pub(crate) fn configure_session(
@@ -287,8 +305,14 @@ impl PasteAdmissionBridge {
     }
     pub fn observer_live(&self, live: bool) {
         if let Ok(mut state) = self.state.lock() {
+            if state.observer_live != live {
+                state.observer_epoch = state.observer_epoch.wrapping_add(1);
+            }
             state.observer_live = live;
             if !live {
+                if state.observer_qualified_policy {
+                    Self::suspend_policy(&mut state, &self.armed, &self.escape_epoch);
+                }
                 self.armed.store(false, Ordering::Release);
                 self.escape_epoch.store(0, Ordering::Release);
                 if state.capabilities.paste || state.capabilities.escape {
@@ -850,6 +874,31 @@ mod tests {
             PhysicalPasteNotice::Paste(admission) => admission,
             other => panic!("expected paste, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn observer_qualified_policy_is_unarmed_and_fenced_by_exact_observer_and_revision() {
+        let bridge = PasteAdmissionBridge::default();
+        bridge.observer_live(true);
+        let first = bridge.live_observer_epoch().unwrap();
+        let policy = PhysicalPastePolicy {
+            revision: bridge.route_revision(),
+            availability: PhysicalPasteAvailability::Available,
+        };
+        assert!(bridge.acknowledge_observed_route_policy(&policy, first));
+        assert_eq!(bridge.route_availability(), PhysicalPasteAvailability::Available);
+        assert!(!bridge.armed.load(Ordering::Acquire));
+
+        bridge.observer_live(false);
+        assert_eq!(bridge.route_availability(), PhysicalPasteAvailability::Unknown);
+        assert!(!bridge.acknowledge_observed_route_policy(&policy, first));
+        bridge.observer_live(true);
+        let second = bridge.live_observer_epoch().unwrap();
+        assert_ne!(first, second);
+        assert!(!bridge.acknowledge_observed_route_policy(&policy, first));
+        bridge.invalidate_route_policy();
+        assert!(!bridge.acknowledge_observed_route_policy(&policy, second));
+        assert_eq!(bridge.route_availability(), PhysicalPasteAvailability::Unknown);
     }
 
     #[test]

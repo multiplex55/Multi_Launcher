@@ -971,7 +971,7 @@ impl SettingsSaveWorkerRegistry {
                 }
                 producer.notify();
             };
-            let result = run_launcher_hotkey_save(&path, &baseline, desired, &worker_token, &reconciliation, &internal_tx, &notify, crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration);
+            let result = run_launcher_hotkey_save(&path, &baseline, desired, &worker_token, &reconciliation, &internal_tx, &notify, crate::paste_sequence::admission::physical_paste_bridge(), crate::hotkey::reconfiguration::prepare_hotkey_reconfiguration);
             let requires_reconciliation = reconciliation.load(std::sync::atomic::Ordering::Acquire);
             workers.complete_preference_token(worker_token.id(), result.as_ref().err().cloned());
             producer.send(LauncherHotkeySaveEvent::Completed { result, reconciliation_required: requires_reconciliation });
@@ -2409,7 +2409,8 @@ impl LauncherApp {
 fn run_launcher_hotkey_save<P>(
     path: &str, baseline: &crate::settings::LauncherHotkeySnapshot, desired: Option<String>,
     token: &SettingsBooleanSaveToken, reconciliation: &AtomicBool,
-    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(), prepare: P,
+    sender: &mpsc::Sender<SettingsSaveWorkerMessage>, notify: &dyn Fn(),
+    paste_admission: &crate::paste_sequence::admission::PasteAdmissionBridge, prepare: P,
 ) -> Result<LauncherHotkeySaveAcknowledgement, String>
 where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconfigurationTicket, HotkeyReconfigurationError> {
     use crate::hotkey::reconfiguration::HotkeyTerminalDisposition as Disposition;
@@ -2446,7 +2447,11 @@ where P: FnOnce(Settings) -> Result<crate::hotkey::reconfiguration::HotkeyReconf
     }
     let committed = std::cell::Cell::new(false);
     let persisted = Settings::compare_exchange_launcher_hotkey(path, baseline, &replacement, || {
-        if committed.get() { true } else if token.begin_irrevocable_commit() { committed.set(true); true } else { false }
+        if committed.get() { return true; }
+        if !token.begin_irrevocable_commit() { return false; }
+        paste_admission.invalidate_route_policy();
+        committed.set(true);
+        true
     });
     let (written, settings) = match persisted {
         Ok(value) => value,
@@ -3070,6 +3075,7 @@ mod tests {
     #[test]
     fn launcher_hotkey_worker_uses_typed_apply_and_restores_only_on_confirmed_failure() {
         use crate::hotkey::reconfiguration::{test_reconfiguration_runtime, HotkeyReconfigurationError};
+        use crate::paste_sequence::admission::{PasteAdmissionBridge, PhysicalPasteAvailability, PhysicalPastePolicy};
         for disposition in [0, 1, 2, 3] {
             let directory = tempfile::tempdir().unwrap();
             let path = save_path(directory.path());
@@ -3078,16 +3084,27 @@ mod tests {
             let (client, runtime, _wake) = test_reconfiguration_runtime();
             let worker_path = path.clone();
             let worker_baseline = baseline.clone();
+            let bridge = Arc::new(PasteAdmissionBridge::default());
+            let revision = bridge.route_revision();
+            bridge.observer_live(true);
+            assert!(bridge.acknowledge_observed_route_policy(
+                &PhysicalPastePolicy { revision, availability: PhysicalPasteAvailability::Available },
+                bridge.live_observer_epoch().unwrap(),
+            ));
+            let worker_bridge = Arc::clone(&bridge);
             let worker = thread::spawn(move || {
                 let token = SettingsBooleanSaveToken::new(1);
                 let reconciliation = AtomicBool::new(false);
                 let (events, _receiver) = mpsc::channel();
-                let result = run_launcher_hotkey_save(&worker_path, &worker_baseline, Some("Ctrl+F8".into()), &token, &reconciliation, &events, &|| {}, |settings| client.prepare(settings));
+                let result = run_launcher_hotkey_save(&worker_path, &worker_baseline, Some("Ctrl+F8".into()), &token, &reconciliation, &events, &|| {}, &worker_bridge, |settings| client.prepare(settings));
                 (result, reconciliation.load(std::sync::atomic::Ordering::Acquire))
             });
             let HotkeyRuntimeMessage::Prepare(request) = next_runtime_message(&runtime) else { panic!("expected Prepare") };
+            assert_eq!(bridge.route_availability(), PhysicalPasteAvailability::Available);
             complete_prepare(request, 4);
             let HotkeyRuntimeMessage::Apply(request) = next_runtime_message(&runtime) else { panic!("expected Apply") };
+            assert_eq!(bridge.route_availability(), PhysicalPasteAvailability::Unknown);
+            assert_eq!(bridge.route_revision(), revision + 1);
             assert_eq!(request.settings().hotkey.as_deref(), Some("Ctrl+F8"));
             if disposition == 0 || disposition == 3 {
                 let result = AppliedHotkeyReconfiguration { request_id: request.request_id(), generation: if disposition == 3 { HotkeyRuntimeGeneration(5) } else { request.generation() } };
