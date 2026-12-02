@@ -143,6 +143,7 @@ pub(super) struct Manager {
     delete_trigger_focus: FocusHandle,
     delete_confirm_focus: FocusHandle,
     delete_cancel_focus: FocusHandle,
+    run_focus: FocusHandle,
     stop_focus: FocusHandle,
     next_editor: u64,
     catalog: Option<Entity<children::Pane>>,
@@ -196,6 +197,7 @@ impl Manager {
             delete_trigger_focus: cx.focus_handle(),
             delete_confirm_focus: cx.focus_handle(),
             delete_cancel_focus: cx.focus_handle(),
+            run_focus: cx.focus_handle(),
             stop_focus: cx.focus_handle(),
             next_editor: 0,
             catalog: None,
@@ -1556,8 +1558,8 @@ impl Manager {
                     || active.is_some()
                     || !self.rows_valid(cx),
                 cx,
-                |view, _, cx| view.start_run(cx),
-            ))
+                |view, window, cx| view.start_run(window, cx),
+            ).track_focus(&self.run_focus))
             .child(self.stop_button(active, cx))
             .into_any_element()
     }

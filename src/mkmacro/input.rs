@@ -3,7 +3,7 @@ use super::{
     DiagnosticKind, ExecResult, ExecutionDiagnostic, InputBackend, MkKey, MkMouseButton,
     MkMouseScrollAxis, MkPoint, MkTextMode, MkTextPayload, windows_key_metadata,
 };
-use std::time::{Duration, Instant};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 /// Stable marker used to identify (and ignore while recording) mkmacro input.
 pub const MKMACRO_EXTRA_INFO: usize = 0x4D4B_4D41_4352_4F01;
@@ -97,26 +97,10 @@ impl<S: InputSink> Win32InputBackend<S> {
         }
     }
     fn key_event(&self, key: &MkKey, up: bool) -> ExecResult {
-        let metadata = windows_key_metadata(key).ok_or_else(|| {
-            ExecutionDiagnostic::new(
-                DiagnosticKind::InvalidTarget,
-                "key has no Windows virtual-key representation",
-            )
-        })?;
-        let (vk, scan, extended) = (metadata.virtual_key, metadata.scan_code, metadata.extended);
-        let mut flags = if up { KEYEVENTF_KEYUP_ } else { 0 };
-        if scan != 0 {
-            flags |= KEYEVENTF_SCANCODE_
-        }
-        if extended {
-            flags |= KEYEVENTF_EXTENDEDKEY_
-        }
-        self.emit(&[RawInputEvent::Keyboard {
-            vk,
-            scan,
-            flags,
-            extra: MKMACRO_EXTRA_INFO,
-        }])
+        self.emit(&[keyboard_event(key, up)?])
+    }
+    fn tap(&self, key: &MkKey) -> ExecResult {
+        self.emit_pairs(&[keyboard_event(key, false)?, keyboard_event(key, true)?], "the operating system rejected the key tap")
     }
     pub fn unicode_text(&self, text: &str) -> ExecResult {
         let mut e = Vec::new();
@@ -134,38 +118,18 @@ impl<S: InputSink> Win32InputBackend<S> {
                 extra: MKMACRO_EXTRA_INFO,
             });
         }
-        let sent = self
-            .sink
-            .send(&e)
-            .map_err(|error| rejected(e.len(), 0, error))?;
-        if sent != e.len() {
-            // UTF-16 events are emitted as down/up pairs. If SendInput accepts
-            // an odd prefix, the last accepted unit is owned by us and must be
-            // released best-effort before returning the primary rejection.
-            if sent < e.len()
-                && sent % 2 == 1
-                && let RawInputEvent::Keyboard {
-                    vk,
-                    scan,
-                    flags,
-                    extra,
-                } = e[sent - 1]
-            {
-                let _ = self.sink.send(&[RawInputEvent::Keyboard {
-                    vk,
-                    scan,
-                    flags: flags | KEYEVENTF_KEYUP_,
-                    extra,
-                }]);
-            }
-            Err(rejected(
-                e.len(),
-                sent,
-                "the operating system rejected Unicode input",
-            ))
-        } else {
-            Ok(())
+        self.emit_pairs(&e, "the operating system rejected Unicode input")
+    }
+    fn emit_pairs(&self, e: &[RawInputEvent], reason: &str) -> ExecResult {
+        let sent = self.sink.send(e).map_err(|error| rejected(e.len(), 0, error))?;
+        if sent == e.len() { return Ok(()); }
+        // A partial prefix owns only the unmatched down from the last pair.
+        if sent < e.len() && sent % 2 == 1
+            && let RawInputEvent::Keyboard { vk, scan, flags, extra } = e[sent - 1]
+        {
+            let _ = self.sink.send(&[RawInputEvent::Keyboard { vk, scan, flags: flags | KEYEVENTF_KEYUP_, extra }]);
         }
+        Err(rejected(e.len(), sent, reason))
     }
     pub fn key_press(&self, key: &MkKey) -> ExecResult {
         self.key_event(key, false)?;
@@ -203,6 +167,105 @@ impl<S: InputSink> Win32InputBackend<S> {
             flags,
             extra: MKMACRO_EXTRA_INFO,
         }])
+    }
+}
+
+fn keyboard_event(key: &MkKey, up: bool) -> ExecResult<RawInputEvent> {
+    let metadata = windows_key_metadata(key).ok_or_else(|| {
+        ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "key has no Windows virtual-key representation")
+    })?;
+    let (vk, scan, extended) = (metadata.virtual_key, metadata.scan_code, metadata.extended);
+    let mut flags = if up { KEYEVENTF_KEYUP_ } else { 0 };
+    if scan != 0 {
+        flags |= KEYEVENTF_SCANCODE_;
+    }
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY_;
+    }
+    Ok(RawInputEvent::Keyboard { vk, scan, flags, extra: MKMACRO_EXTRA_INFO })
+}
+
+pub(crate) fn checked_tap_key(key: &MkKey) -> Option<u16> {
+    if matches!(key, MkKey::RawVirtualKey { .. }) { return None; }
+    let vk = windows_key_metadata(key)?.virtual_key;
+    // Restrict taps to editing, navigation and printable keys. Shell, media,
+    // modifier, and function keys have effects outside the focused editor.
+    matches!(vk, 0x08 | 0x0D | 0x20..=0x28 | 0x2D..=0x2E | 0x30..=0x39
+        | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+        .then_some(vk)
+}
+
+pub(crate) type KeyboardRunGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub(crate) struct CheckedKeyboardInput<S = SystemInputSink> {
+    backend: Win32InputBackend<S>,
+    current: KeyboardRunGuard,
+    control: Arc<super::RunControl>,
+    keys_clear: fn(Option<u16>) -> bool,
+}
+
+impl CheckedKeyboardInput {
+    pub(crate) fn system(current: KeyboardRunGuard, control: Arc<super::RunControl>) -> Self {
+        Self {
+            backend: Win32InputBackend::system(LiveInputOptIn::production()),
+            current,
+            control,
+            keys_clear: keyboard_keys_clear,
+        }
+    }
+}
+
+impl<S: InputSink> CheckedKeyboardInput<S> {
+    fn check_submission(&self, key: Option<u16>) -> ExecResult {
+        self.control.checkpoint()?;
+        if !(self.current)() {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed."));
+        }
+        if !(self.keys_clear)(key) {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InputRejected, "Release the held keys and run the macro again."));
+        }
+        self.control.checkpoint()
+    }
+}
+
+fn keyboard_keys_clear(key: Option<u16>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        [0x10, 0x11, 0x12, 0x5B, 0x5C].into_iter().chain(key)
+            .all(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } >= 0)
+    }
+    #[cfg(not(windows))]
+    { let _ = key; false }
+}
+
+fn unsupported_checked_input<T>() -> ExecResult<T> {
+    Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "This action is outside checked keyboard playback."))
+}
+
+impl<S: InputSink> InputBackend for CheckedKeyboardInput<S> {
+    fn key_down(&self, _: &MkKey) -> ExecResult { unsupported_checked_input() }
+    fn key_up(&self, _: &MkKey) -> ExecResult { unsupported_checked_input() }
+    fn button_down(&self, _: MkMouseButton) -> ExecResult { unsupported_checked_input() }
+    fn button_up(&self, _: MkMouseButton) -> ExecResult { unsupported_checked_input() }
+    fn move_mouse(&self, _: MkPoint) -> ExecResult { unsupported_checked_input() }
+    fn cursor_position(&self) -> ExecResult<MkPoint> { unsupported_checked_input() }
+    fn scroll(&self, _: MkMouseScrollAxis, _: i32) -> ExecResult { unsupported_checked_input() }
+
+    fn paired_key_press(&self, key: &MkKey) -> Option<ExecResult> {
+        Some(checked_tap_key(key).map_or_else(unsupported_checked_input, |vk| {
+            self.check_submission(Some(vk))?;
+            self.backend.tap(key)
+        }))
+    }
+
+    fn text(&self, payload: &MkTextPayload) -> ExecResult {
+        if payload.mode != MkTextMode::Type { return unsupported_checked_input(); }
+        for letter in payload.text.chars() {
+            self.check_submission(None)?;
+            self.backend.unicode_text(letter.encode_utf8(&mut [0; 4]))?;
+        }
+        Ok(())
     }
 }
 impl<S: InputSink> InputBackend for Win32InputBackend<S> {
@@ -507,6 +570,52 @@ mod tests {
                 extra: MKMACRO_EXTRA_INFO,
             }]
         );
+    }
+
+    #[test]
+    fn checked_keyboard_stops_typing_on_focus_drift_and_rejects_held_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sink = Sink::default();
+        let samples = Arc::new(AtomicUsize::new(0));
+        let current = samples.clone();
+        let input = CheckedKeyboardInput {
+            backend: Win32InputBackend::with_sink(&sink),
+            current: Arc::new(move || current.fetch_add(1, Ordering::SeqCst) == 0),
+            control: Arc::new(super::super::RunControl::default()),
+            keys_clear: |_| true,
+        };
+        let error = input.text(&MkTextPayload { text: "A😀".into(), mode: MkTextMode::Type }).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::InvalidTarget);
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
+
+        let input = CheckedKeyboardInput {
+            current: Arc::new(|| true), keys_clear: |_| false, ..input
+        };
+        let error = input.paired_key_press(&MkKey::Character("A".into())).unwrap().unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::InputRejected);
+        assert_eq!(sink.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn checked_keyboard_partial_tap_releases_only_its_accepted_down() {
+        let sink = PartialUnicodeSink::default();
+        let control = Arc::new(super::super::RunControl::default());
+        let input = CheckedKeyboardInput {
+            backend: Win32InputBackend::with_sink(&sink),
+            current: Arc::new(|| true),
+            control: control.clone(),
+            keys_clear: |_| true,
+        };
+        let key = MkKey::Character("A".into());
+        let error = input.paired_key_press(&key).unwrap().unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::InputRejected);
+        assert_eq!(*sink.calls.lock().unwrap(), vec![
+            vec![keyboard_event(&key, false).unwrap(), keyboard_event(&key, true).unwrap()],
+            vec![keyboard_event(&key, true).unwrap()],
+        ]);
+        control.stop();
+        assert_eq!(input.paired_key_press(&key).unwrap().unwrap_err().kind, DiagnosticKind::Cancelled);
+        assert_eq!(sink.calls.lock().unwrap().len(), 2);
     }
     #[test]
     fn x2_data_and_flags() {

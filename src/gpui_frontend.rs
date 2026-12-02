@@ -16655,10 +16655,17 @@ struct RootVisibility {
     retired: Arc<AtomicBool>,
     window_search_update: Arc<AtomicBool>,
     snippet_origin: Arc<Mutex<Option<(u64, multi_launcher::active_window::ExternalForegroundWindow)>>>,
+    mkmacro_keyboard_origin: Arc<Mutex<Option<MacroKeyboardReveal>>>,
     #[cfg(windows)]
     request_sender: Arc<Mutex<Option<Sender<()>>>>,
     #[cfg(windows)]
     requested_visible: Arc<Mutex<Option<RootVisibilityRequest>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MacroKeyboardReveal {
+    revision: u64,
+    target: multi_launcher::active_window::ExternalKeyboardTarget,
 }
 
 enum RootVisibilityRequest {
@@ -17219,6 +17226,7 @@ impl RootVisibility {
             retired: Arc::new(AtomicBool::new(false)),
             window_search_update: Arc::new(AtomicBool::new(false)),
             snippet_origin: Arc::new(Mutex::new(None)),
+            mkmacro_keyboard_origin: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
             request_sender: Arc::new(Mutex::new(None)),
             #[cfg(windows)]
@@ -17494,6 +17502,7 @@ impl RootVisibility {
             .wrapping_add(1)
             .max(1);
         self.visible.store(visible, Ordering::Release);
+        if let Ok(mut origin) = self.mkmacro_keyboard_origin.lock() { *origin = None; }
         (revision, visible)
     }
 
@@ -19906,6 +19915,12 @@ pub(crate) fn run_foundation_window(
                     }
 
                     let foreground_before_transition = current_foreground_identity();
+                    let macro_keyboard_target = checked_hotkey_reveal
+                        .then_some(foreground)
+                        .flatten()
+                        .filter(|source| Some(*source) == foreground_before_transition)
+                        .and_then(|source| multi_launcher::active_window::ExternalKeyboardTarget::capture(
+                            source.hwnd, source.process_id, source.thread_id));
                     let should_restore = !desired_visible
                         && foreground_before_transition == Some(native_window.identity);
                     let show_request_is_current = desired_visible
@@ -20353,6 +20368,17 @@ pub(crate) fn run_foundation_window(
                             .await;
                     }
                     if desired_visible && turn.current() && !turn.pending() && visibility.is_current(revision, true) {
+                        if root_activation_accepted && show_request_is_current && !was_visible
+                            && foreground == foreground_before_transition && return_target == foreground
+                            && current_foreground_identity() == Some(native_window.identity)
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && !visibility.has_current_visibility_request()
+                            && let Some(target) = macro_keyboard_target
+                            && let Ok(mut origin) = visibility.mkmacro_keyboard_origin.lock()
+                            && visibility.is_current(revision, true)
+                        {
+                            *origin = Some(MacroKeyboardReveal { revision, target });
+                        }
                         if let Ok(mut saved) = visibility.snippet_origin.lock() {
                             if !turn.current() || turn.pending() || !visibility.is_current(revision, true) { continue; }
                             if was_visible {

@@ -373,49 +373,78 @@ pub(crate) struct OwnedMacroRun {
     completion: mpsc::Receiver<OwnedMacroRunCompletion>,
 }
 
-/// Frozen, validated whole Delay macro from the editor's acknowledged save.
-pub struct PreparedDelayRun {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplicitRunKind { Delay, Keyboard }
+
+/// Frozen, validated whole macro from the editor's acknowledged save.
+pub struct PreparedExplicitRun {
     expected: super::MkMacro,
     program: super::MkCompiledProgram,
     baseline: super::MkMacroAuthoringBaseline,
+    kind: ExplicitRunKind,
 }
 
-impl PreparedDelayRun {
-    fn delay_macro(document: &super::MkMacroDocument, id: u64) -> ExecResult<&super::MkMacro> {
+impl PreparedExplicitRun {
+    pub fn required_kind(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        Self::classify(document, id).map(|(_, kind)| kind)
+    }
+
+    fn classify(document: &super::MkMacroDocument, id: u64) -> ExecResult<(&super::MkMacro, ExplicitRunKind)> {
         let mut matches = document.macros.iter().filter(|item| item.id == id);
         let Some(item) = matches.next().filter(|item| item.enabled) else {
             return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "Select an enabled macro."));
         };
         if matches.next().is_some() || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
             || !item.steps.iter().any(|step| step.enabled)
-            || !item.steps.iter().all(|step| matches!(step.action, super::MkAction::Delay(_))) {
-            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run currently requires a Delay-only macro with an enabled step and no parameters or outputs."));
+        {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run requires an enabled step and no parameters or outputs."));
         }
-        Ok(item)
+        let mut kind = ExplicitRunKind::Delay;
+        for step in &item.steps {
+            let supported = match &step.action {
+                super::MkAction::Delay(_) => continue,
+                super::MkAction::KeyPress(key) => super::input::checked_tap_key(key).is_some(),
+                super::MkAction::Text(text) => text.mode == super::MkTextMode::Type,
+                _ => false,
+            };
+            if !supported || !matches!(step.on_error, super::MkErrorPolicy::Stop) {
+                return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan,
+                    "Run supports Delay, editing key taps and Text Type. Keyboard steps must stop on error."));
+            }
+            if step.enabled { kind = ExplicitRunKind::Keyboard; }
+        }
+        Ok((item, kind))
     }
 
-    pub fn check_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<()> {
-        Self::delay_macro(document, id)?;
-        super::invocation::compile_invocation_program(document, &MkInvocation::new(id)).map(|_| ())
+    pub fn check_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<ExplicitRunKind> {
+        let (_, kind) = Self::classify(document, id)?;
+        super::invocation::compile_invocation_program(document, &MkInvocation::new(id)).map(|_| kind)
     }
 
     pub fn compile(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
         let document = baseline.document();
-        let expected = Self::delay_macro(document, id)?.clone();
+        let (expected, kind) = Self::classify(document, id)?;
         let program = super::invocation::compile_invocation_program(document, &MkInvocation::new(id))?;
-        Ok(Self { expected, program, baseline: baseline.clone() })
+        Ok(Self { expected: expected.clone(), program, baseline: baseline.clone(), kind })
     }
+
+    pub fn kind(&self) -> ExplicitRunKind { self.kind }
 }
 
-/// Completion and Stop authority for one exact explicit Delay run.
-pub struct ExplicitDelayRun(OwnedMacroRun);
+/// Completion and Stop authority for one exact explicit run.
+pub struct ExplicitRun(OwnedMacroRun);
 
-impl ExplicitDelayRun {
+impl ExplicitRun {
     pub fn id(&self) -> u64 { self.0.run_id() }
     pub fn stop(&self) -> bool { self.0.stop_if_current() }
     pub fn poll(&self) -> Result<Option<RuntimeState>, mpsc::TryRecvError> {
         self.0.try_completion().map(|completion| completion.map(|completion| completion.state))
     }
+}
+
+struct ExplicitKeyboardRun {
+    target: crate::active_window::ExternalKeyboardTarget,
+    current: super::input::KeyboardRunGuard,
 }
 
 impl OwnedMacroRun {
@@ -549,6 +578,7 @@ struct WorkerMessage {
     owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
     owned_start_gate: Option<Arc<OwnedRunStartGate>>,
     expected_authoring: Option<super::MkMacroAuthoringBaseline>,
+    keyboard: Option<ExplicitKeyboardRun>,
 }
 static RUNTIME_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 static NEXT_PREVIEW_TICKET: AtomicU64 = AtomicU64::new(1);
@@ -635,17 +665,27 @@ fn wait_on_test_barrier(slot: &Mutex<Option<Arc<TestWorkerBarrierInner>>>) {
 }
 
 impl MacroRuntime {
-    pub fn start_explicit_delay(self: &Arc<Self>, prepared: PreparedDelayRun) -> ExecResult<ExplicitDelayRun> {
+    pub fn start_explicit(self: &Arc<Self>, prepared: PreparedExplicitRun,
+        target: Option<crate::active_window::ExternalKeyboardTarget>,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ExecResult<ExplicitRun> {
+        let keyboard = match (prepared.kind(), target) {
+            (ExplicitRunKind::Delay, None) => None,
+            (ExplicitRunKind::Keyboard, Some(target)) if current() && target.is_current() => {
+                Some(ExplicitKeyboardRun { target, current: Arc::new(current) })
+            }
+            _ => return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "The macro keyboard target changed before Run.")),
+        };
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let start_gate = OwnedRunStartGate::new();
         let (result, run_id) = self.submit_command_with_owner(
             RuntimeCommand::Run(prepared.expected.id), Some(prepared.program), Some(vec![prepared.expected]),
-            Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), InvocationSource::MacroDialog,
+            Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), keyboard, InvocationSource::MacroDialog,
         );
         command_result(result)?;
         let run_id = run_id.ok_or_else(|| ExecutionDiagnostic::new(DiagnosticKind::RuntimeUnavailable, "Macro worker returned no run identity."))?;
         start_gate.transition(OWNED_RUN_STARTED);
-        Ok(ExplicitDelayRun(OwnedMacroRun { runtime: self.clone(), run_id, start_gate, completion }))
+        Ok(ExplicitRun(OwnedMacroRun { runtime: self.clone(), run_id, start_gate, completion }))
     }
     pub(crate) fn attach_inbox_macro(
         &self,
@@ -943,7 +983,7 @@ impl MacroRuntime {
         program: Option<super::MkCompiledProgram>,
         invocation_source: InvocationSource,
     ) -> CommandResult {
-        self.submit_command_with_owner(c, program, None, None, None, None, invocation_source)
+        self.submit_command_with_owner(c, program, None, None, None, None, None, invocation_source)
             .0
     }
 
@@ -955,6 +995,7 @@ impl MacroRuntime {
         owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
         owned_start_gate: Option<Arc<OwnedRunStartGate>>,
         expected_authoring: Option<super::MkMacroAuthoringBaseline>,
+        keyboard: Option<ExplicitKeyboardRun>,
         invocation_source: InvocationSource,
     ) -> (CommandResult, Option<u64>) {
         #[cfg(test)]
@@ -1168,6 +1209,7 @@ impl MacroRuntime {
                 owned_completion,
                 owned_start_gate,
                 expected_authoring,
+                keyboard,
             })
             .is_err()
         {
@@ -1327,6 +1369,7 @@ impl MacroRuntime {
             Some(completion_tx),
             Some(start_gate.clone()),
             None,
+            None,
             InvocationSource::HotFolder,
         );
         let run_id = match result {
@@ -1446,6 +1489,7 @@ impl MacroRuntime {
                             owned_completion: None,
                             owned_start_gate: None,
                             expected_authoring: None,
+                            keyboard: None,
                         })
                         .is_err()
                     {
@@ -1823,6 +1867,7 @@ fn worker_loop(
         owned_completion,
         owned_start_gate,
         expected_authoring,
+        keyboard,
     }) = rx.recv()
     {
         match command {
@@ -1855,6 +1900,7 @@ fn worker_loop(
                     owned_completion,
                     owned_start_gate,
                     expected_authoring,
+                    keyboard,
                 )
             }
         }
@@ -1955,6 +2001,7 @@ fn run_one(
     owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
     owned_start_gate: Option<Arc<OwnedRunStartGate>>,
     expected_authoring: Option<super::MkMacroAuthoringBaseline>,
+    keyboard: Option<ExplicitKeyboardRun>,
 ) {
     let RunRequest {
         macro_id: mid,
@@ -2128,7 +2175,16 @@ fn run_one(
             update_active_summary(shared, run_id, |summary| {
                 summary.mark_execution_started();
             });
-            let executor = Executor::new(backends.clone(), shared.control.clone());
+            let run_backends = if let Some(ExplicitKeyboardRun { target, current }) = keyboard {
+                let mut checked = Backends::unsupported();
+                checked.input = Arc::new(super::input::CheckedKeyboardInput::system(
+                    Arc::new(move || current() && target.is_current()), shared.control.clone(),
+                ));
+                checked
+            } else {
+                backends.clone()
+            };
+            let executor = Executor::new(run_backends, shared.control.clone());
             let options = match mode {
                 RuntimeRunMode::Normal => ExecutionOptions::normal(),
                 RuntimeRunMode::Debug => ExecutionOptions::debug(),
@@ -6268,18 +6324,36 @@ mod run_mode_tests {
     }
 
     #[test]
-    fn explicit_delay_admission_rejects_effectful_and_same_id_replacements() {
+    fn explicit_run_admission_rejects_unsupported_and_same_id_replacements() {
         let target = test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload::default()))]);
         let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target.clone()]);
         let runtime = Arc::new(runtime);
-        let prepared = PreparedDelayRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).unwrap();
+        let prepared = PreparedExplicitRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).unwrap();
         let mut changed = target;
         changed.steps[0].enabled = false;
-        changed.steps[0].action = MkAction::Text(MkTextPayload { text: "never delivered".into(), mode: MkTextMode::Type });
+        changed.steps[0].action = MkAction::Text(MkTextPayload { text: "never delivered".into(), mode: MkTextMode::Paste });
         changed.steps.push(step(2, MkAction::Delay(MkDelayPayload::default())));
         runtime.store.save(MkMacroDocument { macros: vec![changed], ..Default::default() }).unwrap();
-        assert!(PreparedDelayRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).is_err());
-        assert!(runtime.start_explicit_delay(prepared).is_err());
+        let replacement = runtime.store.authoring_baseline().unwrap();
+        assert!(PreparedExplicitRun::check_draft(replacement.document(), 701).is_err());
+        assert!(PreparedExplicitRun::compile(&replacement, 701).is_err());
+        assert!(runtime.start_explicit(prepared, None, || true).is_err());
+        assert!(runtime.shared.admission.lock().unwrap().is_none());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn explicit_keyboard_plan_requires_an_independent_target_before_admission() {
+        let target = test_macro(701, true, vec![
+            step(1, MkAction::KeyPress(crate::mkmacro::MkKey::Character("a".into()))),
+            step(2, MkAction::Text(MkTextPayload { text: "never delivered".into(), mode: MkTextMode::Type })),
+        ]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target]);
+        let runtime = Arc::new(runtime);
+        let baseline = runtime.store.authoring_baseline().unwrap();
+        assert_eq!(PreparedExplicitRun::check_draft(baseline.document(), 701).unwrap(), ExplicitRunKind::Keyboard);
+        let prepared = PreparedExplicitRun::compile(&baseline, 701).unwrap();
+        assert!(runtime.start_explicit(prepared, None, || true).is_err());
         assert!(runtime.shared.admission.lock().unwrap().is_none());
         assert!(backend.events().is_empty());
     }
@@ -6291,10 +6365,10 @@ mod run_mode_tests {
         let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![quick, long]);
         let runtime = Arc::new(runtime);
         let document = runtime.store.authoring_baseline().unwrap();
-        let first = runtime.start_explicit_delay(PreparedDelayRun::compile(&document, 701).unwrap()).unwrap();
+        let first = runtime.start_explicit(PreparedExplicitRun::compile(&document, 701).unwrap(), None, || true).unwrap();
         assert_eq!(first.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
         let barrier = runtime.install_test_worker_barrier();
-        let second = runtime.start_explicit_delay(PreparedDelayRun::compile(&document, 702).unwrap()).unwrap();
+        let second = runtime.start_explicit(PreparedExplicitRun::compile(&document, 702).unwrap(), None, || true).unwrap();
         barrier.wait_until_blocked();
         assert_ne!(first.id(), second.id());
         assert_eq!(second.poll(), Ok(None));
@@ -6316,7 +6390,7 @@ mod run_mode_tests {
         let fake = Arc::new(FakeBackend::default());
         let runtime = Arc::new(MacroRuntime::new(store.clone(), fake.clone().backends()));
         let barrier = runtime.install_test_worker_barrier();
-        let run = runtime.start_explicit_delay(PreparedDelayRun::compile(&baseline, 701).unwrap()).unwrap();
+        let run = runtime.start_explicit(PreparedExplicitRun::compile(&baseline, 701).unwrap(), None, || true).unwrap();
         barrier.wait_until_blocked();
         let mut changed = saved.as_ref().clone();
         changed.macros[0].name = "External same-ID Delay update".into();

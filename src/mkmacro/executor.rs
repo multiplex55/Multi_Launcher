@@ -247,6 +247,10 @@ pub trait InputBackend: Send + Sync {
     }
     fn key_down(&self, key: &MkKey) -> ExecResult;
     fn key_up(&self, key: &MkKey) -> ExecResult;
+    /// An input-limited backend may submit the tap as a checked pair.
+    fn paired_key_press(&self, _key: &MkKey) -> Option<ExecResult> {
+        None
+    }
     fn button_down(&self, button: MkMouseButton) -> ExecResult;
     fn button_up(&self, button: MkMouseButton) -> ExecResult;
     fn move_mouse(&self, point: MkPoint) -> ExecResult;
@@ -4740,8 +4744,12 @@ impl Executor {
             MkAction::KeyDown(k) => g.down_key(k),
             MkAction::KeyUp(k) => g.up_key(k),
             MkAction::KeyPress(k) => {
-                g.down_key(k)?;
-                g.up_key(k)
+                if let Some(result) = self.backends.input.paired_key_press(k) {
+                    result
+                } else {
+                    g.down_key(k)?;
+                    g.up_key(k)
+                }
             }
             MkAction::Hotkey(keys) => g.hotkey(keys),
             MkAction::Text(p) => {

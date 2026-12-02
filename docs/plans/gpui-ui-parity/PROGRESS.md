@@ -272,3 +272,5 @@ P1.08 MkMacro now has retained common step fields in the table and Delay editor.
 P1.08 MkMacro now authors Key Press, Key Down and Key Up in the retained Action Editor. Windows verified native picker selection, exact draft behavior, and byte-identical stock Save and cold readback. Stage 2 continues with multiline Text authoring next. [Checkpoint](CHECKPOINTS.md#p108-retained-mkmacro-single-key-authoring)
 
 P1.08 MkMacro now authors multiline Text with exact Type/Paste mode. Windows verified native selection transfer and exact stock Save and cold readback. Stage 2 continues with an exact target handoff for ordinary effectful Run next. [Checkpoint](CHECKPOINTS.md#p108-retained-mkmacro-text-authoring)
+
+P1.08 MkMacro now admits checked Key Press and Text Type execution for a supported standard Edit target using the shared runtime. Fake-input tests and the native Delay/refusal regression passed. MkMacro remains Stage 2 pending isolated positive input replay and broader original acceptance. [Checkpoint](CHECKPOINTS.md#p108-checked-mkmacro-keyboard-run-and-exact-target-handback)

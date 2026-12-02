@@ -14,6 +14,99 @@ impl ExternalForegroundWindow {
     }
 }
 
+/// Exact native keyboard destination, captured while it is already in the
+/// foreground. The initial checked path accepts standard Windows Edit controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalKeyboardTarget {
+    hwnd: usize,
+    process: u32,
+    thread: u32,
+    focus: usize,
+}
+
+impl ExternalKeyboardTarget {
+    pub fn capture(hwnd: usize, process: u32, thread: u32) -> Option<Self> {
+        observe_keyboard_target(hwnd, process, thread)
+    }
+
+    pub fn window(self) -> (usize, u32, u32) {
+        (self.hwnd, self.process, self.thread)
+    }
+
+    pub fn is_current(self) -> bool {
+        observe_keyboard_target(self.hwnd, self.process, self.thread) == Some(self)
+    }
+}
+
+#[cfg(windows)]
+fn observe_keyboard_target(hwnd: usize, process: u32, thread: u32) -> Option<ExternalKeyboardTarget> {
+    use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, GetLastError, HWND, LPARAM, SetLastError, WPARAM},
+        UI::Controls::EM_GETPASSWORDCHAR,
+        UI::WindowsAndMessaging::{
+            ES_PASSWORD, ES_READONLY, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor,
+            GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
+            GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+            SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+        },
+        UI::Input::KeyboardAndMouse::IsWindowEnabled,
+    };
+    let root = HWND(hwnd as *mut _);
+    if hwnd == 0 || process == 0 || thread == 0 || process == std::process::id()
+        || unsafe { GetForegroundWindow() } != root
+    {
+        return None;
+    }
+    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err()
+        || info.hwndActive != root || info.hwndFocus.0.is_null()
+    {
+        return None;
+    }
+    let focus = info.hwndFocus;
+    let exact = |window: HWND| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) == thread
+            && pid == process && IsWindow(window).as_bool()
+            && IsWindowVisible(window).as_bool() && IsWindowEnabled(window).as_bool() }
+    };
+    if !exact(root) || !exact(focus) || unsafe { GetAncestor(focus, GA_ROOT) } != root {
+        return None;
+    }
+    let mut class = [0u16; 256];
+    if unsafe { GetClassNameW(focus, &mut class) } != 4
+        || class[..4] != [b'E' as u16, b'd' as u16, b'i' as u16, b't' as u16]
+    {
+        return None;
+    }
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let style = unsafe { GetWindowLongPtrW(focus, GWL_STYLE) };
+    if (style == 0 && unsafe { GetLastError() } != ERROR_SUCCESS)
+        || style as u32 & (ES_PASSWORD | ES_READONLY) as u32 != 0
+    {
+        return None;
+    }
+    // A control can set a masking character after creation. Query the
+    // standard Edit message with a timeout and no cross-process pointers.
+    let mut mask = 0;
+    let queried = unsafe { SendMessageTimeoutW(
+        focus, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 20, Some(&mut mask),
+    ) };
+    if queried.0 == 0 || mask != 0 || unsafe { GetForegroundWindow() } != root
+        || unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err()
+        || info.hwndActive != root || info.hwndFocus != focus
+    {
+        return None;
+    }
+    Some(ExternalKeyboardTarget { hwnd, process, thread, focus: focus.0 as usize })
+}
+
+#[cfg(not(windows))]
+fn observe_keyboard_target(_: usize, _: u32, _: u32) -> Option<ExternalKeyboardTarget> {
+    None
+}
+
 pub enum ForegroundWindowObservation {
     External(ExternalForegroundWindow),
     Launcher,
