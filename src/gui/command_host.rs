@@ -401,14 +401,11 @@ impl DialogCommandHost for LauncherApp {
         if self.snippet_prompt_dialog.is_open() {
             return Err("Paste sequence could not be prepared: SequenceAlreadyActive".to_owned());
         }
-        let snapshot = crate::paste_sequence::SequenceStore::new(
+        let sequence = crate::paste_sequence::SequenceStore::new(
             self.paste_sequence_dialog.sequence_store_path(),
         )
-        .load()
-        .map_err(|error| format!("Saved sequence could not be loaded: {error}"))?;
-        let sequence = snapshot
-            .sequence(id)
-            .cloned()
+        .load_sequence(id)
+        .map_err(|error| format!("Saved sequence could not be loaded: {error}"))?
             .ok_or_else(|| "Saved sequence no longer exists.".to_owned())?;
         let (requires_snippets, requires_history) = sequence_source_requirements(&sequence);
         let snippets = if requires_snippets {

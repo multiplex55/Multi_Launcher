@@ -784,6 +784,11 @@ impl SequenceStore {
         })
     }
 
+    /// Resolve a stable ID against the current persisted document.
+    pub fn load_sequence(&self, id: SequenceId) -> Result<Option<Sequence>, SequenceStoreError> {
+        Ok(self.load()?.sequence(id).cloned())
+    }
+
     /// Commit an explicitly edited snapshot after checking that its source
     /// revision is still current. Writes use the shared atomic JSON boundary.
     pub fn commit(&self, snapshot: &mut SequenceSnapshot) -> Result<(), SequenceStoreError> {

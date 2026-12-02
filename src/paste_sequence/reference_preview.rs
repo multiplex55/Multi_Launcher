@@ -1,9 +1,11 @@
 //! Explicit, read-only draft Preview with an opaque parameter continuation.
 use super::{
-    PlaybackMode, PreparedSequenceRun, PreparedStepKind, SequenceDraft, SequenceInvocationContext,
-    SequencePreflight, SequencePreflightError, Step, map_template_error,
+    PASTE_SEQUENCES_FILE, PlaybackMode, PreparedSequenceRun, PreparedStepKind, SequenceDraft,
+    SequenceId, SequenceInvocationContext, SequencePreflight, SequencePreflightError, SequenceStore,
+    SequenceStoreError, Step, map_template_error,
 };
 use crate::common::persistence::LoadState;
+use crate::platform::app_data::AppDataRoot;
 use crate::plugins::{
     clipboard::{CLIPBOARD_FILE, load_history_typed},
     snippet_template::RenderIssueKind,
@@ -11,6 +13,8 @@ use crate::plugins::{
 };
 use crate::snippet_prompt::{PromptIssue, PromptIssueKind, preview_prepared};
 use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
 
 pub enum ReferencePreview {
     Prompt(ReferencePreviewPrompt),
@@ -68,6 +72,7 @@ pub enum ReferencePromptBody {
 pub struct ReferencePreviewPrompt {
     flow: SequencePreflight,
     body_withheld: bool,
+    source_root: Option<AppDataRoot>,
 }
 
 pub struct ReferencePromptSubmissionError {
@@ -82,6 +87,60 @@ pub fn begin_reference_sequence_preview(
     context: SequenceInvocationContext,
 ) -> Result<ReferencePreview, &'static str> {
     begin_using(draft, context, PreviewSources::read).map_err(SequencePreflightError::message)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRunPresentation {
+    pub id: SequenceId,
+    pub name: String,
+}
+
+pub struct SavedRunPreparation {
+    pub presentation: SavedRunPresentation,
+    pub preflight: ReferencePreview,
+}
+
+#[derive(Debug)]
+pub enum SavedRunPreparationError {
+    Store(SequenceStoreError),
+    Missing,
+    Preflight(&'static str),
+}
+
+impl fmt::Display for SavedRunPreparationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => write!(formatter, "Saved sequence could not be loaded: {error}"),
+            Self::Missing => formatter.write_str("Saved sequence no longer exists."),
+            Self::Preflight(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SavedRunPreparationError {}
+
+/// Resolve and freeze the exact saved sequence on the caller's read worker.
+/// The invocation context has already been captured by the accepting frontend.
+pub fn begin_saved_reference_sequence_preview(
+    root: &AppDataRoot,
+    id: SequenceId,
+    context: SequenceInvocationContext,
+) -> Result<SavedRunPreparation, SavedRunPreparationError> {
+    let sequence = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE))
+        .load_sequence(id)
+        .map_err(SavedRunPreparationError::Store)?
+        .ok_or(SavedRunPreparationError::Missing)?;
+    let mut preflight = begin_using(SequenceDraft::from_sequence(&sequence), context, |needs| {
+        PreviewSources::read_from(needs, Some(root))
+    })
+    .map_err(|error| SavedRunPreparationError::Preflight(error.message()))?;
+    if let ReferencePreview::Prompt(prompt) = &mut preflight {
+        prompt.source_root = Some(root.clone());
+    }
+    Ok(SavedRunPreparation {
+        presentation: SavedRunPresentation { id: sequence.id, name: sequence.name },
+        preflight,
+    })
 }
 
 impl ReferencePreviewPrompt {
@@ -153,7 +212,8 @@ impl ReferencePreviewPrompt {
         self,
         values: &HashMap<String, String>,
     ) -> Result<ReferencePreview, ReferencePromptSubmissionError> {
-        self.submit_using(values, PreviewSources::read)
+        let source_root = self.source_root.clone();
+        self.submit_using(values, |needs| PreviewSources::read_from(needs, source_root.as_ref()))
     }
 
     fn submit_using(
@@ -212,8 +272,13 @@ struct PreviewSources {
 
 impl PreviewSources {
     fn read(needs: SourceNeeds) -> Result<Self, SequencePreflightError> {
+        Self::read_from(needs, None)
+    }
+
+    fn read_from(needs: SourceNeeds, root: Option<&AppDataRoot>) -> Result<Self, SequencePreflightError> {
+        let source = |file: &str| root.map_or_else(|| PathBuf::from(file), |root| root.path().join(file));
         let snippets = if needs.snippets {
-            match load_snippets_for_reload(SNIPPETS_FILE)
+            match load_snippets_for_reload(source(SNIPPETS_FILE))
                 .map_err(|_| SequencePreflightError::SnippetsUnavailable)?
             {
                 LoadState::Loaded(entries) => entries,
@@ -223,7 +288,7 @@ impl PreviewSources {
             Vec::new()
         };
         let history = if needs.history {
-            match load_history_typed(CLIPBOARD_FILE)
+            match load_history_typed(source(CLIPBOARD_FILE))
                 .map_err(|_| SequencePreflightError::HistoryUnavailable)?
             {
                 LoadState::Loaded(entries) => entries,
@@ -258,6 +323,7 @@ fn begin_using(
     } else {
         Ok(ReferencePreview::Prompt(ReferencePreviewPrompt {
             flow,
+            source_root: None,
             body_withheld: false,
         }))
     }
@@ -301,6 +367,63 @@ mod tests {
     use crate::plugins::snippets::{SnippetEntry, SnippetFieldDefinition, SnippetInputKind};
     use crate::snippet_prompt::PromptIssueKind;
     use std::collections::HashMap;
+
+    #[test]
+    fn named_saved_preparation_resolves_fresh_id_and_rechecks_prompt_sources_without_writing() {
+        use super::{SavedRunPreparationError, begin_saved_reference_sequence_preview};
+        use crate::paste_sequence::{PASTE_SEQUENCES_FILE, SequenceStore};
+        use crate::platform::app_data::AppDataRoot;
+        use crate::plugins::snippets::SNIPPETS_FILE;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(directory.path());
+        let sequences_path = root.path().join(PASTE_SEQUENCES_FILE);
+        let snippets_path = root.path().join(SNIPPETS_FILE);
+        let store = SequenceStore::new(&sequences_path);
+        let mut snapshot = store.load().unwrap();
+        let id = snapshot.upsert(SequenceDraft::new(
+            "Previously shown", vec![Step::LiteralText { text: "old step".into() }],
+        )).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let shown = snapshot.saved_sequence_catalog();
+
+        let mut saved = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        saved.name = "Current saved name".into();
+        saved.steps = vec![snippet_step("recipient"), Step::LiteralText { text: "current saved tail".into() }];
+        snapshot.upsert(saved).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let mut unsaved = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        unsaved.name = "Unsaved editor".into();
+        unsaved.steps.clear();
+        let bytes = std::fs::read(&sequences_path).unwrap();
+        let entry = snippet("recipient", true);
+        let snippets = serde_json::to_vec(&[entry.clone()]).unwrap();
+        std::fs::write(&snippets_path, &snippets).unwrap();
+
+        let result = begin_saved_reference_sequence_preview(&root, shown.sequences[0].id, context()).unwrap();
+        assert_eq!(result.presentation.id, id);
+        assert_eq!(result.presentation.name, "Current saved name");
+        assert_ne!(result.presentation.name, unsaved.name);
+        let prompt = prompt(result.preflight);
+        assert_eq!(prompt.describe().fields[0].label, "Recipient");
+        let values = HashMap::from([("name".into(), "Ada".into())]);
+        assert!(matches!(prompt.preview(&values).unwrap().body, ReferencePromptBody::Hidden));
+
+        let mut changed = entry;
+        changed.text = "changed secret {{name}}".into();
+        std::fs::write(&snippets_path, serde_json::to_vec(&[changed]).unwrap()).unwrap();
+        let Err(rejected) = prompt.submit(&values) else { panic!("expected the current source check"); };
+        std::fs::write(&snippets_path, &snippets).unwrap();
+        let Ok(ReferencePreview::Ready(ready)) = rejected.prompt.submit(&values) else { panic!("expected reusable exact prompt"); };
+        assert!(ready.playback.is_some());
+        assert!(matches!(ready.steps.as_slice(), [ReferencePreviewStep::HiddenSnippet, ReferencePreviewStep::Literal(tail)] if tail == "current saved tail"));
+        assert_eq!(std::fs::read(&sequences_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&snippets_path).unwrap(), snippets);
+
+        assert!(snapshot.remove(id));
+        store.commit(&mut snapshot).unwrap();
+        assert!(matches!(begin_saved_reference_sequence_preview(&root, id, context()), Err(SavedRunPreparationError::Missing)));
+    }
 
     fn context() -> SequenceInvocationContext {
         let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05+00:00").unwrap();
