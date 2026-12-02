@@ -4,24 +4,33 @@ use multi_launcher::mkmacro::{
     keyboard::{display_name, key_inventory, key_validation_error},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Delay,
     Press,
     Down,
     Up,
+    Hotkey,
     Text,
 }
 
 impl Kind {
-    pub const ALL: [Self; 5] = [Self::Delay, Self::Press, Self::Down, Self::Up, Self::Text];
+    pub const ALL: [Self; 6] = [
+        Self::Delay,
+        Self::Press,
+        Self::Down,
+        Self::Up,
+        Self::Hotkey,
+        Self::Text,
+    ];
     pub fn index(self) -> usize {
         match self {
             Self::Delay => 0,
             Self::Press => 1,
             Self::Down => 2,
             Self::Up => 3,
-            Self::Text => 4,
+            Self::Hotkey => 4,
+            Self::Text => 5,
         }
     }
     pub fn name(self) -> &'static str {
@@ -30,6 +39,7 @@ impl Kind {
             Self::Press => "Key Press",
             Self::Down => "Key Down",
             Self::Up => "Key Up",
+            Self::Hotkey => "Hotkey",
             Self::Text => "Text",
         }
     }
@@ -39,6 +49,7 @@ impl Kind {
             MkAction::KeyPress(_) => Some(Self::Press),
             MkAction::KeyDown(_) => Some(Self::Down),
             MkAction::KeyUp(_) => Some(Self::Up),
+            MkAction::Hotkey(_) => Some(Self::Hotkey),
             MkAction::Text(_) => Some(Self::Text),
             _ => None,
         }
@@ -49,6 +60,7 @@ impl Kind {
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
+            Self::Hotkey => MkAction::Hotkey(vec![MkKey::Control, MkKey::Character("C".into())]),
             Self::Text => MkAction::Text(MkTextPayload {
                 text: String::new(),
                 mode: MkTextMode::Type,
@@ -77,6 +89,11 @@ pub(super) enum Payload {
         picker: bool,
         extended: bool,
     },
+    Hotkey {
+        keys: Vec<MkKey>,
+        picker: bool,
+        extended: bool,
+    },
     Text(MkTextPayload),
 }
 
@@ -97,6 +114,11 @@ impl Payload {
                     extended,
                 }
             }
+            MkAction::Hotkey(keys) => Self::Hotkey {
+                keys,
+                picker: false,
+                extended: false,
+            },
             MkAction::Text(payload) => Self::Text(payload),
             _ => return None,
         })
@@ -114,6 +136,7 @@ impl Payload {
                 ..
             } => vec![String::new(), format!("{vk:X}"), format!("{scan_code:X}")],
             Self::Key { .. } => vec![String::new(); 3],
+            Self::Hotkey { .. } => vec![String::new(); 3],
             Self::Text(_) => Vec::new(),
         }
     }
@@ -131,9 +154,12 @@ impl Payload {
                     Kind::Press => MkAction::KeyPress(key.clone()),
                     Kind::Down => MkAction::KeyDown(key.clone()),
                     Kind::Up => MkAction::KeyUp(key.clone()),
-                    Kind::Delay | Kind::Text => return Err("The action type changed."),
+                    Kind::Delay | Kind::Hotkey | Kind::Text => {
+                        return Err("The action type changed.");
+                    }
                 })
             }
+            Self::Hotkey { keys, .. } => Ok(MkAction::Hotkey(keys.clone())),
             Self::Text(_) => Err("The Text editor is unavailable."),
         }
     }
@@ -146,6 +172,22 @@ impl Payload {
             text: value.to_owned(),
             mode: original.mode.clone(),
         }))
+    }
+}
+
+pub(super) fn toggle_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
+    if let Some(index) = keys.iter().position(|current| current == &key) {
+        if keys.len() > 1 {
+            keys.remove(index);
+        }
+    } else {
+        keys.push(key);
+    }
+}
+
+pub(super) fn append_hotkey_key(keys: &mut Vec<MkKey>, key: MkKey) {
+    if !keys.contains(&key) {
+        keys.push(key);
     }
 }
 
@@ -190,7 +232,8 @@ pub(super) fn matching_keys(query: &str) -> Vec<(usize, MkKey, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Kind, MkAction, MkKey, MkTextMode, MkTextPayload, Payload, matching_keys, raw_key,
+        Kind, MkAction, MkKey, MkTextMode, MkTextPayload, Payload, append_hotkey_key,
+        matching_keys, raw_key, toggle_hotkey_key,
     };
 
     #[test]
@@ -233,7 +276,7 @@ mod tests {
                 Kind::Press => MkAction::KeyPress(raw),
                 Kind::Down => MkAction::KeyDown(raw),
                 Kind::Up => MkAction::KeyUp(raw),
-                Kind::Delay | Kind::Text => unreachable!(),
+                Kind::Delay | Kind::Hotkey | Kind::Text => unreachable!(),
             };
             let editor = Payload::from_action(action.clone()).unwrap();
             assert_eq!(editor.compose(["", "0", "0"]).unwrap(), action);
@@ -244,6 +287,60 @@ mod tests {
             matching_keys("NUMPAD")
                 .iter()
                 .any(|(_, key, _)| *key == MkKey::Numpad(0))
+        );
+    }
+
+    #[test]
+    fn mkmacro_hotkey_draft_preserves_stock_default_order_toggle_and_empty_chord() {
+        let default = Kind::Hotkey.default_action();
+        assert_eq!(Kind::of(&default), Some(Kind::Hotkey));
+        assert_eq!(Kind::ALL[4], Kind::Hotkey);
+        assert_eq!(
+            default,
+            MkAction::Hotkey(vec![MkKey::Control, MkKey::Character("C".into())])
+        );
+        assert_eq!(
+            Payload::from_action(default.clone())
+                .unwrap()
+                .compose(["", "", ""])
+                .unwrap(),
+            default
+        );
+        let Payload::Hotkey { keys, .. } = Payload::from_action(default).unwrap() else {
+            panic!("Hotkey should open in the retained Hotkey editor")
+        };
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("C".into())]);
+
+        let mut keys = keys;
+        toggle_hotkey_key(&mut keys, MkKey::Character("V".into()));
+        assert_eq!(
+            keys,
+            vec![
+                MkKey::Control,
+                MkKey::Character("C".into()),
+                MkKey::Character("V".into()),
+            ]
+        );
+        toggle_hotkey_key(&mut keys, MkKey::Character("C".into()));
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
+        toggle_hotkey_key(&mut keys, MkKey::Control);
+        assert_eq!(keys, vec![MkKey::Control, MkKey::Character("V".into())]);
+        let raw = raw_key("A3", "1D", true).unwrap();
+        append_hotkey_key(&mut keys, raw.clone());
+        append_hotkey_key(&mut keys, raw.clone());
+        assert_eq!(
+            keys,
+            vec![MkKey::Control, MkKey::Character("V".into()), raw]
+        );
+
+        let empty = Payload::Hotkey {
+            keys: Vec::new(),
+            picker: true,
+            extended: false,
+        };
+        assert_eq!(
+            empty.compose(["", "", ""]).unwrap(),
+            MkAction::Hotkey(Vec::new())
         );
     }
 }

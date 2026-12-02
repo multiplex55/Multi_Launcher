@@ -1223,6 +1223,13 @@ impl Manager {
                     "Key Up",
                     multi_launcher::mkmacro::keyboard::display_name(key),
                 ),
+                MkAction::Hotkey(keys) => (
+                    "Hotkey",
+                    keys.iter()
+                        .map(multi_launcher::mkmacro::keyboard::display_name)
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                ),
                 MkAction::Text(payload) => {
                     use multi_launcher::mkmacro::MkTextMode;
                     let mode = match payload.mode {

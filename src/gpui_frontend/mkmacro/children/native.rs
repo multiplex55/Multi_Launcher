@@ -326,7 +326,10 @@ impl Pane {
         if let Some(delay) = self.editor.as_mut() {
             delay.fields = adopted;
             delay.text = adopted_text;
-            if matches!(&delay.payload, action_draft::Payload::Key { .. }) {
+            if matches!(
+                &delay.payload,
+                action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
+            ) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }
         } else {

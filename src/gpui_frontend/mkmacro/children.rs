@@ -83,7 +83,7 @@ pub(in crate::gpui_frontend) struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
-    triggers: [FocusHandle; 5],
+    triggers: [FocusHandle; 6],
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
@@ -188,7 +188,10 @@ impl Pane {
             .chain([common.repeat.to_string(), common.delay.to_string()])
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
             .collect();
-        if matches!(&payload, action_draft::Payload::Key { .. }) {
+        if matches!(
+            &payload,
+            action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
+        ) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
         pane.editor = Some(Editor {
@@ -449,14 +452,27 @@ impl Pane {
         let Some(editor) = &self.editor else {
             return Empty.into_any_element();
         };
-        let action_draft::Payload::Key {
-            kind,
-            key,
-            picker,
-            extended,
-        } = &editor.payload
-        else {
-            return Empty.into_any_element();
+        let (kind_name, chord_label, picker, extended) = match &editor.payload {
+            action_draft::Payload::Key {
+                kind,
+                key,
+                picker,
+                extended,
+            } => (kind.name(), display_name(key), picker, extended),
+            action_draft::Payload::Hotkey {
+                keys,
+                picker,
+                extended,
+            } => (
+                action_draft::Kind::Hotkey.name(),
+                keys.iter()
+                    .map(display_name)
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+                picker,
+                extended,
+            ),
+            _ => return Empty.into_any_element(),
         };
         let enabled = self.interactive(cx);
         let mut section = div()
@@ -465,8 +481,8 @@ impl Pane {
             .flex_col()
             .items_start()
             .gap_2()
-            .child(Label::new(kind.name()).id("mkmacro-current-key-action"))
-            .child(Label::new(display_name(key)).id("mkmacro-current-key"))
+            .child(Label::new(kind_name).id("mkmacro-current-key-action"))
+            .child(Label::new(chord_label).id("mkmacro-current-key"))
             .child(
                 Button::new("mkmacro-key-picker")
                     .label("Key Picker")
@@ -478,9 +494,12 @@ impl Pane {
                         if !pane.interactive(cx) {
                             return;
                         }
-                        if let Some(editor) = pane.editor.as_mut()
-                            && let action_draft::Payload::Key { picker, .. } = &mut editor.payload
-                        {
+                        if let Some(editor) = pane.editor.as_mut() {
+                            let picker = match &mut editor.payload {
+                                action_draft::Payload::Key { picker, .. }
+                                | action_draft::Payload::Hotkey { picker, .. } => picker,
+                                _ => return,
+                            };
                             *picker = !*picker;
                             if *picker {
                                 editor.fields[0].focus_handle(cx).focus(window, cx);
@@ -511,7 +530,13 @@ impl Pane {
                         .flex_wrap()
                         .gap_1()
                         .children(keys.into_iter().map(|(index, choice, label)| {
-                            let selected = *key == choice;
+                            let selected = match &editor.payload {
+                                action_draft::Payload::Key { key, .. } => *key == choice,
+                                action_draft::Payload::Hotkey { keys, .. } => {
+                                    keys.contains(&choice)
+                                }
+                                _ => false,
+                            };
                             Button::new(("mkmacro-key-choice", index as u64))
                                 .label(label)
                                 .xsmall()
@@ -522,11 +547,19 @@ impl Pane {
                                     if !pane.interactive(cx) {
                                         return;
                                     }
-                                    if let Some(editor) = pane.editor.as_mut()
-                                        && let action_draft::Payload::Key { key, .. } =
-                                            &mut editor.payload
-                                    {
-                                        *key = choice.clone();
+                                    if let Some(editor) = pane.editor.as_mut() {
+                                        match &mut editor.payload {
+                                            action_draft::Payload::Key { key, .. } => {
+                                                *key = choice.clone();
+                                            }
+                                            action_draft::Payload::Hotkey { keys, .. } => {
+                                                action_draft::toggle_hotkey_key(
+                                                    keys,
+                                                    choice.clone(),
+                                                );
+                                            }
+                                            _ => return,
+                                        }
                                         editor.error = None;
                                         cx.notify();
                                     }
@@ -581,10 +614,14 @@ impl Pane {
                                 if !pane.interactive(cx) {
                                     return;
                                 }
-                                if let Some(editor) = pane.editor.as_mut()
-                                    && let action_draft::Payload::Key { extended, .. } =
-                                        &mut editor.payload
-                                {
+                                if let Some(editor) = pane.editor.as_mut() {
+                                    let extended = match &mut editor.payload {
+                                        action_draft::Payload::Key { extended, .. }
+                                        | action_draft::Payload::Hotkey { extended, .. } => {
+                                            extended
+                                        }
+                                        _ => return,
+                                    };
                                     *extended = !*extended;
                                     cx.notify();
                                 }
@@ -602,16 +639,22 @@ impl Pane {
                                 let Some(editor) = pane.editor.as_mut() else {
                                     return;
                                 };
-                                let action_draft::Payload::Key { key, extended, .. } =
-                                    &mut editor.payload
-                                else {
-                                    return;
+                                let extended = match &mut editor.payload {
+                                    action_draft::Payload::Key { extended, .. }
+                                    | action_draft::Payload::Hotkey { extended, .. } => *extended,
+                                    _ => return,
                                 };
                                 let vk = editor.fields[1].read(cx).value();
                                 let scan = editor.fields[2].read(cx).value();
-                                match action_draft::raw_key(vk.as_str(), scan.as_str(), *extended) {
+                                match action_draft::raw_key(vk.as_str(), scan.as_str(), extended) {
                                     Ok(raw) => {
-                                        *key = raw;
+                                        match &mut editor.payload {
+                                            action_draft::Payload::Key { key, .. } => *key = raw,
+                                            action_draft::Payload::Hotkey { keys, .. } => {
+                                                action_draft::append_hotkey_key(keys, raw);
+                                            }
+                                            _ => return,
+                                        }
                                         editor.error = None;
                                     }
                                     Err(error) => editor.error = Some(error.into()),
@@ -890,6 +933,7 @@ impl Pane {
             && matches!(
                 editor.payload,
                 action_draft::Payload::Key { picker: true, .. }
+                    | action_draft::Payload::Hotkey { picker: true, .. }
             )
         {
             editor.fields[0].focus_handle(cx).focus(window, cx);
@@ -1213,7 +1257,11 @@ impl Render for Pane {
                     && !window.has_active_dialog(cx)
                 {
                     if let Some(editor) = pane.editor.as_mut()
-                        && let action_draft::Payload::Key { picker, .. } = &mut editor.payload
+                        && let Some(picker) = match &mut editor.payload {
+                            action_draft::Payload::Key { picker, .. }
+                            | action_draft::Payload::Hotkey { picker, .. } => Some(picker),
+                            _ => None,
+                        }
                         && *picker
                     {
                         *picker = false;
