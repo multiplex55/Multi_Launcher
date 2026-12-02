@@ -50,6 +50,7 @@ pub(super) struct PromptView {
     token: Arc<()>,
     stage: Arc<()>,
     basis: SequenceDraft,
+    intent: preview::PrepareIntent,
     flow: Option<ReferencePreviewPrompt>,
     description: ReferencePromptDescription,
     fields: Vec<PromptField>,
@@ -64,6 +65,7 @@ impl PromptView {
         token: Arc<()>,
         basis: SequenceDraft,
         flow: ReferencePreviewPrompt,
+        intent: preview::PrepareIntent,
         return_focus: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<PasteSequencesView>,
@@ -99,6 +101,7 @@ impl PromptView {
             token,
             stage: Arc::new(()),
             basis,
+            intent,
             flow: Some(flow),
             description,
             fields,
@@ -157,20 +160,22 @@ impl PasteSequencesView {
         token: Arc<()>,
         basis: SequenceDraft,
         flow: ReferencePreviewPrompt,
+        intent: preview::PrepareIntent,
+        return_focus: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if window.has_active_dialog(cx) {
             self.preview = preview::DraftPreview::Error(
-                "Close the active dialog and try Preview again.".into(),
+                "Close the active dialog and try again.".into(),
             );
             return;
         }
-        let return_focus = self.last_editor_focus.clone();
         self.prompt = Some(PromptView::new(
             token.clone(),
             basis,
             flow,
+            intent,
             return_focus,
             window,
             cx,
@@ -218,6 +223,7 @@ impl PasteSequencesView {
                 dialog
             }
         });
+        self.status = intent.memory_only_status();
     }
 
     fn current_prompt(
@@ -276,6 +282,7 @@ impl PasteSequencesView {
                     return;
                 };
                 let basis = prompt.basis.clone();
+                let intent = prompt.intent;
                 if view.draft.compose(cx).ok().as_ref() != Some(&basis) {
                     view.dismiss_prompt(window, cx);
                     return;
@@ -283,11 +290,11 @@ impl PasteSequencesView {
                 match result {
                     Ok(ReferencePreview::Ready(content)) => {
                         view.dismiss_prompt(window, cx);
-                        view.preview = preview::DraftPreview::ready(basis, content);
+                        view.finish_preflight(intent, basis, content, window, cx);
                     }
                     Ok(ReferencePreview::Prompt(flow)) => {
                         let return_focus = prompt.return_focus.clone();
-                        let next = PromptView::new(token, basis, flow, return_focus, window, cx);
+                        let next = PromptView::new(token, basis, flow, intent, return_focus, window, cx);
                         next.initial_focus(cx).focus(window, cx);
                         view.prompt = Some(next);
                     }

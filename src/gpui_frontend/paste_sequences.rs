@@ -992,6 +992,8 @@ enum EditorIntent {
     Keep,
     ConfirmRemove(SequenceId),
     Preview,
+    RunOnce,
+    Run,
     Save,
     Cancel,
     Rehost,
@@ -1113,7 +1115,17 @@ impl PasteSequencesView {
                 self.commit(Some(id), cx)
             }
             EditorIntent::ConfirmRemove(_) => {}
-            EditorIntent::Preview => self.preview_current(window, cx),
+            EditorIntent::Preview => self.prepare_current(preview::PrepareIntent::Preview, window, cx),
+            EditorIntent::RunOnce | EditorIntent::Run => {
+                if let Some(generation) = self.ready_run_generation(cx) {
+                    let prepare = if matches!(intent, EditorIntent::RunOnce) {
+                        preview::PrepareIntent::RunOnce(generation)
+                    } else {
+                        preview::PrepareIntent::Run(generation)
+                    };
+                    self.prepare_current(prepare, window, cx);
+                }
+            }
             EditorIntent::Save => self.commit(None, cx),
             EditorIntent::Cancel => {
                 self.control_playback(runtime::Control::Cancel, cx);
@@ -1146,7 +1158,7 @@ impl PasteSequencesView {
     ) -> AnyElement {
         let receipt = self.receipt();
         let draft = self.draft.name.entity_id();
-        let run = matches!(intent, EditorIntent::Next | EditorIntent::CancelRun)
+        let run = matches!(intent, EditorIntent::Next | EditorIntent::CancelRun | EditorIntent::RunOnce | EditorIntent::Run)
             .then(|| self.playback_generation(cx));
         let ready = match (&self.preview, intent) {
             (preview::DraftPreview::Ready { identity, .. }, EditorIntent::Start) =>
@@ -1500,6 +1512,9 @@ impl PasteSequencesView {
             EditorIntent::Save,
             cx,
         );
+        let run_disabled = self.draft.steps.is_empty() || self.ready_run_generation(cx).is_none();
+        let run_once = self.button("paste-run-once", "Run Once", run_disabled, EditorIntent::RunOnce, cx);
+        let run = self.button("paste-run", "Run", run_disabled, EditorIntent::Run, cx);
         let (can_start, can_next, can_cancel, run_status) = self.playback_controls(cx);
         let start = self.button("paste-start", "Start", !can_start, EditorIntent::Start, cx);
         let next = self.button("paste-next", "Next", !can_next, EditorIntent::Next, cx);
@@ -1521,6 +1536,8 @@ impl PasteSequencesView {
                     .flex()
                     .gap_1()
                     .child(preview)
+                    .child(run_once)
+                    .child(run)
                     .child(save)
                     .into_any_element(),
             )

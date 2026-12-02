@@ -155,6 +155,13 @@ impl PasteSequencesView {
         self.root.upgrade().map(|root| root.read(cx).paste_playback.generation)
     }
 
+    pub(super) fn ready_run_generation(&self, cx: &App) -> Option<u64> {
+        let root = self.root.upgrade()?;
+        let root = root.read(cx);
+        (root.native_window.is_some() && !root.restart_admission.is_fenced()
+            && root.paste_playback.can_start()).then_some(root.paste_playback.generation)
+    }
+
     pub(super) fn playback_controls(&self, cx: &App) -> (bool, bool, bool, String) {
         let Some(root) = self.root.upgrade() else {
             return (false, false, false, self.preview.run_status().into());
@@ -199,26 +206,37 @@ impl PasteSequencesView {
     }
 
     pub(super) fn start_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft_blocked() {
-            return;
+        self.request_playback(None, window, cx);
+    }
+
+    pub(super) fn request_playback(
+        &mut self, intent: Option<preview::PrepareIntent>, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if self.draft_blocked() || intent.is_some() && !self.owns_focus(window, cx) {
+            return false;
         }
         self.reconcile_preview(cx);
         let mount = self.receipt();
         let Some(source) = self.native.filter(|source| native_window_is_valid(*source)
-            && current_foreground_identity() == Some(source.identity)) else { return; };
-        let preview::DraftPreview::Ready { content, identity, .. } = &mut self.preview else { return; };
+            && current_foreground_identity() == Some(source.identity)) else { return false; };
+        let preview::DraftPreview::Ready { content, identity, .. } = &mut self.preview else { return false; };
         if !content.playback.as_ref().is_some_and(|run| supported(run.mode())) {
-            return;
+            return false;
         }
-        let Some(root) = self.root.upgrade() else { return; };
-        let host = window.window_handle().window_id();
+        let Some(root) = self.root.upgrade() else { return false; };
+        let host = window.window_handle();
+        let autostart = intent.map(|intent| (intent, host));
         let editor = cx.weak_entity();
         let current = cx.entity().entity_id();
         let ready = content.playback.take().expect("checked Ready token");
         if let Some(ready) = root.update(cx, |root, cx| {
-            root.start_explicit_paste(ready, identity.clone(), editor, current, mount, host, source, cx)
+            root.start_explicit_paste(ready, identity.clone(), editor, current, mount, host.window_id(), source, autostart, cx)
         }) {
             content.playback = Some(ready);
+            false
+        } else {
+            if intent.is_none() { self.clear_autostart_retry(); }
+            true
         }
     }
 
@@ -298,6 +316,7 @@ impl RootWindow {
         mount: utility_mount::MountReceipt,
         host: WindowId,
         source: NativeWindow,
+        autostart: Option<(preview::PrepareIntent, AnyWindowHandle)>,
         cx: &mut Context<Self>,
     ) -> Option<ExplicitPlaybackReady> {
         let Some(native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
@@ -333,7 +352,13 @@ impl RootWindow {
                 let policy = None;
                 (keep, policy)
             }).await;
-            let live = root.update(cx, |root, cx| {
+            let focus_current = autostart.is_none_or(|(_, host)| {
+                host.update(cx, |_, window, app| {
+                    !window.has_active_dialog(app)
+                        && editor.upgrade().is_some_and(|editor| editor.read(app).owns_focus(window, app))
+                }).unwrap_or(false)
+            });
+            let live = focus_current && root.update(cx, |root, cx| {
                 root.native_window == Some(native)
                     && !root.paste_playback.retired
                     && !root.restart_admission.is_fenced()
@@ -399,7 +424,12 @@ impl RootWindow {
                         let _ = editor.update(cx, |view, cx| {
                             if view.open && same_ready(&view.preview, &identity) {
                                 if let preview::DraftPreview::Ready { content, .. } = &mut view.preview {
-                                    if content.playback.is_none() { content.playback = Some(ready); }
+                                    if content.playback.is_none() {
+                                        content.playback = Some(ready);
+                                        if let Some((intent, _)) = autostart {
+                                            view.note_autostart_refused(intent);
+                                        }
+                                    }
                                 }
                                 cx.notify();
                             }

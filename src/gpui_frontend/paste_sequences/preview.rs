@@ -4,6 +4,41 @@ use multi_launcher::paste_sequence::reference_preview::{
     ReferencePreview, ReferencePreviewReady, ReferencePreviewStep, begin_reference_sequence_preview,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrepareIntent {
+    Preview,
+    RunOnce(u64),
+    Run(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyDispatch {
+    Preview,
+    Submitted,
+    NotStarted,
+}
+
+const AUTOSTART_RETRY: &str = "Playback did not start. Select Start to retry.";
+
+impl PrepareIntent {
+    fn dispatch_ready(self, current_generation: Option<u64>, start: impl FnOnce() -> bool) -> ReadyDispatch {
+        let generation = match self {
+            Self::Preview => return ReadyDispatch::Preview,
+            Self::RunOnce(generation) | Self::Run(generation) => generation,
+        };
+        if current_generation == Some(generation) && start() {
+            ReadyDispatch::Submitted
+        } else {
+            ReadyDispatch::NotStarted
+        }
+    }
+
+    pub(super) fn memory_only_status(self) -> Option<String> {
+        matches!(self, Self::RunOnce(_))
+            .then(|| "Run Once is memory-only; nothing was written to the saved sequence file.".into())
+    }
+}
+
 #[derive(Default)]
 pub(super) enum DraftPreview {
     #[default]
@@ -101,7 +136,10 @@ impl PasteSequencesView {
         }
     }
 
-    pub(super) fn preview_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_current(
+        &mut self, intent: PrepareIntent, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.status = None;
         let draft = match self.draft.compose(cx) {
             Ok(draft) => draft,
             Err(error) => {
@@ -120,8 +158,9 @@ impl PasteSequencesView {
             .iter()
             .all(|step| matches!(step, Step::LiteralText { .. }))
         {
-            self.preview = match preview_literal_sequence_draft(draft.clone(), context) {
-                Ok(content) => DraftPreview::ready(
+            match preview_literal_sequence_draft(draft.clone(), context) {
+                Ok(content) => self.finish_preflight(
+                    intent,
                     draft,
                     ReferencePreviewReady {
                         playback: Some(content.playback),
@@ -133,16 +172,18 @@ impl PasteSequencesView {
                             .into_iter()
                             .map(ReferencePreviewStep::Literal)
                             .collect(),
-                    },
+                    }, window, cx,
                 ),
-                Err(error) => DraftPreview::Error(error.into()),
-            };
+                Err(error) => self.preview = DraftPreview::Error(error.into()),
+            }
             return;
         }
 
         let context = context.clone();
         let mount = self.receipt();
         let draft_input = self.draft.name.entity_id();
+        let return_focus = self.owns_focus(window, cx).then(|| window.focused(cx)).flatten()
+            .or_else(|| self.last_editor_focus.clone());
         let token = Arc::new(());
         self.preview = DraftPreview::Preparing {
             token: token.clone(),
@@ -167,10 +208,10 @@ impl PasteSequencesView {
                 }
                 match result {
                     Ok(ReferencePreview::Ready(content)) => {
-                        view.preview = DraftPreview::ready(basis, content)
+                        view.finish_preflight(intent, basis, content, window, cx)
                     }
                     Ok(ReferencePreview::Prompt(flow)) => {
-                        view.open_reference_prompt(token, basis, flow, window, cx)
+                        view.open_reference_prompt(token, basis, flow, intent, return_focus, window, cx)
                     }
                     Err(error) => view.preview = DraftPreview::Error(error.into()),
                 }
@@ -178,6 +219,38 @@ impl PasteSequencesView {
             });
         })
         .detach();
+    }
+
+    pub(super) fn finish_preflight(
+        &mut self,
+        intent: PrepareIntent,
+        basis: SequenceDraft,
+        content: ReferencePreviewReady,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview = DraftPreview::ready(basis, content);
+        self.status = intent.memory_only_status();
+        let generation = self.ready_run_generation(cx);
+        if intent.dispatch_ready(generation, || self.request_playback(Some(intent), window, cx))
+            == ReadyDispatch::NotStarted
+        {
+            self.note_autostart_refused(intent);
+        }
+    }
+
+    pub(super) fn note_autostart_refused(&mut self, intent: PrepareIntent) {
+        self.status = Some(intent.memory_only_status().map_or_else(
+            || AUTOSTART_RETRY.to_owned(),
+            |status| format!("{status} {AUTOSTART_RETRY}"),
+        ));
+    }
+
+    pub(super) fn clear_autostart_retry(&mut self) {
+        if let Some(status) = &self.status && let Some(prefix) = status.strip_suffix(AUTOSTART_RETRY) {
+            let prefix = prefix.trim_end();
+            self.status = (!prefix.is_empty()).then(|| prefix.to_owned());
+        }
     }
 
     pub(super) fn preview_context_label(&self) -> Option<Label> {
@@ -281,13 +354,52 @@ fn watch_input<T: EventEmitter<InputEvent> + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::DraftPreview;
+    use super::{DraftPreview, PrepareIntent, ReadyDispatch};
     use gpui_kit::ScrollHandle;
     use multi_launcher::paste_sequence::reference_preview::{
         ReferencePreviewReady, ReferencePreviewStep,
     };
-    use multi_launcher::paste_sequence::{PlaybackMode, SequenceDraft, Step};
+    use multi_launcher::paste_sequence::{PlaybackMode, SequenceDraft, SequenceStore, Step};
     use std::sync::Arc;
+
+    #[test]
+    fn paste_run_preflight_is_memory_only_and_autostarts_only_current_intents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("paste-sequences.json");
+        let store = SequenceStore::new(&path);
+        let mut saved = store.load().unwrap();
+        let original = SequenceDraft::new("Saved", vec![Step::LiteralText { text: "before".into() }]);
+        let id = saved.upsert(original).unwrap();
+        store.commit(&mut saved).unwrap();
+        let saved_bytes = std::fs::read(&path).unwrap();
+        let mut draft = SequenceDraft::from_sequence(saved.sequence(id).unwrap());
+        draft.steps[0] = Step::LiteralText { text: "unsaved Recipient".into() };
+        for (intent, generation, can_start, expected) in [
+            (PrepareIntent::Preview, Some(4), true, ReadyDispatch::Preview),
+            (PrepareIntent::RunOnce(4), Some(4), true, ReadyDispatch::Submitted),
+            (PrepareIntent::Run(4), Some(4), true, ReadyDispatch::Submitted),
+            (PrepareIntent::RunOnce(4), None, true, ReadyDispatch::NotStarted),
+            (PrepareIntent::Run(4), Some(5), true, ReadyDispatch::NotStarted),
+            (PrepareIntent::RunOnce(4), Some(4), false, ReadyDispatch::NotStarted),
+        ] {
+            let ready_identity = Arc::new(());
+            let mut token = Some((ready_identity.clone(), draft.clone()));
+            let mut attempts = 0;
+            assert_eq!(intent.dispatch_ready(generation, || {
+                attempts += 1;
+                if !can_start { return false; }
+                let (identity, prepared_draft) = token.take().expect("one Ready handoff");
+                assert!(Arc::ptr_eq(&ready_identity, &identity));
+                assert_eq!(prepared_draft.steps, [Step::LiteralText { text: "unsaved Recipient".into() }]);
+                true
+            }), expected);
+            assert!(attempts <= 1);
+            assert_eq!(attempts == 1, !matches!(intent, PrepareIntent::Preview) && generation == Some(4));
+            assert_eq!(token.is_none(), expected == ReadyDispatch::Submitted);
+            assert_eq!(intent.memory_only_status().is_some(), matches!(intent, PrepareIntent::RunOnce(_)));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), saved_bytes);
+    }
 
     #[test]
     fn paste_reference_preparing_rejects_retired_or_replaced_completion() {

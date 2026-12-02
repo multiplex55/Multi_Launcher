@@ -38,3 +38,7 @@ The toolbar opens the typed Paste Sequences section in the existing Settings edi
 ## Explicit Paste-to-Advance
 
 Start takes the exact Ready only after fresh canonical policy corroboration and checked stock lease admission. An admission refusal before effects preserves Ready. The app-owned controller waits for a matching physical notice and uses its exact foreground identity. Policy loss and local Cancel revoke the exact lease before queued execution. Native hide and suspension retain their checked lifecycle and require the lease to remain current. The Windows comparison verifies Ready, conflict and unacknowledged status, and the retained native session. Full Windows clipboard and physical advance remain open. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-explicit-paste-to-advance-ready-replay)
+
+## Run Once and Run from the editor
+
+Both actions freshly preflight the current unsaved draft. They use one memory-only path through the retained parameter prompt and attempt checked Start exactly once after the final preparation. A lost editor focus or a superseded playback generation leaves the exact Ready with an explicit retry message. Canceling the prompt preserves the editor and all canonical files. Named saved Search Run remains a separate activation path. [Windows replay](../evidence/visual/paste-sequences/README.md#editor-run-and-run-once-required-prompt-replay)
