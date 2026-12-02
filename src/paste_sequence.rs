@@ -933,6 +933,25 @@ pub fn capture_protected_sequence_invocation(
         .map_err(|error| error.message().to_owned())
 }
 
+/// Capture a saved Start's protected inputs in the accepting UI apartment.
+/// The observed target must remain the same across clipboard acquisition.
+pub fn capture_protected_saved_start_invocation(
+    focus: admission::PasteFocus,
+) -> Result<SequenceInvocationContext, String> {
+    let is_exact = |window: &crate::active_window::ExternalForegroundWindow| {
+        window.hwnd == focus.hwnd && window.process_id == focus.process_id && window.thread_id == focus.thread_id
+    };
+    let changed = || "The saved sequence shortcut's foreground window changed.".to_owned();
+    let origin = crate::active_window::capture_external_foreground_window()
+        .filter(is_exact).ok_or_else(changed)?;
+    let context = capture_sequence_invocation_for_origin(chrono::Local::now().fixed_offset(), Some(origin))
+        .map_err(|error| error.message().to_owned())?;
+    if !crate::active_window::capture_external_foreground_window().is_some_and(|window| is_exact(&window)) {
+        return Err(changed());
+    }
+    Ok(context)
+}
+
 pub(crate) fn capture_sequence_invocation(
     source: crate::commands::ActivationSource,
     root_visible: bool,
@@ -945,6 +964,13 @@ pub(crate) fn capture_sequence_invocation(
         crate::active_window::observe_foreground_window(),
         cached,
     );
+    capture_sequence_invocation_for_origin(timestamp, origin)
+}
+
+fn capture_sequence_invocation_for_origin(
+    timestamp: DateTime<FixedOffset>,
+    origin: Option<crate::active_window::ExternalForegroundWindow>,
+) -> Result<SequenceInvocationContext, SequencePreflightError> {
     let target = origin
         .map(|origin| SequenceTarget::from_external_window(origin, std::process::id()))
         .transpose()?;
@@ -970,6 +996,11 @@ pub(crate) fn select_sequence_origin_window(
 }
 
 impl SequenceInvocationContext {
+    pub(crate) fn matches_origin(&self, focus: admission::PasteFocus) -> bool {
+        self.origin.as_ref().is_some_and(|origin|
+            origin.hwnd() == focus.hwnd && origin.process_id() == focus.process_id && origin.thread_id() == focus.thread_id)
+    }
+
     /// Display label for the captured template origin. It is separate from the
     /// eligible foreground target policy used by playback.
     pub fn origin_label(&self) -> Option<&str> {

@@ -93,8 +93,7 @@ fn read_route_reservations(
 pub(super) fn startup_playback_candidates(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
 ) -> Result<Vec<invocation::PlaybackShortcutRoute>, Error> {
-    if settings.paste_sequence.next_hotkey.is_none() && settings.paste_sequence.cancel_hotkey.is_none()
-        || settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence"))
+    if settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence"))
     { return Ok(Vec::new()); }
     let (_, routes, _) = read_route_reservations(root, settings)?;
     Ok(supported_playback_routes(&routes, settings))
@@ -107,7 +106,7 @@ fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], setting
         let shortcut = match route.action {
             Next => invocation::PlaybackShortcut::Next,
             Cancel => invocation::PlaybackShortcut::Cancel,
-            Start(_) => return None,
+            Start(id) => invocation::PlaybackShortcut::Start(id),
         };
         let hotkey = route.hotkey;
         (multi_launcher::hotkey::launcher_invocation::vk_from_key(hotkey.key).is_some()
@@ -145,12 +144,17 @@ enum PlaybackReplacement {
 fn validated_playback_edit(
     root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
     active: (u64, Hotkey, Option<Hotkey>),
+    installed: &PlaybackShortcutInstallation,
 ) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
     let (base, routes, _) = read_route_reservations(root, settings).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
         settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
     anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
-    let prepared = supported_playback_routes(&routes, settings).into_iter().map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey }).collect::<Vec<_>>();
+    let prepared = supported_playback_routes(&routes, settings).into_iter()
+        .map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey })
+        .filter(|route| !matches!(route.shortcut, invocation::PlaybackShortcut::Start(_))
+            || installed.routes.contains(route))
+        .collect::<Vec<_>>();
     for (shortcut, configured) in [
         (invocation::PlaybackShortcut::Next, &settings.paste_sequence.next_hotkey),
         (invocation::PlaybackShortcut::Cancel, &settings.paste_sequence.cancel_hotkey),
@@ -250,7 +254,7 @@ pub(super) fn save_playback_chords(
     let active = owner.active_routes().ok_or_else(|| PlaybackChordEditError::refused("The launcher shortcut owner is unavailable."))?;
     let fenced = std::cell::Cell::new(false);
     let result = playback_chord_transaction(path, &baseline, desired, &previous,
-        |settings| validated_playback_edit(root, settings, active),
+        |settings| validated_playback_edit(root, settings, active, &previous),
         || !admission.is_fenced() && owner.active_routes() == Some(active),
         || if !fenced.replace(true) { physical_paste_bridge().begin_source_publication(); },
         |expected, routes| replace_playback_installation(owner, expected, routes),
@@ -810,7 +814,7 @@ mod tests {
 
     #[test]
     fn startup_playback_candidates_reserve_saved_start_and_exclude_physical_paste_overlap() {
-        use super::invocation::PlaybackShortcut::{Cancel, Next};
+        use super::invocation::PlaybackShortcut::{Cancel, Next, Start};
         use multi_launcher::platform::app_data::AppDataRoot;
         let directory = tempfile::tempdir().unwrap();
         let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
@@ -824,7 +828,7 @@ mod tests {
 
         let store = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE));
         let mut snapshot = store.load().unwrap();
-        snapshot.upsert(SequenceDraft {
+        let id = snapshot.upsert(SequenceDraft {
             id: None, name: "Saved reservation".into(), hotkey: Some(HotkeyChord::new("Ctrl+Alt+F10").unwrap()),
             mode: PlaybackMode::ManualAdvance, delay_ms: 0, steps: vec![Step::LiteralText { text: "fixture".into() }],
         }).unwrap();
@@ -832,13 +836,54 @@ mod tests {
         assert!(super::startup_playback_candidates(&root, &settings).is_err());
         settings.paste_sequence.next_hotkey = Some("F13".into());
         let routes = super::startup_playback_candidates(&root, &settings).unwrap();
-        assert_eq!(routes, [(Next, super::parse_hotkey("F13").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        let saved_start = (Start(id), super::parse_hotkey("Ctrl+Alt+F10").unwrap());
+        assert_eq!(routes, [saved_start, (Next, super::parse_hotkey("F13").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
         settings.paste_sequence.next_hotkey = Some("Ctrl+V".into());
         let routes = super::startup_playback_candidates(&root, &settings).unwrap();
-        assert_eq!(routes, [(Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        assert_eq!(routes, [saved_start, (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
         settings.paste_sequence.next_hotkey = None;
         settings.paste_sequence.cancel_hotkey = None;
+        assert_eq!(super::startup_playback_candidates(&root, &settings).unwrap(), [saved_start]);
+        let mut changed = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        changed.hotkey = Some(HotkeyChord::new("Ctrl+V").unwrap());
+        snapshot.upsert(changed).unwrap();
+        store.commit(&mut snapshot).unwrap();
         assert!(super::startup_playback_candidates(&root, &settings).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playback_chord_edit_preserves_matching_installed_saved_start_routes() {
+        use super::invocation::PlaybackShortcut::{Next, Start};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+            PlaybackShortcutGeneration, PlaybackShortcutInstallation, PlaybackShortcutRoute,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.help_hotkey = None;
+        settings.paste_sequence.next_hotkey = Some("F15".into());
+        settings.paste_sequence.cancel_hotkey = None;
+        let store = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let mut draft = SequenceDraft::new("Saved binding", vec![Step::LiteralText { text: "fixture".into() }]);
+        draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+        let id = snapshot.upsert(draft.clone()).unwrap();
+        draft.name = "Another saved binding".into();
+        draft.hotkey = Some(HotkeyChord::new("F14").unwrap());
+        let other = snapshot.upsert(draft).unwrap();
+        store.commit(&mut snapshot).unwrap();
+
+        let matched = PlaybackShortcutRoute { shortcut: Start(id), hotkey: super::parse_hotkey("F13").unwrap() };
+        let stale = PlaybackShortcutRoute { shortcut: Start(other), hotkey: super::parse_hotkey("F16").unwrap() };
+        let previous = PlaybackShortcutInstallation {
+            generation: PlaybackShortcutGeneration { observer: 1, routes: 2 },
+            routes: vec![matched, stale],
+        };
+        let active = (1, settings.hotkey(), None);
+        assert_eq!(super::validated_playback_edit(&root, &settings, active, &previous).unwrap(),
+            [matched, PlaybackShortcutRoute { shortcut: Next, hotkey: super::parse_hotkey("F15").unwrap() }]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Scoped Next and Cancel admission for the shared Windows keyboard observer.
 use super::{InputProvenance, KeyEvent, KeyTransition, chord_is_down, vk_from_key};
 use crate::hotkey::{Hotkey, validation::hotkeys_can_cofire};
+use crate::paste_sequence::SequenceId;
 use crate::paste_sequence::admission::PasteFocus;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 pub enum PlaybackShortcut {
     Next,
     Cancel,
+    Start(SequenceId),
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +144,7 @@ pub(super) struct PreparedPlaybackShortcutReplacement {
 /// Each AwaitAdvance interval needs a fresh identity, even within one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackShortcutScope {
+    Idle,
     Run { run: u64, advance: Option<u64> },
     Preparation(PlaybackPreparation),
 }
@@ -156,7 +159,7 @@ impl PlaybackShortcutScope {
     pub fn run(self) -> Option<u64> {
         match self {
             Self::Run { run, .. } => Some(run),
-            Self::Preparation(_) => None,
+            Self::Idle | Self::Preparation(_) => None,
         }
     }
 
@@ -181,6 +184,16 @@ pub struct PlaybackShortcutNotice {
     edge: u64,
 }
 
+/// Exact installed saved binding and physical foreground at the accepted edge.
+/// The frontend still validates both against canonical state before effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedStartClaim {
+    pub id: SequenceId,
+    pub hotkey: Hotkey,
+    pub focus: PasteFocus,
+    pub generation: PlaybackShortcutGeneration,
+}
+
 #[derive(Default)]
 struct Admission {
     installed: Option<PlaybackShortcutInstallation>,
@@ -190,6 +203,7 @@ struct Admission {
     last_edge: u64,
     next_edge: Option<u64>,
     cancel_edge: Option<u64>,
+    start_edge: Option<u64>,
     pending: Option<PlaybackShortcutNotice>,
 }
 
@@ -477,6 +491,45 @@ impl PlaybackShortcutBridge {
         self.state.lock().is_ok_and(|state| state.current(notice))
     }
 
+    /// Take the exact idle admission once. A changed foreground cannot turn
+    /// this edge into a new invocation. Existing key release ownership stays
+    /// on the hook reducer even after the idle scope is retired.
+    pub fn claim_saved_start(
+        &self,
+        notice: PlaybackShortcutNotice,
+        foreground: PasteFocus,
+        own_process: u32,
+    ) -> Option<SavedStartClaim> {
+        let mut state = self.state.lock().ok()?;
+        let PlaybackShortcut::Start(id) = notice.shortcut else {
+            return None;
+        };
+        if !state.current(notice) {
+            return None;
+        }
+        if foreground != notice.focus || !foreground.eligible(own_process) {
+            state.start_edge = None;
+            if state.pending == Some(notice) {
+                state.pending = None;
+            }
+            return None;
+        }
+        let hotkey = state
+            .installed
+            .as_ref()?
+            .routes
+            .iter()
+            .find(|route| route.shortcut == notice.shortcut)?
+            .hotkey;
+        state.set_scope(None);
+        Some(SavedStartClaim {
+            id,
+            hotkey,
+            focus: foreground,
+            generation: notice.generation,
+        })
+    }
+
     /// Refusal leaves the current interval or run eligible for a fresh edge.
     /// An old receipt cannot release an already replaced admission.
     pub fn refuse(&self, notice: PlaybackShortcutNotice) -> bool {
@@ -489,6 +542,7 @@ impl PlaybackShortcutBridge {
         match notice.shortcut {
             PlaybackShortcut::Next => state.next_edge = None,
             PlaybackShortcut::Cancel => state.cancel_edge = None,
+            PlaybackShortcut::Start(_) => state.start_edge = None,
         }
         if state.pending == Some(notice) {
             state.pending = None;
@@ -511,18 +565,33 @@ impl PlaybackShortcutBridge {
         else {
             return false;
         };
-        if matches!(scope, PlaybackShortcutScope::Preparation(preparation) if preparation.focus != focus)
-            || state.cancel_edge.is_some()
-            || (shortcut == PlaybackShortcut::Next
-                && (!matches!(
-                    scope,
-                    PlaybackShortcutScope::Run {
-                        advance: Some(_),
-                        ..
-                    }
-                ) || state.next_edge.is_some()
-                    || state.pending.is_some()))
-        {
+        use PlaybackShortcut::{Cancel, Next, Start};
+        use PlaybackShortcutScope::{Idle, Preparation, Run};
+        let eligible = match (shortcut, scope) {
+            (Start(_), Idle) => {
+                state.start_edge.is_none()
+                    && state.installed.as_ref().is_some_and(|installation| {
+                        installation
+                            .routes
+                            .iter()
+                            .any(|route| route.shortcut == shortcut)
+                    })
+            }
+            (Cancel, Preparation(preparation)) => {
+                preparation.focus == focus && state.cancel_edge.is_none()
+            }
+            (Cancel, Run { .. }) => state.cancel_edge.is_none(),
+            (
+                Next,
+                Run {
+                    advance: Some(_), ..
+                },
+            ) => {
+                state.cancel_edge.is_none() && state.next_edge.is_none() && state.pending.is_none()
+            }
+            _ => false,
+        };
+        if !eligible {
             return false;
         }
         let Some(edge) = state.last_edge.checked_add(1) else {
@@ -549,6 +618,7 @@ impl PlaybackShortcutBridge {
                 state.next_edge = None;
                 state.cancel_edge = Some(edge);
             }
+            PlaybackShortcut::Start(_) => state.start_edge = Some(edge),
         }
         true
     }
@@ -566,6 +636,7 @@ impl Admission {
         self.scope = None;
         self.next_edge = None;
         self.cancel_edge = None;
+        self.start_edge = None;
         self.pending = None;
     }
 
@@ -581,6 +652,7 @@ impl Admission {
             self.cancel_edge = None;
         }
         self.next_edge = None;
+        self.start_edge = None;
         self.scope = scope;
         if self.pending.is_some_and(|notice| !self.current(notice)) {
             self.pending = None;
@@ -596,6 +668,10 @@ impl Admission {
                             self.next_edge == Some(notice.edge) && scope == notice.scope
                         }
                         PlaybackShortcut::Cancel => self.cancel_edge == Some(notice.edge),
+                        PlaybackShortcut::Start(_) => {
+                            scope == PlaybackShortcutScope::Idle
+                                && self.start_edge == Some(notice.edge)
+                        }
                     }
             })
     }
@@ -960,6 +1036,84 @@ mod tests {
             bridge.transition_preparation(GENERATION, preparation, None),
             PreparationTransition::Stale
         );
+    }
+
+    #[test]
+    fn saved_start_admits_one_exact_idle_edge_and_retains_its_release() {
+        use KeyTransition::{Down, Repeat, Up};
+        let id = SequenceId::from_raw(17).unwrap();
+        let shortcut = PlaybackShortcut::Start(id);
+        let route = route(shortcut, "F13");
+        let (mut hook, _, wake) = replacement_hook(vec![route]);
+        hook.bridge.publish_scope(GENERATION, Some(SCOPE));
+        assert!(!physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        assert!(!physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+
+        hook.bridge
+            .publish_scope(GENERATION, Some(PlaybackShortcutScope::Idle));
+        assert!(!hook.reducer.process(
+            key(NEXT, Down),
+            Some(FOCUS),
+            FOCUS.process_id,
+            ShortcutAdmission::All,
+            GENERATION,
+            &hook.bridge
+        ));
+        assert!(!physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        let notice = hook.bridge.take_current().unwrap();
+        assert_eq!(notice.shortcut, shortcut);
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Repeat));
+        assert!(hook.bridge.take_current().is_none());
+        let claim = hook.bridge.claim_saved_start(notice, FOCUS, 5).unwrap();
+        assert_eq!(
+            claim,
+            SavedStartClaim {
+                id,
+                hotkey: route.hotkey,
+                focus: FOCUS,
+                generation: GENERATION
+            }
+        );
+        assert!(hook.bridge.claim_saved_start(notice, FOCUS, 5).is_none());
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+        assert!(!physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        assert_eq!(wake.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn saved_start_rejects_changed_foreground_and_retired_notice_permanently() {
+        use KeyTransition::{Down, Up};
+        let id = SequenceId::from_raw(17).unwrap();
+        let (mut hook, installation, _wake) =
+            replacement_hook(vec![route(PlaybackShortcut::Start(id), "F13")]);
+        hook.bridge
+            .publish_scope(GENERATION, Some(PlaybackShortcutScope::Idle));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        let first = hook.bridge.take_current().unwrap();
+        let moved = PasteFocus {
+            thread_id: FOCUS.thread_id + 1,
+            ..FOCUS
+        };
+        assert!(hook.bridge.claim_saved_start(first, moved, 5).is_none());
+        assert!(hook.bridge.claim_saved_start(first, FOCUS, 5).is_none());
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        let second = hook.bridge.take_current().unwrap();
+        let generation = PlaybackShortcutGeneration {
+            observer: GENERATION.observer + 1,
+            ..GENERATION
+        };
+        hook.bridge.invalidate();
+        hook.bridge
+            .acknowledge_startup(PlaybackShortcutInstallation {
+                generation,
+                ..installation
+            });
+        hook.bridge
+            .publish_scope(generation, Some(PlaybackShortcutScope::Idle));
+        assert!(hook.bridge.claim_saved_start(second, FOCUS, 5).is_none());
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
     }
 
     #[test]

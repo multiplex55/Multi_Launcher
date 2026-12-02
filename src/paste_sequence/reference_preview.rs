@@ -104,6 +104,8 @@ pub struct SavedRunPreparation {
 pub enum SavedRunPreparationError {
     Store(SequenceStoreError),
     Missing,
+    BindingChanged,
+    InvocationChanged,
     Preflight(&'static str),
 }
 
@@ -112,9 +114,28 @@ impl fmt::Display for SavedRunPreparationError {
         match self {
             Self::Store(error) => write!(formatter, "Saved sequence could not be loaded: {error}"),
             Self::Missing => formatter.write_str("Saved sequence no longer exists."),
+            Self::BindingChanged => formatter.write_str("The saved sequence shortcut changed."),
+            Self::InvocationChanged => formatter.write_str("The saved sequence shortcut's foreground window changed."),
             Self::Preflight(message) => formatter.write_str(message),
         }
     }
+}
+
+/// Validate a checked saved Start against the same read-only snapshot used to
+/// prepare its prompts and playback. No current editor draft participates.
+pub fn prepare_bound_saved_sequence_snapshot(
+    root: &AppDataRoot, snapshot: &SequenceSnapshot,
+    claim: crate::hotkey::launcher_invocation::playback_shortcuts::SavedStartClaim,
+    context: SequenceInvocationContext,
+) -> Result<SavedRunPreparation, SavedRunPreparationError> {
+    let sequence = snapshot.sequence(claim.id).ok_or(SavedRunPreparationError::Missing)?;
+    if sequence.hotkey.as_ref().and_then(|chord| crate::hotkey::parse_hotkey(chord.as_str())) != Some(claim.hotkey) {
+        return Err(SavedRunPreparationError::BindingChanged);
+    }
+    if !context.matches_origin(claim.focus) {
+        return Err(SavedRunPreparationError::InvocationChanged);
+    }
+    prepare_saved_sequence_snapshot(root, snapshot, claim.id, context)
 }
 
 impl std::error::Error for SavedRunPreparationError {}
@@ -429,6 +450,58 @@ mod tests {
         assert!(snapshot.remove(id));
         store.commit(&mut snapshot).unwrap();
         assert!(matches!(begin_saved_reference_sequence_preview(&root, id, context()), Err(SavedRunPreparationError::Missing)));
+    }
+
+    #[test]
+    fn bound_saved_start_rechecks_id_chord_and_origin_before_read_only_prompt() {
+        use super::{SavedRunPreparationError, prepare_bound_saved_sequence_snapshot};
+        use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcutGeneration, SavedStartClaim};
+        use crate::paste_sequence::{HotkeyChord, PASTE_SEQUENCES_FILE, SequenceStore, SequenceTarget};
+        use crate::paste_sequence::admission::PasteFocus;
+        use crate::platform::app_data::AppDataRoot;
+        use crate::plugins::snippets::SNIPPETS_FILE;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_path(directory.path());
+        let path = root.path().join(PASTE_SEQUENCES_FILE);
+        let store = SequenceStore::new(&path);
+        let mut snapshot = store.load().unwrap();
+        let mut draft = SequenceDraft::new("Bound fixture", vec![snippet_step("recipient")]);
+        draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+        let id = snapshot.upsert(draft).unwrap();
+        let other_id = snapshot.upsert(SequenceDraft::new(
+            "Unbound fixture", vec![Step::LiteralText { text: "fixture".into() }],
+        )).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let sequence_bytes = std::fs::read(&path).unwrap();
+        let snippets_path = root.path().join(SNIPPETS_FILE);
+        let snippet_bytes = serde_json::to_vec(&[snippet("recipient", true)]).unwrap();
+        std::fs::write(&snippets_path, &snippet_bytes).unwrap();
+
+        let focus = PasteFocus { hwnd: 43, process_id: std::process::id().wrapping_add(1), thread_id: 8 };
+        let origin = SequenceTarget::from_external_window(crate::active_window::ExternalForegroundWindow {
+            hwnd: focus.hwnd, process_id: focus.process_id, thread_id: focus.thread_id, title: None,
+        }, std::process::id()).unwrap();
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05+00:00").unwrap();
+        let invoke = || SequenceInvocationContext::new(timestamp, None, Some(origin.clone()));
+        let claim = SavedStartClaim {
+            id, hotkey: crate::hotkey::parse_hotkey("F13").unwrap(),
+            focus, generation: PlaybackShortcutGeneration { observer: 2, routes: 5 },
+        };
+
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim { id: other_id, ..claim }, invoke()),
+            Err(SavedRunPreparationError::BindingChanged)));
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim {
+            hotkey: crate::hotkey::parse_hotkey("F14").unwrap(), ..claim
+        }, invoke()), Err(SavedRunPreparationError::BindingChanged)));
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim {
+            focus: PasteFocus { thread_id: 9, ..focus }, ..claim
+        }, invoke()), Err(SavedRunPreparationError::InvocationChanged)));
+        let prepared = prepare_bound_saved_sequence_snapshot(&root, &snapshot, claim, invoke()).unwrap();
+        assert_eq!(prepared.presentation.id, id);
+        assert!(matches!(prepared.preflight, ReferencePreview::Prompt(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), sequence_bytes);
+        assert_eq!(std::fs::read(&snippets_path).unwrap(), snippet_bytes);
     }
 
     fn context() -> SequenceInvocationContext {

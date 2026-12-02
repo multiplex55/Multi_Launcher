@@ -877,6 +877,7 @@ impl RootWindow {
                 PlaybackShortcut::Next => exclusive_owners() == 0 && scope == Some(notice.scope)
                     && self.queue_explicit_paste(Control::Next, None, None, Some((notice, bridge.clone())), cx),
                 PlaybackShortcut::Cancel => self.queue_explicit_paste(Control::Cancel, None, None, None, cx),
+                PlaybackShortcut::Start(_) => false,
             };
         if !accepted {
             bridge.refuse(notice);
