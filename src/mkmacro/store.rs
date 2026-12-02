@@ -1816,12 +1816,14 @@ mod tests {
     fn checked_mkmacro_authoring_rejects_change_after_initial_admission() {
         for has_file in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+            // Isolate this publication assertion from independent watcher reloads.
+            let store = MkMacroStore::empty_for_test(dir.path());
             if has_file {
                 store.save(document()).unwrap();
             }
             let baseline = store.authoring_baseline().unwrap();
             let saved = store.snapshot();
+            let _transaction = store.inner.transaction.lock().unwrap();
             assert_eq!(store.package_document_bytes().unwrap(), baseline.bytes);
             let mut draft = document();
             draft.macros[0].name = "Local draft".into();
