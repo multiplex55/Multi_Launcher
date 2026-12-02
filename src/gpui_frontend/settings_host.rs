@@ -62,7 +62,38 @@ pub(super) enum Target {
 pub(super) enum PopupEntry {
     Raise,
     ResetNavigation,
+    PasteSequences(paste_sequences::PlaybackSettingsOrigin),
     Search(String),
+}
+
+/// Orders Settings entry on the UI thread and cancels older native focus work.
+#[derive(Default)]
+pub(super) struct EntryEpoch(Arc<AtomicU64>);
+
+impl EntryEpoch {
+    pub(super) fn current(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn advance(&self) {
+        self.0.store(self.current().wrapping_add(1).max(1), Ordering::Release);
+    }
+
+    pub(super) fn receipt(&self) -> EntryReceipt {
+        EntryReceipt { signal: self.0.clone(), issued: self.current() }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct EntryReceipt {
+    signal: Arc<AtomicU64>,
+    issued: u64,
+}
+
+impl EntryReceipt {
+    pub(super) fn is_current(&self) -> bool {
+        self.signal.load(Ordering::Acquire) == self.issued
+    }
 }
 
 struct DeferredSettingsMenuEntry {
@@ -109,7 +140,7 @@ impl DeferredSettingsMenuEntry {
         window.defer(cx, move |window, app| {
             let Some(root_entity) = self.root.upgrade() else { return; };
             let decision = root_entity.update(app, |root, cx| {
-                let exact_intent_current = root.settings_entry_epoch == self.entry_epoch
+                let exact_intent_current = root.settings_entry_epoch.current() == self.entry_epoch
                     && root.settings_focus_intent_epoch == self.focus_epoch
                     && root.search_command_epoch == self.search_command_epoch
                     && root.root_window.is_some_and(|current| current.window_id() == self.root_window)
@@ -233,6 +264,7 @@ pub(super) struct State {
     restart_request: Option<(SettingsRestartRequest, bool)>,
     cold_popout: Option<ColdPopoutIntent>,
     pub(super) retiring: Vec<RetiringHashWindow>,
+    pub(super) paste_focus_return_window: Option<WindowId>,
 }
 
 #[derive(Clone)]
@@ -616,7 +648,7 @@ impl Render for SettingsNativeWindow {
                             cx,
                         ) {
                             root.cancel_settings_editor(window, cx, false);
-                            !root.settings_editor.open
+                            root.settings_should_remove_native_now(window.window_handle().window_id())
                         } else {
                             false
                         }
@@ -645,7 +677,7 @@ impl Render for SettingsNativeWindow {
                         cx,
                     ) {
                         let handled = root.settings_escape(window, cx);
-                        (handled, handled && !root.settings_editor.open)
+                        (handled, handled && root.settings_should_remove_native_now(window.window_handle().window_id()))
                     } else {
                         (false, false)
                     }
@@ -928,6 +960,10 @@ fn settings_input_transfer_error(error: TextareaTransferError) -> String {
 }
 
 impl RootWindow {
+    pub(super) fn settings_should_remove_native_now(&self, window: WindowId) -> bool {
+        !self.settings_editor.open && self.settings_host.paste_focus_return_window != Some(window)
+    }
+
     pub(super) fn settings_restart_dialog_active(&self, window: WindowId) -> bool {
         self.settings_editor.shell_receipt().is_some_and(|shell| {
             shell.window == window && self.settings_host.restart_dialog_for(&shell).is_some()
@@ -1107,7 +1143,7 @@ impl RootWindow {
             && self.root_visibility.active.load(Ordering::Acquire)
             && self.root_visibility.visible.load(Ordering::Acquire)
             && self.root_visibility.request_revision.load(Ordering::Acquire) == visibility_revision
-            && self.settings_entry_epoch == entry_epoch
+            && self.settings_entry_epoch.current() == entry_epoch
             && search_epoch.is_none_or(|attempt| self.search_command_epoch == attempt)
             && !self.restart_admission.is_fenced()
             && self.settings_popup_source_current(receipt, popup_window)
@@ -1132,7 +1168,7 @@ impl RootWindow {
             && self.root_menu_action_routed_focus
             && context_stack_has_primary(&contexts, "PopupMenu");
         if menu_origin {
-            self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+            self.settings_entry_epoch.advance();
             DeferredSettingsMenuEntry {
                 root: cx.entity().downgrade(),
                 entry,
@@ -1141,7 +1177,7 @@ impl RootWindow {
                 root_window: root_window_id,
                 root_native,
                 visibility_revision: revision,
-                entry_epoch: self.settings_entry_epoch,
+                entry_epoch: self.settings_entry_epoch.current(),
                 focus_epoch: self.settings_focus_intent_epoch,
                 search_command_epoch: self.search_command_epoch,
             }
@@ -1164,8 +1200,8 @@ impl RootWindow {
             return;
         }
         let Some(permit) = self.restart_admission.admit() else { return; };
-        self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
-        let entry_epoch = self.settings_entry_epoch;
+        self.settings_entry_epoch.advance();
+        let entry_epoch = self.settings_entry_epoch.current();
         let popup = self.settings_host.native.as_ref().map(|host| {
             (host.window, host.view.clone(), host.native)
         });
@@ -1247,7 +1283,7 @@ impl RootWindow {
                         ) {
                             return None;
                         }
-                        if !matches!(&entry, PopupEntry::Raise) {
+                        if matches!(&entry, PopupEntry::ResetNavigation | PopupEntry::Search(_)) {
                             root.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
                         }
                         root.settings_navigation.clone()
@@ -1271,6 +1307,15 @@ impl RootWindow {
                                 view.reset(popup_window, cx);
                                 view.focus_filter(popup_window, cx);
                             }),
+                            PopupEntry::PasteSequences(origin) => {
+                                if origin.current(root_entity.read(app), app) {
+                                    navigation.update(app, |view, cx| view.focus_filter(popup_window, cx));
+                                    root_entity.update(app, |root, cx| {
+                                        root.paste_settings_return = Some(origin);
+                                        root.open_settings_playback_section(popup_window, cx);
+                                    });
+                                }
+                            }
                             PopupEntry::Search(query) => navigation.update(app, |view, cx| view.set_query(query, popup_window, cx)),
                         }
                     }
@@ -1319,7 +1364,7 @@ impl RootWindow {
             navigation_query: expected_navigation_query,
             initial_focus: navigation.read(cx).filter_focus_handle(cx),
             search_epoch,
-            entry_epoch: self.settings_entry_epoch,
+            entry_epoch: self.settings_entry_epoch.current(),
             focus_epoch: self.settings_focus_intent_epoch,
             root_query: self.query.read(cx).value().to_string(),
             result_generation: self.launcher_results.generation,
@@ -1370,7 +1415,7 @@ impl RootWindow {
             && self.settings_navigation.as_ref().is_some_and(|current| current.entity_id() == intent.navigation_id)
             && current_navigation_epoch == intent.navigation_epoch
             && current_navigation_query == intent.navigation_query
-            && self.settings_entry_epoch == intent.entry_epoch
+            && self.settings_entry_epoch.current() == intent.entry_epoch
             && self.settings_focus_intent_epoch == intent.focus_epoch
             && intent.search_epoch.is_none_or(|attempt| self.search_command_epoch == attempt)
             && self.query.read(cx).value().as_str() == intent.root_query
@@ -1547,7 +1592,7 @@ impl RootWindow {
                                         return false;
                                     }
                                     root.cancel_settings_editor(window, cx, false);
-                                    !root.settings_editor.open
+                                    root.settings_should_remove_native_now(window.window_handle().window_id())
                                 } else {
                                     false
                                 }
@@ -2225,6 +2270,9 @@ impl RootWindow {
         window: WindowId,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_host.paste_focus_return_window == Some(window) {
+            self.settings_host.paste_focus_return_window = None;
+        }
         self.settings_host.retiring.retain(|retiring| retiring.window.window_id() != window);
         if receipt.window == window && let Some(request) = self.settings_host.restart_dialog_for(receipt) {
             self.cancel_settings_restart_dialog(&request, cx);
@@ -2269,7 +2317,7 @@ impl RootWindow {
             self.drain_settings_native_geometry(cx, true);
             self.settings_host.take_native_current(receipt);
             self.settings_host.clear_cold_popout();
-            self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+            self.settings_entry_epoch.advance();
             self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
             if self.settings_editor.open {
                 let attached = self.root_window.zip(self.native_window).and_then(|(root, native)| {

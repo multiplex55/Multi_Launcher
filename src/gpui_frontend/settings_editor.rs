@@ -211,6 +211,7 @@ impl SettingsOperationReceipt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MainSection {
     Hotkeys,
+    PasteSequences,
     LauncherWindow,
     SearchResults,
     ActionsFeedback,
@@ -218,7 +219,7 @@ pub(super) enum MainSection {
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 5] = [Self::Hotkeys, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni];
+    pub(super) const ORDER: [Self; 6] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni];
 
     fn index(self) -> usize {
         self as usize
@@ -227,6 +228,7 @@ impl MainSection {
     fn label(self) -> &'static str {
         match self {
             Self::Hotkeys => "Hotkeys",
+            Self::PasteSequences => "Paste Sequences",
             Self::LauncherWindow => "Launcher Window & Appearance",
             Self::SearchResults => "Search & Results",
             Self::ActionsFeedback => "Actions and Feedback",
@@ -238,6 +240,7 @@ impl MainSection {
         use multi_launcher::settings_editor::catalog::MainSettingsSection as Stock;
         match self {
             Self::Hotkeys => Stock::Hotkeys,
+            Self::PasteSequences => Stock::PasteSequences,
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
@@ -292,6 +295,13 @@ pub(super) struct SettingsEditorState {
     host: SettingsHostOwner,
     disclosure: SettingsDisclosure,
     section_focus: Option<[FocusHandle; MainSection::ORDER.len()]>,
+    playback_reveal: Option<PlaybackSectionReveal>,
+}
+
+#[derive(Clone)]
+struct PlaybackSectionReveal {
+    entry: settings_host::EntryReceipt,
+    item: usize,
 }
 
 pub(super) struct DashboardHandoff {
@@ -338,10 +348,15 @@ impl SettingsEditorState {
         self.host.retire();
         self.disclosure = SettingsDisclosure::default();
         self.section_focus = None;
+        self.playback_reveal = None;
     }
 
     pub(super) fn reveal_section(&mut self, section: MainSection) -> bool {
         self.disclosure.set(section, true)
+    }
+
+    pub(super) fn queue_playback_reveal(&mut self, entry: settings_host::EntryReceipt, item: usize) {
+        self.playback_reveal = Some(PlaybackSectionReveal { entry, item });
     }
 
     pub(super) fn section_expanded(&self, section: MainSection) -> bool {
@@ -409,7 +424,7 @@ impl RootWindow {
         match section {
             MainSection::Hotkeys => self.settings_hotkey.is_some(),
             MainSection::LauncherWindow | MainSection::SearchResults => self.settings_search.is_some(),
-            MainSection::ActionsFeedback => self.settings_actions.is_some(),
+            MainSection::ActionsFeedback | MainSection::PasteSequences => self.settings_actions.is_some(),
             MainSection::Omni => self.settings_omni.is_some(),
         }
     }
@@ -639,6 +654,8 @@ impl RootWindow {
             search: visible.then(|| self.settings_search.clone()).flatten(),
             actions: visible.then(|| self.settings_actions.clone()).flatten(),
             hotkey: visible.then(|| self.settings_hotkey.clone()).flatten(),
+            playback_reveal: visible.then(|| self.settings_editor.playback_reveal.clone()).flatten()
+                .filter(|reveal| reveal.entry.is_current()),
             disclosure: self.settings_editor.disclosure.clone(),
             section_focus,
             omni: visible.then(|| self.settings_omni.clone()).flatten(),
@@ -702,6 +719,7 @@ pub(super) struct SettingsEditorPanel {
     pub omni: Option<Entity<settings_omni::SettingsOmni>>,
     pub hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
     disclosure: SettingsDisclosure,
+    playback_reveal: Option<PlaybackSectionReveal>,
     section_focus: [FocusHandle; MainSection::ORDER.len()],
     pub busy: bool,
     pub status: Option<String>,
@@ -749,6 +767,10 @@ pub(super) fn settings_wheel_handoff(scroll: &ScrollHandle, delta: ScrollDelta, 
     }
 }
 
+fn playback_scroll_offset(viewport: Bounds<Pixels>, item: Bounds<Pixels>, max_offset: Pixels) -> Pixels {
+    (viewport.top() - item.top()).clamp(-max_offset, Pixels::ZERO)
+}
+
 impl RenderOnce for SettingsEditorPanel {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let reload_root = self.root.clone();
@@ -793,8 +815,12 @@ impl RenderOnce for SettingsEditorPanel {
         let projection = |projection| self.search.as_ref().map(|owner| {
             settings_search::SettingsProjection { owner: owner.clone(), projection }.into_any_element()
         });
+        let playback_save = self.disclosure.expanded[MainSection::PasteSequences.index()]
+            .then(|| self.actions.clone()).flatten()
+            .map(|owner| settings_actions::PastePlaybackSave { owner });
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
+            self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
             projection(settings_search::Projection::Launcher),
             projection(settings_search::Projection::Search),
             self.actions.map(IntoElement::into_any_element),
@@ -832,8 +858,50 @@ impl RenderOnce for SettingsEditorPanel {
                 .when(expanded, |section| section.child(body))
                 .when_some(shared_save, |section, save| section.child(save)))
         });
-        let scroll_body = div()
-            .id("settings-editor-content")
+        let content = div();
+        let content = if let Some(reveal) = self.playback_reveal {
+            let reveal_root = self.root.clone();
+            let reveal_scroll = self.scroll.clone();
+            content.on_children_prepainted(move |_, window, _| {
+                if !reveal.entry.is_current() {
+                    return;
+                }
+                let reveal = reveal.clone();
+                let Some(item) = reveal_scroll.bounds_for_item(reveal.item) else { return; };
+                // ScrollHandle's indexed prepaint runs before it refreshes the
+                // viewport bounds. Measure after this host has laid out its body.
+                let offset = playback_scroll_offset(reveal_scroll.bounds(), item, reveal_scroll.max_offset().y);
+                let issued_host = window.window_handle().window_id();
+                let root = reveal_root.clone();
+                let scroll = reveal_scroll.clone();
+                window.on_next_frame(move |window, app| {
+                    let _ = root.update(app, |root, cx| {
+                        if !reveal.entry.is_current()
+                            || root.settings_editor.playback_reveal.is_none()
+                            || !root.settings_editor.is_current(mount)
+                            || !root.settings_editor.section_expanded(MainSection::PasteSequences)
+                            || issued_host != window.window_handle().window_id()
+                            || window.has_active_dialog(cx)
+                            || root.restart_admission.is_fenced()
+                            || root.settings_host.transition_pending()
+                            || root.settings_host.cold_popout().is_some()
+                            || !root.settings_editor.shell_receipt().is_some_and(|shell| {
+                                root.settings_shell_host_current(&shell, issued_host, cx)
+                            })
+                        {
+                            return;
+                        }
+                        root.settings_editor.playback_reveal = None;
+                        scroll.set_offset(point(scroll.offset().x, offset));
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+            })
+        } else {
+            content
+        };
+        let scroll_body = content.id("settings-editor-content")
             .flex()
             .flex_col()
             .flex_1()
@@ -994,6 +1062,7 @@ impl RenderOnce for SettingsEditorPanel {
             .py_1()
             .child(
                 div().flex().items_center().gap_2()
+                .when_some(playback_save, |row, save| row.child(save))
                 .child(
                     Button::new("settings-restart-in-egui")
                         .label("Restart in egui")
@@ -1032,7 +1101,7 @@ impl RenderOnce for SettingsEditorPanel {
                                             && shell.window == window.window_handle().window_id()
                                     });
                                     root.cancel_settings_editor(window, cx, true);
-                                    native && !root.settings_editor.open
+                                    native && root.settings_should_remove_native_now(window.window_handle().window_id())
                                 } else {
                                     false
                                 }
@@ -1415,6 +1484,15 @@ mod tests {
     use gpui_kit::{EntityId, WindowId};
 
     #[test]
+    fn playback_scroll_uses_the_current_host_viewport_origin() {
+        use super::{Bounds, playback_scroll_offset, point, px, size};
+        let bounds = |top| Bounds::new(point(px(0.0), px(top)), size(px(620.0), px(380.0)));
+        assert_eq!(playback_scroll_offset(bounds(140.0), bounds(230.0), px(220.0)), px(-90.0));
+        assert_eq!(playback_scroll_offset(bounds(320.0), bounds(410.0), px(220.0)), px(-90.0));
+        assert_eq!(playback_scroll_offset(bounds(140.0), bounds(230.0), px(30.0)), px(-30.0));
+    }
+
+    #[test]
     fn settings_wheel_handoff_distinguishes_movement_from_edges() {
         use super::{ScrollDelta, point, px, settings_wheel_consumed};
         let line_height = px(18.0);
@@ -1458,25 +1536,29 @@ mod tests {
 
     #[test]
     fn settings_disclosure_reveals_only_one_owner_and_survives_host_replacement() {
+        let default_disclosure = MainSection::ORDER.map(|section| {
+            matches!(section, MainSection::Hotkeys | MainSection::LauncherWindow | MainSection::SearchResults)
+        });
+        let search_only = MainSection::ORDER.map(|section| section == MainSection::SearchResults);
         let mut state = SettingsEditorState::default();
         let attached = WindowId::from(31);
         let native = NativeWindow { identity: ForegroundIdentity { hwnd: 1, process_id: 2, thread_id: 3 } };
         let mount = state.attach(attached, native);
-        assert_eq!(state.disclosure.expanded, [true, true, true, false, false]);
+        assert_eq!(state.disclosure.expanded, default_disclosure);
         assert!(state.disclosure.change([false; MainSection::ORDER.len()]));
         assert!(state.reveal_section(MainSection::SearchResults));
         assert!(!state.reveal_section(MainSection::SearchResults));
-        assert_eq!(state.disclosure.expanded, [false, false, true, false, false]);
+        assert_eq!(state.disclosure.expanded, search_only);
         let revision = state.disclosure_revision();
         state.disclosure.rendered.set(Some((attached, revision)));
         let popup = WindowId::from(32);
         state.replace_host(popup, native, SettingsPresentation::Popout).unwrap();
         assert!(state.is_current(mount));
-        assert_eq!(state.disclosure.expanded, [false, false, true, false, false]);
+        assert_eq!(state.disclosure.expanded, search_only);
         assert!(!state.disclosure_rendered(popup, revision));
         state.retire();
         state.attach(attached, native);
-        assert_eq!(state.disclosure.expanded, [true, true, true, false, false]);
+        assert_eq!(state.disclosure.expanded, default_disclosure);
         assert!(!state.disclosure_rendered(attached, revision));
     }
 

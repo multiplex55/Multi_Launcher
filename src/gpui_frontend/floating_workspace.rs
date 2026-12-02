@@ -169,19 +169,33 @@ impl FloatingWorkspace {
     /// Mounting a new native/GPUI view keeps its internal position while
     /// invalidating input issued by the replaced view.
     pub fn mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
-        if self.update_mount(key, mount) {
+        self.mount_at_initial_position(key, mount, None);
+    }
+
+    pub fn mount_at_initial_position(
+        &mut self,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+        initial_position: Option<(f32, f32)>,
+    ) {
+        if self.update_mount(key, mount, initial_position) {
             self.raise(key);
         }
     }
 
-    fn update_mount(&mut self, key: FloatingWindowKey, mount: MountIdentity) -> bool {
+    fn update_mount(
+        &mut self,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+        initial_position: Option<(f32, f32)>,
+    ) -> bool {
         let index = self.window_index(key).unwrap_or_else(|| {
             let stagger = self.windows.len() as f32 * 24.0;
-            let (x, y) = match key {
+            let (x, y) = initial_position.unwrap_or_else(|| match key {
                 FloatingWindowKey::PasteSequences | FloatingWindowKey::FileSearch => (16.0, 12.0),
                 FloatingWindowKey::FilePreview => (36.0, 32.0),
                 _ => (20.0 + stagger, 20.0 + stagger),
-            };
+            });
             self.windows.push(FloatingWindowState {
                 key,
                 mount: None,
@@ -203,7 +217,7 @@ impl FloatingWorkspace {
 
     /// Mount a recovered window at its previous stack order without taking focus.
     pub fn mount_preserving_focus(&mut self, key: FloatingWindowKey, mount: MountIdentity) {
-        self.update_mount(key, mount);
+        self.update_mount(key, mount, None);
     }
 
     /// Rebind a retained window after its toolkit mount changes while keeping
@@ -686,6 +700,19 @@ pub(super) fn pointer_release_capture(owner: WeakEntity<RootWindow>) -> impl Int
     .size(px(0.0))
 }
 
+pub(super) fn adjacent_right_position(
+    sibling: FloatingRect,
+    window_size: PreferredWindowSize,
+    available: AppliedWindowSize,
+    gap: f32,
+) -> Option<(f32, f32)> {
+    let x = sibling.x + sibling.width + gap;
+    (x + window_size.width <= available.width).then(|| {
+        let max_y = (available.height - window_size.height).max(0.0);
+        (x, sibling.y.clamp(0.0, max_y))
+    })
+}
+
 pub(super) fn fit_rect(requested: FloatingRect, available: AppliedWindowSize) -> FloatingRect {
     let width = requested.width.max(1.0).min(available.width.max(1.0));
     let height = requested.height.max(1.0).min(available.height.max(1.0));
@@ -723,6 +750,33 @@ mod tests {
             generation,
             session_epoch: 12,
         }
+    }
+
+    #[test]
+    fn adjacent_initial_position_fits_and_preserves_existing_geometry() {
+        let sibling = FloatingRect { x: 16.0, y: 12.0, width: 760.0, height: 640.0 };
+        let preferred = PreferredWindowSize { width: 640.0, height: 450.0 };
+        let available = AppliedWindowSize { width: 1500.0, height: 900.0 };
+        let compact = AppliedWindowSize { width: 1200.0, height: 900.0 };
+        let position = super::adjacent_right_position(sibling, preferred, available, 16.0);
+        assert_eq!(position, Some((792.0, 12.0)));
+        assert_eq!(super::adjacent_right_position(sibling, preferred, compact, 16.0), None);
+
+        let key = FloatingWindowKey::Settings;
+        let mut workspace = FloatingWorkspace::default();
+        workspace.mount_at_initial_position(key, mount(1), position);
+        let bounds = workspace.fitted_rect(key, preferred, available).unwrap().fitted;
+        assert_eq!((bounds.x, bounds.y), (792.0, 12.0));
+        workspace.unmount(key);
+        workspace.mount_at_initial_position(key, mount(2), Some((32.0, 48.0)));
+        assert_eq!(workspace.fitted_rect(key, preferred, available).unwrap().fitted, bounds);
+
+        let mut ordinary_workspace = FloatingWorkspace::default();
+        ordinary_workspace.mount(key, mount(1));
+        let ordinary = ordinary_workspace.fitted_rect(key, preferred, available).unwrap().fitted;
+        ordinary_workspace.unmount(key);
+        ordinary_workspace.mount_at_initial_position(key, mount(2), position);
+        assert_eq!(ordinary_workspace.fitted_rect(key, preferred, available).unwrap().fitted, ordinary);
     }
 
     #[test]

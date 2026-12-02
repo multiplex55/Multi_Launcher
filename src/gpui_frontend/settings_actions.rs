@@ -14,6 +14,9 @@ struct Values {
     hide: bool,
     require_confirm_destructive: bool,
     clipboard_hide: bool,
+    paste_keep_visible: bool,
+    paste_next_configured: bool,
+    paste_cancel_configured: bool,
     toasts: bool,
     duration: f32,
     inline: bool,
@@ -27,6 +30,9 @@ impl Values {
             hide: settings.hide_after_run,
             require_confirm_destructive: settings.require_confirm_destructive,
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
+            paste_keep_visible: settings.paste_sequence.keep_dialog_visible_during_playback,
+            paste_next_configured: settings.paste_sequence.next_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
+            paste_cancel_configured: settings.paste_sequence.cancel_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
             toasts: settings.enable_toasts,
             duration: settings.toast_duration,
             inline: settings.show_inline_errors,
@@ -36,6 +42,7 @@ impl Values {
     fn changes(&self, desired: &Self) -> Vec<Change> {
         [
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
+            (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (
                 Field::RequireConfirmDestructive,
                 Value::Bool(self.require_confirm_destructive),
@@ -157,6 +164,7 @@ impl ActionsSettings {
             Field::RequireConfirmDestructive,
             Field::ClipboardModifyHideAfterApply,
             Field::EnableToasts,
+            Field::PasteSequencesKeepDialogVisible,
             Field::ShowInlineErrors,
             Field::ShowErrorToasts,
         ]
@@ -233,7 +241,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -267,13 +275,16 @@ impl ActionsSettings {
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
+            PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesKeepDialogVisible).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
             return false;
         };
-        self.scroll.scroll_to_top_of_item(index);
+        if target != PasteSequences {
+            self.scroll.scroll_to_top_of_item(index);
+        }
         focus.focus(window, cx);
         cx.notify();
         true
@@ -622,7 +633,7 @@ impl ActionsSettings {
         }).detach();
         cx.notify();
     }
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, paste_only: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.mount.is_current() {
             return;
         }
@@ -630,20 +641,26 @@ impl ActionsSettings {
         else {
             return;
         };
-        let text = self.duration.read(cx).value().to_string();
-        desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
-            Ok(duration) => duration,
-            Err(message) => {
-                self.status = Some(message.into());
-                cx.notify();
-                return;
-            }
-        };
-        let changes = baseline.changes(&desired);
+        if !paste_only {
+            let text = self.duration.read(cx).value().to_string();
+            desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
+                Ok(duration) => duration,
+                Err(message) => {
+                    self.status = Some(message.into());
+                    cx.notify();
+                    return;
+                }
+            };
+        }
+        let changes: Vec<_> = baseline.changes(&desired).into_iter()
+            .filter(|change| (change.field == Field::PasteSequencesKeepDialogVisible) == paste_only)
+            .collect();
         if changes.is_empty() {
-            self.duration.update(cx, |input, cx| {
-                input.set_value(baseline.duration.to_string(), window, cx)
-            });
+            if !paste_only {
+                self.duration.update(cx, |input, cx| {
+                    input.set_value(baseline.duration.to_string(), window, cx)
+                });
+            }
             self.status = Some("No changes to save.".into());
             cx.notify();
             return;
@@ -736,14 +753,21 @@ impl ActionsSettings {
                     .update(cx, |input, cx| input.set_readonly(false, cx));
                 match &result {
                     Ok(ack) if ack_matches(&changes, &ack) => {
-                        view.baseline = Some(desired.clone());
-                        view.draft = Some(desired.clone());
-                        view.pending_duration_sync = Some((
-                            receipt.clone(),
-                            desired.duration.to_string(),
-                        ));
+                        if paste_only {
+                            if let Some(baseline) = &mut view.baseline {
+                                baseline.paste_keep_visible = desired.paste_keep_visible;
+                            }
+                            view.status = Some("Playback Settings saved.".into());
+                        } else {
+                            desired.paste_keep_visible = baseline.paste_keep_visible;
+                            view.baseline = Some(desired.clone());
+                            if let Some(draft) = &mut view.draft {
+                                draft.duration = desired.duration;
+                            }
+                            view.pending_duration_sync = Some((receipt.clone(), desired.duration.to_string()));
+                            view.status = Some("Actions and Feedback settings saved.".into());
+                        }
                         acknowledged = Some(ack.clone());
-                        view.status = Some("Actions and Feedback settings saved.".into());
                     }
                     Ok(_) => {
                         view.status = Some(
@@ -756,7 +780,8 @@ impl ActionsSettings {
                         view.status = Some(format!("Settings were written but could not be verified: {error}. Close and reopen Settings to read the file; relaunch to reconcile live behavior."));
                     }
                     Err(error) => {
-                        view.status = Some(format!("Could not save Actions and Feedback: {error}"))
+                        let section = if paste_only { "Playback Settings" } else { "Actions and Feedback" };
+                        view.status = Some(format!("Could not save {section}: {error}"))
                     }
                 }
                 view.clear_wait(cx);
@@ -966,7 +991,7 @@ impl Render for ActionsSettings {
                         "Save Actions and Feedback"
                     })
                     .disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.save(window, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.save(false, window, cx))),
             );
                     let (loading, status) = self.root.upgrade().map(|root| {
                         let root = root.read(cx);
@@ -986,6 +1011,117 @@ impl Render for ActionsSettings {
         panel
     }
 }
+#[derive(IntoElement)]
+pub(super) struct PastePlaybackSettings {
+    pub owner: Entity<ActionsSettings>,
+}
+
+fn playback_binding_status(configured: bool) -> &'static str {
+    if configured { "Configured, listener unavailable in GPUI" } else { "Disabled" }
+}
+
+impl RenderOnce for PastePlaybackSettings {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |view, cx| {
+            let mut panel = div().id("settings-paste-playback").flex().flex_col().gap_2();
+            let (Some(draft), Some(baseline)) = (&view.draft, &view.baseline) else {
+                return panel.child(Label::new(view.status.clone().unwrap_or_else(|| "Reading Playback Settings…".into())));
+            };
+            let field = Field::PasteSequencesKeepDialogVisible;
+            let focus = view.checkbox_focus[&field].clone();
+            let palette = appearance::current(cx).palette;
+            let checked = draft.paste_keep_visible;
+            let dirty = draft.paste_keep_visible != baseline.paste_keep_visible;
+            let busy = view.busy();
+            let owner = cx.entity().downgrade();
+            let mount = view.mount.clone();
+            panel = panel
+                .child(Label::new(format!("Next shortcut · {}", playback_binding_status(draft.paste_next_configured))))
+                .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(draft.paste_cancel_configured))))
+                .child(Label::new("Escape cancellation · Unavailable during GPUI playback"))
+                .child(Label::new("Ctrl+V advancement · Unavailable in GPUI"))
+                .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
+                .child(Checkbox::new("settings-paste-keep-visible")
+                    .checked(checked)
+                    .track_focus(&focus)
+                    .disabled(busy)
+                    .accessibility_label("Keep dialog visible during playback")
+                    .on_change(move |state, _, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if view.paste_control_current(&mount, window, cx)
+                                && let Some(draft) = &mut view.draft
+                            {
+                                draft.paste_keep_visible = state == CheckboxState::Checked;
+                                view.status = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(div().flex().items_center().gap_2()
+                        .child(CheckboxIndicator::new().checked(checked)
+                            .size(px(18.0)).rounded(px(3.0)).border_1()
+                            .border_color(appearance::to_hsla(palette.control_border))
+                            .bg(appearance::to_hsla(palette.control_fill))
+                            .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                                .text_color(appearance::to_hsla(palette.primary_text)))
+                            .items_center().justify_center().child(if checked { "✓" } else { "" }))
+                        .child(Label::new("Keep dialog visible during playback"))))
+                .child(Label::new("Leave this editor open when starting playback into another application."));
+            panel.children(view.status.clone().map(|message| Label::new(message).id("settings-paste-status")))
+                .child(div().flex().gap_2()
+                    .child(Button::new("settings-paste-cancel").label("Cancel changes")
+                        .disabled(busy || !dirty)
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            if view.paste_control_current(&view.mount, window, cx)
+                                && let (Some(draft), Some(baseline)) = (&mut view.draft, &view.baseline)
+                            {
+                                draft.paste_keep_visible = baseline.paste_keep_visible;
+                                view.status = None;
+                                cx.notify();
+                            }
+                        }))))
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct PastePlaybackSave {
+    pub owner: Entity<ActionsSettings>,
+}
+
+impl RenderOnce for PastePlaybackSave {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |view, cx| {
+            let dirty = view.baseline.as_ref().zip(view.draft.as_ref())
+                .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible);
+            Button::new("settings-paste-save")
+                .label(if view.pending.as_ref().is_some_and(|(_, changes)| {
+                    changes.iter().any(|change| change.field == Field::PasteSequencesKeepDialogVisible)
+                }) { "Saving…" } else { "Save Playback Settings" })
+                .small()
+                .disabled(view.busy() || !dirty)
+                .on_click(cx.listener(|view, _, window, cx| view.save(true, window, cx)))
+        })
+    }
+}
+
+impl ActionsSettings {
+    fn paste_control_current(&self, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy() || !self.mount.matches(mount) || window.has_active_dialog(cx) || !window.is_window_active() {
+            return false;
+        }
+        self.root.upgrade().is_some_and(|root| {
+            let root = root.read(cx);
+            !root.restart_admission.is_fenced()
+                && root.settings_actions.as_ref().is_some_and(|owner| owner.entity_id() == cx.entity_id())
+                && root.settings_interaction_current(window, cx)
+                && root.settings_editor.shell_receipt().is_some_and(|shell| {
+                    root.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+                })
+        })
+    }
+}
+
 impl RootWindow {
     pub(super) fn open_actions_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_actions.is_some() {
@@ -1009,11 +1145,11 @@ impl RootWindow {
 mod tests {
     use super::{
         Values, acknowledged_confirmation_policy, ack_matches, apply_if_acknowledged,
-        resolve_duration,
+        playback_binding_status, resolve_duration,
     };
     use multi_launcher::settings::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
-        ScopedSettingsAcknowledgement,
+        ScopedSettingsAcknowledgement, Settings,
     };
 
     #[test]
@@ -1136,6 +1272,36 @@ mod tests {
         let right = ScopedSettingsAcknowledgement { values: vec![(Field::ClipboardModifyHideAfterApply, Value::Bool(false))], persisted: true };
         assert!(apply_if_acknowledged(&mut settings, &changes, &right));
         assert!(!settings.clipboard_modify_hide_after_apply);
+    }
+
+    #[test]
+    fn paste_playback_visibility_requires_an_exact_ack_and_leaves_shortcuts_untouched() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut desired = baseline.clone();
+        desired.paste_keep_visible = !baseline.paste_keep_visible;
+        let field = Field::PasteSequencesKeepDialogVisible;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes, vec![Change {
+            field,
+            baseline: Value::Bool(baseline.paste_keep_visible),
+            desired: Value::Bool(desired.paste_keep_visible),
+        }]);
+        let right = ScopedSettingsAcknowledgement {
+            values: vec![(field, Value::Bool(desired.paste_keep_visible))],
+            persisted: true,
+        };
+        assert!(ack_matches(&changes, &right));
+        let wrong = ScopedSettingsAcknowledgement {
+            values: vec![(field, Value::Bool(baseline.paste_keep_visible))],
+            persisted: true,
+        };
+        assert!(!ack_matches(&changes, &wrong));
+        assert!(!ack_matches(&changes, &ScopedSettingsAcknowledgement {
+            values: Vec::new(),
+            persisted: false,
+        }));
+        assert_eq!(playback_binding_status(false), "Disabled");
+        assert_eq!(playback_binding_status(true), "Configured, listener unavailable in GPUI");
     }
 
     #[test]

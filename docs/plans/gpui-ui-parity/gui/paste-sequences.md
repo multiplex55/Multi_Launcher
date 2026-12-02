@@ -30,3 +30,7 @@ The attached and native editor uses inline Snippet and Clipboard Item pickers wi
 ## Explicit Automatic and Manual controls
 
 Start uses the exact prepared run once through the shared controller. One app-owned runtime checks current editor, run and native window receipts for actions and delayed work. It owns progress independently of attached and native editor lifetime. Cancel Run retires the current run. Cancel Editor also discards the draft, and title Close leaves admitted playback app-owned. Windows replay reached Ready and verified the controls in both hosts. Real clipboard publication, paste delivery and running hide or resume remain unverified on this host. [Windows control replay](../evidence/visual/paste-sequences/README.md#gpui-explicit-playback-controls-replay) · [Stock Playback Settings reference](../evidence/visual/paste-sequences/README.md#stock-playback-settings-reference)
+
+## GPUI Playback Settings
+
+The toolbar opens the typed Paste Sequences section in the existing Settings editor. An attached opening uses available space beside the Paste editor. A native editor can reveal the minimized launcher, honor the remembered Settings host and recover its exact focus on close. The checked keep-visible preference preserves unrelated Settings and saved sequence data, and both frontends read the same value. The section reports unavailable or unacknowledged routes while live Next, Cancel, Escape, Paste-to-Advance and saved Start remain open. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-playback-settings-replay)

@@ -550,6 +550,219 @@ impl PasteSequencesView {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PlaybackSettingsOrigin {
+    editor: WeakEntity<PasteSequencesView>,
+    mount: utility_mount::MountReceipt,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    popout: bool,
+    focus: FocusHandle,
+}
+
+impl PlaybackSettingsOrigin {
+    pub(super) fn current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.editor.upgrade().is_some_and(|editor| {
+            root.paste_sequences.as_ref().is_some_and(|current| current == &editor)
+                && {
+                    let view = editor.read(cx);
+                    view.mounted(self.host.window_id(), self.popout)
+                        && view.mount.matches(&self.mount)
+                        && !view.suspended && !view.rehosting && !view.busy() && !view.draft_blocked()
+                        && !view.admission.is_fenced()
+                        && (!self.popout || view.native == Some(self.native))
+                }
+        })
+    }
+
+    pub(super) fn restore(
+        self,
+        root: &RootWindow,
+        settings_native: Option<NativeWindow>,
+        retiring: Option<RetiringHashWindow>,
+        window: &mut Window,
+        cx: &mut Context<RootWindow>,
+    ) -> bool {
+        if self.host.window_id() == window.window_handle().window_id() {
+            self.focus.focus(window, cx);
+            return true;
+        }
+        let Some(source) = settings_native else { return false; };
+        let weak = cx.entity().downgrade();
+        let settings_entry = root.settings_entry_epoch.receipt();
+        let epoch = root.search_command_epoch;
+        let signal = root.search_command_epoch_signal.clone();
+        let admission = root.restart_admission.clone();
+        let mount = self.mount.clone();
+        let destination = self.native;
+        cx.spawn(async move |_, cx| {
+            let foreground = current_foreground_identity();
+            let returned = if !settings_entry.is_current() {
+                false
+            } else if foreground == Some(destination.identity) {
+                true
+            } else if foreground == Some(source.identity) {
+                let activation_entry = settings_entry.clone();
+                cx.background_executor().spawn(async move {
+                    activate_for_secondary_window_if(&signal, epoch, destination, Some(source.identity),
+                        &|| activation_entry.is_current() && mount.is_current() && !admission.is_fenced())
+                }).await
+            } else {
+                false
+            };
+            if returned && let (Some(editor), Some(root)) = (self.editor.upgrade(), weak.upgrade()) {
+                let _ = update_kit_window_content(self.host, &editor, cx, |view, window, cx| {
+                    if settings_entry.is_current() && !root.read(cx).settings_editor.open
+                        && view.live(&self.mount, window)
+                        && current_foreground_identity() == Some(destination.identity)
+                    {
+                        self.focus.focus(window, cx);
+                    }
+                });
+            }
+            // Keep the closing Settings HWND alive until the checked foreground
+            // transfer has had a chance to use it as the source.
+            if let Some(retiring) = retiring {
+                let id = retiring.window.window_id();
+                let removed = remove_and_wait_for_hash_window(cx, retiring).await;
+                let _ = weak.update(cx, |root, cx| {
+                    if root.settings_host.paste_focus_return_window == Some(id) {
+                        root.settings_host.paste_focus_return_window = None;
+                    }
+                    if removed {
+                        root.settings_host.retiring.retain(|item| item.window.window_id() != id);
+                    }
+                    cx.notify();
+                });
+            }
+        }).detach();
+        true
+    }
+}
+
+impl PasteSequencesView {
+    fn open_playback_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else { return; };
+        let Some(native) = (if self.popout { self.native } else { root.read(cx).native_window }) else { return; };
+        let foreground = current_foreground_identity() == Some(native.identity);
+        if !playback_settings_entry_allowed(self.live(&self.mount, window) && !self.suspended,
+            self.owns_focus(window, cx), window.is_window_active() && foreground, window.has_active_dialog(cx))
+        {
+            return;
+        }
+        let origin = PlaybackSettingsOrigin {
+            editor: cx.entity().downgrade(),
+            mount: self.receipt(),
+            host: self.host,
+            native,
+            popout: self.popout,
+            focus: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+        };
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| root.open_paste_playback_settings(origin, window, cx));
+        });
+    }
+}
+
+fn playback_settings_entry_allowed(current: bool, owns_focus: bool, foreground: bool, dialog: bool) -> bool {
+    current && owns_focus && foreground && !dialog
+}
+
+impl RootWindow {
+    fn open_paste_playback_settings(&mut self, origin: PlaybackSettingsOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        let owns_focus = origin.editor.upgrade().is_some_and(|editor| editor.read(cx).owns_focus(window, cx));
+        if !playback_settings_entry_allowed(
+            origin.current(self, cx) && window.window_handle().window_id() == origin.host.window_id(),
+            owns_focus, window.is_window_active() && current_foreground_identity() == Some(origin.native.identity),
+            window.has_active_dialog(cx),
+        ) { return; }
+        if !origin.popout {
+            self.deliver_paste_playback_settings(origin, window, cx);
+            return;
+        }
+        let (Some(handle), Some(destination)) = (self.root_window, self.native_window) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let visibility = self.root_visibility.clone();
+        let weak = cx.entity().downgrade();
+        let epoch = self.search_command_epoch;
+        let gesture = hash_dock::Gesture {
+            source: origin.native,
+            foreground_authorized: true,
+            visibility_revision: visibility.request_revision.load(Ordering::Acquire),
+        };
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let Some((ack, accepted_revision)) = visibility.request_utility_visible(
+                utility_mount::UtilityKind::PastePlaybackSettings,
+                gesture,
+                origin.mount.clone(),
+            ) else { return; };
+            let _ = ack.wait().await;
+            let revision = accepted_revision.load(Ordering::Acquire);
+            if revision == 0 { return; }
+            let Some(root) = weak.upgrade() else { return; };
+            let _ = update_kit_window_content(handle, &root, cx, |root, window, cx| {
+                if root.search_command_epoch == epoch
+                    && root.native_window == Some(destination)
+                    && root.root_window.is_some_and(|current| current.window_id() == handle.window_id())
+                    && json_utility::native_host_current(&visibility, revision, Some(destination), false)
+                    && current_foreground_identity() == Some(destination.identity)
+                    && window.is_window_active() && !window.has_active_dialog(cx)
+                    && origin.current(root, cx)
+                {
+                    root.deliver_paste_playback_settings(origin, window, cx);
+                }
+            });
+        }).detach();
+    }
+
+    pub(super) fn paste_settings_source_mount_current(&self, mount: &utility_mount::MountReceipt, cx: &App) -> bool {
+        let Some((popup, view)) = self.paste_sequences_popup.as_ref().zip(self.paste_sequences.as_ref()) else {
+            return false;
+        };
+        let view = view.read(cx);
+        view.mounted(popup.window.window_id(), true) && view.mount.matches(mount)
+            && popup.native.is_some() && popup.native == view.native
+            && !view.rehosting && !view.suspended && !view.busy() && !view.draft_blocked()
+            && !view.admission.is_fenced()
+    }
+
+    fn deliver_paste_playback_settings(&mut self, origin: PlaybackSettingsOrigin, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() || self.settings_host.transition_pending() || self.settings_host.recovery_pending() {
+            return;
+        }
+        let was_open = self.settings_editor.open;
+        let remembered_popout = UtilityToolKey::parse(settings_host::UTILITY_KEY).ok().is_some_and(|key| {
+            self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
+        });
+        let initial_position = if !was_open && !origin.popout && !remembered_popout {
+            let available = self.root_body_viewport
+                .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+            self.floating_workspace
+                .fitted_rect(FLOATING_KEY, floating::DEFAULT_SIZE, available)
+                .and_then(|sibling| floating_workspace::adjacent_right_position(
+                    sibling.fitted,
+                    settings_editor::default_size(available),
+                    available,
+                    appearance::current(cx).metrics.panel_padding.max(12.0),
+                ))
+        } else {
+            None
+        };
+        let attached = self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, initial_position);
+        if !self.settings_editor.open { return; }
+        if attached {
+            self.paste_settings_return = Some(origin);
+            self.open_settings_playback_section(window, cx);
+            if !was_open {
+                self.schedule_remembered_settings_popout(None, None, window, cx);
+            }
+        } else {
+            self.request_settings_popup_entry(settings_host::PopupEntry::PasteSequences(origin), None, window, cx);
+        }
+    }
+}
+
 impl RootWindow {
     fn reveal_paste_sequences_popup(&mut self, cx: &mut Context<Self>) {
         let (Some(popup), Some(view), Some(root_native)) = (
@@ -766,6 +979,7 @@ impl RootWindow {
 
 #[derive(Clone, Copy)]
 enum EditorIntent {
+    PlaybackSettings,
     New,
     Select(SequenceId, u64),
     Mode(PlaybackMode),
@@ -842,6 +1056,7 @@ impl PasteSequencesView {
             return;
         }
         match intent {
+            EditorIntent::PlaybackSettings => self.open_playback_settings(window, cx),
             EditorIntent::New => {
                 self.draft =
                     DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
@@ -972,6 +1187,8 @@ impl PasteSequencesView {
             .items_center()
             .gap_2()
             .child(Label::new("Saved sequences"))
+            .child(self.button("paste-playback-settings", "Playback Settings", self.suspended,
+                EditorIntent::PlaybackSettings, cx))
             .child(new);
         if let Some(id) = saved_id {
             let protected = self
@@ -1428,6 +1645,29 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queued_paste_focus_return_rejects_reopened_settings() {
+        let settings_entry = super::settings_host::EntryEpoch::default();
+        settings_entry.advance();
+        let queued_return = settings_entry.receipt();
+        let native_worker = queued_return.clone();
+        assert!(native_worker.is_current());
+        settings_entry.advance();
+        assert!(!native_worker.is_current());
+        assert!(!queued_return.is_current());
+        assert!(settings_entry.receipt().is_current());
+    }
+
+    #[test]
+    fn playback_settings_entry_requires_the_live_focused_foreground_editor() {
+        use super::playback_settings_entry_allowed as allowed;
+        assert!(allowed(true, true, true, false));
+        assert!(!allowed(false, true, true, false));
+        assert!(!allowed(true, false, true, false));
+        assert!(!allowed(true, true, false, false));
+        assert!(!allowed(true, true, true, true));
+    }
+
     use super::{
         AuthoringChange, OpenPlugin, PROVIDER, current_provider, opener, prepare_authoring_change,
     };

@@ -2528,7 +2528,7 @@ struct RootWindow {
     settings_host: settings_host::State,
     settings_dashboard_handoff: Option<settings_editor::DashboardHandoff>,
     settings_focus_intent_epoch: u64,
-    settings_entry_epoch: u64,
+    settings_entry_epoch: settings_host::EntryEpoch,
     search_command_epoch: u64,
     search_command_epoch_signal: Arc<AtomicU64>,
     #[cfg(windows)]
@@ -2605,6 +2605,7 @@ struct RootWindow {
     command_help_return_focus: Option<FocusHandle>,
     command_help_return_scroll_offset: Option<Point<Pixels>>,
     settings_return_focus: Option<FocusHandle>,
+    paste_settings_return: Option<paste_sequences::PlaybackSettingsOrigin>,
     native_window: Option<NativeWindow>,
     focus_handle: FocusHandle,
     resize_focus_handle: FocusHandle,
@@ -9368,9 +9369,15 @@ impl RootWindow {
         false
     }
 
-    fn open_settings_editor(&mut self, window: &mut Window, cx: &mut Context<Self>, origin: SettingsOpenOrigin) -> bool {
+    fn open_settings_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        origin: SettingsOpenOrigin,
+        initial_position: Option<(f32, f32)>,
+    ) -> bool {
         self.settings_focus_intent_epoch = self.settings_focus_intent_epoch.wrapping_add(1);
-        self.settings_entry_epoch = self.settings_entry_epoch.wrapping_add(1).max(1);
+        self.settings_entry_epoch.advance();
         if self.settings_editor.open {
             if self.settings_editor.shell_receipt().is_some_and(|receipt| {
                 receipt.presentation == settings_editor::SettingsPresentation::Popout
@@ -9410,7 +9417,7 @@ impl RootWindow {
         }
         let mount = self.settings_editor.attach(host_window, native);
         self.settings_editor.status = None;
-        self.floating_workspace.mount(settings_editor::FLOATING_KEY, mount);
+        self.floating_workspace.mount_at_initial_position(settings_editor::FLOATING_KEY, mount, initial_position);
         panel_stack::promote(&mut self.panel_stack, Panel::Settings);
         if origin == SettingsOpenOrigin::Menu && self.settings_menu_open { self.root_menu_action_routed_focus = true; }
         self.settings_return_focus = Some(return_focus);
@@ -9549,7 +9556,7 @@ impl RootWindow {
             }
         } else {
             let was_open = self.settings_editor.open;
-            if self.open_settings_editor(window, cx, SettingsOpenOrigin::Menu) {
+            if self.open_settings_editor(window, cx, SettingsOpenOrigin::Menu, None) {
                 if !was_open {
                     self.schedule_remembered_settings_popout(None, Some(String::new()), window, cx);
                 }
@@ -9601,18 +9608,35 @@ impl RootWindow {
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_hotkey::WAIT.into()); cx.notify(); return;
         }
-        let native_host = self.settings_editor.shell_receipt()
+        let settings_shell = self.settings_editor.shell_receipt();
+        let native_focus_authorized = settings_shell.as_ref().is_some_and(|shell| {
+            shell.presentation == settings_editor::SettingsPresentation::Popout
+                && shell.window == window.window_handle().window_id()
+                && window.is_window_active() && !window.has_active_dialog(cx)
+                && !self.restart_admission.is_fenced()
+                && current_foreground_identity() == Some(shell.native.identity)
+                && self.settings_shell_host_current(shell, shell.window, cx)
+        });
+        let paste_source = self.paste_settings_return.take().filter(|source| {
+            (restore_origin || native_focus_authorized) && source.current(self, cx)
+        });
+        let native_host = settings_shell.as_ref()
             .filter(|receipt| receipt.presentation == settings_editor::SettingsPresentation::Popout)
             .and_then(|receipt| {
                 self.drain_settings_native_geometry(cx, true);
-                self.settings_host.take_native_current(&receipt)
+                self.settings_host.take_native_current(receipt)
             });
+        let delayed_retirement = native_focus_authorized && paste_source.is_some();
+        let mut delayed_window = None;
         if let Some(host) = native_host {
             let retiring = RetiringHashWindow { window: host.window, native_window: Some(host.native) };
             if !self.settings_host.retiring.iter().any(|item| item.window.window_id() == host.window.window_id()) {
                 self.settings_host.retiring.push(retiring);
             }
-            if host.window.window_id() != window.window_handle().window_id() {
+            if delayed_retirement {
+                self.settings_host.paste_focus_return_window = Some(host.window.window_id());
+                delayed_window = Some(retiring);
+            } else if host.window.window_id() != window.window_handle().window_id() {
                 let root = cx.entity().downgrade();
                 cx.spawn(async move |_, cx| {
                     if remove_and_wait_for_hash_window(cx, retiring).await {
@@ -9637,6 +9661,12 @@ impl RootWindow {
         panel_stack::retire(&mut self.panel_stack, Panel::Settings);
         clear_stale_settings_restart_status(&mut self.restart_status, true);
         let return_focus = self.settings_return_focus.take();
+        if paste_source.is_some_and(|source| source.restore(
+            self, settings_shell.map(|shell| shell.native), delayed_window, window, cx,
+        )) {
+            cx.notify();
+            return;
+        }
         if restore_origin {
             let return_focus_is_live = return_focus
                 .as_ref()
@@ -10918,7 +10948,7 @@ impl RootWindow {
             if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "settings") {
                 if let Some(term) = settings_navigation::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                     let was_open = self.settings_editor.open;
-                    if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search) {
+                    if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
                         self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
                         if let Some(navigation) = self.settings_navigation.clone() { navigation.update(cx, |navigation, cx| navigation.set_query(term.clone(), window, cx)); }
                         if !was_open {
@@ -11418,7 +11448,7 @@ impl RootWindow {
             InstalledSearchRoute::Settings => {
                 drop(operation);
                 let was_open = self.settings_editor.open;
-                if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search) {
+                if self.open_settings_editor(window, cx, SettingsOpenOrigin::Search, None) {
                     self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
                     if let Some(navigation) = self.settings_navigation.clone() { navigation.update(cx, |navigation, cx| navigation.reset(window, cx)); }
                     if let Some(navigation) = self.settings_navigation.clone() {
@@ -16887,6 +16917,7 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::PastePlaybackSettings => self.paste_settings_source_mount_current(receipt, cx),
             utility_mount::UtilityKind::PasteSequences => self.paste_sequences.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.mounted(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
@@ -17919,7 +17950,7 @@ pub(crate) fn run_foundation_window(
                 settings_host: settings_host::State::default(),
                 settings_dashboard_handoff: None,
                 settings_focus_intent_epoch: 0,
-                settings_entry_epoch: 0,
+                settings_entry_epoch: Default::default(),
                 search_command_epoch: 0,
                 search_command_epoch_signal: Arc::new(AtomicU64::new(0)),
                 #[cfg(windows)]
@@ -17997,6 +18028,7 @@ pub(crate) fn run_foundation_window(
                 command_help_return_focus: None,
                 command_help_return_scroll_offset: None,
                 settings_return_focus: None,
+                paste_settings_return: None,
                 native_window: None,
                 focus_handle,
                 resize_focus_handle,
@@ -19372,8 +19404,13 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PluginEditor).map(|(mount, _)| mount.clone());
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
-                                if settings_requested {
+                                let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                if paste_settings_requested {
+                                    let focus = root.query.focus_handle(cx);
+                                    focus.focus(window, cx);
+                                    utility_focus_delivered = focus.is_focused(window);
+                                } else if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
                                             mount,

@@ -1868,7 +1868,7 @@ fn retiring_utilities(
     kind: utility_mount::UtilityKind,
 ) -> &mut Vec<RetiringHashWindow> {
     match kind {
-        utility_mount::UtilityKind::PasteSequences => &mut root.paste_sequences_retiring,
+        utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::PastePlaybackSettings => &mut root.paste_sequences_retiring,
         utility_mount::UtilityKind::FileSearch => &mut root.file_search_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,

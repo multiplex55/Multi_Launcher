@@ -7,6 +7,7 @@ use multi_launcher::settings_editor::catalog::{SettingsCatalog, ids};
 pub(super) enum Target {
     DashboardEditor,
     LauncherHotkey,
+    PasteSequences,
     OmniCategories,
     Autocomplete,
     Exact,
@@ -37,6 +38,7 @@ impl Target {
         Some(match id {
             ids::DASHBOARD_CUSTOMIZE => Self::DashboardEditor,
             ids::HOTKEY_LAUNCHER => Self::LauncherHotkey,
+            ids::SECTION_PASTE_SEQUENCES => Self::PasteSequences,
             "plugin.omni_search.included_categories" => Self::OmniCategories,
             ids::SEARCH_AUTOCOMPLETE => Self::Autocomplete,
             ids::SEARCH_MATCH_EXACT => Self::Exact,
@@ -82,6 +84,7 @@ impl Target {
         match self {
             Self::DashboardEditor => None,
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
+            Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
             Self::FollowMouse | Self::StaticPosition | Self::StaticX | Self::StaticY
             | Self::StaticWidth | Self::StaticHeight => Some(MainSection::LauncherWindow),
@@ -516,7 +519,7 @@ impl NavigationDelivery {
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
-                MainSection::ActionsFeedback => root.settings_actions.as_ref().is_some_and(|view| {
+                MainSection::ActionsFeedback | MainSection::PasteSequences => root.settings_actions.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
                 MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
@@ -535,12 +538,31 @@ impl NavigationDelivery {
     }
 }
 
+impl RootWindow {
+    pub(super) fn open_settings_playback_section(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Target::PasteSequences;
+        let Some(section) = target.main_section() else { return; };
+        let Some(shell) = self.settings_editor.shell_receipt() else { return; };
+        if !self.settings_shell_host_current(&shell, window.window_handle().window_id(), cx)
+            || self.restart_admission.is_fenced() || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.settings_editor.reveal_section(section);
+        let Some(item) = section.scroll_item(|section| self.settings_section_present(section)) else { return; };
+        self.settings_editor.queue_playback_reveal(self.settings_entry_epoch.receipt(), item);
+        window.refresh();
+        cx.notify();
+    }
+}
+
 fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
     match target.main_section() {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
-        Some(MainSection::ActionsFeedback) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ActionsFeedback | MainSection::PasteSequences) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
     }
 }
@@ -648,6 +670,7 @@ impl Render for SettingsNavigation {
 mod tests {
     use super::{DeliverySerial, MainSection, Target, current_provider, navigation_receipt_current};
     use multi_launcher::plugin::Plugin;
+    use multi_launcher::settings_editor::catalog::ids;
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -769,14 +792,20 @@ mod tests {
     }
 
     #[test]
+    fn paste_playback_settings_uses_the_stock_typed_section() {
+        assert_eq!(Target::from_id(ids::SECTION_PASTE_SEQUENCES), Some(Target::PasteSequences));
+        assert_eq!(Target::PasteSequences.main_section(), Some(MainSection::PasteSequences));
+    }
+
+    #[test]
     fn typed_target_scroll_indexes_match_floating_settings_body_children() {
         let target_scroll_item = |target: Target| target.main_section().and_then(|section| section.scroll_item(|_| true));
         assert_eq!(target_scroll_item(Target::LauncherHotkey), Some(2));
-        assert_eq!(target_scroll_item(Target::Autocomplete), Some(4));
-        assert_eq!(target_scroll_item(Target::StaticY), Some(3));
-        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(5));
-        assert_eq!(target_scroll_item(Target::OmniCategories), Some(6));
+        assert_eq!(target_scroll_item(Target::Autocomplete), Some(5));
+        assert_eq!(target_scroll_item(Target::StaticY), Some(4));
+        assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
+        assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
         assert_eq!(target_scroll_item(Target::DashboardEditor), None);
-        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(4));
+        assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
     }
 }
