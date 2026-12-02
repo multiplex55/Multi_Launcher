@@ -2,7 +2,7 @@
 use super::{InputProvenance, KeyEvent, KeyTransition, chord_is_down, vk_from_key};
 use crate::hotkey::{Hotkey, validation::hotkeys_can_cofire};
 use crate::paste_sequence::admission::PasteFocus;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackShortcut {
@@ -39,6 +39,106 @@ pub struct PlaybackShortcutGeneration {
     pub routes: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackShortcutInstallation {
+    pub generation: PlaybackShortcutGeneration,
+    pub routes: Vec<PlaybackShortcutRoute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackShortcutReplacementId(u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackShortcutReplacementReceipt {
+    pub request: PlaybackShortcutReplacementId,
+    pub previous: PlaybackShortcutInstallation,
+    pub installed: PlaybackShortcutInstallation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaybackShortcutReplacementError {
+    Rejected {
+        installed: PlaybackShortcutInstallation,
+        reason: String,
+    },
+    Unavailable(String),
+}
+
+type ReplacementResult =
+    Result<PlaybackShortcutReplacementReceipt, PlaybackShortcutReplacementError>;
+
+/// The observer has swapped its reducer and drained previously owned releases
+/// only when the exact completion receipt is adopted through this ticket.
+pub struct PlaybackShortcutReplacementTicket {
+    bridge: Arc<PlaybackShortcutBridge>,
+    request: PlaybackShortcutReplacementId,
+    reply: mpsc::Receiver<ReplacementResult>,
+    terminal: bool,
+}
+
+impl PlaybackShortcutReplacementTicket {
+    pub fn request(&self) -> PlaybackShortcutReplacementId {
+        self.request
+    }
+
+    pub fn try_complete(
+        &mut self,
+    ) -> Option<Result<PlaybackShortcutReplacementReceipt, PlaybackShortcutReplacementError>> {
+        if self.terminal {
+            return None;
+        }
+        let result = match self.reply.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(PlaybackShortcutReplacementError::Unavailable(
+                    "Playback shortcut completion receipt was lost.".into(),
+                ))
+            }
+        };
+        #[cfg(all(windows, not(test)))]
+        let result = result.and_then(|receipt| {
+            let observer =
+                crate::paste_sequence::admission::physical_paste_bridge().live_observer_epoch();
+            if observer == Some(receipt.installed.generation.observer) {
+                Ok(receipt)
+            } else {
+                Err(PlaybackShortcutReplacementError::Unavailable(
+                    "The playback observer retired before acknowledgement.".into(),
+                ))
+            }
+        });
+        self.terminal = true;
+        Some(self.bridge.adopt_replacement(self.request, result))
+    }
+}
+
+impl Drop for PlaybackShortcutReplacementTicket {
+    fn drop(&mut self) {
+        if !self.terminal {
+            self.bridge.abandon_replacement(self.request);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReplacementPhase {
+    WaitingForRelease,
+    Installed,
+    Lost,
+}
+
+struct Replacement {
+    receipt: PlaybackShortcutReplacementReceipt,
+    phase: ReplacementPhase,
+}
+
+pub(super) struct PreparedPlaybackShortcutReplacement {
+    pub(super) receipt: PlaybackShortcutReplacementReceipt,
+    pub(super) reducer: PlaybackShortcutReducer,
+    pub(super) reply: mpsc::SyncSender<ReplacementResult>,
+}
+
 /// Each AwaitAdvance interval needs a fresh identity, even within one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackShortcutScope {
@@ -57,7 +157,9 @@ pub struct PlaybackShortcutNotice {
 
 #[derive(Default)]
 struct Admission {
-    generation: Option<PlaybackShortcutGeneration>,
+    installed: Option<PlaybackShortcutInstallation>,
+    replacement: Option<Replacement>,
+    last_replacement: u64,
     scope: Option<PlaybackShortcutScope>,
     last_edge: u64,
     next_edge: Option<u64>,
@@ -80,25 +182,190 @@ impl PlaybackShortcutBridge {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledge(&self, generation: PlaybackShortcutGeneration) {
         if let Ok(mut state) = self.state.lock()
-            && state.generation != Some(generation)
+            && state.generation() != Some(generation)
         {
-            *state = Admission {
-                generation: Some(generation),
-                last_edge: state.last_edge,
-                ..Admission::default()
-            };
+            state.disarm();
+            state.installed = Some(PlaybackShortcutInstallation {
+                generation,
+                routes: Vec::new(),
+            });
+        }
+    }
+
+    pub(super) fn acknowledge_startup(&self, installation: PlaybackShortcutInstallation) {
+        if let Ok(mut state) = self.state.lock()
+            && state.installed.is_none()
+            && state.replacement.is_none()
+        {
+            state.installed = Some(installation);
+        }
+    }
+
+    pub fn installation(&self) -> Option<PlaybackShortcutInstallation> {
+        self.state.lock().ok()?.installed.clone()
+    }
+
+    pub fn replacement_fenced(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.replacement.is_some())
+    }
+
+    pub(super) fn rejection(&self, reason: String) -> PlaybackShortcutReplacementError {
+        match self.installation() {
+            Some(installed) => PlaybackShortcutReplacementError::Rejected { installed, reason },
+            None => PlaybackShortcutReplacementError::Unavailable(reason),
+        }
+    }
+
+    pub(super) fn prepare_replacement(
+        self: &Arc<Self>,
+        expected: &PlaybackShortcutInstallation,
+        routes: Vec<PlaybackShortcutRoute>,
+    ) -> Result<
+        (
+            PreparedPlaybackShortcutReplacement,
+            PlaybackShortcutReplacementTicket,
+        ),
+        PlaybackShortcutReplacementError,
+    > {
+        let reducer = PlaybackShortcutReducer::new(routes.clone(), |_| false)
+            .map_err(|reason| self.rejection(reason.into()))?;
+        let mut state = self.state.lock().map_err(|_| {
+            PlaybackShortcutReplacementError::Unavailable(
+                "Playback shortcut route state is unavailable.".into(),
+            )
+        })?;
+        let Some(current) = state.installed.as_ref() else {
+            return Err(PlaybackShortcutReplacementError::Unavailable(
+                "Playback shortcut replacement is pending or unavailable.".into(),
+            ));
+        };
+        if current != expected {
+            return Err(PlaybackShortcutReplacementError::Rejected {
+                installed: current.clone(),
+                reason: "The playback shortcut installation changed.".into(),
+            });
+        }
+        let Some((request, routes_generation)) = state
+            .last_replacement
+            .checked_add(1)
+            .zip(expected.generation.routes.checked_add(1))
+        else {
+            return Err(PlaybackShortcutReplacementError::Rejected {
+                installed: current.clone(),
+                reason: "Playback shortcut generation exhausted.".into(),
+            });
+        };
+        let request = PlaybackShortcutReplacementId(request);
+        let receipt = PlaybackShortcutReplacementReceipt {
+            request,
+            previous: expected.clone(),
+            installed: PlaybackShortcutInstallation {
+                generation: PlaybackShortcutGeneration {
+                    observer: expected.generation.observer,
+                    routes: routes_generation,
+                },
+                routes,
+            },
+        };
+        state.last_replacement = request.0;
+        state.disarm();
+        state.replacement = Some(Replacement {
+            receipt: receipt.clone(),
+            phase: ReplacementPhase::WaitingForRelease,
+        });
+        let (reply, receiver) = mpsc::sync_channel(1);
+        Ok((
+            PreparedPlaybackShortcutReplacement {
+                receipt,
+                reducer,
+                reply,
+            },
+            PlaybackShortcutReplacementTicket {
+                bridge: Arc::clone(self),
+                request,
+                reply: receiver,
+                terminal: false,
+            },
+        ))
+    }
+
+    pub(super) fn stage_replacement(
+        &self,
+        receipt: &PlaybackShortcutReplacementReceipt,
+        install: impl FnOnce(),
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(replacement) = state.replacement.as_mut().filter(|replacement| {
+            replacement.receipt == *receipt
+                && replacement.phase == ReplacementPhase::WaitingForRelease
+        }) else {
+            return false;
+        };
+        install();
+        replacement.phase = ReplacementPhase::Installed;
+        true
+    }
+
+    fn adopt_replacement(
+        &self,
+        request: PlaybackShortcutReplacementId,
+        result: ReplacementResult,
+    ) -> ReplacementResult {
+        let Ok(mut state) = self.state.lock() else {
+            return Err(PlaybackShortcutReplacementError::Unavailable(
+                "Playback shortcut route state is unavailable.".into(),
+            ));
+        };
+        if let Ok(receipt) = &result
+            && receipt.request == request
+            && state.replacement.as_ref().is_some_and(|replacement| {
+                replacement.receipt == *receipt && replacement.phase == ReplacementPhase::Installed
+            })
+        {
+            state.installed = Some(receipt.installed.clone());
+            state.replacement = None;
+            return result;
+        }
+        if let Some(replacement) = state
+            .replacement
+            .as_mut()
+            .filter(|replacement| replacement.receipt.request == request)
+        {
+            replacement.phase = ReplacementPhase::Lost;
+        }
+        if let Err(error @ PlaybackShortcutReplacementError::Unavailable(_)) = result {
+            return Err(error);
+        }
+        Err(PlaybackShortcutReplacementError::Unavailable(
+            "Playback shortcut installation was not acknowledged.".into(),
+        ))
+    }
+
+    fn abandon_replacement(&self, request: PlaybackShortcutReplacementId) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(replacement) = state
+                .replacement
+                .as_mut()
+                .filter(|replacement| replacement.receipt.request == request)
+        {
+            replacement.phase = ReplacementPhase::Lost;
         }
     }
 
     pub fn generation(&self) -> Option<PlaybackShortcutGeneration> {
-        self.state.lock().ok()?.generation
+        self.state.lock().ok()?.generation()
     }
 
     pub(crate) fn cancel_admitted(&self, generation: PlaybackShortcutGeneration, run: u64) -> bool {
         self.state.lock().is_ok_and(|state| {
-            state.generation == Some(generation)
+            state.generation() == Some(generation)
                 && state.scope.is_some_and(|scope| scope.run == run)
                 && state.cancel_edge.is_some()
         })
@@ -115,10 +382,10 @@ impl PlaybackShortcutBridge {
 
     pub fn invalidate(&self) {
         if let Ok(mut state) = self.state.lock() {
-            *state = Admission {
-                last_edge: state.last_edge,
-                ..Admission::default()
-            };
+            state.disarm();
+            if let Some(replacement) = &mut state.replacement {
+                replacement.phase = ReplacementPhase::Lost;
+            }
         }
     }
 
@@ -130,7 +397,7 @@ impl PlaybackShortcutBridge {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.generation != Some(generation) || state.scope == scope {
+        if state.generation() != Some(generation) || state.scope == scope {
             return;
         }
         if state.scope.map(|scope| scope.run) != scope.map(|scope| scope.run) {
@@ -196,7 +463,10 @@ impl PlaybackShortcutBridge {
         let Ok(mut state) = self.state.try_lock() else {
             return false;
         };
-        let Some(scope) = state.scope.filter(|_| state.generation == Some(generation)) else {
+        let Some(scope) = state
+            .scope
+            .filter(|_| state.generation() == Some(generation))
+        else {
             return false;
         };
         if state.cancel_edge.is_some()
@@ -237,8 +507,22 @@ impl PlaybackShortcutBridge {
 }
 
 impl Admission {
+    fn generation(&self) -> Option<PlaybackShortcutGeneration> {
+        self.installed
+            .as_ref()
+            .map(|installation| installation.generation)
+    }
+
+    fn disarm(&mut self) {
+        self.installed = None;
+        self.scope = None;
+        self.next_edge = None;
+        self.cancel_edge = None;
+        self.pending = None;
+    }
+
     fn current(&self, notice: PlaybackShortcutNotice) -> bool {
-        self.generation == Some(notice.generation)
+        self.generation() == Some(notice.generation)
             && self.scope.is_some_and(|scope| {
                 scope.run == notice.scope.run
                     && match notice.shortcut {
@@ -530,6 +814,7 @@ mod tests {
                 reducer: reducer(|_| false),
                 bridge: Arc::new(PlaybackShortcutBridge::new(wake)),
                 generation: GENERATION,
+                replacement: None,
             };
             hook.bridge.acknowledge(hook.generation);
             hook.bridge.publish_scope(hook.generation, Some(SCOPE));
@@ -567,6 +852,7 @@ mod tests {
             reducer: reducer(|_| false),
             bridge: Arc::new(PlaybackShortcutBridge::new(wake)),
             generation: GENERATION,
+            replacement: None,
         };
         shortcut.bridge.acknowledge(GENERATION);
         shortcut.bridge.publish_scope(GENERATION, Some(SCOPE));
@@ -612,6 +898,188 @@ mod tests {
         assert!(!handle(&mut physical, &mut shortcut, CTRL, Up, true));
         assert_eq!(receiver.try_iter().count(), 2);
     }
+
+    fn replacement_hook(
+        routes: Vec<PlaybackShortcutRoute>,
+    ) -> (
+        super::super::PlaybackShortcutHook,
+        PlaybackShortcutInstallation,
+        mpsc::Receiver<()>,
+    ) {
+        let (wake, receiver) = mpsc::channel();
+        let bridge = Arc::new(PlaybackShortcutBridge::new(wake));
+        let installation = PlaybackShortcutInstallation {
+            generation: GENERATION,
+            routes,
+        };
+        let reducer = PlaybackShortcutReducer::new(installation.routes.clone(), |_| false)
+            .ok()
+            .unwrap();
+        bridge.acknowledge_startup(installation.clone());
+        (
+            super::super::PlaybackShortcutHook {
+                reducer,
+                bridge,
+                generation: GENERATION,
+                replacement: None,
+            },
+            installation,
+            receiver,
+        )
+    }
+
+    #[test]
+    fn playback_shortcut_replacement_installs_from_empty_only_after_exact_receipt() {
+        let (mut hook, empty, _wake) = replacement_hook(Vec::new());
+        let routes = vec![route(PlaybackShortcut::Cancel, "F14")];
+        let (prepared, mut ticket) = hook
+            .bridge
+            .prepare_replacement(&empty, routes.clone())
+            .ok()
+            .unwrap();
+        assert!(hook.bridge.installation().is_none());
+        assert!(hook.bridge.replacement_fenced());
+        assert!(
+            hook.bridge
+                .prepare_replacement(&empty, routes.clone())
+                .is_err()
+        );
+        assert!(hook.queue_replacement(prepared));
+        assert!(hook.settle_replacement(false, Some(GENERATION.observer), |_| false));
+        assert!(
+            hook.bridge.installation().is_none(),
+            "staged native routes remain disarmed"
+        );
+        let receipt = ticket.try_complete().unwrap().unwrap();
+        assert_eq!(receipt.request, ticket.request());
+        assert_eq!(receipt.previous, empty);
+        assert_eq!(receipt.installed.routes, routes);
+        assert_eq!(receipt.installed.generation.routes, GENERATION.routes + 1);
+        assert_eq!(hook.bridge.installation(), Some(receipt.installed));
+        assert!(!hook.bridge.replacement_fenced());
+    }
+
+    #[test]
+    fn playback_shortcut_replacement_drains_owned_release_and_samples_new_held_primary() {
+        use KeyTransition::{Down, Repeat, Up};
+        let old_routes = vec![route(PlaybackShortcut::Next, "Ctrl+F13")];
+        let (mut hook, old, wake) = replacement_hook(old_routes);
+        hook.bridge.publish_scope(GENERATION, Some(SCOPE));
+        assert!(!physical(&mut hook.reducer, &hook.bridge, CTRL, Down));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+        let old_notice = hook.bridge.take_current().unwrap();
+
+        let routes = vec![route(PlaybackShortcut::Cancel, "F14")];
+        let (prepared, mut ticket) = hook.bridge.prepare_replacement(&old, routes).ok().unwrap();
+        assert!(hook.queue_replacement(prepared));
+        assert!(
+            !hook.settle_replacement(true, Some(GENERATION.observer), |_| panic!(
+                "old key is still owned"
+            ))
+        );
+        assert!(ticket.try_complete().is_none());
+        assert!(!hook.bridge.is_current(old_notice));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Repeat));
+        assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+        assert!(hook.settle_replacement(false, Some(GENERATION.observer), |vk| vk == CANCEL));
+        let generation = ticket.try_complete().unwrap().unwrap().installed.generation;
+        hook.bridge.publish_scope(generation, Some(SCOPE));
+        let mut key_edge = |transition| {
+            hook.reducer.process(
+                key(CANCEL, transition),
+                Some(FOCUS),
+                5,
+                ShortcutAdmission::All,
+                generation,
+                &hook.bridge,
+            )
+        };
+        assert!(
+            !key_edge(Down),
+            "held-at-install primary cannot be admitted"
+        );
+        assert!(!key_edge(Up));
+        assert!(key_edge(Down));
+        assert_eq!(hook.bridge.take_current().unwrap().generation, generation);
+        assert_eq!(wake.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn playback_shortcut_replacement_rejection_and_inverse_preserve_exact_authority() {
+        let (mut hook, old, _wake) = replacement_hook(Vec::new());
+        let invalid = vec![route(PlaybackShortcut::Next, "V")];
+        let Err(PlaybackShortcutReplacementError::Rejected { installed, .. }) =
+            hook.bridge.prepare_replacement(&old, invalid)
+        else {
+            panic!("invalid routes must reject with the installed prior")
+        };
+        assert_eq!(installed, old);
+        let mut stale = old.clone();
+        stale.generation.observer += 1;
+        let Err(PlaybackShortcutReplacementError::Rejected { installed, .. }) =
+            hook.bridge.prepare_replacement(&stale, Vec::new())
+        else {
+            panic!("a stale expected observer must not fence the current installation")
+        };
+        assert_eq!(installed, old);
+        assert_eq!(hook.bridge.installation(), Some(old.clone()));
+
+        let routes = vec![route(PlaybackShortcut::Cancel, "F14")];
+        let (prepare, mut ticket) = hook.bridge.prepare_replacement(&old, routes).ok().unwrap();
+        assert!(hook.queue_replacement(prepare));
+        assert!(hook.settle_replacement(false, Some(GENERATION.observer), |_| false));
+        let installed = ticket.try_complete().unwrap().unwrap().installed;
+        let (inverse, mut inverse_ticket) = hook
+            .bridge
+            .prepare_replacement(&installed, old.routes)
+            .ok()
+            .unwrap();
+        assert_ne!(ticket.request(), inverse_ticket.request());
+        assert!(hook.queue_replacement(inverse));
+        assert!(hook.settle_replacement(false, Some(GENERATION.observer), |_| false));
+        let restored = inverse_ticket.try_complete().unwrap().unwrap().installed;
+        assert!(restored.routes.is_empty());
+        assert_eq!(restored.generation.routes, GENERATION.routes + 2);
+        assert_eq!(hook.bridge.installation(), Some(restored));
+    }
+
+    #[test]
+    fn playback_shortcut_replacement_lost_receipt_or_observer_stays_disarmed() {
+        let routes = vec![route(PlaybackShortcut::Cancel, "F14")];
+        for lose_observer in [false, true] {
+            let (mut hook, old, _wake) = replacement_hook(Vec::new());
+            let (prepared, mut ticket) = hook
+                .bridge
+                .prepare_replacement(&old, routes.clone())
+                .ok()
+                .unwrap();
+            assert!(hook.queue_replacement(prepared));
+            if lose_observer {
+                assert!(hook.settle_replacement(false, None, |_| panic!(
+                    "stale observer cannot sample keys"
+                )));
+                assert!(matches!(
+                    ticket.try_complete(),
+                    Some(Err(PlaybackShortcutReplacementError::Unavailable(_)))
+                ));
+                assert_eq!(hook.generation, old.generation);
+            } else {
+                assert!(hook.settle_replacement(false, Some(GENERATION.observer), |_| false));
+                drop(ticket);
+                assert_ne!(
+                    hook.generation, old.generation,
+                    "even a staged install requires receipt adoption"
+                );
+            }
+            assert!(hook.bridge.installation().is_none());
+            assert!(hook.bridge.replacement_fenced());
+            assert!(
+                hook.bridge
+                    .prepare_replacement(&old, routes.clone())
+                    .is_err()
+            );
+        }
+    }
 }
 
 const MODIFIERS: [u32; 8] = [0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
@@ -627,6 +1095,10 @@ pub struct PlaybackShortcutReducer {
 }
 
 impl PlaybackShortcutReducer {
+    pub(super) fn routes(&self) -> &[PlaybackShortcutRoute] {
+        &self.routes
+    }
+
     /// Sample only installed chord primaries and modifiers. This baseline
     /// blocks held keys and cannot itself admit any shortcut.
     pub fn new(

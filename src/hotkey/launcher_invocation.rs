@@ -1314,16 +1314,60 @@ struct PlaybackShortcutHook {
     reducer: playback_shortcuts::PlaybackShortcutReducer,
     bridge: std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>,
     generation: playback_shortcuts::PlaybackShortcutGeneration,
+    replacement: Option<playback_shortcuts::PreparedPlaybackShortcutReplacement>,
 }
 
 #[cfg(any(all(windows, not(test)), test))]
 impl PlaybackShortcutHook {
     fn retire(&mut self, reason: LifecycleCancellation, held: impl Fn(u32) -> bool) {
         self.bridge.invalidate();
+        if let Some(replacement) = self.replacement.take() {
+            Self::reject_retired_replacement(replacement);
+        }
         // An orderly stop still lets this observer drain accepted releases.
         if reason != LifecycleCancellation::Shutdown && !reason.preserves_input_continuity() {
             self.reducer.rebase_after_discontinuity(held);
         }
+    }
+
+    fn queue_replacement(&mut self, replacement: playback_shortcuts::PreparedPlaybackShortcutReplacement) -> bool {
+        if self.generation != replacement.receipt.previous.generation || self.replacement.is_some() {
+            Self::reject_retired_replacement(replacement);
+            return false;
+        }
+        self.replacement = Some(replacement);
+        true
+    }
+
+    fn reject_retired_replacement(replacement: playback_shortcuts::PreparedPlaybackShortcutReplacement) {
+        let _ = replacement.reply.send(Err(playback_shortcuts::PlaybackShortcutReplacementError::Unavailable(
+            "The playback shortcut observer changed during replacement.".into(),
+        )));
+    }
+
+    fn settle_replacement(&mut self, owned: bool, observer: Option<u64>, held: impl Fn(u32) -> bool) -> bool {
+        if owned {
+            return false;
+        }
+        let Some(replacement) = self.replacement.take() else { return false; };
+        if observer != Some(replacement.receipt.previous.generation.observer) {
+            Self::reject_retired_replacement(replacement);
+            return true;
+        }
+        let playback_shortcuts::PreparedPlaybackShortcutReplacement { receipt, mut reducer, reply } = replacement;
+        reducer.rebase_after_discontinuity(held);
+        let generation = receipt.installed.generation;
+        let bridge = self.bridge.clone();
+        let staged = bridge.stage_replacement(&receipt, || {
+            self.reducer = reducer;
+            self.generation = generation;
+        });
+        let result = if staged { Ok(receipt) }
+            else { Err(playback_shortcuts::PlaybackShortcutReplacementError::Unavailable(
+                "Playback shortcut replacement lost its exact request.".into(),
+            )) };
+        let _ = reply.send(result);
+        true
     }
 }
 
@@ -1389,6 +1433,7 @@ enum ServiceCommand {
         std::sync::mpsc::SyncSender<Result<(), String>>,
         std::sync::mpsc::SyncSender<Result<(), String>>,
     ),
+    ReplacePlayback(playback_shortcuts::PreparedPlaybackShortcutReplacement),
     Cancel(LifecycleCancellation),
     Exclusive(bool),
     ActiveMenu(Option<(SessionId, MenuId)>),
@@ -1481,12 +1526,48 @@ impl LauncherInvocationService {
                 observer: 0,
                 routes: route_generation,
             },
+            replacement: None,
         };
         Self::start_inner(config, Vec::new(), owner, wake, None, Some(hook))
     }
 
     pub fn playback_shortcuts(&self) -> Option<std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>> {
         self.playback_shortcuts.clone()
+    }
+
+    /// Start an exact playback-only handoff on the existing observer. The
+    /// candidate must already have passed the frontend's canonical reservations.
+    pub fn begin_playback_replacement(
+        &self,
+        expected: &playback_shortcuts::PlaybackShortcutInstallation,
+        routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
+    ) -> Result<playback_shortcuts::PlaybackShortcutReplacementTicket, playback_shortcuts::PlaybackShortcutReplacementError> {
+        use playback_shortcuts::PlaybackShortcutReplacementError::Unavailable;
+        #[cfg(all(windows, not(test)))]
+        {
+            let bridge = self.playback_shortcuts().ok_or_else(|| Unavailable(
+                "The observer does not own playback shortcut routes.".into(),
+            ))?;
+            let physical = crate::paste_sequence::admission::physical_paste_bridge();
+            let observer = physical.live_observer_epoch();
+            if observer != Some(expected.generation.observer) {
+                let reason = "The expected playback observer changed.".to_owned();
+                if bridge.installation().is_some_and(|installed| Some(installed.generation.observer) == observer) {
+                    return Err(bridge.rejection(reason));
+                }
+                bridge.invalidate();
+                return Err(Unavailable(reason));
+            }
+            let (replacement, ticket) = bridge.prepare_replacement(expected, routes)?;
+            physical.invalidate_route_policy();
+            self.send_command(ServiceCommand::ReplacePlayback(replacement)).map_err(Unavailable)?;
+            Ok(ticket)
+        }
+        #[cfg(any(not(windows), test))]
+        {
+            let _ = (expected, routes);
+            Err(Unavailable("Playback shortcut replacement requires the Windows native backend.".into()))
+        }
     }
 
     pub fn start_with_recording_stop_bridge(
@@ -1730,6 +1811,7 @@ mod native_service {
     use windows::core::{PCWSTR, w};
     pub(super) const WM_SERVICE_COMMAND: u32 = WM_APP + 0x53;
     pub(super) const WM_HOOK_PUMP_PROBE: u32 = WM_APP + 0x54;
+    const WM_PLAYBACK_RELEASE_DRAINED: u32 = WM_APP + 0x55;
     const LIFECYCLE_WINDOW_CLASS: PCWSTR = w!("MultiLauncherInvocationLifecycle");
 
     unsafe extern "system" fn lifecycle_window_proc(
@@ -1925,6 +2007,7 @@ mod native_service {
     struct State {
         physical_paste: crate::paste_sequence::admission::PhysicalPasteReducer,
         playback_shortcuts: Option<PlaybackShortcutHook>,
+        playback_release_sample_pending: bool,
         adapter: LauncherInvocationAdapter,
         owner: Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         recording_stop_bridge: Option<Arc<crate::recording::RecordingStopHotkeyBridge>>,
@@ -2508,9 +2591,31 @@ mod native_service {
         if has_owned_input(state) {
             return;
         }
-        if state
-            .pending_handoffs
-            .acknowledge_if_drained(has_owned_input(state))
+        if state.pending_handoffs.acknowledge_if_drained(false) {
+            let _ = state.wake.send(());
+        }
+        let Some(hook) = &mut state.playback_shortcuts else { return; };
+        if hook.replacement.is_none() || state.playback_release_sample_pending {
+            return;
+        }
+        // This can run inside the keyboard callback, before Win32 reflects
+        // its just-observed Up in GetAsyncKeyState. Sample on the next pump.
+        let posted = unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), WM_PLAYBACK_RELEASE_DRAINED, WPARAM(0), LPARAM(0))
+        };
+        if posted.is_ok() {
+            state.playback_release_sample_pending = true;
+        } else if let Some(replacement) = hook.replacement.take() {
+            PlaybackShortcutHook::reject_retired_replacement(replacement);
+            let _ = state.wake.send(());
+        }
+    }
+
+    fn settle_playback_handoff(state: &mut State) {
+        let owned = has_owned_input(state);
+        let observer = crate::paste_sequence::admission::physical_paste_bridge().live_observer_epoch();
+        if state.playback_shortcuts.as_mut()
+            .is_some_and(|hook| hook.settle_replacement(owned, observer, key_held))
         {
             let _ = state.wake.send(());
         }
@@ -2599,6 +2704,7 @@ mod native_service {
                             crate::paste_sequence::admission::escape_baseline(),
                         ),
                         playback_shortcuts,
+                        playback_release_sample_pending: false,
                         adapter,
                         owner,
                         recording_stop_bridge,
@@ -2696,7 +2802,10 @@ mod native_service {
                 {
                     hook.reducer.rebase_after_discontinuity(key_held);
                     hook.generation.observer = epoch;
-                    hook.bridge.acknowledge(hook.generation);
+                    hook.bridge.acknowledge_startup(playback_shortcuts::PlaybackShortcutInstallation {
+                        generation: hook.generation,
+                        routes: hook.reducer.routes().to_vec(),
+                    });
                 }
                 acceptance_trace::emit(Event::HookServiceReady {
                     thread_id: id,
@@ -2714,6 +2823,13 @@ mod native_service {
                         acceptance_trace::emit(Event::HookPumpProbe {
                             probe_id: msg.wParam.0 as u64,
                         });
+                    } else if msg.message == WM_PLAYBACK_RELEASE_DRAINED {
+                        if let Ok(mut slot) = lock.lock()
+                            && let Some(state) = slot.as_mut()
+                        {
+                            state.playback_release_sample_pending = false;
+                            settle_playback_handoff(state);
+                        }
                     } else if msg.message == WM_SERVICE_COMMAND {
                         if let Ok(mut s) = lock.lock()
                             && let Some(state) = s.as_mut()
@@ -2807,6 +2923,18 @@ mod native_service {
                                         });
                                         let _ = state.wake.send(());
                                         acknowledge_handoffs_if_drained(state);
+                                    }
+                                    ServiceCommand::ReplacePlayback(replacement) => {
+                                        if let Some(hook) = &mut state.playback_shortcuts {
+                                            if hook.queue_replacement(replacement) {
+                                                settle_playback_handoff(state);
+                                            } else {
+                                                let _ = state.wake.send(());
+                                            }
+                                        } else {
+                                            PlaybackShortcutHook::reject_retired_replacement(replacement);
+                                            let _ = state.wake.send(());
+                                        }
                                     }
                                     ServiceCommand::Exclusive(active) => {
                                         if active {

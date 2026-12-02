@@ -2,7 +2,8 @@
 use super::*;
 pub(super) use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut;
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
-    PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutNotice, PlaybackShortcutScope,
+    PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutInstallation,
+    PlaybackShortcutNotice, PlaybackShortcutScope,
 };
 #[cfg(windows)]
 use multi_launcher::hotkey::launcher_invocation::{
@@ -64,19 +65,28 @@ impl Owner {
     }
 
     pub(super) fn playback_binding(&self, shortcut: PlaybackShortcut) -> (Option<Hotkey>, bool) {
-        (self.playback_candidate(shortcut), self.playback_observer().is_some())
+        if let Some((_, installation)) = self.playback_installation() {
+            let installed = installation.routes.iter().find(|route| route.shortcut == shortcut)
+                .map(|route| route.hotkey);
+            return (installed, installed.is_some());
+        }
+        (self.playback_candidate(shortcut), false)
     }
 
     pub(super) fn playback_observer(&self) -> Option<(Arc<PlaybackShortcutBridge>, PlaybackShortcutGeneration)> {
+        let (bridge, installation) = self.playback_installation()?;
+        Some((bridge, installation.generation))
+    }
+
+    pub(super) fn playback_installation(&self) -> Option<(Arc<PlaybackShortcutBridge>, PlaybackShortcutInstallation)> {
         #[cfg(windows)]
         {
             let passive = self.passive.lock().ok()?;
             let PassiveObserver::Live(service) = &*passive else { return None; };
             let bridge = service.playback_shortcuts()?;
-            let generation = bridge.generation()?;
+            let installation = bridge.installation()?;
             let observer = multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch()?;
-            (generation.observer == observer && generation.routes == STARTUP_PLAYBACK_ROUTES)
-                .then_some((bridge, generation))
+            (installation.generation.observer == observer).then_some((bridge, installation))
         }
         #[cfg(not(windows))]
         None
@@ -102,8 +112,15 @@ impl Owner {
 
     #[cfg(windows)]
     pub(super) fn playback_route_conflicts(&self, launcher: Hotkey) -> bool {
-        self.playback_observer().is_some()
-            && self.playback_candidates.iter().any(|(_, hotkey)| crate::hotkeys_can_cofire(*hotkey, launcher))
+        self.playback_installation().is_some_and(|(_, installation)| {
+            installation.routes.iter().any(|route| crate::hotkeys_can_cofire(route.hotkey, launcher))
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn playback_replacement_fenced(&self) -> bool {
+        let Ok(passive) = self.passive.lock() else { return true; };
+        passive_playback_replacement_fenced(&passive)
     }
 
     #[cfg(windows)]
@@ -130,9 +147,7 @@ impl Owner {
         }).collect();
         // If the optional route set cannot be prepared, no worker was started
         // and ordinary passive observation is still safe to install.
-        let result = if !routes.is_empty()
-            && PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok()
-        {
+        let result = if PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok() {
             LauncherInvocationService::start_playback_observer_checked(
                 config, owner, wake, routes, STARTUP_PLAYBACK_ROUTES,
             )
@@ -235,7 +250,8 @@ impl Owner {
             return false;
         }
         let Ok(passive) = self.passive.lock() else { return false; };
-        matches!(*passive, PassiveObserver::Live(_)) && admission.claim_if_unfenced(|| {
+        matches!(*passive, PassiveObserver::Live(_)) && !passive_playback_replacement_fenced(&passive)
+            && admission.claim_if_unfenced(|| {
             multi_launcher::paste_sequence::admission::physical_paste_bridge()
                 .acknowledge_observed_route_policy(policy, observer_epoch)
         }).unwrap_or(false)
@@ -253,6 +269,9 @@ impl Owner {
         let mut installed = self.installed.lock().map_err(|_| (false, "hotkey owner lock poisoned".to_owned()))?;
         if installed.as_ref().is_none_or(|active| active.revision != expected) { return Err((false, "hotkey generation changed".into())); }
         let active = installed.as_ref().ok_or_else(|| (false, "hotkey owner unavailable".to_owned()))?;
+        if self.playback_replacement_fenced() {
+            return Err((false, "playback shortcut replacement has not settled".into()));
+        }
         if candidate.as_ref().is_some_and(|candidate| self.playback_route_conflicts(candidate.launcher.hotkey())) {
             return Err((false, "launcher shortcut conflicts with an active Paste Sequence shortcut".into()));
         }
@@ -282,6 +301,14 @@ impl Owner {
         candidate.listener.activate();
         *installed = Some(candidate);
         Ok(Some(next))
+    }
+}
+
+#[cfg(windows)]
+fn passive_playback_replacement_fenced(passive: &PassiveObserver) -> bool {
+    match passive {
+        PassiveObserver::Live(service) => service.playback_shortcuts().is_some_and(|bridge| bridge.replacement_fenced()),
+        _ => false,
     }
 }
 

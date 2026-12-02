@@ -410,6 +410,9 @@ impl Runtime {
                         return Err(Error::StaleGeneration);
                     }
                     let (launcher, fingerprint) = self.reservations(&proposed)?;
+                    if self.owner.playback_replacement_fenced() {
+                        return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
+                    }
                     if self.owner.playback_route_conflicts(launcher) {
                         return Err(Error::Validation(
                             "launcher shortcut conflicts with an active Paste Sequence shortcut".into(),
