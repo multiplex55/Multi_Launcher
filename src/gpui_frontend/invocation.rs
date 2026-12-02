@@ -1,10 +1,29 @@
 //! One owned generation for launcher and scoped Quick Help polling edges.
 use super::*;
+#[cfg(windows)]
+use multi_launcher::hotkey::launcher_invocation::{
+    InvocationConfig, InvocationRetirement, InvocationStartError, LauncherInvocationService,
+    PriorityOwner, exclusive_owners,
+};
 
 #[derive(Default)]
 pub(super) struct Owner {
     revision: AtomicU64,
     installed: Mutex<Option<Installed>>,
+    #[cfg(windows)]
+    passive: Mutex<PassiveObserver>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+enum PassiveObserver {
+    #[default]
+    Absent,
+    Live(LauncherInvocationService),
+    StartupRetiring {
+        message: String,
+        retirement: InvocationRetirement,
+    },
 }
 
 pub(super) struct Installed {
@@ -23,6 +42,48 @@ pub(super) struct Turn {
 }
 
 impl Owner {
+    #[cfg(windows)]
+    pub(super) fn start_passive(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
+        if config.launcher_enabled || !config.item_inputs.is_empty() {
+            return Err("Passive invocation configuration contains active routes.".into());
+        }
+        let mut passive = self.passive.lock().map_err(|_| "Passive invocation owner lock poisoned.".to_owned())?;
+        if !matches!(*passive, PassiveObserver::Absent) {
+            return Err("Passive invocation observer is already installed.".into());
+        }
+        let bridge = multi_launcher::paste_sequence::admission::physical_paste_bridge();
+        bridge.suspend_route_policy();
+        bridge.invalidate();
+        let owner = Arc::new(|| {
+            if exclusive_owners() == 0 {
+                PriorityOwner::Launcher
+            } else {
+                PriorityOwner::ExclusiveTool
+            }
+        });
+        match LauncherInvocationService::start_checked(config, Vec::new(), owner, wake) {
+            Ok(service) => *passive = PassiveObserver::Live(service),
+            Err(InvocationStartError::Unavailable(message)) => return Err(message),
+            Err(InvocationStartError::RetirementPending { message, retirement }) => {
+                *passive = PassiveObserver::StartupRetiring { message: message.clone(), retirement };
+                return Err(message);
+            }
+        }
+        tracing::info!("GPUI passive invocation observer ready");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn drain_passive(&self) {
+        let Ok(passive) = self.passive.lock() else { return; };
+        let PassiveObserver::Live(service) = &*passive else { return; };
+        while service.try_recv().is_some() {
+            // No launcher, radial, recovery, or related-action route is installed here.
+        }
+        multi_launcher::paste_sequence::admission::physical_paste_bridge()
+            .drain_deliveries(false, |_, _| false);
+    }
+
     pub fn with_generation<T>(&self, generation: u64, claim: impl FnOnce(Hotkey) -> T) -> Option<T> {
         let installed = self.installed.lock().ok()?;
         let active = installed.as_ref()?;
@@ -45,6 +106,31 @@ impl Owner {
     }
 
     pub fn stop_checked(&self) -> Result<(), String> {
+        retire_workers(|| self.stop_passive(), || self.stop_polling())
+    }
+
+    fn stop_passive(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let previous = {
+                let mut passive = self.passive.lock()
+                    .map_err(|_| "Passive invocation owner lock poisoned.".to_owned())?;
+                match &*passive {
+                    PassiveObserver::Absent => return Ok(()),
+                    PassiveObserver::StartupRetiring { message, retirement }
+                        if !retirement.retired() => return Err(message.clone()),
+                    _ => std::mem::take(&mut *passive),
+                }
+            };
+            if let PassiveObserver::Live(mut service) = previous {
+                service.stop_checked()?;
+            }
+            tracing::info!("GPUI passive invocation observer retired");
+        }
+        Ok(())
+    }
+
+    fn stop_polling(&self) -> Result<(), String> {
         let mut state = self.installed.lock().map_err(|_| "hotkey owner lock poisoned".to_owned())?;
         self.revision.fetch_add(1, Ordering::AcqRel);
         if let Some(mut installed) = state.take() { installed.listener.stop_checked()?; }
@@ -85,6 +171,22 @@ impl Owner {
         candidate.listener.activate();
         *installed = Some(candidate);
         Ok(Some(next))
+    }
+}
+
+fn retire_workers(
+    passive: impl FnOnce() -> Result<(), String>,
+    polling: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let passive = passive();
+    let polling = polling();
+    match (passive, polling) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(format!("Passive invocation observer: {error}")),
+        (Ok(()), Err(error)) => Err(format!("Polling hotkey listener: {error}")),
+        (Err(passive), Err(polling)) => Err(format!(
+            "Passive invocation observer: {passive}. Polling hotkey listener: {polling}"
+        )),
     }
 }
 
@@ -131,9 +233,32 @@ pub(super) fn test_turn() -> (Turn, Arc<HotkeyTrigger>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Owner, Turn};
+    use super::{Owner, Turn, retire_workers};
     use multi_launcher::hotkey::{parse_hotkey, runtime::HotkeyTrigger};
     use std::sync::{Arc, atomic::Ordering};
+
+    #[test]
+    fn passive_invocation_shutdown_drains_both_workers_and_preserves_failures() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let error = retire_workers(
+            || {
+                seen.borrow_mut().push("passive");
+                Err("observer timeout".into())
+            },
+            || {
+                seen.borrow_mut().push("polling");
+                Err("polling timeout".into())
+            },
+        ).unwrap_err();
+        assert_eq!(*seen.borrow(), ["passive", "polling"]);
+        assert_eq!(
+            error,
+            "Passive invocation observer: observer timeout. Polling hotkey listener: polling timeout"
+        );
+        let owner = Owner::default();
+        assert!(owner.stop_checked().is_ok());
+        assert!(owner.stop_checked().is_ok());
+    }
 
     #[test]
     fn current_turn_observes_pending_without_consuming_and_retired_turn_cannot_take() {

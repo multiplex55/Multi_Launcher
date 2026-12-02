@@ -472,6 +472,39 @@ impl PasteAdmissionBridge {
         state.failure.take()
     }
 
+    /// Deliver checked observer notices to the current frontend's session sink.
+    /// A frontend without an installed session owner declines delivery.
+    pub fn drain_deliveries(
+        &self,
+        route_transition: bool,
+        mut deliver: impl FnMut(u64, PhysicalPasteNotice) -> bool,
+    ) {
+        while let Some(notice) = self.take_notice() {
+            let (owner, generation) = match &notice {
+                PhysicalPasteNotice::Paste(admission) => {
+                    if route_transition || !self.valid(admission) {
+                        if route_transition {
+                            self.delivery_failed_for(admission.owner, admission.generation);
+                        }
+                        continue;
+                    }
+                    (admission.owner, admission.generation)
+                }
+                PhysicalPasteNotice::Busy { owner, generation }
+                | PhysicalPasteNotice::Cancel { owner, generation }
+                | PhysicalPasteNotice::Failed { owner, generation, .. } => (*owner, *generation),
+            };
+            if !deliver(owner, notice) {
+                self.delivery_failed_for(owner, generation);
+                tracing::warn!(owner, generation, "session input event owner is unavailable");
+            }
+        }
+        if let Some((owner, generation, reason)) = self.take_failure() {
+            tracing::warn!(owner, reason, "physical paste admission disabled");
+            let _ = deliver(owner, PhysicalPasteNotice::Failed { owner, generation, reason });
+        }
+    }
+
     fn apply_contention(&self, state: &mut State) {
         if self.contended.swap(false, Ordering::AcqRel) {
             self.armed.store(false, Ordering::Release);
@@ -817,6 +850,62 @@ mod tests {
             PhysicalPasteNotice::Paste(admission) => admission,
             other => panic!("expected paste, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn physical_paste_drain_preserves_typed_delivery_and_rejects_transitional_paste() {
+        let (bridge, mut reducer, _wake) = fixture();
+        physical(&mut reducer, &bridge, 0xA2, KeyTransition::Down);
+        assert!(physical(&mut reducer, &bridge, 0x56, KeyTransition::Down));
+        let mut delivered = Vec::new();
+        bridge.drain_deliveries(false, |owner, notice| {
+            let PhysicalPasteNotice::Paste(admission) = notice else {
+                panic!("expected a checked Paste delivery");
+            };
+            assert_eq!(owner, 4);
+            assert_eq!(admission.generation, 7);
+            assert!(bridge.valid(&admission));
+            bridge.finish(&admission);
+            delivered.push(owner);
+            true
+        });
+        assert_eq!(delivered, [4]);
+        assert!(bridge.take_notice().is_none());
+        assert!(bridge.take_failure().is_none());
+
+        physical(&mut reducer, &bridge, 0x56, KeyTransition::Up);
+        assert!(physical(&mut reducer, &bridge, 0x56, KeyTransition::Down));
+        let mut transitional = Vec::new();
+        bridge.drain_deliveries(true, |owner, notice| {
+            transitional.push((owner, notice));
+            true
+        });
+        assert!(matches!(
+            transitional.as_slice(),
+            [(4, PhysicalPasteNotice::Failed { owner: 4, generation: 7, .. })]
+        ));
+        assert!(bridge.take_failure().is_none());
+    }
+
+    #[test]
+    fn physical_paste_drain_disarms_an_unavailable_frontend_owner() {
+        let (bridge, mut reducer, _wake) = fixture();
+        physical(&mut reducer, &bridge, 0xA2, KeyTransition::Down);
+        assert!(physical(&mut reducer, &bridge, 0x56, KeyTransition::Down));
+        let mut attempts = Vec::new();
+        bridge.drain_deliveries(false, |owner, notice| {
+            attempts.push((owner, notice));
+            false
+        });
+        assert!(matches!(
+            attempts.as_slice(),
+            [
+                (4, PhysicalPasteNotice::Paste(admission)),
+                (4, PhysicalPasteNotice::Failed { owner: 4, generation: 7, .. })
+            ] if admission.generation == 7 && !bridge.valid(admission)
+        ));
+        assert!(bridge.take_notice().is_none());
+        assert!(bridge.take_failure().is_none());
     }
 
     #[test]

@@ -17531,6 +17531,7 @@ fn activate_for_secondary_window(
 fn activate_for_secondary_window_if(_: &AtomicU64, _: u64, _: NativeWindow, _: Option<ForegroundIdentity>, _: &dyn Fn() -> bool) -> bool { false }
 
 pub(crate) fn run_foundation_window(
+    #[cfg(windows)] passive_invocation: multi_launcher::hotkey::launcher_invocation::InvocationConfig,
     hotkey: Hotkey,
     launcher_hotkey_display: String,
     configured_help_hotkey: Option<String>,
@@ -17746,6 +17747,12 @@ pub(crate) fn run_foundation_window(
     let timer_wake_for_run = timer_wake.clone();
     let timer_busy_for_run = timer_busy.clone();
     let timer_restore_for_run = timer_restore_result.clone();
+    #[cfg(windows)]
+    let (event_tx, event_rx) = channel();
+    #[cfg(windows)]
+    if let Err(error) = invocation.start_passive(passive_invocation, event_tx.clone()) {
+        tracing::warn!(%error, "GPUI passive invocation observer unavailable");
+    }
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
         let initial_appearance = appearance::system_appearance(cx.window_appearance());
@@ -18875,7 +18882,6 @@ pub(crate) fn run_foundation_window(
                 cx.quit();
                 return;
             };
-            let (event_tx, event_rx) = channel();
             let hotkey_wake = event_tx.clone();
             visibility.bind_request_sender(event_tx.clone());
             let trigger = Arc::new(HotkeyTrigger::new(hotkey));
@@ -18959,6 +18965,7 @@ pub(crate) fn run_foundation_window(
                     if event.is_err() || !visibility.active.load(Ordering::Acquire) {
                         break;
                     }
+                    invocation_for_run.drain_passive();
                     let Some(turn) = invocation_for_run.turn() else { break; };
                     let Some(_operation) = restart_admission_for_hotkey.admit() else {
                         turn.clear_quick_help();

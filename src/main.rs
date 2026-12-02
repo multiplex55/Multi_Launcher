@@ -3144,45 +3144,10 @@ fn invocation_service_needed(settings: &Settings) -> bool {
 }
 
 fn drain_physical_paste_notices(route_transition: bool) {
-    use multi_launcher::paste_sequence::admission::{PhysicalPasteNotice, physical_paste_bridge};
-    let bridge = physical_paste_bridge();
-    while let Some(notice) = bridge.take_notice() {
-        let (owner, generation) = match &notice {
-            PhysicalPasteNotice::Paste(admission) => {
-                if route_transition || !bridge.valid(admission) {
-                    if route_transition {
-                        bridge.delivery_failed_for(admission.owner, admission.generation);
-                    }
-                    continue;
-                }
-                (admission.owner, admission.generation)
-            }
-            PhysicalPasteNotice::Busy { owner, generation }
-            | PhysicalPasteNotice::Cancel { owner, generation }
-            | PhysicalPasteNotice::Failed {
-                owner, generation, ..
-            } => (*owner, *generation),
-        };
-        if multi_launcher::gui::send_physical_paste_event(owner, notice).is_err() {
-            bridge.delivery_failed_for(owner, generation);
-            tracing::warn!(
-                owner,
-                generation,
-                "session input event owner is unavailable"
-            );
-        }
-    }
-    if let Some((owner, generation, reason)) = bridge.take_failure() {
-        tracing::warn!(owner, reason, "physical paste admission disabled");
-        let _ = multi_launcher::gui::send_physical_paste_event(
-            owner,
-            PhysicalPasteNotice::Failed {
-                owner,
-                generation,
-                reason,
-            },
-        );
-    }
+    multi_launcher::paste_sequence::admission::physical_paste_bridge()
+        .drain_deliveries(route_transition, |owner, notice| {
+            multi_launcher::gui::send_physical_paste_event(owner, notice).is_ok()
+        });
 }
 
 fn inert_invocation_config(
@@ -4832,6 +4797,8 @@ fn main() -> anyhow::Result<()> {
             bookmark_aliases_lc,
         };
         let restart_plan = match gpui_frontend::run_foundation_window(
+            #[cfg(windows)]
+            inert_invocation_config(&settings, &RadialDocument::starter(), 0),
             launcher_hotkey,
             launcher_hotkey_display,
             settings.help_hotkey.clone(),
@@ -9151,6 +9118,21 @@ mod tests {
         let config = radial_invocation_config(&settings, &document, true, 9, &[]);
         assert_eq!(config.menu_id.as_str(), "work");
         assert_eq!(config.interaction, InteractionMode::ReleaseToSelect);
+    }
+
+    #[test]
+    fn passive_invocation_configuration_has_no_routes() {
+        let document = RadialDocument::starter();
+        let mut settings = Settings::default();
+        settings.radial.enabled = true;
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        let config = inert_invocation_config(&settings, &document, 0);
+        assert!(!config.launcher_enabled);
+        assert!(config.item_inputs.is_empty());
+        assert_eq!(config.generation, 0);
+        assert_eq!(config.context_token, 0);
+        assert_eq!(config.hotkey, settings.hotkey());
     }
 
     #[test]

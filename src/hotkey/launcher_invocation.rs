@@ -1339,6 +1339,47 @@ enum ServiceCommand {
     Shutdown,
 }
 
+pub enum InvocationStartError {
+    Unavailable(String),
+    RetirementPending {
+        message: String,
+        retirement: InvocationRetirement,
+    },
+}
+
+impl InvocationStartError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::RetirementPending { message, .. } => message,
+        }
+    }
+}
+
+/// Proof tied to the exact worker transferred during failed startup.
+pub struct InvocationRetirement(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl InvocationRetirement {
+    pub fn retired(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(any(windows, test))]
+    fn transfer(
+        permit: crate::thread_reaper::ReapPermit,
+        worker: std::thread::JoinHandle<()>,
+    ) -> (Self, Result<(), crate::thread_reaper::ReapError>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let retired = Arc::new(AtomicBool::new(false));
+        let completed = Arc::clone(&retired);
+        let transfer = permit.reap_with_callback(worker, move |_| {
+            completed.store(true, Ordering::Release);
+        });
+        (Self(retired), transfer)
+    }
+}
+
 impl LauncherInvocationService {
     pub fn start(
         config: InvocationConfig,
@@ -1346,6 +1387,15 @@ impl LauncherInvocationService {
         owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: std::sync::mpsc::Sender<()>,
     ) -> Result<Self, String> {
+        Self::start_checked(config, related, owner, wake).map_err(InvocationStartError::into_message)
+    }
+
+    pub fn start_checked(
+        config: InvocationConfig,
+        related: Vec<RelatedBinding>,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+    ) -> Result<Self, InvocationStartError> {
         Self::start_inner(config, related, owner, wake, None)
     }
 
@@ -1357,6 +1407,7 @@ impl LauncherInvocationService {
         bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
     ) -> Result<Self, String> {
         Self::start_inner(config, related, owner, wake, Some(bridge))
+            .map_err(InvocationStartError::into_message)
     }
 
     fn start_inner(
@@ -1365,7 +1416,7 @@ impl LauncherInvocationService {
         owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: std::sync::mpsc::Sender<()>,
         recording_stop_bridge: Option<std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, InvocationStartError> {
         crate::paste_sequence::admission::physical_paste_bridge().install_wake(wake.clone());
         #[cfg(all(windows, not(test)))]
         {
@@ -1374,7 +1425,9 @@ impl LauncherInvocationService {
         #[cfg(any(not(windows), test))]
         {
             let _ = (config, related, owner, wake, recording_stop_bridge);
-            Err("shared launcher invocation requires the Windows native backend".into())
+            Err(InvocationStartError::Unavailable(
+                "shared launcher invocation requires the Windows native backend".into(),
+            ))
         }
     }
     pub fn try_recv(&self) -> Option<ServiceNotice> {
@@ -2349,7 +2402,7 @@ mod native_service {
         owner: Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: mpsc::Sender<()>,
         recording_stop_bridge: Option<Arc<crate::recording::RecordingStopHotkeyBridge>>,
-    ) -> Result<LauncherInvocationService, String> {
+    ) -> Result<LauncherInvocationService, InvocationStartError> {
         let (tx, notices) = mpsc::channel();
         let (commands, command_rx) = mpsc::channel();
         let invalid_commands = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2362,8 +2415,9 @@ mod native_service {
         let worker_lifecycle = Arc::clone(&lifecycle);
         let startup = Arc::new(StartupCancellation::default());
         let worker_startup = Arc::clone(&startup);
-        let reap_permit = crate::thread_reaper::reserve()
-            .map_err(|error| format!("failed to reserve invocation worker: {error}"))?;
+        let reap_permit = crate::thread_reaper::reserve().map_err(|error| {
+            InvocationStartError::Unavailable(format!("failed to reserve invocation worker: {error}"))
+        })?;
         let completion_notifier = reap_permit.completion_notifier();
         let join = std::thread::Builder::new()
             .name("launcher-invocation-hook".into())
@@ -2806,7 +2860,7 @@ mod native_service {
                     *s = None
                 }
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| InvocationStartError::Unavailable(e.to_string()))?;
         match setup_rx.recv_timeout(std::time::Duration::from_secs(2)) {
             Ok(Ok(thread_id)) => Ok(LauncherInvocationService {
                 notices,
@@ -2821,7 +2875,7 @@ mod native_service {
             }),
             Ok(Err(e)) => {
                 let _ = join.join();
-                Err(e)
+                Err(InvocationStartError::Unavailable(e))
             }
             Err(_) => {
                 startup.cancel();
@@ -2834,13 +2888,16 @@ mod native_service {
                 let cleaned = stopped
                     .recv_timeout(std::time::Duration::from_millis(1500))
                     .is_ok();
-                let reaper_error = reap_permit.reap(join).err();
+                let (retirement, transfer) = InvocationRetirement::transfer(reap_permit, join);
                 let message = if cleaned {
                     "launcher hook readiness timed out and was cancelled".to_string()
                 } else {
                     "launcher hook readiness timed out; cancellation is still draining".to_string()
                 };
-                Err(reaper_error.map_or(message.clone(), |error| format!("{message}; {error}")))
+                Err(InvocationStartError::RetirementPending {
+                    message: transfer.err().map_or(message.clone(), |error| format!("{message}; {error}")),
+                    retirement,
+                })
             }
         }
     }
@@ -2879,6 +2936,33 @@ mod native_service {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invocation_startup_retirement_requires_exact_worker_join() {
+        use std::sync::{Arc, mpsc};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let (finish, wait_to_finish) = mpsc::channel();
+        let permit = crate::thread_reaper::reserve().unwrap();
+        let completion = permit.completion_notifier();
+        let worker = std::thread::spawn(move || {
+            let _completion = completion;
+            wait_to_finish.recv().unwrap();
+        });
+        let (retirement, transfer) = InvocationRetirement::transfer(permit, worker);
+        transfer.unwrap();
+        assert!(!retirement.retired());
+        finish.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !retirement.retired() {
+            assert!(Instant::now() < deadline, "startup worker was not joined");
+            std::thread::yield_now();
+        }
+        assert!(retirement.retired());
+        let unproven = InvocationRetirement(Arc::new(AtomicBool::new(false)));
+        assert!(!unproven.retired());
+    }
+
     fn recovery_owner() -> super::PriorityOwner {
         let bridge = crate::screen_draw::ScreenDrawRecoveryBridge::default();
         bridge.stage_start();
