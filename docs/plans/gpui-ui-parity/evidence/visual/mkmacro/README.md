@@ -1,6 +1,6 @@
 # MkMacro visual evidence
 
-The stock reference used the locked Windows artifact `9D1481E57532E75D7BD0F69F8706A80344DFFF0502AADD838A3CA2E2FE247BC0`, dark 1516 × 937 launcher at 100% scale, and a disposable canonical store. Both Paste Sequences global shortcuts were unset. The starting store contained inert macro ID 41, step ID 51 and one fixed 750 ms Delay. Its SHA-256 was `7A05AB8EE917A77FAC8C1AF1424BEBDD00BE38CECA2C641343480D2A9DFE3738`.
+On 2026-12-02, the stock reference used the locked Windows artifact `9D1481E57532E75D7BD0F69F8706A80344DFFF0502AADD838A3CA2E2FE247BC0` from `88ee99fd6`, a dark 1516 × 937 launcher at 100% scale, and a disposable canonical store. Both Paste Sequences global shortcuts were unset. The starting store contained inert macro ID 41, step ID 51 and one fixed 750 ms Delay. Its SHA-256 was `7A05AB8EE917A77FAC8C1AF1424BEBDD00BE38CECA2C641343480D2A9DFE3738`. [MkMacro](../../../gui/mkmacro.md) · [Action Catalog](../../../gui/mkmacro-action-catalog.md) · [Action Editor](../../../gui/mkmacro-action-editor.md)
 
 | Scenario | Stock egui | GPUI |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ The Action Editor Cancel returned to the retained catalog without changing the s
 
 ## GPUI ordinary Delay authoring
 
-The corrected executable `4400AFD0EC912433EAE6CF34BF21A913DBAD5413916EBB4BF2259B47333A8041` replayed the same fixture on Windows on 2026-12-02, at 1516 × 937 and 100% scale with accessibility active. Selection showed the original 750 ms Delay. The new Delay editor showed Fixed 1000 ms and both Random Range bounds. Cancel returned to Add Action and kept the existing step.
+The GPUI executable `4400AFD0EC912433EAE6CF34BF21A913DBAD5413916EBB4BF2259B47333A8041` from `aa9a77acd` replayed the same fixture on Windows on 2026-12-02, at 1516 × 937 and 100% scale with accessibility active. Selection showed the original 750 ms Delay. The new Delay editor showed Fixed 1000 ms and both Random Range bounds. Cancel returned to Add Action and kept the existing step.
 
 Pop Out to HWND 24122804 retained the new macro selection and Name caret. Typing the final two characters across Pop Out and Dock without clicking Name produced `Native Delay draft`. Apply returned to Add Action and added the 1000 ms Delay to the draft. The file was byte-identical to the initial fixture until Save. After Save, the store was byte-identical to egui's final file. Both produced macro ID 52 and retained the original ID 41 and its step 51.
 
