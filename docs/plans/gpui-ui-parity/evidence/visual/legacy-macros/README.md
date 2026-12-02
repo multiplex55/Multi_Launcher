@@ -15,3 +15,15 @@ The matched GPUI replay used the same 1516 × 937 profile and canonical file wit
 The initial authoring replay added the inert step and saved the stock-identical canonical file. Artifact `A5D7FD59B156DDDA50552EF6B41807FCC61FCD8882B61D856D11E23B1445EC6E` repeated the compact editor round trip, toggled Automatic delay on and back off, and saved the same 0.3 s manual delay at SHA-256 `560371B5FEC1AC0DC8E318B6F267ED54527926808FBC1F1F9D3D6542E5C37FC5`. The pinned stock and GPUI fixtures both retained a modified label after title Close. The GPUI pin immediately raised the same draft, and Cancel preserved the saved bytes. Moving the attached frame moved it independently of Search and the Dashboard. [Save](gpui/saved.jpg) · [Stock pinned draft](egui/pinned-keeps-draft.jpg) · [GPUI pinned draft](gpui/pinned-keeps-draft.jpg) · [Moved frame](gpui/moved-attached.jpg)
 
 A separate corrected GPUI fixture removed only the authored row and reached the stock witness SHA-256 `A3CDC3E0C495348735EDE1D9DB83541ECE0BE4DF71B8670AA10D177F5D639026`. The corrected fixtures exited 0. Authoring and picker actions did not execute any macro. [Removal](gpui/removed.jpg)
+
+## Stock saved toolbar and named Search
+
+In a separate stock disposable profile with **Macros** frontmost, clicking its saved toolbar button removed the pin and closed the panel immediately. The Settings file no longer listed `MacroDialog`, while the macro file retained SHA-256 `560371B5FEC1AC0DC8E318B6F267ED54527926808FBC1F1F9D3D6542E5C37FC5`. [Before](egui/pinned-toolbar-before.jpg) · [After](egui/pinned-toolbar-after.jpg)
+
+With the panel closed, `macro list` showed **Inert legacy fixture** and **Legacy witness**, in saved order. `macro Legacy w` narrowed the results to the witness. Neither row was selected. [List](egui/named-list.jpg) · [Filtered list](egui/named-filter.jpg)
+
+## GPUI checked saved toolbar
+
+Artifact `1DB612AD8B4BE4FF42D2925B9F61FEF7FFE4A39301FCA3DBAE6C7F3DF4502FC7` loaded the stock-matched pin. With Mouse/Keyboard Macros in front, the Macros toolbar button raised its attached panel and retained the saved pin. Title Close kept a modified label in the pinned draft. Clicking its frontmost toolbar button removed the pin and closed only the Legacy panel after the Settings write. The separate Mouse/Keyboard Macros panel stayed open. [Before](gpui/pinned-toolbar-before.jpg) · [Raised](gpui/pinned-toolbar-raised.jpg) · [After](gpui/pinned-toolbar-after.jpg)
+
+The Settings file lost `MacroDialog` and both macro files kept SHA-256 `560371B5FEC1AC0DC8E318B6F267ED54527926808FBC1F1F9D3D6542E5C37FC5`. Both frontends exited 0. Cold GPUI startup kept the pin absent, and the bare Search command opened the two saved rows without the unsaved label.

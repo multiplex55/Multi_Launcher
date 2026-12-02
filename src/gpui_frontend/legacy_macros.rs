@@ -118,15 +118,104 @@ impl RootWindow {
         cx.notify();
     }
 
+    #[inline(never)]
     pub(super) fn pinned_legacy_macros_click(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.legacy_macros_pinned {
+        if !self.legacy_macros_pinned
+            || !self.restart_admission.is_ready()
+            || self.action_sheet.is_some()
+            || self.context_favorite_popup.is_some()
+            || window.has_active_dialog(cx)
+        {
             return;
         }
-        self.open_legacy_macros(false, window, cx);
+        let contexts = window.context_stack();
+        if context_stack_has_primary(&contexts, "PopupMenu")
+            || context_stack_has_primary(&contexts, "AlertDialog")
+            || context_stack_has_primary(&contexts, "Dialog")
+        {
+            return;
+        }
+        let Some(visibility_revision) = self.favorites_toolbar_visibility_revision(window) else {
+            return;
+        };
+        let Some(view) = self.legacy_macros.clone() else {
+            return;
+        };
+        let current = view.read(cx);
+        if current.busy() || !current.open || !current.mount.is_current() {
+            return;
+        }
+        let is_top = self.floating_workspace.mounted_order().last() == Some(&KEY);
+        let action = panel_stack::saved_toolbar_action(&self.panel_stack, Panel::MacroDialog);
+        if !is_top || action == panel_stack::SavedToolbarAction::Focus {
+            self.open_legacy_macros(false, window, cx);
+            return;
+        }
+
+        let receipt = current.mount.clone();
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let operation = Arc::new(());
+        view.update(cx, |view, cx| {
+            view.pending = Some(operation.clone());
+            cx.notify();
+        });
+        let path = self.settings_path.clone();
+        let task = cx.background_executor().spawn(async move {
+            multi_launcher::settings::Settings::unpin_panel_checked(path, Panel::MacroDialog)
+                .map_err(|error| format!("{error:#}"))
+        });
+        cx.spawn_in(window, async move |root, cx| {
+            let result = task.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let same_root =
+                    root.favorites_toolbar_visibility_revision(window) == Some(visibility_revision);
+                let toolbar_focused = root.legacy_macros_pin_focus.is_focused(window);
+                let pane_focused = view.read(cx).owns_focus(window, cx);
+                let unpinned = view.update(cx, |view, cx| {
+                    if !view
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| Arc::ptr_eq(pending, &operation))
+                    {
+                        return false;
+                    }
+                    view.pending = None;
+                    if !view.current_mount(&receipt) {
+                        cx.notify();
+                        return false;
+                    }
+                    match result {
+                        Ok(()) => {
+                            view.close(cx);
+                            true
+                        }
+                        Err(error) => {
+                            view.status = Some(format!("Could not unpin Macros: {error}"));
+                            cx.notify();
+                            false
+                        }
+                    }
+                });
+                if unpinned {
+                    root.legacy_macros_pinned = false;
+                    root.floating_workspace.unmount(KEY);
+                    panel_stack::retire(&mut root.panel_stack, Panel::MacroDialog);
+                    if same_root && (toolbar_focused || pane_focused) {
+                        root.query.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+            drop(permit);
+        })
+        .detach();
+        cx.notify();
     }
 }
 

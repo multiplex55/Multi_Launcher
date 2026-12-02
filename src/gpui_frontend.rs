@@ -1000,6 +1000,7 @@ struct LauncherMenuBar {
     favorites_unpin_status: Option<String>,
     saved_pin_order: Vec<Panel>,
     legacy_macros_pinned: bool,
+    legacy_macros_toolbar_disabled: bool,
     legacy_macros_pin_focus: FocusHandle,
     hash_pin_focus_handle: FocusHandle,
     hash_pinned: bool,
@@ -1187,7 +1188,9 @@ impl RenderOnce for LauncherMenuBar {
                 Panel::FavDialog if self.favorites_pinned => {
                     (&self.favorites_pin_focus_handle, self.favorites_toolbar_disabled)
                 }
-                Panel::MacroDialog if self.legacy_macros_pinned => (&self.legacy_macros_pin_focus, false),
+                Panel::MacroDialog if self.legacy_macros_pinned => {
+                    (&self.legacy_macros_pin_focus, self.legacy_macros_toolbar_disabled)
+                }
                 Panel::HashGeneratorDialog if self.hash_pinned => {
                     (&self.hash_pin_focus_handle, self.hash_toolbar_disabled)
                 }
@@ -14962,6 +14965,7 @@ impl Render for RootWindow {
             favorites_unpin_status: self.result_favorites.unpin_status().map(str::to_owned),
             saved_pin_order: self.hash_pin.order.clone(),
             legacy_macros_pinned: self.legacy_macros_pinned,
+            legacy_macros_toolbar_disabled: self.legacy_macros.as_ref().is_some_and(|view| view.read(cx).busy()),
             legacy_macros_pin_focus: self.legacy_macros_pin_focus.clone(),
             hash_pin_focus_handle: self.hash_pin_focus_handle.clone(),
             hash_pinned: self.hash_pin.is_saved(),
