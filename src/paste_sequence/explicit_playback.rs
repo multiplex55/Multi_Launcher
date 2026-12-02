@@ -5,7 +5,9 @@ use super::playback::{
     SequencePlaybackPlatform, SequencePlaybackStatus, SequenceStartError, SessionInputLease,
 };
 use super::{PlaybackMode, PreparedSequenceRun};
-use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice};
+use crate::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutNotice,
+};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -314,6 +316,17 @@ impl ExplicitPlayback {
             notice.focus, PinnedNextGuard::Shortcut { notice, bridge },
             &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())),
         ).map_err(|error| error.message())
+    }
+
+    /// Bind only the already-admitted run. Startup and the first effect keep
+    /// their normal semantics until the application publishes this run scope.
+    pub fn bind_shortcut_cancel(
+        &mut self, receipt: &ExplicitRunReceipt, generation: PlaybackShortcutGeneration,
+        bridge: Arc<PlaybackShortcutBridge>,
+    ) {
+        if self.owns(receipt) && let Some(run) = receipt.shortcut_run() {
+            self.controller.bind_shortcut_cancel(run, generation, bridge);
+        }
     }
 
     pub fn take_pinned_next_refusal(&mut self, receipt: &ExplicitRunReceipt) -> Option<&'static str> {

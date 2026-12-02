@@ -927,6 +927,7 @@ impl PluginEditorView {
                 }
                 if let Some(map) = committed {
                     root.enabled_capabilities = map;
+                    root.sync_playback_shortcut_scope();
                     root.configure_multi_manager_hotkeys();
                     root.revalidate_note_remove_provider();
                     if !multi_launcher::settings::provider_search_capability_enabled(

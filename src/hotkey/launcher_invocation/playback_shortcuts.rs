@@ -80,7 +80,7 @@ impl PlaybackShortcutBridge {
         }
     }
 
-    pub(super) fn acknowledge(&self, generation: PlaybackShortcutGeneration) {
+    pub(crate) fn acknowledge(&self, generation: PlaybackShortcutGeneration) {
         if let Ok(mut state) = self.state.lock()
             && state.generation != Some(generation)
         {
@@ -94,6 +94,23 @@ impl PlaybackShortcutBridge {
 
     pub fn generation(&self) -> Option<PlaybackShortcutGeneration> {
         self.state.lock().ok()?.generation
+    }
+
+    pub(crate) fn cancel_admitted(&self, generation: PlaybackShortcutGeneration, run: u64) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.generation == Some(generation)
+                && state.scope.is_some_and(|scope| scope.run == run)
+                && state.cancel_edge.is_some()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_test_cancel(
+        &self,
+        generation: PlaybackShortcutGeneration,
+        focus: PasteFocus,
+    ) -> bool {
+        self.admit(generation, PlaybackShortcut::Cancel, focus)
     }
 
     pub fn invalidate(&self) {
@@ -131,6 +148,20 @@ impl PlaybackShortcutBridge {
     pub fn take_current(&self) -> Option<PlaybackShortcutNotice> {
         let mut state = self.state.lock().ok()?;
         state.pending.take().filter(|notice| state.current(*notice))
+    }
+
+    /// Give a queued effect's cancellation precedence without taking a Next
+    /// notice or a cancellation for a different run.
+    pub fn take_cancel_for_run(&self, run: u64) -> Option<PlaybackShortcutNotice> {
+        let mut state = self.state.lock().ok()?;
+        let notice = state.pending?;
+        if notice.shortcut != PlaybackShortcut::Cancel
+            || notice.scope.run != run
+            || !state.current(notice)
+        {
+            return None;
+        }
+        state.pending.take()
     }
 
     pub fn is_current(&self, notice: PlaybackShortcutNotice) -> bool {
@@ -405,6 +436,7 @@ mod tests {
         bridge.publish_scope(GENERATION, Some(SCOPE));
         assert!(!physical(&mut reducer, &bridge, CTRL, Down));
         assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        assert!(bridge.take_cancel_for_run(SCOPE.run).is_none());
         let next = bridge.take_current().unwrap();
         bridge.publish_scope(
             GENERATION,
@@ -415,7 +447,8 @@ mod tests {
         );
         assert!(!bridge.is_current(next));
         assert!(physical(&mut reducer, &bridge, CANCEL, Down));
-        let cancel = bridge.take_current().unwrap();
+        assert!(bridge.take_cancel_for_run(SCOPE.run + 1).is_none());
+        let cancel = bridge.take_cancel_for_run(SCOPE.run).unwrap();
         bridge.publish_scope(
             GENERATION,
             Some(PlaybackShortcutScope {

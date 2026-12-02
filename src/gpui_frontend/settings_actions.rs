@@ -1039,10 +1039,13 @@ pub(super) struct PastePlaybackSettings {
     pub owner: Entity<ActionsSettings>,
 }
 
-fn playback_binding_status(configured: Option<&str>, candidate: Option<Hotkey>) -> &'static str {
+fn playback_binding_status(configured: Option<&str>, binding: (Option<Hotkey>, bool)) -> &'static str {
     let Some(configured) = configured.filter(|chord| !chord.trim().is_empty()) else { return "Disabled"; };
-    if candidate.is_some() && parse_hotkey(configured) == candidate { "Validated at startup, listener unavailable in GPUI" }
-    else { "Configured, listener unavailable in GPUI" }
+    let (candidate, observer_live) = binding;
+    if candidate.is_none() || parse_hotkey(configured) != candidate {
+        return "Configured, listener unavailable in GPUI";
+    }
+    if observer_live { "Active" } else { "Validated at startup, listener unavailable in GPUI" }
 }
 
 fn playback_checkbox(
@@ -1094,7 +1097,11 @@ impl RenderOnce for PastePlaybackSettings {
             };
             let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape;
             let busy = view.busy();
-            let candidate = |shortcut| view.root.upgrade().and_then(|root| root.read(cx).invocation.playback_candidate(shortcut));
+            let binding = |shortcut| view.root.upgrade().map(|root| {
+                let root = root.read(cx);
+                let (candidate, active) = root.invocation.playback_binding(shortcut);
+                (candidate, active && root.playback_shortcut_owner_current())
+            }).unwrap_or_default();
             let escape = if !baseline.paste_escape { "Disabled" }
                 else if multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch().is_some() {
                     "Enabled for active playback"
@@ -1108,8 +1115,8 @@ impl RenderOnce for PastePlaybackSettings {
                 "Unavailable on this platform.".into()
             };
             panel = panel
-                .child(Label::new(format!("Next shortcut · {}", playback_binding_status(baseline.paste_next_chord.as_deref(), candidate(invocation::PlaybackShortcut::Next)))))
-                .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(baseline.paste_cancel_chord.as_deref(), candidate(invocation::PlaybackShortcut::Cancel)))))
+                .child(Label::new(format!("Next shortcut · {}", playback_binding_status(baseline.paste_next_chord.as_deref(), binding(invocation::PlaybackShortcut::Next)))))
+                .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(baseline.paste_cancel_chord.as_deref(), binding(invocation::PlaybackShortcut::Cancel)))))
                 .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
@@ -1368,10 +1375,11 @@ mod tests {
             values: Vec::new(),
             persisted: false,
         }));
-        assert_eq!(playback_binding_status(None, None), "Disabled");
-        assert_eq!(playback_binding_status(Some("Ctrl+F10"), None), "Configured, listener unavailable in GPUI");
-        assert_eq!(playback_binding_status(Some("Ctrl+F10"), super::parse_hotkey("Ctrl+F9")), "Configured, listener unavailable in GPUI");
-        assert_eq!(playback_binding_status(Some("Ctrl+F10"), super::parse_hotkey("Ctrl+F10")), "Validated at startup, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(None, (None, true)), "Disabled");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), (None, true)), "Configured, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F9"), true)), "Configured, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F10"), false)), "Validated at startup, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), (super::parse_hotkey("Ctrl+F10"), true)), "Active");
     }
 
     #[test]

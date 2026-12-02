@@ -1,6 +1,8 @@
 use super::admission::{PasteAdmissionBridge, PasteFocus, PhysicalPasteAdmission};
 use super::{PlaybackMode, PreparedSequenceRun, SequenceTarget};
-use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice};
+use crate::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutNotice,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 mod paste_input;
@@ -22,6 +24,7 @@ pub(crate) enum SequencePlaybackError {
     InputRejected,
     ObserverUnavailable,
     RouteConflict,
+    ShortcutCancelled,
 }
 
 impl SequencePlaybackError {
@@ -38,6 +41,7 @@ impl SequencePlaybackError {
             Self::PasswordField => "Pasting into a detected password field is blocked.",
             Self::ClipboardWriteFailed => "Sequence text could not be published to the clipboard.",
             Self::InputRejected => "The paste keystroke was rejected by Windows.",
+            Self::ShortcutCancelled => "Playback was cancelled.",
             Self::RouteConflict => {
                 "Paste-to-Advance cannot start because Ctrl+V ownership is unavailable; see active shortcut details."
             }
@@ -88,6 +92,7 @@ pub(crate) trait SequencePlaybackPlatform {
 
 struct PlaybackSession {
     input_lease: Option<SessionInputLease>,
+    shortcut_cancel: Option<ShortcutCancelGuard>,
     physical_paste: Option<PendingPhysicalPaste>,
     pinned_next: Option<PendingPinnedNext>,
     generation: u64,
@@ -97,6 +102,19 @@ struct PlaybackSession {
     next_step_at: Option<Instant>,
     cleanup_at: Option<Instant>,
     target_wait_deadline: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct ShortcutCancelGuard {
+    bridge: Arc<PlaybackShortcutBridge>,
+    generation: PlaybackShortcutGeneration,
+    run: u64,
+}
+
+impl ShortcutCancelGuard {
+    fn cancelled(&self) -> bool {
+        self.bridge.cancel_admitted(self.generation, self.run)
+    }
 }
 
 pub(crate) enum PinnedNextGuard {
@@ -120,7 +138,9 @@ impl PinnedNextGuard {
 
     fn current(&self) -> bool {
         match self {
-            Self::Shortcut { notice, bridge } => notice.shortcut == PlaybackShortcut::Next && bridge.is_current(*notice),
+            Self::Shortcut { notice, bridge } => notice.shortcut == PlaybackShortcut::Next
+                && crate::hotkey::launcher_invocation::exclusive_owners() == 0
+                && bridge.is_current(*notice),
             #[cfg(test)]
             Self::Fake(current) => current.load(std::sync::atomic::Ordering::Acquire),
         }
@@ -213,6 +233,21 @@ impl SequencePlaybackController {
         if let Some(session) = self.session.as_mut() {
             session.input_lease = lease.filter(|lease| lease.generation == session.generation);
         }
+    }
+
+    pub(crate) fn bind_shortcut_cancel(
+        &mut self, run: u64, generation: PlaybackShortcutGeneration, bridge: Arc<PlaybackShortcutBridge>,
+    ) {
+        if let Some(session) = &mut self.session
+            && session.generation == run
+        {
+            session.shortcut_cancel = Some(ShortcutCancelGuard { bridge, generation, run });
+        }
+    }
+
+    fn shortcut_cancelled(&self) -> bool {
+        self.session.as_ref().and_then(|session| session.shortcut_cancel.as_ref())
+            .is_some_and(ShortcutCancelGuard::cancelled)
     }
 
     pub(crate) fn has_input_lease(&self) -> bool {
@@ -375,6 +410,7 @@ impl SequencePlaybackController {
         };
         self.session = Some(PlaybackSession {
             input_lease: None,
+            shortcut_cancel: None,
             physical_paste: None,
             pinned_next: None,
             generation: self.generation,
@@ -491,6 +527,10 @@ impl SequencePlaybackController {
 
     fn advance_pinned(&mut self, mut pending: PendingPinnedNext, platform: &mut impl SequencePlaybackPlatform) -> Result<(), SequencePlaybackError> {
         let now = platform.now();
+        if self.shortcut_cancelled() {
+            self.cancel(now);
+            return Err(SequencePlaybackError::ShortcutCancelled);
+        }
         let valid = || pending.guard.current() && self.session.as_ref().is_some_and(|session| {
             session.input_lease.as_ref().is_none_or(|lease| lease.bridge.session_execution_valid(lease.owner, lease.generation))
         });
@@ -513,7 +553,7 @@ impl SequencePlaybackController {
         let mut effect_attempted = false;
         let result = self.paste_step_guarded(platform, &pending.target, None, || pending.guard.current(), Some(pending.deadline), &mut effect_attempted);
         if let Err(error) = result {
-            if effect_attempted {
+            if effect_attempted || error == SequencePlaybackError::ShortcutCancelled {
                 self.fail(error, platform.now());
             } else {
                 pending.guard.refuse();
@@ -765,14 +805,18 @@ impl SequencePlaybackController {
             .session
             .as_ref()
             .and_then(|session| session.input_lease.clone());
+        let shortcut_cancel = self.session.as_ref().and_then(|session| session.shortcut_cancel.clone());
         let check_lease = || {
-            if current() && physical.is_none_or(|(admission, bridge)| bridge.valid(admission))
+            let current = current() && physical.is_none_or(|(admission, bridge)| bridge.valid(admission))
                 && input_lease.as_ref().is_none_or(|lease| {
                     lease
                         .bridge
                         .session_execution_valid(lease.owner, lease.generation)
-                })
-            {
+                });
+            if shortcut_cancel.as_ref().is_some_and(ShortcutCancelGuard::cancelled) {
+                return Err(SequencePlaybackError::ShortcutCancelled);
+            }
+            if current {
                 Ok(())
             } else {
                 Err(SequencePlaybackError::InvalidState)
@@ -793,8 +837,8 @@ impl SequencePlaybackController {
         };
 
         if deadline.is_some() { Self::ensure_target(platform, target)?; }
-        check_lease()?;
         if deadline.is_some_and(|deadline| platform.now() >= deadline) { return Err(SequencePlaybackError::FocusChanged); }
+        check_lease()?;
         *effect_attempted = true;
         platform.publish_text(&text)?;
         let published_at = platform.now();
@@ -806,8 +850,8 @@ impl SequencePlaybackController {
         // Recheck the exact current target immediately before input so a
         // launcher or unrelated foreground transition after publication fails.
         Self::ensure_target(platform, target)?;
-        check_lease()?;
         if deadline.is_some_and(|deadline| platform.now() >= deadline) { return Err(SequencePlaybackError::FocusChanged); }
+        check_lease()?;
         let input_result = platform.paste_chord();
         let pasted_at = platform.now();
 
@@ -916,7 +960,8 @@ impl SequencePlaybackController {
         if self.status == SequencePlaybackStatus::Cancelled {
             return;
         }
-        if self
+        if error == SequencePlaybackError::ShortcutCancelled || self.shortcut_cancelled()
+            || self
             .session
             .as_ref()
             .and_then(|session| session.input_lease.as_ref())
@@ -966,12 +1011,16 @@ mod tests {
         SequencePlaybackStatus, TargetObservation,
     };
     use crate::active_window::ExternalForegroundWindow;
+    use crate::hotkey::launcher_invocation::playback_shortcuts::{
+        PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutScope,
+    };
     use crate::paste_sequence::{
         PlaybackMode, Sequence, SequenceDraft, SequenceId, SequenceInvocationContext,
         SequencePreflight, SequenceStore, SequenceTarget, Step,
     };
     use crate::plugins::snippets::{SnippetEntry, SnippetFieldDefinition};
     use chrono::DateTime;
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     fn pinned_fixture() -> (SequencePlaybackController, FakePlatform, crate::paste_sequence::admission::PasteFocus) {
@@ -983,6 +1032,68 @@ mod tests {
             hwnd: target.hwnd(), process_id: target.process_id(), thread_id: target.thread_id(),
         };
         (controller, platform, focus)
+    }
+
+    fn explicit_cancel_guard(
+        controller: &mut SequencePlaybackController, observed_route: PlaybackShortcutGeneration,
+    ) -> (Arc<PlaybackShortcutBridge>, mpsc::Receiver<()>, u64) {
+        let run = controller.started_run().unwrap().generation;
+        let (wake, receiver) = mpsc::channel();
+        let bridge = Arc::new(PlaybackShortcutBridge::new(wake));
+        bridge.acknowledge(observed_route);
+        controller.bind_shortcut_cancel(run, observed_route, Arc::clone(&bridge));
+        (bridge, receiver, run)
+    }
+
+    #[test]
+    fn explicit_shortcut_cancel_fences_effect_after_claim_and_after_publication() {
+        let generation = PlaybackShortcutGeneration { observer: 5, routes: 1 };
+        for after_publication in [false, true] {
+            let (mut controller, mut platform, focus) = pinned_fixture();
+            let (bridge, receiver, run) = explicit_cancel_guard(&mut controller, generation);
+            bridge.publish_scope(generation, Some(PlaybackShortcutScope { run, advance: Some(2) }));
+            let cancellation = Arc::clone(&bridge);
+            let accept_cancel = Box::new(move || {
+                assert!(cancellation.admit_test_cancel(generation, focus));
+            });
+            if after_publication {
+                platform.on_publish = Some(accept_cancel);
+            } else {
+                // Target validation runs within the already-claimed effect.
+                platform.on_observe = Some(accept_cancel);
+            }
+            platform.advance_by(Duration::from_millis(250));
+            let now = platform.clock;
+            assert_eq!(controller.next(&mut platform, now), Err(SequencePlaybackError::ShortcutCancelled));
+            assert_eq!(controller.status(), SequencePlaybackStatus::Cancelled);
+            assert_eq!(platform.publication_count(), if after_publication { 2 } else { 1 });
+            assert_eq!(platform.paste_count(), 1);
+            assert!(receiver.try_recv().is_ok());
+            assert!(bridge.take_cancel_for_run(run).is_some(), "effect checks leave the notice available");
+        }
+    }
+
+    #[test]
+    fn explicit_shortcut_cancel_cannot_fence_a_different_run_or_observer_generation() {
+        let generation = PlaybackShortcutGeneration { observer: 5, routes: 1 };
+        for different_observer in [false, true] {
+            let (mut controller, mut platform, focus) = pinned_fixture();
+            let (bridge, _receiver, run) = explicit_cancel_guard(&mut controller, generation);
+            let (other_generation, other_run) = if different_observer {
+                (PlaybackShortcutGeneration { observer: 6, ..generation }, run)
+            } else {
+                (generation, run.checked_sub(1).unwrap())
+            };
+            bridge.acknowledge(other_generation);
+            bridge.publish_scope(other_generation, Some(PlaybackShortcutScope { run: other_run, advance: Some(2) }));
+            assert!(bridge.admit_test_cancel(other_generation, focus));
+            platform.advance_by(Duration::from_millis(250));
+            let now = platform.clock;
+            assert_eq!(controller.next(&mut platform, now), Ok(()));
+            assert_eq!(controller.status(), SequencePlaybackStatus::Completed);
+            assert_eq!(platform.paste_count(), 2);
+            assert!(bridge.take_cancel_for_run(other_run).is_some());
+        }
     }
 
     fn pinned_guard() -> (super::PinnedNextGuard, std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -1085,6 +1196,7 @@ mod tests {
     }
 
     struct FakePlatform {
+        on_observe: Option<Box<dyn FnOnce()>>,
         on_publish: Option<Box<dyn FnOnce()>>,
         input_eligible: bool,
         block_after_publish: bool,
@@ -1106,6 +1218,7 @@ mod tests {
     impl FakePlatform {
         fn at(clock: Instant) -> Self {
             Self {
+                on_observe: None,
                 on_publish: None,
                 input_eligible: true,
                 block_after_publish: false,
@@ -1164,6 +1277,9 @@ mod tests {
 
         fn observe_target(&mut self, expected: &SequenceTarget) -> TargetObservation {
             self.target_observations += 1;
+            if let Some(on_observe) = self.on_observe.take() {
+                on_observe();
+            }
             if self
                 .switch_on_target_observation
                 .as_ref()

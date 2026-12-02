@@ -1485,8 +1485,8 @@ impl LauncherInvocationService {
         Self::start_inner(config, Vec::new(), owner, wake, None, Some(hook))
     }
 
-    pub fn playback_shortcuts(&self) -> Option<&playback_shortcuts::PlaybackShortcutBridge> {
-        self.playback_shortcuts.as_deref()
+    pub fn playback_shortcuts(&self) -> Option<std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>> {
+        self.playback_shortcuts.clone()
     }
 
     pub fn start_with_recording_stop_bridge(

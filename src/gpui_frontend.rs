@@ -9690,6 +9690,7 @@ impl RootWindow {
     }
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
+        self.sync_playback_shortcut_scope();
         self.revalidate_note_remove_provider();
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.commands = self.search_catalog.providers.cached_commands(effective.as_deref());
@@ -13864,7 +13865,7 @@ impl RootWindow {
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
-        self.paste_playback.retire();
+        self.paste_playback.retire(&self.invocation);
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -17816,7 +17817,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     root.drain_file_preview_geometry(cx, true);
-                    root.paste_playback.retire();
+                    root.paste_playback.retire(&root.invocation);
                     if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -18994,12 +18995,25 @@ pub(crate) fn run_foundation_window(
                     if event.is_err() || !visibility.active.load(Ordering::Acquire) {
                         break;
                     }
-                    invocation_for_run.drain_passive();
+                    let passive_changed = invocation_for_run.drain_passive();
                     let Some(turn) = invocation_for_run.turn() else { break; };
                     let Some(_operation) = restart_admission_for_hotkey.admit() else {
                         turn.clear_quick_help();
                         break;
                     };
+                    if passive_changed {
+                        let _ = root_view.update(&mut *cx, |root, cx| {
+                            root.sync_playback_shortcut_scope();
+                            if let Some(settings) = &root.settings_actions {
+                                settings.update(cx, |_, cx| cx.notify());
+                            }
+                        });
+                    }
+                    if let Some((notice, bridge)) = invocation_for_run.take_playback_notice() {
+                        root_view.update(&mut *cx, |root, cx| {
+                            root.dispatch_playback_shortcut(notice, bridge, cx);
+                        });
+                    }
                     multi_launcher::paste_sequence::admission::physical_paste_bridge()
                         .drain_deliveries(false, |owner, notice| root_view.update(&mut *cx, |root, cx| {
                             root.dispatch_physical_paste_notice(owner, notice, cx)
@@ -20205,6 +20219,7 @@ pub(crate) fn run_foundation_window(
     });
 
     restart_admission.fence();
+    invocation.publish_playback_scope(None);
     multi_manager_hotkeys.shutdown();
     multi_manager_auto.shutdown();
     dashboard_source.shutdown();

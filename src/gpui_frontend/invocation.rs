@@ -1,9 +1,17 @@
 //! One owned generation for launcher and scoped Quick Help polling edges.
 use super::*;
+pub(super) use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut;
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutNotice, PlaybackShortcutScope,
+};
 #[cfg(windows)]
 use multi_launcher::hotkey::launcher_invocation::{
     InvocationConfig, InvocationRetirement, InvocationStartError, LauncherInvocationService,
     PriorityOwner, exclusive_owners,
+};
+#[cfg(windows)]
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcutReducer, PlaybackShortcutRoute as NativePlaybackRoute,
 };
 
 #[derive(Default)]
@@ -15,10 +23,9 @@ pub(super) struct Owner {
     passive: Mutex<PassiveObserver>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PlaybackShortcut { Next, Cancel }
-
 pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
+
+const STARTUP_PLAYBACK_ROUTES: u64 = 1;
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -52,10 +59,51 @@ impl Owner {
         Self { playback_candidates, ..Self::default() }
     }
 
-    /// Startup validation is configuration readiness. Only a native observer
-    /// acknowledgement will be able to mark a playback shortcut active.
     pub(super) fn playback_candidate(&self, shortcut: PlaybackShortcut) -> Option<Hotkey> {
         self.playback_candidates.iter().find_map(|(candidate, hotkey)| (*candidate == shortcut).then_some(*hotkey))
+    }
+
+    pub(super) fn playback_binding(&self, shortcut: PlaybackShortcut) -> (Option<Hotkey>, bool) {
+        (self.playback_candidate(shortcut), self.playback_observer().is_some())
+    }
+
+    pub(super) fn playback_observer(&self) -> Option<(Arc<PlaybackShortcutBridge>, PlaybackShortcutGeneration)> {
+        #[cfg(windows)]
+        {
+            let passive = self.passive.lock().ok()?;
+            let PassiveObserver::Live(service) = &*passive else { return None; };
+            let bridge = service.playback_shortcuts()?;
+            let generation = bridge.generation()?;
+            let observer = multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch()?;
+            (generation.observer == observer && generation.routes == STARTUP_PLAYBACK_ROUTES)
+                .then_some((bridge, generation))
+        }
+        #[cfg(not(windows))]
+        None
+    }
+
+    pub(super) fn publish_playback_scope(&self, scope: Option<PlaybackShortcutScope>) {
+        if let Some((bridge, generation)) = self.playback_observer() {
+            bridge.publish_scope(generation, scope);
+        }
+    }
+
+    pub(super) fn take_playback_notice(&self) -> Option<(PlaybackShortcutNotice, Arc<PlaybackShortcutBridge>)> {
+        let (bridge, _) = self.playback_observer()?;
+        let notice = bridge.take_current()?;
+        Some((notice, bridge))
+    }
+
+    pub(super) fn take_playback_cancel(&self, run: u64) -> Option<(PlaybackShortcutNotice, Arc<PlaybackShortcutBridge>)> {
+        let (bridge, _) = self.playback_observer()?;
+        let notice = bridge.take_cancel_for_run(run)?;
+        Some((notice, bridge))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn playback_route_conflicts(&self, launcher: Hotkey) -> bool {
+        self.playback_observer().is_some()
+            && self.playback_candidates.iter().any(|(_, hotkey)| crate::hotkeys_can_cofire(*hotkey, launcher))
     }
 
     #[cfg(windows)]
@@ -77,7 +125,21 @@ impl Owner {
                 PriorityOwner::ExclusiveTool
             }
         });
-        match LauncherInvocationService::start_checked(config, Vec::new(), owner, wake) {
+        let routes: Vec<_> = self.playback_candidates.iter().map(|&(shortcut, hotkey)| {
+            NativePlaybackRoute { shortcut, hotkey }
+        }).collect();
+        // If the optional route set cannot be prepared, no worker was started
+        // and ordinary passive observation is still safe to install.
+        let result = if !routes.is_empty()
+            && PlaybackShortcutReducer::new(routes.clone(), |_| false).is_ok()
+        {
+            LauncherInvocationService::start_playback_observer_checked(
+                config, owner, wake, routes, STARTUP_PLAYBACK_ROUTES,
+            )
+        } else {
+            LauncherInvocationService::start_checked(config, Vec::new(), owner, wake)
+        };
+        match result {
             Ok(service) => *passive = PassiveObserver::Live(service),
             Err(InvocationStartError::Unavailable(message)) => return Err(message),
             Err(InvocationStartError::RetirementPending { message, retirement }) => {
@@ -90,12 +152,15 @@ impl Owner {
     }
 
     #[cfg(windows)]
-    pub(super) fn drain_passive(&self) {
-        let Ok(passive) = self.passive.lock() else { return; };
-        let PassiveObserver::Live(service) = &*passive else { return; };
+    pub(super) fn drain_passive(&self) -> bool {
+        let Ok(passive) = self.passive.lock() else { return false; };
+        let PassiveObserver::Live(service) = &*passive else { return false; };
+        let mut changed = false;
         while service.try_recv().is_some() {
             // No launcher, radial, recovery, or related-action route is installed here.
+            changed = true;
         }
+        changed
     }
 
     pub fn with_generation<T>(&self, generation: u64, claim: impl FnOnce(Hotkey) -> T) -> Option<T> {
@@ -188,6 +253,9 @@ impl Owner {
         let mut installed = self.installed.lock().map_err(|_| (false, "hotkey owner lock poisoned".to_owned()))?;
         if installed.as_ref().is_none_or(|active| active.revision != expected) { return Err((false, "hotkey generation changed".into())); }
         let active = installed.as_ref().ok_or_else(|| (false, "hotkey owner unavailable".to_owned()))?;
+        if candidate.as_ref().is_some_and(|candidate| self.playback_route_conflicts(candidate.launcher.hotkey())) {
+            return Err((false, "launcher shortcut conflicts with an active Paste Sequence shortcut".into()));
+        }
         let replace_generation = || {
             multi_launcher::paste_sequence::admission::physical_paste_bridge().invalidate_route_policy();
             self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1)

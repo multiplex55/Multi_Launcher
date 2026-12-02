@@ -1,4 +1,8 @@
 use super::*;
+use multi_launcher::hotkey::launcher_invocation::{
+    exclusive_owners,
+    playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice, PlaybackShortcutScope},
+};
 use multi_launcher::paste_sequence::admission::{PhysicalPasteAdmission, PhysicalPasteNotice, physical_paste_bridge};
 use multi_launcher::paste_sequence::explicit_playback::{
     ExplicitPlayback, ExplicitPlaybackReady, ExplicitPlaybackSnapshot, ExplicitPlaybackStatus,
@@ -14,6 +18,7 @@ pub(in crate::gpui_frontend) struct Playback {
     busy: bool,
     retired: bool,
     queued: EffectQueue,
+    shortcut_next_queued: bool,
     pending_cancel: Option<ExplicitRunReceipt>,
     wake: Option<Task<()>>,
     error: Option<&'static str>,
@@ -31,6 +36,7 @@ impl Playback {
             busy: false,
             retired: false,
             queued: EffectQueue::default(),
+            shortcut_next_queued: false,
             pending_cancel: None,
             wake: None,
             error: None,
@@ -47,9 +53,11 @@ impl Playback {
         }
     }
 
-    pub(in crate::gpui_frontend) fn retire(&mut self) {
+    pub(in crate::gpui_frontend) fn retire(&mut self, invocation: &invocation::Owner) {
         self.retired = true;
         self.queued.revoke();
+        self.shortcut_next_queued = false;
+        invocation.publish_playback_scope(None);
         self.wake.take();
         if let Some(receipt) = self.receipt.take() {
             receipt.revoke_input();
@@ -69,7 +77,7 @@ impl Playback {
 
     fn can_control(&self, control: Control) -> bool {
         !self.retired && self.receipt.is_some() && match control {
-            Control::Next => !self.busy && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
+            Control::Next => !self.busy && !self.snapshot.pinned_next && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
             Control::Cancel => self.pending_cancel.is_none()
                 && matches!(self.snapshot.status, ExplicitPlaybackStatus::Running
                     | ExplicitPlaybackStatus::AwaitAdvance | ExplicitPlaybackStatus::AwaitTarget
@@ -77,6 +85,26 @@ impl Playback {
             Control::Tick => !self.busy && self.snapshot.pending,
             Control::Physical => !self.busy && self.snapshot.status == ExplicitPlaybackStatus::AwaitPaste,
         }
+    }
+
+    fn shortcut_scope(&self) -> Option<PlaybackShortcutScope> {
+        if !self.can_control(Control::Cancel) {
+            return None;
+        }
+        let run = self.receipt.as_ref()?.shortcut_run()?;
+        Some(PlaybackShortcutScope { run, advance: self.shortcut_advance() })
+    }
+
+    fn shortcut_advance(&self) -> Option<u64> {
+        if self.snapshot.status != ExplicitPlaybackStatus::AwaitAdvance
+            || (self.busy && !self.shortcut_next_queued && !self.snapshot.pinned_next)
+        {
+            return None;
+        }
+        // Manual playback advances monotonically within one controller run.
+        // A pinned modifier wait retains the same step until settlement.
+        let (step, _) = self.snapshot.step?;
+        u64::try_from(step).ok()
     }
 
     pub(super) fn blocks_editor_cancel(&self) -> bool {
@@ -332,7 +360,25 @@ impl RootWindow {
         true
     }
 
+    pub(in crate::gpui_frontend) fn playback_shortcut_owner_current(&self) -> bool {
+        !self.restart_admission.is_fenced()
+            && !self.plugin_membership_uncertain
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == PROVIDER)
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains(PROVIDER))
+            && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), PROVIDER)
+    }
+
+    pub(in crate::gpui_frontend) fn sync_playback_shortcut_scope(&self) {
+        let scope = if self.playback_shortcut_owner_current() {
+            self.paste_playback.shortcut_scope()
+        } else {
+            None
+        };
+        self.invocation.publish_playback_scope(scope);
+    }
+
     fn refresh_explicit_paste(&self, cx: &mut Context<Self>) {
+        self.sync_playback_shortcut_scope();
         if let Some(view) = &self.paste_sequences {
             // The caller can already hold the editor entity during admission.
             let view = view.clone();
@@ -463,6 +509,9 @@ impl RootWindow {
                             }
                         }
                         root.paste_playback.receipt = Some(receipt.clone());
+                        if let Some((bridge, generation)) = root.invocation.playback_observer() {
+                            engine.borrow_mut().bind_shortcut_cancel(&receipt, generation, bridge);
+                        }
                         root.paste_playback.generation = root.paste_playback.generation.wrapping_add(1);
                         if first_effect.is_ok() && matches!(keep, Ok(false)) {
                             hide = Some(HideRequest {
@@ -526,7 +575,25 @@ impl RootWindow {
         source: Option<(NativeWindow, utility_mount::MountReceipt, WindowId)>,
         cx: &mut Context<Self>,
     ) {
-        self.queue_explicit_paste(control, source, None, cx);
+        self.queue_explicit_paste(control, source, None, None, cx);
+    }
+
+    pub(in crate::gpui_frontend) fn dispatch_playback_shortcut(
+        &mut self, notice: PlaybackShortcutNotice, bridge: Arc<PlaybackShortcutBridge>,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.paste_playback.shortcut_scope();
+        let same_run = scope.is_some_and(|current| current.run == notice.scope.run);
+        let accepted = self.playback_shortcut_owner_current()
+            && bridge.is_current(notice) && same_run
+            && match notice.shortcut {
+                PlaybackShortcut::Next => exclusive_owners() == 0 && scope == Some(notice.scope)
+                    && self.queue_explicit_paste(Control::Next, None, None, Some((notice, bridge.clone())), cx),
+                PlaybackShortcut::Cancel => self.queue_explicit_paste(Control::Cancel, None, None, None, cx),
+            };
+        if !accepted {
+            bridge.refuse(notice);
+        }
     }
 
     pub(in crate::gpui_frontend) fn dispatch_physical_paste_notice(
@@ -545,18 +612,18 @@ impl RootWindow {
             return false;
         }
         match notice {
-            Paste(admission) => self.queue_explicit_paste(Control::Physical, None, Some(admission), cx),
+            Paste(admission) => self.queue_explicit_paste(Control::Physical, None, Some(admission), None, cx),
             Busy { .. } => {
                 self.paste_playback.error = Some("The previous paste is still settling. Release V and retry.");
                 self.refresh_explicit_paste(cx);
                 true
             }
-            Cancel { .. } => self.queue_explicit_paste(Control::Cancel, None, None, cx),
+            Cancel { .. } => self.queue_explicit_paste(Control::Cancel, None, None, None, cx),
             Failed { reason, .. } => {
                 if let Some(receipt) = self.paste_playback.receipt.clone() {
                     self.publish_named_runtime_error(&receipt, reason, cx);
                 }
-                let _ = self.queue_explicit_paste(Control::Cancel, None, None, cx);
+                let _ = self.queue_explicit_paste(Control::Cancel, None, None, None, cx);
                 self.paste_playback.error = Some(reason);
                 self.refresh_explicit_paste(cx);
                 true
@@ -569,6 +636,7 @@ impl RootWindow {
         control: Control,
         source: Option<(NativeWindow, utility_mount::MountReceipt, WindowId)>,
         physical: Option<PhysicalPasteAdmission>,
+        shortcut: Option<(PlaybackShortcutNotice, Arc<PlaybackShortcutBridge>)>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.paste_playback.can_control(control) {
@@ -581,6 +649,7 @@ impl RootWindow {
             if self.paste_playback.queued.revoke() {
                 self.paste_playback.busy = false;
             }
+            self.paste_playback.shortcut_next_queued = false;
             let snapshot = self.paste_playback.engine.try_borrow_mut().ok().map(|mut engine| {
                 engine.cancel(&receipt, Instant::now());
                 engine.snapshot()
@@ -600,6 +669,8 @@ impl RootWindow {
         let Some(hwnd) = NonZeroUsize::new(native.identity.hwnd) else { return false; };
         let Some(permit) = self.restart_admission.admit() else { return false; };
         self.paste_playback.busy = true;
+        self.paste_playback.shortcut_next_queued = shortcut.is_some();
+        self.sync_playback_shortcut_scope();
         let lease = self.paste_playback.queued.reserve();
         self.paste_playback.wake.take();
         self.paste_playback.error = None;
@@ -607,6 +678,13 @@ impl RootWindow {
         cx.spawn(async move |root, cx| {
             let _permit = permit;
             let admission = root.update(cx, |root, cx| {
+                // The pending cancel can precede this task even when the
+                // observer wake has not had its turn on the application queue.
+                if let Some((notice, bridge)) = receipt.shortcut_run()
+                    .and_then(|run| root.invocation.take_playback_cancel(run))
+                {
+                    root.dispatch_playback_shortcut(notice, bridge, cx);
+                }
                 if !root.paste_playback.queued.claim(&lease) {
                     return None;
                 }
@@ -622,18 +700,30 @@ impl RootWindow {
                             && !view.draft_blocked()
                     })
                 });
-                Some((live, source_current))
+                let shortcut_current = shortcut.as_ref().is_none_or(|(notice, bridge)| {
+                    root.playback_shortcut_owner_current() && bridge.is_current(*notice)
+                });
+                Some((live, source_current, shortcut_current))
             }).ok().flatten();
-            let Some((live, source_current)) = admission else { return; };
+            let Some((live, source_current, shortcut_current)) = admission else {
+                if let Some((notice, bridge)) = shortcut { bridge.refuse(notice); }
+                return;
+            };
             let live = live && native_window_is_valid(native);
             let source_current = source_current && source.as_ref().is_none_or(|(source, _, _)| {
                 native_window_is_valid(*source) && current_foreground_identity() == Some(source.identity)
             });
-            let error = if live && source_current {
+            let error = if live && source_current && shortcut_current {
                 let mut engine = engine.borrow_mut();
                 match control {
-                    Control::Next => engine.next(&receipt, hwnd).err(),
-                    Control::Tick => { engine.tick(&receipt, hwnd); None }
+                    Control::Next => match shortcut {
+                        Some((notice, bridge)) => engine.next_from_shortcut(&receipt, notice, bridge, hwnd).err(),
+                        None => engine.next(&receipt, hwnd).err(),
+                    },
+                    Control::Tick => {
+                        engine.tick(&receipt, hwnd);
+                        engine.take_pinned_next_refusal(&receipt)
+                    }
                     Control::Physical => {
                         let error = physical.and_then(|admission| engine.physical_paste(&receipt, admission, hwnd).err());
                         if error.is_some() {
@@ -645,8 +735,14 @@ impl RootWindow {
                     Control::Cancel => unreachable!(),
                 }
             } else if live {
-                Some("The editor lost focus before Next.")
+                if let Some((notice, bridge)) = shortcut {
+                    bridge.refuse(notice);
+                    Some("The playback shortcut is no longer current.")
+                } else {
+                    Some("The editor lost focus before Next.")
+                }
             } else {
+                if let Some((notice, bridge)) = shortcut { bridge.refuse(notice); }
                 let mut engine = engine.borrow_mut();
                 engine.cancel(&receipt, Instant::now());
                 // Cancellation and terminal cleanup never use the native platform.
@@ -663,7 +759,14 @@ impl RootWindow {
                 root.paste_playback.snapshot = engine.snapshot();
                 drop(engine);
                 root.paste_playback.busy = false;
-                root.paste_playback.error = if cancellation_pending { root.paste_playback.error.or(error) } else { error };
+                root.paste_playback.shortcut_next_queued = false;
+                root.paste_playback.error = if cancellation_pending {
+                    root.paste_playback.error.or(error)
+                } else if root.paste_playback.snapshot.status == ExplicitPlaybackStatus::Cancelled {
+                    None
+                } else {
+                    error
+                };
                 let runtime_failure = match root.paste_playback.snapshot.status {
                     ExplicitPlaybackStatus::Failed(error) => Some(error),
                     _ => root.paste_playback.error,
@@ -735,8 +838,31 @@ mod tests {
         assert!(!playback.can_control(Control::Next));
         playback.snapshot.pending = false;
         assert!(playback.can_start());
-        playback.retire();
+        playback.retire(&super::invocation::Owner::default());
         assert!(!playback.can_start());
+    }
+
+    #[test]
+    fn paste_runtime_shortcut_keeps_exact_advance_interval_until_pinned_settlement() {
+        let mut playback = Playback::new(false);
+        playback.snapshot.status = ExplicitPlaybackStatus::AwaitAdvance;
+        playback.snapshot.step = Some((2, 4));
+        assert_eq!(playback.shortcut_advance(), Some(2));
+        playback.busy = true;
+        assert_eq!(playback.shortcut_advance(), None, "queued ordinary Next fences the observer");
+        playback.shortcut_next_queued = true;
+        assert_eq!(playback.shortcut_advance(), Some(2));
+
+        playback.shortcut_next_queued = false;
+        playback.snapshot.pinned_next = true;
+        assert_eq!(playback.shortcut_advance(), Some(2), "pinned timer keeps its admitted edge");
+        playback.snapshot.pinned_next = false;
+        playback.busy = false;
+        assert_eq!(playback.shortcut_advance(), Some(2), "refused edge preserves the step");
+        playback.snapshot.step = Some((3, 4));
+        assert_eq!(playback.shortcut_advance(), Some(3), "successful edge retires the prior interval");
+        playback.snapshot.status = ExplicitPlaybackStatus::Completed;
+        assert_eq!(playback.shortcut_advance(), None);
     }
 
     #[test]

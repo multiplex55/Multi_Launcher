@@ -410,6 +410,11 @@ impl Runtime {
                         return Err(Error::StaleGeneration);
                     }
                     let (launcher, fingerprint) = self.reservations(&proposed)?;
+                    if self.owner.playback_route_conflicts(launcher) {
+                        return Err(Error::Validation(
+                            "launcher shortcut conflicts with an active Paste Sequence shortcut".into(),
+                        ));
+                    }
                     let proposed_help = admit_quick_help_shortcut(
                         proposed.help_hotkey.as_deref(),
                         launcher,
@@ -572,6 +577,22 @@ mod tests {
     use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
     use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
     use multi_launcher::settings::Settings;
+
+    #[test]
+    fn stock_default_playback_controls_are_startup_observer_candidates() {
+        use super::invocation::PlaybackShortcut::{Cancel, Next};
+        use multi_launcher::platform::app_data::AppDataRoot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        let preferences = multi_launcher::settings::PasteSequencePreferences::default();
+        let next = super::parse_hotkey(preferences.next_hotkey.as_deref().unwrap()).unwrap();
+        let cancel = super::parse_hotkey(preferences.cancel_hotkey.as_deref().unwrap()).unwrap();
+        assert_eq!(super::startup_playback_candidates(&root, &settings).unwrap(), [(Next, next), (Cancel, cancel)]);
+    }
 
     #[test]
     fn startup_playback_candidates_reserve_saved_start_and_exclude_physical_paste_overlap() {

@@ -52,3 +52,7 @@ With keep-visible off and the editor closed, the launcher hosts the temporary pr
 ## Escape during playback
 
 Escape cancellation uses the current run's checked input lease. Automatic and Manual can enable Escape independently of Ctrl+V ownership. Paste-to-Advance continues to require its checked Ctrl+V receipt and preserves an in-flight permit when the Escape preference changes. Startup seeds the preference from validated Settings. A live scoped save changes it after the current owner acknowledges the persisted value. [Windows Settings replay](../evidence/visual/paste-sequences/README.md#session-escape-settings-replay)
+
+## Global Next and Cancel
+
+Supported startup-configured chords use the shared checked Windows observer for an active run. Next is pinned to the exact eligible foreground captured at the physical edge. Cancel fences effects for the same run. Live shortcut edits, Cancel during a pending prompt and saved Start remain open. [Checkpoint](../CHECKPOINTS.md#p107-gpui-startup-global-next-and-cancel)
