@@ -186,12 +186,47 @@ pub struct PlaybackShortcutNotice {
 
 /// Exact installed saved binding and physical foreground at the accepted edge.
 /// The frontend still validates both against canonical state before effects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SavedStartClaim {
-    pub id: SequenceId,
-    pub hotkey: Hotkey,
-    pub focus: PasteFocus,
-    pub generation: PlaybackShortcutGeneration,
+    id: SequenceId,
+    hotkey: Hotkey,
+    focus: PasteFocus,
+    generation: PlaybackShortcutGeneration,
+    edge: u64,
+}
+
+impl std::fmt::Debug for SavedStartClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SavedStartClaim")
+            .field("id", &self.id).field("hotkey", &self.hotkey)
+            .field("focus", &self.focus).field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SavedStartClaim {
+    pub fn id(self) -> SequenceId { self.id }
+    pub fn hotkey(self) -> Hotkey { self.hotkey }
+    pub fn focus(self) -> PasteFocus { self.focus }
+    pub fn generation(self) -> PlaybackShortcutGeneration { self.generation }
+}
+
+#[cfg(test)]
+pub(crate) fn saved_start_test_claims(
+    id: SequenceId, hotkey: Hotkey, focus: PasteFocus, generation: PlaybackShortcutGeneration,
+) -> [SavedStartClaim; 2] {
+    let (wake, _wake_receiver) = mpsc::channel();
+    let bridge = PlaybackShortcutBridge::new(wake);
+    let shortcut = PlaybackShortcut::Start(id);
+    bridge.acknowledge_startup(PlaybackShortcutInstallation {
+        generation, routes: vec![PlaybackShortcutRoute { shortcut, hotkey }],
+    });
+    [(); 2].map(|_| {
+        bridge.publish_scope(generation, Some(PlaybackShortcutScope::Idle));
+        assert!(bridge.admit(generation, shortcut, focus));
+        let notice = bridge.take_current().unwrap();
+        bridge.claim_saved_start(notice, focus, std::process::id()).unwrap()
+    })
 }
 
 #[derive(Default)]
@@ -527,6 +562,7 @@ impl PlaybackShortcutBridge {
             hotkey,
             focus: foreground,
             generation: notice.generation,
+            edge: notice.edge,
         })
     }
 
@@ -1072,13 +1108,37 @@ mod tests {
                 id,
                 hotkey: route.hotkey,
                 focus: FOCUS,
-                generation: GENERATION
+                generation: GENERATION,
+                edge: notice.edge,
             }
         );
         assert!(hook.bridge.claim_saved_start(notice, FOCUS, 5).is_none());
         assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
         assert!(!physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
         assert_eq!(wake.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn saved_start_claims_distinguish_identical_routes_and_targets_by_physical_edge() {
+        use KeyTransition::{Down, Up};
+        let id = SequenceId::from_raw(17).unwrap();
+        let route = route(PlaybackShortcut::Start(id), "F13");
+        let (mut hook, _, wake) = replacement_hook(vec![route]);
+        let claims = [(); 2].map(|_| {
+            hook.bridge.publish_scope(GENERATION, Some(PlaybackShortcutScope::Idle));
+            assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Down));
+            let notice = hook.bridge.take_current().unwrap();
+            let claim = hook.bridge.claim_saved_start(notice, FOCUS, 5).unwrap();
+            assert_eq!(claim.edge, notice.edge);
+            assert!(physical(&mut hook.reducer, &hook.bridge, NEXT, Up));
+            claim
+        });
+        assert_eq!(claims[0].id(), claims[1].id());
+        assert_eq!(claims[0].hotkey(), claims[1].hotkey());
+        assert_eq!(claims[0].focus(), claims[1].focus());
+        assert_eq!(claims[0].generation(), claims[1].generation());
+        assert_ne!(claims[0], claims[1]);
+        assert_eq!(wake.try_iter().count(), 2);
     }
 
     #[test]

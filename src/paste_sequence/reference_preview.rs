@@ -5,6 +5,7 @@ use super::{
     SequenceStoreError, Step, map_template_error,
 };
 use crate::common::persistence::LoadState;
+use crate::hotkey::launcher_invocation::playback_shortcuts::SavedStartClaim;
 use crate::platform::app_data::AppDataRoot;
 use crate::plugins::{
     clipboard::{CLIPBOARD_FILE, load_history_typed},
@@ -73,6 +74,15 @@ pub struct ReferencePreviewPrompt {
     flow: SequencePreflight,
     body_withheld: bool,
     source_root: Option<AppDataRoot>,
+    bound_claim: Option<SavedStartClaim>,
+}
+
+/// Only the canonical saved preflight can mint this bound playback marker.
+#[derive(Clone, Copy)]
+pub(super) struct SavedReadyBinding(SavedStartClaim);
+
+impl SavedReadyBinding {
+    pub(super) fn matches(self, claim: SavedStartClaim) -> bool { self.0 == claim }
 }
 
 pub struct ReferencePromptSubmissionError {
@@ -125,17 +135,26 @@ impl fmt::Display for SavedRunPreparationError {
 /// prepare its prompts and playback. No current editor draft participates.
 pub fn prepare_bound_saved_sequence_snapshot(
     root: &AppDataRoot, snapshot: &SequenceSnapshot,
-    claim: crate::hotkey::launcher_invocation::playback_shortcuts::SavedStartClaim,
+    claim: SavedStartClaim,
     context: SequenceInvocationContext,
 ) -> Result<SavedRunPreparation, SavedRunPreparationError> {
-    let sequence = snapshot.sequence(claim.id).ok_or(SavedRunPreparationError::Missing)?;
-    if sequence.hotkey.as_ref().and_then(|chord| crate::hotkey::parse_hotkey(chord.as_str())) != Some(claim.hotkey) {
+    let sequence = snapshot.sequence(claim.id()).ok_or(SavedRunPreparationError::Missing)?;
+    if sequence.hotkey.as_ref().and_then(|chord| crate::hotkey::parse_hotkey(chord.as_str())) != Some(claim.hotkey()) {
         return Err(SavedRunPreparationError::BindingChanged);
     }
-    if !context.matches_origin(claim.focus) {
+    if !context.matches_origin(claim.focus()) {
         return Err(SavedRunPreparationError::InvocationChanged);
     }
-    prepare_saved_sequence_snapshot(root, snapshot, claim.id, context)
+    let mut prepared = prepare_saved_sequence_snapshot(root, snapshot, claim.id(), context)?;
+    match &mut prepared.preflight {
+        ReferencePreview::Ready(ready) => bind_playback_ready(ready, claim),
+        ReferencePreview::Prompt(prompt) => prompt.bound_claim = Some(claim),
+    }
+    Ok(prepared)
+}
+
+fn bind_playback_ready(ready: &mut ReferencePreviewReady, claim: SavedStartClaim) {
+    if let Some(playback) = &mut ready.playback { playback.bind_saved_claim(SavedReadyBinding(claim)); }
 }
 
 impl std::error::Error for SavedRunPreparationError {}
@@ -263,7 +282,11 @@ impl ReferencePreviewPrompt {
                     .finish_with_current_prompt(values, &sources.snippets, &sources.history)
             })
         };
-        match result.and_then(project_ready) {
+        match result.and_then(|run| {
+            let mut ready = project_ready(run)?;
+            if let Some(claim) = self.bound_claim { bind_playback_ready(&mut ready, claim); }
+            Ok(ready)
+        }) {
             Ok(ready) => Ok(ReferencePreview::Ready(ready)),
             Err(error) => {
                 // A failed source check revokes the old body's visibility.
@@ -351,6 +374,7 @@ fn begin_using(
         Ok(ReferencePreview::Prompt(ReferencePreviewPrompt {
             flow,
             source_root: None,
+            bound_claim: None,
             body_withheld: false,
         }))
     }
@@ -455,7 +479,7 @@ mod tests {
     #[test]
     fn bound_saved_start_rechecks_id_chord_and_origin_before_read_only_prompt() {
         use super::{SavedRunPreparationError, prepare_bound_saved_sequence_snapshot};
-        use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcutGeneration, SavedStartClaim};
+        use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcutGeneration, saved_start_test_claims};
         use crate::paste_sequence::{HotkeyChord, PASTE_SEQUENCES_FILE, SequenceStore, SequenceTarget};
         use crate::paste_sequence::admission::PasteFocus;
         use crate::platform::app_data::AppDataRoot;
@@ -466,7 +490,7 @@ mod tests {
         let path = root.path().join(PASTE_SEQUENCES_FILE);
         let store = SequenceStore::new(&path);
         let mut snapshot = store.load().unwrap();
-        let mut draft = SequenceDraft::new("Bound fixture", vec![snippet_step("recipient")]);
+        let mut draft = SequenceDraft::new("Bound fixture", vec![snippet_step("recipient"), snippet_step("second")]);
         draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
         let id = snapshot.upsert(draft).unwrap();
         let other_id = snapshot.upsert(SequenceDraft::new(
@@ -475,7 +499,7 @@ mod tests {
         store.commit(&mut snapshot).unwrap();
         let sequence_bytes = std::fs::read(&path).unwrap();
         let snippets_path = root.path().join(SNIPPETS_FILE);
-        let snippet_bytes = serde_json::to_vec(&[snippet("recipient", true)]).unwrap();
+        let snippet_bytes = serde_json::to_vec(&[snippet("recipient", true), snippet("second", false)]).unwrap();
         std::fs::write(&snippets_path, &snippet_bytes).unwrap();
 
         let focus = PasteFocus { hwnd: 43, process_id: std::process::id().wrapping_add(1), thread_id: 8 };
@@ -484,22 +508,61 @@ mod tests {
         }, std::process::id()).unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05+00:00").unwrap();
         let invoke = || SequenceInvocationContext::new(timestamp, None, Some(origin.clone()));
-        let claim = SavedStartClaim {
-            id, hotkey: crate::hotkey::parse_hotkey("F13").unwrap(),
-            focus, generation: PlaybackShortcutGeneration { observer: 2, routes: 5 },
-        };
+        let f13 = crate::hotkey::parse_hotkey("F13").unwrap();
+        let f14 = crate::hotkey::parse_hotkey("F14").unwrap();
+        let generation = PlaybackShortcutGeneration { observer: 2, routes: 5 };
+        let [claim, another_edge] = saved_start_test_claims(id, f13, focus, generation);
+        let [wrong_id, _] = saved_start_test_claims(other_id, f13, focus, generation);
+        let [wrong_chord, _] = saved_start_test_claims(id, f14, focus, generation);
+        let [wrong_focus, _] = saved_start_test_claims(id, f13, PasteFocus { thread_id: 9, ..focus }, generation);
 
-        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim { id: other_id, ..claim }, invoke()),
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, wrong_id, invoke()),
             Err(SavedRunPreparationError::BindingChanged)));
-        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim {
-            hotkey: crate::hotkey::parse_hotkey("F14").unwrap(), ..claim
-        }, invoke()), Err(SavedRunPreparationError::BindingChanged)));
-        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, SavedStartClaim {
-            focus: PasteFocus { thread_id: 9, ..focus }, ..claim
-        }, invoke()), Err(SavedRunPreparationError::InvocationChanged)));
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, wrong_chord, invoke()), Err(SavedRunPreparationError::BindingChanged)));
+        assert!(matches!(prepare_bound_saved_sequence_snapshot(&root, &snapshot, wrong_focus, invoke()), Err(SavedRunPreparationError::InvocationChanged)));
         let prepared = prepare_bound_saved_sequence_snapshot(&root, &snapshot, claim, invoke()).unwrap();
         assert_eq!(prepared.presentation.id, id);
-        assert!(matches!(prepared.preflight, ReferencePreview::Prompt(_)));
+        let values = HashMap::from([("name".into(), "Ada".into())]);
+        let first = prompt(prepared.preflight);
+        let Ok(ReferencePreview::Prompt(second)) = first.submit(&values) else { panic!("expected second bound prompt"); };
+        std::fs::write(&snippets_path, b"invalid fixture").unwrap();
+        let Err(error) = second.submit(&values) else { panic!("expected failed source recheck"); };
+        std::fs::write(&snippets_path, &snippet_bytes).unwrap();
+        let Ok(ReferencePreview::Ready(mut ready)) = error.prompt.submit(&values) else { panic!("expected bound Ready after retry"); };
+        let bound = ready.playback.take().unwrap();
+        assert!(bound.bound_to_saved_claim(claim));
+
+        use crate::paste_sequence::explicit_playback::{ExplicitPlayback, ExplicitStart};
+        use crate::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutBridge;
+        let (wake, _wake_receiver) = std::sync::mpsc::channel();
+        let bridge = std::sync::Arc::new(PlaybackShortcutBridge::new(wake));
+        let mut engine = ExplicitPlayback::default();
+        let hwnd = std::num::NonZeroUsize::new(1).unwrap();
+        let deadline = std::time::Instant::now();
+        let mut bound = bound;
+        for different in [
+            another_edge,
+            saved_start_test_claims(id, f13, focus, PlaybackShortcutGeneration { observer: 3, ..generation })[0],
+            saved_start_test_claims(id, f13, focus, PlaybackShortcutGeneration { routes: 6, ..generation })[0],
+            wrong_focus,
+            wrong_chord,
+        ] {
+            let result = engine.start_from_saved_shortcut(bound, different, bridge.clone(), deadline, hwnd, None, false,
+                || panic!("a different claim cannot reach execution"));
+            let ExplicitStart::Rejected { ready, .. } = result else { panic!("expected mismatched claim refusal"); };
+            assert!(ready.bound_to_saved_claim(claim));
+            assert!(!engine.snapshot().pending);
+            bound = ready;
+        }
+        let ordinary = super::prepare_saved_sequence_snapshot(&root, &snapshot, id, invoke()).unwrap();
+        let Ok(ReferencePreview::Prompt(second)) = prompt(ordinary.preflight).submit(&values) else { panic!("expected second ordinary prompt"); };
+        let Ok(ReferencePreview::Ready(mut ordinary)) = second.submit(&values) else { panic!("expected ordinary Ready"); };
+        let result = engine.start_from_saved_shortcut(ordinary.playback.take().unwrap(), claim, bridge, deadline, hwnd, None, false,
+            || panic!("same-ID ordinary Ready cannot reach execution"));
+        assert!(matches!(result, ExplicitStart::Rejected { .. }));
+        let result = engine.start(bound, hwnd, false);
+        assert!(matches!(result, ExplicitStart::Rejected { .. }));
+        assert!(!engine.snapshot().pending);
         assert_eq!(std::fs::read(&path).unwrap(), sequence_bytes);
         assert_eq!(std::fs::read(&snippets_path).unwrap(), snippet_bytes);
     }

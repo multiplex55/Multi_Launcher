@@ -95,6 +95,7 @@ struct PlaybackSession {
     shortcut_cancel: Option<ShortcutCancelGuard>,
     physical_paste: Option<PendingPhysicalPaste>,
     pinned_next: Option<PendingPinnedNext>,
+    pinned_start: Option<PendingPinnedStart>,
     generation: u64,
     run: PreparedSequenceRun,
     next_step: usize,
@@ -159,6 +160,37 @@ struct PendingPinnedNext {
     guard: PinnedNextGuard,
     due: Instant,
     deadline: Instant,
+}
+
+pub(crate) struct PinnedFirstStart {
+    target: SequenceTarget,
+    deadline: Instant,
+    current: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl PinnedFirstStart {
+    pub(crate) fn new(focus: PasteFocus, deadline: Instant, current: impl Fn() -> bool + Send + Sync + 'static)
+        -> Result<Self, SequencePlaybackError>
+    {
+        let target = SequenceTarget::from_external_window(crate::active_window::ExternalForegroundWindow {
+            hwnd: focus.hwnd, process_id: focus.process_id, thread_id: focus.thread_id, title: None,
+        }, std::process::id()).map_err(|_| SequencePlaybackError::InvalidTarget)?;
+        Ok(Self { target, deadline, current: Box::new(current) })
+    }
+
+    fn check(&self, platform: &mut impl SequencePlaybackPlatform) -> Result<(), SequencePlaybackError> {
+        if !(self.current)() { return Err(SequencePlaybackError::InvalidState); }
+        if platform.now() >= self.deadline { return Err(SequencePlaybackError::FocusChanged); }
+        SequencePlaybackController::ensure_observed_target(platform, &self.target)?;
+        if !(self.current)() { return Err(SequencePlaybackError::InvalidState); }
+        if platform.now() >= self.deadline { return Err(SequencePlaybackError::FocusChanged); }
+        Ok(())
+    }
+}
+
+struct PendingPinnedStart {
+    authority: PinnedFirstStart,
+    due: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,7 +414,7 @@ impl SequencePlaybackController {
         platform: &mut impl SequencePlaybackPlatform,
         admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
     ) -> Result<(), SequencePlaybackError> {
-        self.start_using_admission(platform, admit, false).map_err(|error| match error {
+        self.start_using_admission(platform, admit, false, None).map_err(|error| match error {
             SequenceStartError::Playback(error) | SequenceStartError::AdmissionRejected { error, .. } => error,
         })
     }
@@ -392,7 +424,16 @@ impl SequencePlaybackController {
         platform: &mut impl SequencePlaybackPlatform,
         admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
     ) -> Result<(), SequenceStartError> {
-        self.start_using_admission(platform, admit, true)
+        self.start_using_admission(platform, admit, true, None)
+    }
+
+    pub(crate) fn start_pinned_with_admission(
+        &mut self,
+        platform: &mut impl SequencePlaybackPlatform,
+        authority: PinnedFirstStart,
+        admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
+    ) -> Result<(), SequenceStartError> {
+        self.start_using_admission(platform, admit, true, Some(authority))
     }
 
     fn start_using_admission(
@@ -400,6 +441,7 @@ impl SequencePlaybackController {
         platform: &mut impl SequencePlaybackPlatform,
         admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
         recover_physical_admission: bool,
+        pinned_start: Option<PinnedFirstStart>,
     ) -> Result<(), SequenceStartError> {
         if self.status != SequencePlaybackStatus::Ready {
             return Err(SequenceStartError::Playback(SequencePlaybackError::InvalidState));
@@ -413,6 +455,7 @@ impl SequencePlaybackController {
             shortcut_cancel: None,
             physical_paste: None,
             pinned_next: None,
+            pinned_start: None,
             generation: self.generation,
             run,
             next_step: 0,
@@ -433,16 +476,32 @@ impl SequencePlaybackController {
         let started = self
             .started_run()
             .ok_or(SequenceStartError::Playback(SequencePlaybackError::InvalidState))?;
+        if let Some(authority) = &pinned_start && let Err(error) = authority.check(platform) {
+            return Err(self.reject_start_before_io(error));
+        }
         match admit(started) {
             Ok(lease) => self.set_input_lease(lease),
             Err(error) => {
-                if recover_physical_admission && physical && let Some(session) = self.session.take() {
-                    self.status = SequencePlaybackStatus::Idle;
-                    return Err(SequenceStartError::AdmissionRejected { error, ready: session.run });
+                if pinned_start.is_some() || recover_physical_admission && physical {
+                    return Err(self.reject_start_before_io(error));
                 }
                 self.fail(error, platform.now());
                 return Err(SequenceStartError::Playback(error));
             }
+        }
+        if let Some(authority) = pinned_start {
+            if physical {
+                return authority.check(platform).map_err(|error| self.reject_start_before_io(error));
+            }
+            let mut attempted = false;
+            return self.advance_pinned_start(authority, platform, &mut attempted).map_err(|error| {
+                if attempted {
+                    self.fail(error, platform.now());
+                    SequenceStartError::Playback(error)
+                } else {
+                    self.reject_start_before_io(error)
+                }
+            });
         }
         if physical {
             return Ok(());
@@ -452,6 +511,33 @@ impl SequencePlaybackController {
             return Err(SequenceStartError::Playback(error));
         }
         Ok(())
+    }
+
+    fn reject_start_before_io(&mut self, error: SequencePlaybackError) -> SequenceStartError {
+        let Some(session) = self.session.take() else { return SequenceStartError::Playback(error); };
+        if let Some(lease) = session.input_lease {
+            lease.bridge.retire_session_exact(lease.owner, lease.generation);
+        }
+        self.status = SequencePlaybackStatus::Idle;
+        SequenceStartError::AdmissionRejected { error, ready: session.run }
+    }
+
+    fn advance_pinned_start(
+        &mut self, authority: PinnedFirstStart, platform: &mut impl SequencePlaybackPlatform,
+        attempted: &mut bool,
+    ) -> Result<(), SequencePlaybackError> {
+        authority.check(platform)?;
+        if !platform.input_is_eligible() {
+            let due = (platform.now() + TARGET_RETRY_INTERVAL).min(authority.deadline);
+            let session = self.session.as_mut().ok_or(SequencePlaybackError::InvalidState)?;
+            session.pinned_start = Some(PendingPinnedStart { authority, due });
+            return Ok(());
+        }
+        self.paste_step_guarded(platform, &authority.target, None, || (authority.current)(), Some(authority.deadline), attempted)
+    }
+
+    pub(crate) fn pinned_start_pending(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.pinned_start.is_some())
     }
 
     /// Manual advancement captures the current foreground for this step. It
@@ -592,6 +678,7 @@ impl SequencePlaybackController {
                 if let Some(session) = self.session.as_mut() {
                     session.next_step_at = None;
                     session.pinned_next = None;
+                    session.pinned_start = None;
                     if let Some(cleanup_at) = Self::safe_cleanup_deadline(session, now) {
                         session.cleanup_at = Some(cleanup_at);
                     } else {
@@ -614,6 +701,14 @@ impl SequencePlaybackController {
         now: Instant,
     ) -> Option<Duration> {
         let now = now.max(platform.now());
+        if self.status == SequencePlaybackStatus::Running
+            && let Some(session) = &mut self.session
+            && session.pinned_start.as_ref().is_some_and(|pending| pending.due <= now)
+            && let Some(pending) = session.pinned_start.take()
+            && let Err(error) = self.advance_pinned_start(pending.authority, platform, &mut false)
+        {
+            self.fail(error, platform.now());
+        }
         if self.status == SequencePlaybackStatus::AwaitAdvance
             && let Some(session) = &mut self.session
             && session.pinned_next.as_ref().is_some_and(|pending| pending.due <= now)
@@ -680,6 +775,7 @@ impl SequencePlaybackController {
                 [
                     session.next_step_at,
                     session.cleanup_at,
+                    session.pinned_start.as_ref().map(|pending| pending.due),
                     session.pinned_next.as_ref().map(|pending| pending.due),
                     session
                         .physical_paste
@@ -1022,6 +1118,127 @@ mod tests {
     use chrono::DateTime;
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
+
+    fn saved_first_authority(
+        platform: &FakePlatform, current: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> super::PinnedFirstStart {
+        let target = &platform.foreground;
+        super::PinnedFirstStart::new(crate::paste_sequence::admission::PasteFocus {
+            hwnd: target.hwnd(), process_id: target.process_id(), thread_id: target.thread_id(),
+        }, platform.clock + Duration::from_millis(250), move || current.load(std::sync::atomic::Ordering::Acquire)).unwrap()
+    }
+
+    #[test]
+    fn saved_first_start_waits_only_for_original_target_then_resumes_ordinary_mode() {
+        for mode in [PlaybackMode::Automatic, PlaybackMode::ManualAdvance] {
+            let mut controller = ready_controller(prepared_run(mode, 0, &["first", "later"]));
+            let mut platform = FakePlatform::at(Instant::now());
+            let authority = saved_first_authority(&platform, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            platform.input_eligible = false;
+            assert!(controller.start_pinned_with_admission(&mut platform, authority, |_| Ok(None)).is_ok());
+            assert!(controller.pinned_start_pending());
+            assert_eq!((platform.publication_count(), platform.paste_count()), (0, 0));
+            platform.input_eligible = true;
+            platform.advance_by(super::TARGET_RETRY_INTERVAL);
+            let now = platform.clock;
+            controller.tick(&mut platform, now);
+            assert!(!controller.pinned_start_pending());
+            assert_eq!(platform.pasted_targets, [10]);
+            platform.foreground = replacement_target(11, 20, 30);
+            platform.advance_by(super::CLIPBOARD_CONSUMPTION_SETTLE);
+            let now = platform.clock;
+            if mode == PlaybackMode::Automatic { controller.tick(&mut platform, now); }
+            else { controller.next(&mut platform, now).unwrap(); }
+            assert_eq!(platform.pasted_targets, [10, 11]);
+            assert_eq!(controller.status(), SequencePlaybackStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn saved_first_start_rejects_stale_authority_and_reused_hwnd_before_admission() {
+        for (target, permitted) in [((10, 20, 30), false), ((10, 21, 30), true), ((10, 20, 31), true)] {
+            let mut controller = ready_controller(prepared_run(PlaybackMode::ManualAdvance, 0, &["first"]));
+            let mut platform = FakePlatform::at(Instant::now());
+            let authority = saved_first_authority(&platform, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(permitted)));
+            platform.foreground = replacement_target(target.0, target.1, target.2);
+            let result = controller.start_pinned_with_admission(&mut platform, authority, |_| panic!("stale Start cannot arm"));
+            assert!(matches!(result, Err(super::SequenceStartError::AdmissionRejected { ready, .. }) if ready.step_text(0) == Some("first")));
+            assert_eq!((platform.publication_count(), platform.paste_count()), (0, 0));
+            assert!(!controller.has_pending_cleanup());
+        }
+    }
+
+    #[test]
+    fn saved_first_start_deadline_and_revoked_pending_gate_never_publish() {
+        for revoked in [false, true] {
+            let mut controller = ready_controller(prepared_run(PlaybackMode::Automatic, 0, &["first"]));
+            let mut platform = FakePlatform::at(Instant::now());
+            let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let authority = saved_first_authority(&platform, current.clone());
+            platform.input_eligible = false;
+            assert!(controller.start_pinned_with_admission(&mut platform, authority, |_| Ok(None)).is_ok());
+            if revoked { current.store(false, std::sync::atomic::Ordering::Release); }
+            platform.advance_by(if revoked { super::TARGET_RETRY_INTERVAL } else { Duration::from_millis(250) });
+            platform.input_eligible = true;
+            let now = platform.clock;
+            controller.tick(&mut platform, now);
+            assert!(matches!(controller.status(), SequencePlaybackStatus::Failed(_)));
+            assert_eq!((platform.publication_count(), platform.paste_count()), (0, 0));
+            assert!(!controller.pinned_start_pending());
+        }
+    }
+
+    #[test]
+    fn saved_first_start_checks_target_and_authority_again_before_sendinput() {
+        for revoke in [false, true] {
+            let mut controller = ready_controller(prepared_run(PlaybackMode::Automatic, 0, &["first"]));
+            let mut platform = FakePlatform::at(Instant::now());
+            let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let authority = saved_first_authority(&platform, current.clone());
+            if revoke {
+                platform.on_publish = Some(Box::new(move || current.store(false, std::sync::atomic::Ordering::Release)));
+            } else {
+                platform.switch_after_publication = Some(replacement_target(11, 20, 30));
+            }
+            let result = controller.start_pinned_with_admission(&mut platform, authority, |_| Ok(None));
+            assert!(matches!(result, Err(super::SequenceStartError::Playback(_))));
+            assert_eq!((platform.publication_count(), platform.paste_count()), (1, 0));
+            platform.external_copy("new clipboard owner");
+            platform.advance_by(super::CLIPBOARD_CONSUMPTION_SETTLE);
+            let now = platform.clock;
+            controller.tick(&mut platform, now);
+            assert_eq!(platform.clipboard.as_deref(), Some("new clipboard owner"));
+        }
+    }
+
+    #[test]
+    fn saved_first_paste_to_advance_arms_without_io_and_retires_stale_admission() {
+        let mut controller = ready_controller(prepared_run(PlaybackMode::PasteToAdvance, 0, &["first"]));
+        let mut platform = FakePlatform::at(Instant::now());
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let authority = saved_first_authority(&platform, current.clone());
+        let bridge = std::sync::Arc::new(super::PasteAdmissionBridge::default());
+        let (wake, _wake) = std::sync::mpsc::channel();
+        bridge.install_wake(wake);
+        bridge.allow_test_routes();
+        bridge.observer_live(true);
+        let mut generation = None;
+        let result = controller.start_pinned_with_admission(&mut platform, authority, |run| {
+            generation = Some(run.generation);
+            bridge.arm(4, run.generation).unwrap();
+            current.store(false, std::sync::atomic::Ordering::Release);
+            Ok(Some(super::SessionInputLease { owner: 4, generation: run.generation, bridge: bridge.clone() }))
+        });
+        assert!(matches!(result, Err(super::SequenceStartError::AdmissionRejected { .. })));
+        assert!(!bridge.session_execution_valid(4, generation.unwrap()));
+        assert_eq!((platform.publication_count(), platform.paste_count()), (0, 0));
+
+        let mut controller = ready_controller(prepared_run(PlaybackMode::PasteToAdvance, 0, &["first"]));
+        let authority = saved_first_authority(&platform, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert!(controller.start_pinned_with_admission(&mut platform, authority, |_| Ok(None)).is_ok());
+        assert_eq!(controller.status(), SequencePlaybackStatus::AwaitPaste);
+        assert_eq!((platform.publication_count(), platform.paste_count()), (0, 0));
+    }
 
     fn pinned_fixture() -> (SequencePlaybackController, FakePlatform, crate::paste_sequence::admission::PasteFocus) {
         let mut controller = ready_controller(prepared_run(PlaybackMode::ManualAdvance, 250, &["first", "second"]));

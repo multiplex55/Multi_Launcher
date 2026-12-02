@@ -1,10 +1,13 @@
 //! Explicit playback for a frontend-owned application session.
 use super::admission::{ObservedPastePolicy, PasteAdmissionBridge, PhysicalPasteAdmission, SessionCapabilities, physical_paste_bridge};
 use super::playback::{
-    NativeSequencePlaybackPlatform, PinnedNextGuard, SequencePlaybackController, SequencePlaybackError,
+    NativeSequencePlaybackPlatform, PinnedFirstStart, PinnedNextGuard, SequencePlaybackController, SequencePlaybackError,
     SequencePlaybackPlatform, SequencePlaybackStatus, SequenceStartError, SessionInputLease,
 };
 use super::{PlaybackMode, PreparedSequenceRun};
+use super::reference_preview::SavedReadyBinding;
+use crate::hotkey::launcher_invocation::exclusive_owners;
+use crate::hotkey::launcher_invocation::playback_shortcuts::SavedStartClaim;
 use crate::hotkey::launcher_invocation::playback_shortcuts::{
     PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutNotice,
 };
@@ -14,11 +17,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The exact output of a completed preflight. Starting playback consumes it.
-pub struct ExplicitPlaybackReady(PreparedSequenceRun);
+pub struct ExplicitPlaybackReady(PreparedSequenceRun, Option<SavedReadyBinding>);
 
 impl ExplicitPlaybackReady {
     pub(super) fn from_prepared(run: PreparedSequenceRun) -> Self {
-        Self(run)
+        Self(run, None)
+    }
+
+    pub(super) fn bind_saved_claim(&mut self, binding: SavedReadyBinding) { self.1 = Some(binding); }
+
+    pub(super) fn bound_to_saved_claim(&self, claim: SavedStartClaim) -> bool {
+        self.1.is_some_and(|binding| binding.matches(claim)) && self.0.sequence_id() == Some(claim.id())
     }
 
     pub fn mode(&self) -> PlaybackMode {
@@ -77,7 +86,8 @@ impl Eq for ExplicitRunReceipt {}
 
 pub enum ExplicitStart {
     /// The controller admitted the run. Its receipt can still own cleanup
-    /// when the first effect failed. Only success permits launcher hide.
+    /// when the first effect failed. An accepted saved shortcut can still
+    /// report `snapshot().pinned_start` while waiting without effects.
     Accepted {
         receipt: ExplicitRunReceipt,
         first_effect: Result<(), &'static str>,
@@ -110,6 +120,8 @@ pub struct ExplicitPlaybackSnapshot {
     /// A terminal run can still own a deadline that must be drained.
     pub pending: bool,
     pub pinned_next: bool,
+    /// Accepted Start waiting on the original foreground and chord release.
+    pub pinned_start: bool,
 }
 
 /// One facade belongs to the application session. The caller serializes
@@ -148,6 +160,7 @@ impl ExplicitPlayback {
             step: self.controller.current_step_number(),
             pending: self.controller.has_pending_cleanup(),
             pinned_next: self.controller.pinned_next_pending(),
+            pinned_start: self.controller.pinned_start_pending(),
         }
     }
 
@@ -182,6 +195,35 @@ impl ExplicitPlayback {
         self.start_with_policy_admission(ready, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())), Some(physical_paste_bridge()), Some(proof), escape, PasteAdmissionBridge::configure_observed_paste_session)
     }
 
+    /// Start a freshly prepared saved run from the checked native edge. The
+    /// clipboard owner is the launcher HWND, never the captured destination.
+    pub fn start_from_saved_shortcut(
+        &mut self, ready: ExplicitPlaybackReady, claim: SavedStartClaim,
+        shortcut_bridge: Arc<PlaybackShortcutBridge>, deadline: Instant,
+        clipboard_owner: NonZeroUsize, policy: Option<ObservedPastePolicy>, escape: bool,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ExplicitStart {
+        if !ready.bound_to_saved_claim(claim) {
+            return ExplicitStart::Rejected { ready, message: "The prepared sequence does not match the saved shortcut." };
+        }
+        let physical_bridge = physical_paste_bridge();
+        let authority = PinnedFirstStart::new(claim.focus(), deadline, move || {
+            exclusive_owners() == 0 && current()
+                && physical_bridge.live_observer_epoch() == Some(claim.generation().observer)
+                && shortcut_bridge.installation().is_some_and(|installation| {
+                    installation.generation == claim.generation() && installation.routes.iter().any(|route| {
+                        route.shortcut == PlaybackShortcut::Start(claim.id()) && route.hotkey == claim.hotkey()
+                    })
+                })
+        });
+        let authority = match authority {
+            Ok(authority) => authority,
+            Err(error) => return ExplicitStart::Rejected { ready, message: error.message() },
+        };
+        self.start_with_pinned_policy(ready, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())),
+            Some(physical_bridge), policy, escape, Some(authority), PasteAdmissionBridge::configure_observed_paste_session)
+    }
+
     #[cfg(test)]
     fn start_using_policy(
         &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
@@ -197,6 +239,18 @@ impl ExplicitPlayback {
         escape: bool,
         configure: impl FnOnce(&PasteAdmissionBridge, u64, u64, ObservedPastePolicy, bool) -> Result<SessionCapabilities, &'static str>,
     ) -> ExplicitStart {
+        self.start_with_pinned_policy(ready, platform, bridge, policy, escape, None, configure)
+    }
+
+    fn start_with_pinned_policy(
+        &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
+        bridge: Option<&Arc<PasteAdmissionBridge>>, policy: Option<ObservedPastePolicy>, escape: bool,
+        pinned: Option<PinnedFirstStart>,
+        configure: impl FnOnce(&PasteAdmissionBridge, u64, u64, ObservedPastePolicy, bool) -> Result<SessionCapabilities, &'static str>,
+    ) -> ExplicitStart {
+        if ready.1.is_some() && pinned.is_none() {
+            return ExplicitStart::Rejected { ready, message: "This prepared sequence requires its checked saved shortcut." };
+        }
         let physical = ready.mode() == PlaybackMode::PasteToAdvance;
         if physical && !policy.zip(bridge).is_some_and(|(proof, bridge)| bridge.check_observed_paste_policy(proof)) {
             return ExplicitStart::Rejected {
@@ -210,6 +264,7 @@ impl ExplicitPlayback {
                 message: error.message(),
             };
         }
+        let claim = ready.1;
         if let Err(error) = self.controller.set_ready(ready.0) {
             self.controller.preparation_failed();
             return ExplicitStart::Failed(error.message());
@@ -217,17 +272,15 @@ impl ExplicitPlayback {
 
         let owner = self.owner;
         let mut input_session = None;
-        let started = if physical {
-            self.controller.start_with_recoverable_admission(platform, |run| {
+        let admit = |run: super::playback::StartedSequence| {
+            if physical {
                 let (proof, bridge) = policy.zip(bridge).ok_or(SequencePlaybackError::ObserverUnavailable)?;
                 configure(bridge, owner, run.generation, proof, escape)
                     .map_err(|_| SequencePlaybackError::ObserverUnavailable)?;
                 let lease = SessionInputLease { owner, generation: run.generation, bridge: Arc::clone(bridge) };
                 input_session = Some(lease.clone());
                 Ok(Some(lease))
-            })
-        } else {
-            self.controller.start_with_admission(platform, |run| {
+            } else {
                 let Some(bridge) = bridge.filter(|bridge| bridge.live_observer_epoch().is_some()) else { return Ok(None); };
                 let requested = SessionCapabilities { paste: false, escape };
                 if bridge.configure_session(owner, run.generation, requested).is_err() {
@@ -237,13 +290,20 @@ impl ExplicitPlayback {
                 let lease = SessionInputLease { owner, generation: run.generation, bridge: Arc::clone(bridge) };
                 input_session = Some(lease.clone());
                 Ok(Some(lease))
-            }).map_err(SequenceStartError::Playback)
+            }
+        };
+        let started = if let Some(authority) = pinned {
+            self.controller.start_pinned_with_admission(platform, authority, admit)
+        } else if physical {
+            self.controller.start_with_recoverable_admission(platform, admit)
+        } else {
+            self.controller.start_with_admission(platform, admit).map_err(SequenceStartError::Playback)
         };
         let first_effect = match started {
             Ok(()) => Ok(()),
             Err(SequenceStartError::Playback(error)) => Err(error.message()),
             Err(SequenceStartError::AdmissionRejected { error, ready }) => return ExplicitStart::Rejected {
-                ready: ExplicitPlaybackReady(ready),
+                ready: ExplicitPlaybackReady(ready, claim),
                 message: error.message(),
             },
         };
