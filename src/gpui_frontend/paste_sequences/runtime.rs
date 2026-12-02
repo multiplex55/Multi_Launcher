@@ -150,6 +150,22 @@ impl PendingPreparation {
     }
 }
 
+fn verify_saved_start_target(
+    admitted: bool,
+    original: NativeWindow,
+    prompt_host: Option<NativeWindow>,
+    mut foreground: impl FnMut() -> Option<ForegroundIdentity>,
+    handback: impl FnOnce(NativeWindow) -> bool,
+) -> bool {
+    if !admitted { return false; }
+    if let Some(host) = prompt_host
+        && (foreground() != Some(host.identity) || !handback(original))
+    {
+        return false;
+    }
+    foreground() == Some(original.identity)
+}
+
 #[derive(Default)]
 struct EffectQueue(Option<Arc<()>>);
 
@@ -258,7 +274,7 @@ impl PasteSequencesView {
         let mount = self.receipt();
         let host = window.window_handle();
         if self.root.update(cx, |root, _| {
-            root.register_preparation(token.clone(), host, native, PreparationOwner::Editor { entity, mount })
+            root.register_preparation(token.clone(), host, native, PreparationOwner::Editor { entity, mount }, None)
         }).unwrap_or(false) {
             self.preparation = Some(token);
             true
@@ -418,7 +434,7 @@ impl PasteSequencesView {
 }
 
 impl RootWindow {
-    fn register_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow, owner: PreparationOwner) -> bool {
+    fn register_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow, owner: PreparationOwner, origin: Option<PasteFocus>) -> bool {
         if self.paste_playback.preparation.is_some() {
             return false;
         }
@@ -426,11 +442,11 @@ impl RootWindow {
         self.paste_playback.preparation_id = id;
         let scope = PlaybackPreparation {
             id,
-            focus: PasteFocus {
+            focus: origin.unwrap_or(PasteFocus {
                 hwnd: native.identity.hwnd as isize,
                 process_id: native.identity.process_id,
                 thread_id: native.identity.thread_id,
-            },
+            }),
         };
         self.paste_playback.preparation = Some(PendingPreparation { token, scope, host, native, owner });
         self.sync_playback_shortcut_scope();
@@ -438,7 +454,11 @@ impl RootWindow {
     }
 
     pub(super) fn register_named_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow) -> bool {
-        self.register_preparation(token, host, native, PreparationOwner::Named)
+        self.register_preparation(token, host, native, PreparationOwner::Named, None)
+    }
+
+    pub(super) fn register_cold_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow, origin: PasteFocus) -> bool {
+        self.register_preparation(token, host, native, PreparationOwner::Named, Some(origin))
     }
 
     pub(super) fn move_named_preparation(&mut self, token: &Arc<()>, host: AnyWindowHandle, native: NativeWindow) -> bool {
@@ -607,8 +627,9 @@ impl RootWindow {
         let scope = if self.playback_shortcut_owner_current() {
             self.paste_playback.shortcut_scope().or_else(|| {
                 self.paste_playback.preparation.as_ref().map(|p| PlaybackShortcutScope::Preparation(p.scope))
-            })
+            }).or_else(|| self.can_admit_saved_start().then_some(PlaybackShortcutScope::Idle))
         } else {
+            if let Some(named) = &self.named_paste { named.revoke_cold(); }
             None
         };
         self.invocation.publish_playback_scope(scope);
@@ -626,6 +647,13 @@ impl RootWindow {
 
     pub(super) fn can_start_named_paste(&self) -> bool {
         self.paste_playback.can_start_with(&self.invocation)
+    }
+
+    pub(super) fn can_admit_saved_start(&self) -> bool {
+        self.playback_shortcut_owner_current() && self.can_start_named_paste()
+            && !self.named_preparation_active() && self.paste_playback.preparation.is_none()
+            && self.native_window.is_some_and(native_window_is_valid)
+            && self.invocation.installed_saved_starts() != 0
     }
 
     #[cfg(windows)]
@@ -674,13 +702,17 @@ impl RootWindow {
         self.paste_playback.wake.take();
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let settings_path = self.settings_path.clone();
+        let cold = match &authority { StartAuthority::Named(host) => host.cold.clone(), _ => None };
+        let cold_validation = cold.clone().map(|cold| (cold, self.app_data_root.clone()));
+        let owner = self.invocation.clone();
+        let admission = self.restart_admission.clone();
         #[cfg(windows)]
         let policy_sources = (self.invocation.clone(), self.app_data_root.clone(), self.restart_admission.clone());
         let physical = ready.mode() == PlaybackMode::PasteToAdvance;
         let engine = self.paste_playback.engine.clone();
         cx.spawn(async move |root, cx| {
             let _permit = permit;
-            let (keep, policy) = cx.background_executor().spawn(async move {
+            let (keep, policy, binding_current) = cx.background_executor().spawn(async move {
                 let keep = multi_launcher::settings::Settings::load(&settings_path)
                     .map(|settings| settings.paste_sequence.keep_dialog_visible_during_playback);
                 #[cfg(windows)]
@@ -690,7 +722,8 @@ impl RootWindow {
                 } else { None };
                 #[cfg(not(windows))]
                 let policy = None;
-                (keep, policy)
+                let binding_current = cold_validation.is_none_or(|(cold, profile)| cold.snapshot_current(&profile));
+                (keep, policy, binding_current)
             }).await;
             let focus_current = match &authority {
                 StartAuthority::Editor { editor, autostart, .. } => autostart.is_none_or(|(_, host)| {
@@ -700,7 +733,8 @@ impl RootWindow {
                     }).unwrap_or(false)
                 }),
                 StartAuthority::Named(host) => host.window.update(cx, |_, window, app| {
-                    !window.has_active_dialog(app) && host.focus.is_focused(window)
+                    !window.has_active_dialog(app) && (host.cold.is_some() && !host.prompted
+                        || host.focus.is_focused(window))
                 }).unwrap_or(false),
             };
             let mut cancelled_preparation = false;
@@ -715,7 +749,7 @@ impl RootWindow {
                         PreparationTransition::Stale => return None,
                     }
                 }
-                let live = focus_current && root.native_window == Some(native)
+                let live = focus_current && binding_current && root.native_window == Some(native)
                     && !root.paste_playback.retired
                     && !root.invocation.playback_edit_blocked()
                     && !root.restart_admission.is_fenced()
@@ -734,11 +768,29 @@ impl RootWindow {
                             && keep.as_ref().is_ok_and(|keep| *keep == host.keep),
                     };
                 live.then(|| root.paste_playback.escape_preference())
-            }).ok().flatten()
-                .filter(|_| native_window_is_valid(native) && native_window_is_valid(source)
-                    && current_foreground_identity() == Some(source.identity));
+            }).ok().flatten();
+            let target_current = if let (Some(cold), StartAuthority::Named(host)) = (&cold, &authority) {
+                let original = cold.target();
+                let target_current = cold.current(&owner, &admission)
+                    && native_window_is_valid(original)
+                    && (!host.prompted || native_window_is_visible(host.native).is_ok_and(|visible| visible))
+                    && verify_saved_start_target(escape.is_some(), original, host.prompted.then_some(host.native),
+                        current_foreground_identity, |target| activate_native_window(target).is_ok());
+                cold.restore_temporary_reveal();
+                target_current && cold.current(&owner, &admission)
+                    && native_window_is_valid(original)
+                    && current_foreground_identity() == Some(original.identity)
+            } else {
+                native_window_is_valid(source) && current_foreground_identity() == Some(source.identity)
+            };
+            let escape = escape.filter(|_| target_current && native_window_is_valid(native));
             let outcome = if let Some(escape) = escape.filter(|_| keep.is_ok()) {
-                if !physical {
+                if let Some(cold) = cold.clone() {
+                    engine.borrow_mut().start_from_saved_shortcut(
+                        ready, cold.claim, cold.bridge.clone(), Instant::now() + Duration::from_secs(30),
+                        hwnd, policy, escape, move || cold.current(&owner, &admission),
+                    )
+                } else if !physical {
                     engine.borrow_mut().start(ready, hwnd, escape)
                 } else if let Some(policy) = policy {
                     engine.borrow_mut().start_observed_paste(ready, hwnd, policy, escape)
@@ -798,7 +850,7 @@ impl RootWindow {
                             engine.borrow_mut().bind_shortcut_cancel(&receipt, generation, bridge);
                         }
                         root.paste_playback.generation = root.paste_playback.generation.wrapping_add(1);
-                        if first_effect.is_ok() && matches!(keep, Ok(false)) {
+                        if cold.is_none() && first_effect.is_ok() && matches!(keep, Ok(false)) {
                             hide = Some(HideRequest {
                                 revision,
                                 was_visible: root.root_visibility.visible.load(Ordering::Acquire),
@@ -1091,6 +1143,36 @@ mod tests {
     use super::{hide_edge_current, supported, Control, EffectQueue, Playback, settings_actions};
     use multi_launcher::paste_sequence::PlaybackMode;
     use multi_launcher::paste_sequence::explicit_playback::ExplicitPlaybackStatus;
+
+    #[test]
+    fn saved_start_handback_requires_exact_host_and_checks_actual_original_once() {
+        use super::{ForegroundIdentity, NativeWindow, verify_saved_start_target};
+        use std::cell::Cell;
+
+        let original = NativeWindow { identity: ForegroundIdentity { hwnd: 100, process_id: 2, thread_id: 3 } };
+        let host = NativeWindow { identity: ForegroundIdentity { hwnd: 200, process_id: 4, thread_id: 5 } };
+        let reparented = ForegroundIdentity { thread_id: 6, ..original.identity };
+        let foreground = Cell::new(Some(original.identity));
+        assert!(verify_saved_start_target(true, original, None, || foreground.get(), |_| panic!("prompt-free Start must not activate")));
+        assert!(!verify_saved_start_target(true, original, Some(host), || foreground.get(), |_| panic!("a stale host must not activate")));
+
+        let attempts = Cell::new(0);
+        foreground.set(Some(host.identity));
+        assert!(!verify_saved_start_target(false, original, Some(host), || foreground.get(), |_| panic!("Cancel must settle before handback")));
+        assert!(!verify_saved_start_target(true, original, Some(host), || foreground.get(), |target| {
+            assert_eq!(target, original);
+            attempts.set(attempts.get() + 1);
+            foreground.set(Some(reparented));
+            true
+        }));
+        assert_eq!(attempts.get(), 1);
+
+        foreground.set(Some(host.identity));
+        assert!(verify_saved_start_target(true, original, Some(host), || foreground.get(), |target| {
+            foreground.set(Some(target.identity));
+            true
+        }));
+    }
 
     #[test]
     #[cfg(windows)]

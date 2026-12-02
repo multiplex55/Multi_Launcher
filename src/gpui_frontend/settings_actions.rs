@@ -981,6 +981,7 @@ impl ActionsSettings {
                 });
             }
             drop(lease);
+            let _ = root_owner.update(cx, |root, _| root.sync_playback_shortcut_scope());
         }).detach();
         cx.notify();
     }
@@ -1343,12 +1344,17 @@ impl RenderOnce for PastePlaybackSettings {
             } else {
                 "Unavailable on this platform.".into()
             };
+            let saved_start = view.root.upgrade().and_then(|root| {
+                let root = root.read(cx);
+                (root.playback_shortcut_owner_current() && root.invocation.playback_installation().is_some())
+                    .then(|| root.invocation.installed_saved_starts())
+            }).map_or_else(|| "Observer unavailable".to_owned(), |count| format!("{count} installed"));
             panel = panel
                 .child(Label::new(format!("Next shortcut · {}", playback_binding_status(baseline.paste_next_chord.as_deref(), binding(invocation::PlaybackShortcut::Next)))))
                 .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(baseline.paste_cancel_chord.as_deref(), binding(invocation::PlaybackShortcut::Cancel)))))
                 .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
-                .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
+                .child(Label::new(format!("Saved sequence Start shortcuts · {saved_start}")))
                 .child(playback_shortcut_control(view, 0, "settings-paste-enable-next", "Enable Next shortcut", draft.paste_next_chord.is_some(), next_input, cx))
                 .child(playback_shortcut_control(view, 1, "settings-paste-enable-cancel", "Enable Cancel shortcut", draft.paste_cancel_chord.is_some(), cancel_input, cx))
                 .child(playback_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,

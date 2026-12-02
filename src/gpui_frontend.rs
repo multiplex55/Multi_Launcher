@@ -9691,6 +9691,7 @@ impl RootWindow {
 
     fn renew_plugin_membership_projection(&mut self, cx: &mut Context<Self>) {
         self.sync_playback_shortcut_scope();
+        self.dismiss_revoked_cold_preparation(cx);
         self.revalidate_note_remove_provider();
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
         self.search_catalog.commands = self.search_catalog.providers.cached_commands(effective.as_deref());
@@ -18962,7 +18963,11 @@ pub(crate) fn run_foundation_window(
                     initial_snippet_origin.map(|origin| (visibility.request_revision.load(Ordering::Acquire), origin))
                 } else { None };
             }
-            root_view.update(cx, |root, cx| { root.start_clipboard_modify_catalog(cx); root.start_snippets_search(cx); });
+            root_view.update(cx, |root, cx| {
+                root.sync_playback_shortcut_scope();
+                root.start_clipboard_modify_catalog(cx);
+                root.start_snippets_search(cx);
+            });
 
             let root_window = root_window;
             let root_view = root_view;
@@ -19004,6 +19009,7 @@ pub(crate) fn run_foundation_window(
                     if passive_changed {
                         let _ = root_view.update(&mut *cx, |root, cx| {
                             root.sync_playback_shortcut_scope();
+                            root.dismiss_revoked_cold_preparation(cx);
                             if let Some(settings) = &root.settings_actions {
                                 settings.update(cx, |_, cx| cx.notify());
                             }
@@ -19018,6 +19024,13 @@ pub(crate) fn run_foundation_window(
                                     root_view.update(app, |root, cx| root.dispatch_preparation_cancel(notice, &bridge, window, cx))
                                 }).ok()).unwrap_or(false)
                             });
+                            if !handled { bridge.refuse(notice); }
+                        } else if notice.scope == PlaybackShortcutScope::Idle {
+                            let handled = !turn.pending() && !turn.help_pending()
+                                && !visibility.has_current_visibility_request()
+                                && update_kit_window_content(root_window, &root_view, cx, |root, window, cx| {
+                                    root.activate_saved_hotkey(notice, bridge.clone(), window, cx)
+                                }).unwrap_or(false);
                             if !handled { bridge.refuse(notice); }
                         } else {
                             root_view.update(&mut *cx, |root, cx| {

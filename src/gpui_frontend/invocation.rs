@@ -3,7 +3,7 @@ use super::*;
 pub(super) use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcut;
 use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
     PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutInstallation,
-    PlaybackShortcutNotice, PlaybackShortcutScope,
+    PlaybackShortcutNotice, PlaybackShortcutScope, SavedStartClaim,
 };
 #[cfg(windows)]
 use multi_launcher::hotkey::launcher_invocation::{
@@ -78,6 +78,7 @@ impl Owner {
     #[cfg(windows)]
     pub(super) fn reserve_playback_edit(self: &Arc<Self>) -> Option<PlaybackRouteEdit> {
         self.playback_edit.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.publish_playback_scope(None);
         Some(PlaybackRouteEdit { owner: self.clone(), uncertain: false })
     }
 
@@ -137,6 +138,18 @@ impl Owner {
         let (bridge, _) = self.playback_observer()?;
         let notice = bridge.take_current()?;
         Some((notice, bridge))
+    }
+
+    pub(super) fn installed_saved_starts(&self) -> usize {
+        self.playback_installation().map_or(0, |(_, installed)| installed.routes.iter()
+            .filter(|route| matches!(route.shortcut, PlaybackShortcut::Start(_))).count())
+    }
+
+    pub(super) fn saved_start_current(&self, claim: SavedStartClaim, bridge: &Arc<PlaybackShortcutBridge>) -> bool {
+        !self.playback_edit_blocked() && self.playback_installation().is_some_and(|(current, installed)|
+            Arc::ptr_eq(&current, bridge) && installed.generation == claim.generation()
+                && installed.routes.iter().any(|route| route.shortcut == PlaybackShortcut::Start(claim.id())
+                    && route.hotkey == claim.hotkey()))
     }
 
     pub(super) fn take_playback_cancel(&self, run: u64) -> Option<(PlaybackShortcutNotice, Arc<PlaybackShortcutBridge>)> {
