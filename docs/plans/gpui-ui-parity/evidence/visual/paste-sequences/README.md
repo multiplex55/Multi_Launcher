@@ -179,3 +179,9 @@ The locked GPUI Windows artifact `1564FF50107CAF8178A77281BE8723D08942893B1D931F
 An unsaved `Ctrl+F10` survived native Dock and Pop Out along with the authored Name. Save acknowledged the replacement, and Playback Settings reported one installed Start. Clearing the field and saving retired the route, with zero installed on reopening Settings. [Saved replacement](gpui/start-binding-saved.jpg) · [Cleared binding](gpui/start-binding-cleared.jpg)
 
 The fixture exited 0, retained saved ID 1 and the authored Name, and cleared the binding. The final sequence SHA-256 was `C8C406D02895955F4C0AA18D9E1497728CCF10310F02FB56C0FA0EE878AB4899`. Parsed Settings remained identical and Next and Cancel stayed unset. No configured shortcut was pressed and no playback started.
+
+## Bound saved removal
+
+The paired disposable Windows profiles contained saved ID 1 with `Ctrl+F10` and an unrelated unbound witness at ID 2. Both Next and Cancel were unset. Both frontends used the remembered native editor. Keep left the sequence file byte-identical at SHA-256 `B2BCF6EDC84FE0695AC4935E02591D2C43012C2614746B0899C2E469ACDE8A3E`. The exact saved Name appears in the inline confirmation. [Stock confirmation](egui/bound-remove-confirmation.jpg) · [GPUI confirmation](gpui/bound-remove-confirmation.jpg)
+
+Confirm Remove retired the binding, removed ID 1 and left the witness in the same native editor. Both frontends produced identical final sequence bytes at SHA-256 `CFF7EFD339B496387CA13B6CD715E824C4910CDD3AA7112742C0EDB6ECCD7990`, with revision 2, next ID 3 and only witness ID 2. GPUI Search refreshed to the witness and the launcher menu's Playback Settings showed zero installed saved Start bindings. The retained editor's Playback Settings button did not open Settings during this post-remove replay. Both fixtures exited 0. No shortcut was pressed or playback started. [Stock result](egui/bound-remove-settled.jpg) · [GPUI result](gpui/bound-remove-settled.jpg)

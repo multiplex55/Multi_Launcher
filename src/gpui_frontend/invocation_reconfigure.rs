@@ -233,19 +233,34 @@ fn saved_start_routes(
     Ok(routes)
 }
 
+pub(super) enum SavedStartEdit {
+    Set(Option<HotkeyChord>),
+    Remove,
+}
+
 fn saved_start_binding_transaction(
     store: &SequenceStore, content: SequenceSnapshot,
-    id: SequenceId, desired: Option<HotkeyChord>,
+    id: SequenceId, edit: SavedStartEdit,
     previous: &PlaybackShortcutInstallation,
     validate: impl Fn(&SequenceSnapshot) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
     fence: impl FnOnce() -> anyhow::Result<()>,
     mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
 ) -> (SequenceSnapshot, Result<(), PlaybackChordEditError>) {
     let Some(sequence) = content.sequence(id) else { return (content, Err(PlaybackChordEditError::refused("Saved sequence disappeared before the binding edit."))); };
-    let mut draft = SequenceDraft::from_sequence(sequence);
-    draft.hotkey = desired;
     let mut candidate = content.clone();
-    if let Err(error) = candidate.upsert(draft) { return (content, Err(PlaybackChordEditError::refused(error))); }
+    let removing = matches!(&edit, SavedStartEdit::Remove);
+    match edit {
+        SavedStartEdit::Set(desired) => {
+            let mut draft = SequenceDraft::from_sequence(sequence);
+            draft.hotkey = desired;
+            if let Err(error) = candidate.upsert(draft) { return (content, Err(PlaybackChordEditError::refused(error))); }
+        }
+        SavedStartEdit::Remove => {
+            if sequence.hotkey.is_none() || !candidate.remove(id) {
+                return (content, Err(PlaybackChordEditError::refused("The saved start shortcut changed before removal.")));
+            }
+        }
+    }
     let routes = match validate(&candidate) {
         Ok(routes) => routes,
         Err(error) => return (content, Err(PlaybackChordEditError::refused(error))),
@@ -261,17 +276,20 @@ fn saved_start_binding_transaction(
         };
     }
 
-    let canonical_current = || store.load().ok().is_some_and(|fresh| {
+    let canonical_current = || store.load().ok().filter(|fresh| {
         fresh.hotkey_bindings() == candidate.hotkey_bindings()
+            && (!removing || fresh.sequence(id).is_none())
             && validate(&fresh).is_ok_and(|fresh_routes| fresh_routes == routes)
     });
     let mut restoration = None;
-    let failure = if !canonical_current() {
+    let failure = if canonical_current().is_none() {
         PlaybackChordEditError::refused("The canonical shortcut reservations changed before installation.")
     } else {
         match replace(previous, &routes) {
-            PlaybackReplacement::Applied(_) if canonical_current() => return (candidate, Ok(())),
             PlaybackReplacement::Applied(installed) => {
+                if let Some(fresh) = canonical_current() {
+                    return (if removing { fresh } else { candidate }, Ok(()));
+                }
                 restoration = Some(installed);
                 PlaybackChordEditError::refused("The canonical shortcut reservations changed during installation.")
             }
@@ -294,10 +312,10 @@ fn saved_start_binding_transaction(
     }
 }
 
-pub(super) fn save_saved_start_binding(
+pub(super) fn edit_saved_start_binding(
     owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
     store: &SequenceStore, content: SequenceSnapshot,
-    id: SequenceId, chord: Option<HotkeyChord>,
+    id: SequenceId, edit: SavedStartEdit,
     admission: &RestartAdmission,
 ) -> (SequenceSnapshot, Result<(), PlaybackChordEditError>) {
     let Some((_, previous)) = owner.playback_installation() else {
@@ -305,7 +323,7 @@ pub(super) fn save_saved_start_binding(
     };
     let Some(active) = owner.active_routes() else { return (content, Err(PlaybackChordEditError::refused("The launcher shortcut owner is unavailable."))); };
     let fenced = std::cell::Cell::new(false);
-    let result = saved_start_binding_transaction(store, content, id, chord, &previous,
+    let result = saved_start_binding_transaction(store, content, id, edit, &previous,
         |snapshot| Settings::with_current(path, |settings, _| {
             if admission.is_fenced() || owner.active_routes() != Some(active) {
                 return Err("The launcher shortcut owner changed.".into());
@@ -905,7 +923,7 @@ mod tests {
             let mut expected = others.to_vec();
             if let Some(chord) = desired { expected.push(route(Start(id), chord)); }
             let (saved, result) = super::saved_start_binding_transaction(&store, snapshot, id,
-                desired.map(|chord| HotkeyChord::new(chord).unwrap()), &previous,
+                super::SavedStartEdit::Set(desired.map(|chord| HotkeyChord::new(chord).unwrap())), &previous,
                 |candidate| super::saved_start_routes(&root, &settings, (1, settings.hotkey(), None), &previous, candidate, id),
                 || Ok(()), |prior, routes| {
                     assert_eq!(*prior, previous);
@@ -919,6 +937,19 @@ mod tests {
             previous.routes = expected;
             snapshot = saved;
         }
+        let (saved, result) = super::saved_start_binding_transaction(&store, snapshot, sibling,
+            super::SavedStartEdit::Remove, &previous,
+            |candidate| super::saved_start_routes(&root, &settings, (1, settings.hotkey(), None), &previous, candidate, sibling),
+            || Ok(()), |prior, routes| {
+                assert_eq!(routes, &others[..1]);
+                assert!(store.load().unwrap().sequence(sibling).is_none());
+                let mut installed = prior.clone();
+                installed.routes = routes.to_vec();
+                super::PlaybackReplacement::Applied(installed)
+            });
+        result.unwrap();
+        assert!(saved.sequence(sibling).is_none());
+        assert!(saved.sequence(id).is_some());
     }
 
     #[test]
@@ -933,7 +964,7 @@ mod tests {
             store.commit(&mut content).unwrap();
             let content_revision = content.revision();
             let (settled, result) = super::saved_start_binding_transaction(&store, content, id,
-                Some(HotkeyChord::new("Ctrl+F10").unwrap()), &previous, |_| Ok(Vec::new()),
+                super::SavedStartEdit::Set(Some(HotkeyChord::new("Ctrl+F10").unwrap())), &previous, |_| Ok(Vec::new()),
                 || {
                     let prior = store.load().unwrap();
                     assert_eq!(prior.sequence(id).unwrap().name, "Edited content");
@@ -956,6 +987,36 @@ mod tests {
             assert_eq!(sequence.hotkey.as_ref().unwrap().as_str(), if uncertain { "Ctrl+F10" } else { "F13" });
             assert_eq!(canonical.saved_sequence_catalog().sequences.len(), if concurrent_edit { 2 } else { 1 });
             assert_eq!(settled.revision(), content_revision + if uncertain { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn bound_saved_remove_requires_revision_and_only_rolls_back_confirmed_no_apply() {
+        for (stale, lost_receipt) in [(true, false), (false, false), (false, true)] {
+            let (directory, _, previous) = shortcut_transaction_fixture();
+            let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+            let mut before = store.load().unwrap();
+            let mut draft = SequenceDraft::new("Bound", vec![Step::LiteralText { text: "fixture".into() }]);
+            draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+            let id = before.upsert(draft).unwrap();
+            store.commit(&mut before).unwrap();
+            if stale {
+                let mut newer = before.clone();
+                newer.upsert(SequenceDraft::new("Sibling", vec![Step::LiteralText { text: "fixture".into() }])).unwrap();
+                store.commit(&mut newer).unwrap();
+            }
+            let (settled, result) = super::saved_start_binding_transaction(&store, before, id,
+                super::SavedStartEdit::Remove, &previous, |_| Ok(Vec::new()), || Ok(()), |_, _| {
+                    assert!(!stale);
+                    assert!(store.load().unwrap().sequence(id).is_none());
+                    if lost_receipt { super::PlaybackReplacement::Unknown("lost receipt".into()) }
+                    else { super::PlaybackReplacement::NotApplied("refused".into()) }
+                });
+            assert_eq!(result.unwrap_err().uncertain, lost_receipt);
+            assert_eq!(settled.sequence(id).is_none(), lost_receipt);
+            let canonical = store.load().unwrap();
+            assert_eq!(canonical.sequence(id).is_none(), lost_receipt);
+            assert_eq!(canonical.sequences().len(), if stale { 2 } else if lost_receipt { 0 } else { 1 });
         }
     }
 

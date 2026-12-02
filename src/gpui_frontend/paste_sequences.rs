@@ -118,6 +118,24 @@ enum StartBindingEdit {
     Invalid,
 }
 
+struct RemoveConfirmation {
+    id: SequenceId,
+    revision: u64,
+    binding: Option<HotkeyChord>,
+    mount: utility_mount::MountReceipt,
+}
+
+impl RemoveConfirmation {
+    fn is_shown(shown: &Arc<Self>, current: Option<&Arc<Self>>) -> bool {
+        current.is_some_and(|current| Arc::ptr_eq(shown, current))
+    }
+
+    fn matches_snapshot(&self, snapshot: &SequenceSnapshot) -> bool {
+        snapshot.revision() == self.revision
+            && snapshot.sequence(self.id).is_some_and(|sequence| sequence.hotkey == self.binding)
+    }
+}
+
 fn start_binding_edit(actual: Option<&HotkeyChord>, input: &str) -> StartBindingEdit {
     let desired = if input.trim().is_empty() { None } else {
         match HotkeyChord::new(input) {
@@ -286,7 +304,7 @@ pub(super) struct PasteSequencesView {
     status: Option<String>,
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
-    remove_confirmation: Option<SequenceId>,
+    remove_confirmation: Option<Arc<RemoveConfirmation>>,
 }
 
 impl PasteSequencesView {
@@ -520,12 +538,14 @@ impl PasteSequencesView {
         let Some(current) = self.snapshot.as_ref() else {
             return;
         };
-        let change = remove.map_or_else(
+        let bound_remove = remove.filter(|id| current.sequence(*id).is_some_and(|sequence| sequence.hotkey.is_some()));
+        let change = || remove.map_or_else(
             || self.draft.compose(cx).map(AuthoringChange::Save),
             |id| Ok(AuthoringChange::Remove(id)),
         );
         let (mut candidate, selected) =
-            match change.and_then(|change| prepare_authoring_change(current, change)) {
+            match if bound_remove.is_some() { Ok((current.clone(), None)) }
+                else { change().and_then(|change| prepare_authoring_change(current, change)) } {
                 Ok(candidate) => candidate,
                 Err(error) => {
                     self.status = Some(error);
@@ -541,7 +561,7 @@ impl PasteSequencesView {
             self.draft.start_chord.read(cx).value().as_str(),
         ));
         #[cfg(windows)]
-        let route = if matches!(&binding, StartBindingEdit::Set(_)) {
+        let route = if bound_remove.is_some() || matches!(&binding, StartBindingEdit::Set(_)) {
             let editor = cx.entity_id();
             self.root.upgrade().and_then(|root| {
                 let root = root.read(cx);
@@ -549,6 +569,15 @@ impl PasteSequencesView {
                 Some((lease, root.invocation.clone(), root.app_data_root.clone(), root.settings_path.clone(), root.restart_admission.clone()))
             })
         } else { None };
+        #[cfg(windows)]
+        let can_remove_binding = route.is_some();
+        #[cfg(not(windows))]
+        let can_remove_binding = false;
+        if bound_remove.is_some() && !can_remove_binding {
+            self.status = Some("Unable to remove the saved shortcut while playback or a shortcut edit is busy or unavailable.".into());
+            cx.notify();
+            return;
+        }
         let operation = Arc::new(());
         self.pending_write = Some(operation.clone());
         self.remove_confirmation = None;
@@ -563,6 +592,25 @@ impl PasteSequencesView {
                     #[cfg(not(windows))]
                     let path = PASTE_SEQUENCES_FILE;
                     let store = SequenceStore::new(path);
+                    #[cfg(windows)]
+                    let mut route = route;
+                    #[cfg(windows)]
+                    if let Some(id) = bound_remove {
+                        let (mut lease, owner, root, settings, admission) = route.take()
+                            .ok_or_else(|| "The saved shortcut editor is unavailable.".to_owned())?;
+                        let (snapshot, result) = invocation_reconfigure::edit_saved_start_binding(&owner, &root,
+                            &settings, &store, candidate, id, invocation_reconfigure::SavedStartEdit::Remove, &admission);
+                        let removed = result.is_ok();
+                        let status = match result {
+                            Ok(()) => "Sequence removed. Its start shortcut was retired.".into(),
+                            Err(error) => {
+                                if error.uncertain { lease.mark_uncertain(); }
+                                error.message
+                            }
+                        };
+                        let catalog = store.load().ok().map(|current| current.saved_sequence_catalog());
+                        return Ok((snapshot, Some(status), false, removed, catalog));
+                    }
                     store.commit(&mut candidate).map_err(|error| error.to_string())?;
                     let (snapshot, binding_status, restore_chord) = match binding {
                         StartBindingEdit::Keep => (candidate, None, false),
@@ -572,8 +620,8 @@ impl PasteSequencesView {
                             if let Some((mut lease, owner, root, settings, admission)) = route
                                 && let Some(id) = selected
                             {
-                                let (snapshot, result) = invocation_reconfigure::save_saved_start_binding(&owner, &root,
-                                    &settings, &store, candidate, id, chord, &admission);
+                                let (snapshot, result) = invocation_reconfigure::edit_saved_start_binding(&owner, &root,
+                                    &settings, &store, candidate, id, invocation_reconfigure::SavedStartEdit::Set(chord), &admission);
                                 let (status, restore_chord) = match result {
                                     Ok(()) => ("Sequence saved. The start shortcut was updated.".into(), true),
                                     Err(error) => {
@@ -581,14 +629,14 @@ impl PasteSequencesView {
                                         (format!("Sequence content saved. {}", error.message), !error.uncertain)
                                     }
                                 };
-                                return Ok((snapshot, Some(status), restore_chord));
+                                return Ok((snapshot, Some(status), restore_chord, false, None));
                             }
                             #[cfg(not(windows))]
                             let _ = chord;
                             (candidate, Some("Sequence content saved. The previous start shortcut was kept. Finish playback before changing a shortcut.".into()), true)
                         }
                     };
-                    Ok::<_, String>((snapshot, binding_status, restore_chord))
+                    Ok::<_, String>((snapshot, binding_status, restore_chord, remove.is_some(), None))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -602,8 +650,8 @@ impl PasteSequencesView {
                 view.pending_write = None;
                 let live = view.open && view.mount.matches(&mount) && mount.is_current();
                 match result {
-                    Ok((snapshot, binding_status, restore_chord)) => {
-                        let catalog = snapshot.saved_sequence_catalog();
+                    Ok((snapshot, binding_status, restore_chord, removed, catalog)) => {
+                        let catalog = catalog.unwrap_or_else(|| snapshot.saved_sequence_catalog());
                         let root = view.root.clone();
                         cx.defer(move |app| {
                             let _ = root.update(app, |root, cx| {
@@ -621,7 +669,7 @@ impl PasteSequencesView {
                                 view.draft.source.hotkey = view.snapshot.as_ref().and_then(|snapshot| snapshot.sequence(id))
                                     .and_then(|sequence| sequence.hotkey.clone());
                                 view.restore_start_chord_after_save = restore_chord;
-                            } else {
+                            } else if removed {
                                 view.reset_after_removal = true;
                                 view.preview.clear();
                             }
@@ -1222,14 +1270,31 @@ impl PasteSequencesView {
             }
             EditorIntent::RemoveStep(_) => {}
             EditorIntent::AskRemove(id) if self.draft.source.id == Some(id) => {
-                self.remove_confirmation = Some(id)
+                self.remove_confirmation = self.snapshot.as_ref().and_then(|snapshot| {
+                    let sequence = snapshot.sequence(id)?;
+                    Some(Arc::new(RemoveConfirmation {
+                        id,
+                        revision: snapshot.revision(),
+                        binding: sequence.hotkey.clone(),
+                        mount: self.receipt(),
+                    }))
+                });
             }
             EditorIntent::AskRemove(_) => {}
             EditorIntent::Keep => self.remove_confirmation = None,
-            EditorIntent::ConfirmRemove(id) if self.remove_confirmation == Some(id) => {
-                self.commit(Some(id), cx)
+            EditorIntent::ConfirmRemove(id) => {
+                let current = self.remove_confirmation.as_ref().is_some_and(|confirmation| {
+                    confirmation.id == id && self.draft.source.id == Some(id)
+                        && self.live(&confirmation.mount, window)
+                        && self.snapshot.as_ref().is_some_and(|snapshot| confirmation.matches_snapshot(snapshot))
+                });
+                if current {
+                    self.commit(Some(id), cx);
+                } else {
+                    self.remove_confirmation = None;
+                    self.status = Some("The saved sequence changed before removal. Review it and try again.".into());
+                }
             }
-            EditorIntent::ConfirmRemove(_) => {}
             EditorIntent::Preview => self.prepare_current(preview::PrepareIntent::Preview, window, cx),
             EditorIntent::RunOnce | EditorIntent::Run => {
                 if let Some(generation) = self.ready_run_generation(cx) {
@@ -1281,6 +1346,8 @@ impl PasteSequencesView {
                 Some(identity.clone()),
             _ => None,
         };
+        let confirmation = matches!(intent, EditorIntent::ConfirmRemove(_) | EditorIntent::Keep)
+            .then(|| self.remove_confirmation.clone()).flatten();
         Button::new(id)
             .label(label)
             .tab_stop(true)
@@ -1289,6 +1356,7 @@ impl PasteSequencesView {
                 if view.live(&receipt, window) && view.draft.name.entity_id() == draft
                     && run.is_none_or(|run| view.playback_generation(cx) == run)
                     && ready.as_ref().is_none_or(|ready| runtime::same_ready(&view.preview, ready))
+                    && confirmation.as_ref().is_none_or(|shown| RemoveConfirmation::is_shown(shown, view.remove_confirmation.as_ref()))
                 {
                     view.apply_intent(intent, window, cx);
                 }
@@ -1323,7 +1391,7 @@ impl PasteSequencesView {
                 .snapshot
                 .as_ref()
                 .and_then(|s| s.sequence(id))
-                .is_none_or(|s| s.hotkey.is_some());
+                .is_none_or(|s| !cfg!(windows) && s.hotkey.is_some());
             header = header.child(self.button(
                 "paste-remove-saved",
                 "Remove Saved",
@@ -1369,12 +1437,16 @@ impl PasteSequencesView {
             .gap_1()
             .child(header.into_any_element())
             .child(rows.into_any_element());
-        if let Some(id) = self.remove_confirmation {
+        if let Some(confirmation) = &self.remove_confirmation
+            && let Some(sequence) = self.snapshot.as_ref()
+                .filter(|snapshot| confirmation.matches_snapshot(snapshot))
+                .and_then(|snapshot| snapshot.sequence(confirmation.id))
+        {
             let confirm = self.button(
                 "paste-confirm-remove",
                 "Confirm Remove",
                 false,
-                EditorIntent::ConfirmRemove(id),
+                EditorIntent::ConfirmRemove(confirmation.id),
                 cx,
             );
             let keep = self.button("paste-keep", "Keep", false, EditorIntent::Keep, cx);
@@ -1383,7 +1455,7 @@ impl PasteSequencesView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("Remove saved sequence?"))
+                    .child(Label::new(format!("Remove saved sequence '{}'?", sequence.name)))
                     .child(confirm)
                     .child(keep)
                     .into_any_element(),
@@ -1789,6 +1861,34 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bound_saved_remove_confirmation_is_retired_by_keep_or_revision_change() {
+        use super::{HotkeyChord, RemoveConfirmation, utility_mount::MountOwner};
+        use std::sync::Arc;
+        let directory = tempfile::tempdir().unwrap();
+        let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        let mut draft = SequenceDraft::new("Bound", vec![Step::LiteralText { text: "fixture".into() }]);
+        draft.hotkey = Some(HotkeyChord::new("F13").unwrap());
+        let id = snapshot.upsert(draft).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let owner = MountOwner::default();
+        let confirmation = Arc::new(RemoveConfirmation {
+            id, revision: snapshot.revision(), binding: snapshot.sequence(id).unwrap().hotkey.clone(), mount: owner.attach(),
+        });
+        assert!(confirmation.matches_snapshot(&snapshot));
+        assert!(RemoveConfirmation::is_shown(&confirmation, Some(&confirmation)));
+        assert!(!RemoveConfirmation::is_shown(&confirmation, None));
+        let mut renamed = SequenceDraft::from_sequence(snapshot.sequence(id).unwrap());
+        renamed.name = "Edited".into();
+        snapshot.upsert(renamed).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        assert!(!confirmation.matches_snapshot(&snapshot));
+        assert!(confirmation.mount.is_current());
+        owner.retire();
+        assert!(!confirmation.mount.is_current());
+    }
+
     #[test]
     fn saved_start_binding_input_distinguishes_unchanged_clear_and_invalid() {
         use super::{HotkeyChord, StartBindingEdit, start_binding_edit};
