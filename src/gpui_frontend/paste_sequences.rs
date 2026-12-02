@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::paste_sequence::{
-    MAX_STEPS_PER_SEQUENCE, PASTE_SEQUENCES_FILE, PlaybackMode, SequenceDraft, SequenceId,
+    HotkeyChord, MAX_STEPS_PER_SEQUENCE, PASTE_SEQUENCES_FILE, PlaybackMode, SequenceDraft, SequenceId,
     SequenceInvocationContext, SequenceSnapshot, SequenceStore, Step,
 };
 
@@ -101,6 +101,7 @@ struct DraftEditor {
     source: SequenceDraft,
     name: Entity<InputState>,
     delay: Entity<InputState>,
+    start_chord: Entity<InputState>,
     steps: Vec<(u64, StepEditor)>,
     next_step: u64,
     selected: Option<u64>,
@@ -109,6 +110,22 @@ struct DraftEditor {
 enum AuthoringChange {
     Save(SequenceDraft),
     Remove(SequenceId),
+}
+
+enum StartBindingEdit {
+    Keep,
+    Set(Option<HotkeyChord>),
+    Invalid,
+}
+
+fn start_binding_edit(actual: Option<&HotkeyChord>, input: &str) -> StartBindingEdit {
+    let desired = if input.trim().is_empty() { None } else {
+        match HotkeyChord::new(input) {
+            Ok(chord) => Some(chord),
+            Err(_) => return StartBindingEdit::Invalid,
+        }
+    };
+    if desired.as_ref() == actual { StartBindingEdit::Keep } else { StartBindingEdit::Set(desired) }
 }
 
 fn prepare_authoring_change(
@@ -135,7 +152,7 @@ fn prepare_authoring_change(
                 .is_none_or(|sequence| sequence.hotkey.is_some())
                 || !candidate.remove(id)
             {
-                return Err("This sequence changed or has a start hotkey.".into());
+                return Err("This sequence changed or still has a start shortcut. Clear the shortcut and save before removing it.".into());
             }
             None
         }
@@ -152,10 +169,13 @@ impl DraftEditor {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(draft.name.clone()));
         let delay =
             cx.new(|cx| InputState::new(window, cx).default_value(draft.delay_ms.to_string()));
+        let start_chord = cx.new(|cx| InputState::new(window, cx)
+            .default_value(draft.hotkey.as_ref().map(HotkeyChord::as_str).unwrap_or_default()));
         let mut editor = Self {
             source: draft,
             name,
             delay,
+            start_chord,
             steps: Vec::new(),
             next_step: 0,
             selected: None,
@@ -262,6 +282,7 @@ pub(super) struct PasteSequencesView {
     draft_subscriptions: Vec<Subscription>,
     pending_write: Option<Arc<()>>,
     reset_after_removal: bool,
+    restore_start_chord_after_save: bool,
     status: Option<String>,
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
@@ -309,6 +330,7 @@ impl PasteSequencesView {
             snapshot,
             pending_write: None,
             reset_after_removal: false,
+            restore_start_chord_after_save: false,
             status,
             draft: DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx),
             preview: preview::DraftPreview::default(),
@@ -514,6 +536,19 @@ impl PasteSequencesView {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        let binding = selected.map_or(StartBindingEdit::Keep, |id| start_binding_edit(
+            candidate.sequence(id).and_then(|sequence| sequence.hotkey.as_ref()),
+            self.draft.start_chord.read(cx).value().as_str(),
+        ));
+        #[cfg(windows)]
+        let route = if matches!(&binding, StartBindingEdit::Set(_)) {
+            let editor = cx.entity_id();
+            self.root.upgrade().and_then(|root| {
+                let root = root.read(cx);
+                let lease = root.reserve_paste_shortcut_edit_for(cx, Some(editor))?;
+                Some((lease, root.invocation.clone(), root.app_data_root.clone(), root.settings_path.clone(), root.restart_admission.clone()))
+            })
+        } else { None };
         let operation = Arc::new(());
         self.pending_write = Some(operation.clone());
         self.remove_confirmation = None;
@@ -522,11 +557,38 @@ impl PasteSequencesView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let store = SequenceStore::new(PASTE_SEQUENCES_FILE);
-                    store
-                        .commit(&mut candidate)
-                        .map(|_| candidate)
-                        .map_err(|error| error.to_string())
+                    #[cfg(windows)]
+                    let path = route.as_ref().map(|(_, _, profile, _, _)| profile.path().join(PASTE_SEQUENCES_FILE))
+                        .unwrap_or_else(|| PASTE_SEQUENCES_FILE.into());
+                    #[cfg(not(windows))]
+                    let path = PASTE_SEQUENCES_FILE;
+                    let store = SequenceStore::new(path);
+                    store.commit(&mut candidate).map_err(|error| error.to_string())?;
+                    let (snapshot, binding_status, restore_chord) = match binding {
+                        StartBindingEdit::Keep => (candidate, None, false),
+                        StartBindingEdit::Invalid => (candidate, Some("Sequence content saved. The start shortcut is invalid; the previous binding was kept.".into()), true),
+                        StartBindingEdit::Set(chord) => {
+                            #[cfg(windows)]
+                            if let Some((mut lease, owner, root, settings, admission)) = route
+                                && let Some(id) = selected
+                            {
+                                let (snapshot, result) = invocation_reconfigure::save_saved_start_binding(&owner, &root,
+                                    &settings, &store, candidate, id, chord, &admission);
+                                let (status, restore_chord) = match result {
+                                    Ok(()) => ("Sequence saved. The start shortcut was updated.".into(), true),
+                                    Err(error) => {
+                                        if error.uncertain { lease.mark_uncertain(); }
+                                        (format!("Sequence content saved. {}", error.message), !error.uncertain)
+                                    }
+                                };
+                                return Ok((snapshot, Some(status), restore_chord));
+                            }
+                            #[cfg(not(windows))]
+                            let _ = chord;
+                            (candidate, Some("Sequence content saved. The previous start shortcut was kept. Finish playback before changing a shortcut.".into()), true)
+                        }
+                    };
+                    Ok::<_, String>((snapshot, binding_status, restore_chord))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -540,7 +602,7 @@ impl PasteSequencesView {
                 view.pending_write = None;
                 let live = view.open && view.mount.matches(&mount) && mount.is_current();
                 match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, binding_status, restore_chord)) => {
                         let catalog = snapshot.saved_sequence_catalog();
                         let root = view.root.clone();
                         cx.defer(move |app| {
@@ -556,18 +618,21 @@ impl PasteSequencesView {
                             if let Some(id) = selected {
                                 // Keep the same editor entities and undo state after Save.
                                 view.draft.source.id = Some(id);
+                                view.draft.source.hotkey = view.snapshot.as_ref().and_then(|snapshot| snapshot.sequence(id))
+                                    .and_then(|sequence| sequence.hotkey.clone());
+                                view.restore_start_chord_after_save = restore_chord;
                             } else {
                                 view.reset_after_removal = true;
                                 view.preview.clear();
                             }
-                            view.status = Some(
+                            view.status = binding_status.or_else(|| Some(
                                 if selected.is_some() {
                                     "Sequence saved."
                                 } else {
                                     "Sequence removed."
                                 }
                                 .into(),
-                            );
+                            ));
                         }
                     }
                     Err(error) if live => view.status = Some(error),
@@ -1187,6 +1252,7 @@ impl PasteSequencesView {
             EditorIntent::Rehost => {
                 self.restore_focus = window.focused(cx).filter(|focus| {
                     self.draft.name.focus_handle(cx) == *focus
+                        || self.draft.start_chord.focus_handle(cx) == *focus
                         || self.draft.delay.focus_handle(cx) == *focus
                         || self.picker.as_ref().is_some_and(|picker| picker.query.focus_handle(cx) == *focus)
                         || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == *focus))
@@ -1329,14 +1395,6 @@ impl PasteSequencesView {
     #[inline(never)]
     fn fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let locked = self.busy() || self.rehosting || self.snapshot.is_none() || self.draft_blocked();
-        let shortcut = self
-            .draft
-            .source
-            .hotkey
-            .as_ref()
-            .map(|key| key.as_str())
-            .unwrap_or("None")
-            .to_owned();
         let mut modes = div()
             .flex()
             .flex_wrap()
@@ -1400,9 +1458,14 @@ impl PasteSequencesView {
                     .items_center()
                     .gap_2()
                     .child(Label::new("Optional start hotkey"))
-                    .child(Label::new(shortcut))
+                    .child(div().w(px(180.0)).child(
+                        Input::new(&self.draft.start_chord)
+                            .aria_label("Optional start hotkey")
+                            .readonly(locked || !cfg!(windows)),
+                    ))
                     .into_any_element(),
             )
+            .child(Label::new("Uses the application's existing chord syntax"))
             .child(modes.into_any_element())
             .child(
                 div()
@@ -1635,8 +1698,17 @@ impl Render for PasteSequencesView {
             self.last_editor_focus = None;
             self.restore_focus = None;
         }
+        if std::mem::take(&mut self.restore_start_chord_after_save) {
+            let chord = self.draft.source.hotkey.as_ref().map_or("", HotkeyChord::as_str);
+            self.draft.start_chord.update(cx, |input, cx| {
+                if input.value().as_str() != chord {
+                    input.set_value(chord, window, cx);
+                }
+            });
+        }
         if let Some(focus) = window.focused(cx) {
             if self.draft.name.focus_handle(cx) == focus || self.draft.delay.focus_handle(cx) == focus
+                || self.draft.start_chord.focus_handle(cx) == focus
                 || self.picker.as_ref().is_some_and(|picker| picker.query.focus_handle(cx) == focus)
                 || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == focus))
             {
@@ -1717,6 +1789,16 @@ impl Render for PasteSequencesView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_start_binding_input_distinguishes_unchanged_clear_and_invalid() {
+        use super::{HotkeyChord, StartBindingEdit, start_binding_edit};
+        let old = HotkeyChord::new("Ctrl+F13").unwrap();
+        assert!(matches!(start_binding_edit(Some(&old), "  Ctrl+F13 "), StartBindingEdit::Keep));
+        assert!(matches!(start_binding_edit(Some(&old), "   "), StartBindingEdit::Set(None)));
+        assert!(matches!(start_binding_edit(None, " "), StartBindingEdit::Keep));
+        assert!(matches!(start_binding_edit(Some(&old), "NotAPlaybackChord"), StartBindingEdit::Invalid));
+    }
+
     #[test]
     fn queued_paste_focus_return_rejects_reopened_settings() {
         let settings_entry = super::settings_host::EntryEpoch::default();

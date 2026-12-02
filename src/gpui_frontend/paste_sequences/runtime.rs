@@ -658,9 +658,14 @@ impl RootWindow {
 
     #[cfg(windows)]
     pub(in crate::gpui_frontend) fn reserve_paste_shortcut_edit(&self, cx: &App) -> Option<invocation::PlaybackRouteEdit> {
+        self.reserve_paste_shortcut_edit_for(cx, None)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reserve_paste_shortcut_edit_for(&self, cx: &App, initiating_editor: Option<EntityId>) -> Option<invocation::PlaybackRouteEdit> {
         if !self.can_start_named_paste() || self.named_preparation_active()
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.paste_sequences.as_ref().is_some_and(|editor| {
+            || self.paste_sequences.as_ref().filter(|editor| Some(editor.entity_id()) != initiating_editor).is_some_and(|editor| {
                 let editor = editor.read(cx);
                 editor.preview.preparing() || editor.prompt.is_some()
             }) || !self.playback_shortcut_owner_current()

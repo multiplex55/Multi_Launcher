@@ -16,6 +16,7 @@ struct Prepared {
     destination: utility_mount::MountReceipt,
     host: WindowId,
     name: InputPair,
+    start_chord: InputPair,
     delay: InputPair,
     picker: Option<InputPair>,
     steps: Vec<(u64, TextPair)>,
@@ -118,6 +119,13 @@ impl PasteSequencesView {
             window,
             cx
         );
+        let start_chord = prepare_pair!(
+            InputState,
+            self.draft.start_chord,
+            std::convert::identity,
+            window,
+            cx
+        );
         let delay = prepare_pair!(
             InputState,
             self.draft.delay,
@@ -153,6 +161,7 @@ impl PasteSequencesView {
         }
         Ok(Prepared {
             name,
+            start_chord,
             delay,
             picker,
             steps,
@@ -188,6 +197,7 @@ impl PasteSequencesView {
     fn move_fields(&mut self, prepared: Prepared, cx: &mut Context<Self>) -> Result<(), String> {
         // Validate every endpoint before moving any window-local history.
         let name = validate_pair!(prepared.name, cx);
+        let start_chord = validate_pair!(prepared.start_chord, cx);
         let delay = validate_pair!(prepared.delay, cx);
         let picker = match (prepared.picker, &self.picker) {
             (Some(pair), Some(picker)) if pair.0.entity_id() == picker.query.entity_id() => {
@@ -209,7 +219,7 @@ impl PasteSequencesView {
             .as_ref()
             .or(self.last_editor_focus.as_ref());
         let mut next_focus = None;
-        for pair in [&name, &delay].into_iter().chain(picker.as_ref()) {
+        for pair in [&name, &start_chord, &delay].into_iter().chain(picker.as_ref()) {
             if prior_focus == Some(&pair.0.focus_handle(cx)) {
                 next_focus = Some(pair.1.focus_handle(cx).clone());
             }
@@ -220,6 +230,7 @@ impl PasteSequencesView {
             }
         }
         self.draft.name = move_pair!(name, cx);
+        self.draft.start_chord = move_pair!(start_chord, cx);
         self.draft.delay = move_pair!(delay, cx);
         if let (Some(pair), Some(picker)) = (picker, &mut self.picker) {
             let query = move_pair!(pair, cx);

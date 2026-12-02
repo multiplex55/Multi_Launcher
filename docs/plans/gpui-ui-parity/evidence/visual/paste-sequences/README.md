@@ -163,3 +163,19 @@ The December 2 locked Windows candidate `77862A7460970152974CE0100F057029F273DDE
 In GPUI a dirty native sequence retained its unsaved Name through local Escape from a required Preview prompt. Accepting the same named sequence from launcher Search showed the masked required prompt, Preparing status and saved attribution in the same native editor. Local Cancel kept the exact unsaved Name and reported the saved run canceled without starting it. [GPUI retained editor and prompt](gpui/saved-start-search-prompt-retained.jpg)
 
 Both fixtures exited 0 and kept their sequence file byte-identical at SHA-256 `FFB002D541C9EA405E06770E1FA73E9AEBB3D7935B3AA0385F86E9B12FF58B96`. GPUI recorded observer ready and retired. Physical saved Start delivery, native prompt handback from the shortcut and clipboard delivery remain open.
+
+## Optional saved Start binding reference
+
+The stock editor on artifact `77862A7460970152974CE0100F057029F273DDE465CE7C3EB864FD75BC4F78F6` used the 762 × 672 remembered native host and one synthetic saved sequence. Both global Next and Cancel were unset. The compact Optional start hotkey field sits directly below Name and above the syntax help and playback mode. [Selected binding](egui/start-binding-selected.jpg)
+
+A Save changing the Name and entering an invalid chord saved the authored content and restored the actual old `Ctrl+F13` field. Stock rejected `Ctrl+F14` at its legacy listener boundary and again preserved the authored content and old chord. Its startup log also identified F13 as unavailable in that listener, explaining the zero-active readout in the earlier matched fixture. A subsequent stock save accepted `Ctrl+F10`, and a blank field cleared the binding while keeping saved ID 1 and the authored Name. [Invalid chord](egui/start-binding-invalid-content-saved.jpg) · [Unsupported legacy chord](egui/start-binding-unsupported-content-saved.jpg) · [Saved replacement](egui/start-binding-saved.jpg) · [Cleared binding](egui/start-binding-cleared.jpg)
+
+The stock fixture exited 0. No configured shortcut was pressed and no playback started.
+
+## GPUI optional saved Start authoring
+
+The locked GPUI Windows artifact `1564FF50107CAF8178A77281BE8723D08942893B1D931FB2A9C798BD7779C951` used the paired synthetic sequence and remembered native editor. The [selected editable field](gpui/start-binding-selected.jpg) preserves the stock placement. Invalid input saved the new Name, kept the actual old `Ctrl+F13` route and restored that text in the field. [Content-first refusal](gpui/start-binding-invalid-content-saved.jpg)
+
+An unsaved `Ctrl+F10` survived native Dock and Pop Out along with the authored Name. Save acknowledged the replacement, and Playback Settings reported one installed Start. Clearing the field and saving retired the route, with zero installed on reopening Settings. [Saved replacement](gpui/start-binding-saved.jpg) · [Cleared binding](gpui/start-binding-cleared.jpg)
+
+The fixture exited 0, retained saved ID 1 and the authored Name, and cleared the binding. The final sequence SHA-256 was `C8C406D02895955F4C0AA18D9E1497728CCF10310F02FB56C0FA0EE878AB4899`. Parsed Settings remained identical and Next and Cancel stayed unset. No configured shortcut was pressed and no playback started.
