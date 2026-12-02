@@ -2623,6 +2623,8 @@ impl Render for NoteEditor {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | mkmacro::FLOATING_KEY
+            | mkmacro::CATALOG_KEY
+            | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
         };
@@ -3906,6 +3908,8 @@ impl RootWindow {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | mkmacro::FLOATING_KEY
+            | mkmacro::CATALOG_KEY
+            | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
         };

@@ -7,7 +7,9 @@ use multi_launcher::mkmacro::{
     MkMacroDocument, MkMacroStore, MkStep, repair_ids,
 };
 
+pub(super) mod children;
 mod floating;
+pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 
 pub(super) const TITLE: &str = "Mouse/Keyboard Macros";
@@ -77,9 +79,6 @@ fn update_delay(
 
 const FILTER: usize = 0;
 const NAME: usize = 1;
-const FIXED: usize = 2;
-const MINIMUM: usize = 3;
-const MAXIMUM: usize = 4;
 type FieldPair = (Entity<InputState>, InputTransferReceipt);
 
 struct RefreshReceipt {
@@ -102,11 +101,7 @@ struct Transfer {
 enum Child {
     None,
     Catalog,
-    Delay {
-        editor: u64,
-        step: Option<u64>,
-        mode: MkDelayMode,
-    },
+    Delay { editor: u64, step: Option<u64> },
 }
 
 impl Child {
@@ -140,9 +135,12 @@ pub(super) struct Manager {
     child: Child,
     close_prompt: bool,
     next_editor: u64,
+    catalog: Option<Entity<children::Pane>>,
+    catalog_query: String,
+    action_editor: Option<Entity<children::Pane>>,
     status: Option<String>,
     pending: Option<Arc<()>>,
-    fields: [Entity<InputState>; 5],
+    fields: [Entity<InputState>; 2],
     subscriptions: Vec<Subscription>,
     focus: FocusHandle,
     resize: FocusHandle,
@@ -183,6 +181,9 @@ impl Manager {
             child: Child::None,
             close_prompt: false,
             next_editor: 0,
+            catalog: None,
+            catalog_query: String::new(),
+            action_editor: None,
             status: None,
             pending: None,
             fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
@@ -308,7 +309,7 @@ impl Manager {
     }
 
     pub(super) fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy() || self.fenced() {
+        if self.busy() || self.fenced() || self.children_moving(cx) {
             return false;
         }
         if self.dirty() || matches!(self.child, Child::Delay { .. }) {
@@ -326,6 +327,7 @@ impl Manager {
     }
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_children(cx);
         if self.popout {
             let _ = self
                 .root
@@ -577,10 +579,36 @@ impl Manager {
         cx.notify();
     }
 
+    fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(macro_id) = self.selected else {
+            return;
+        };
+        let owner = cx.weak_entity();
+        let root = self.root.clone();
+        let receipt = children::Receipt {
+            macro_id,
+            origin: Child::Catalog,
+        };
+        let query = self.catalog_query.clone();
+        self.catalog =
+            Some(cx.new(|cx| children::Pane::catalog(owner, root, receipt, query, window, cx)));
+        self.child = Child::Catalog;
+        if let Some(pane) = self.catalog.as_ref().map(Entity::downgrade) {
+            window.defer(cx, move |window, app| {
+                let _ = pane.update(app, |pane, cx| {
+                    pane.focus_trigger(window, cx);
+                    pane.request_preferred_host(window, cx);
+                });
+            });
+        }
+        self.notify_child_mount(cx);
+    }
+
     fn begin_delay(&mut self, step: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.selected() else {
             return;
         };
+        let macro_id = item.id;
         let payload = if let Some(id) = step {
             let Some(MkAction::Delay(delay)) = item
                 .steps
@@ -594,59 +622,49 @@ impl Manager {
         } else {
             MkDelayPayload::default()
         };
-        for (index, value) in [
-            (FIXED, payload.fixed_ms),
-            (MINIMUM, payload.minimum_ms),
-            (MAXIMUM, payload.maximum_ms),
-        ] {
-            self.fields[index].update(cx, |field, cx| {
-                field.set_value(value.to_string(), window, cx)
-            });
-        }
         self.next_editor = self.next_editor.wrapping_add(1);
-        self.child = Child::Delay {
+        let phase = Child::Delay {
             editor: self.next_editor,
             step,
-            mode: payload.mode,
         };
-        cx.notify();
+        let receipt = children::Receipt {
+            macro_id,
+            origin: phase,
+        };
+        let owner = cx.weak_entity();
+        let root = self.root.clone();
+        self.action_editor =
+            Some(cx.new(|cx| children::Pane::editor(owner, root, receipt, payload, window, cx)));
+        self.child = phase;
+        if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
+            window.defer(cx, move |window, app| {
+                let _ = pane.update(app, |pane, cx| {
+                    pane.focus_trigger(window, cx);
+                    pane.request_preferred_host(window, cx);
+                });
+            });
+        }
+        self.notify_child_mount(cx);
     }
 
-    fn apply_delay(&mut self, cx: &mut Context<Self>) {
-        let Child::Delay { step, mode, .. } = self.child else {
+    fn apply_delay(
+        &mut self,
+        preview: children::Receipt,
+        payload: MkDelayPayload,
+        cx: &mut Context<Self>,
+    ) {
+        let Child::Delay { step, .. } = preview.origin else {
             return;
         };
-        let Some(item) = self.selected() else {
-            return;
-        };
-        let payload = if let Some(id) = step {
-            let Some(MkAction::Delay(delay)) = item
-                .steps
-                .iter()
-                .find(|step| step.id == id)
-                .map(|step| &step.action)
-            else {
-                return;
-            };
-            delay.clone()
-        } else {
-            MkDelayPayload::default()
-        };
-        let values = [FIXED, MINIMUM, MAXIMUM].map(|index| self.fields[index].read(cx).value());
-        let payload =
-            match update_delay(payload, mode, values.each_ref().map(|value| value.as_str())) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    self.status = Some(error.into());
-                    cx.notify();
-                    return;
-                }
-            };
         let Some(item) = self.selected_mut() else {
             return;
         };
         if let Some(id) = step {
-            let Some(step) = item.steps.iter_mut().find(|step| step.id == id) else {
+            let Some(step) = item
+                .steps
+                .iter_mut()
+                .find(|step| step.id == id && matches!(step.action, MkAction::Delay(_)))
+            else {
                 return;
             };
             step.action = MkAction::Delay(payload);
@@ -663,13 +681,16 @@ impl Manager {
             });
             repair_ids(&mut self.draft);
         }
-        self.child = self.child.after_dismissal();
-        self.status = None;
+        self.dismiss_child(cx);
         cx.notify();
     }
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.close_prompt || !self.live(&self.mount, window) {
+        if self.busy()
+            || self.close_prompt
+            || self.child != Child::None
+            || !self.live(&self.mount, window)
+        {
             return;
         }
         let Some(root) = self.root.upgrade() else {
@@ -722,7 +743,7 @@ impl Manager {
         if self.close_prompt {
             self.close_prompt = false;
         } else if self.child != Child::None {
-            self.dismiss_child();
+            return false;
         } else {
             self.close(window, cx);
         }
@@ -730,9 +751,51 @@ impl Manager {
         true
     }
 
-    fn dismiss_child(&mut self) {
+    fn notify_child_mount(&self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        cx.defer(move |app| {
+            let _ = root.update(app, |_, cx| cx.notify());
+        });
+        cx.notify();
+    }
+
+    fn dismiss_child(&mut self, cx: &mut Context<Self>) {
+        let pane = if matches!(self.child, Child::Delay { .. }) {
+            self.action_editor.take()
+        } else {
+            let catalog = self.catalog.take();
+            if let Some(catalog) = catalog.as_ref() {
+                self.catalog_query = catalog.read(cx).catalog_query(cx);
+            }
+            catalog
+        };
+        if let Some(pane) = pane {
+            pane.update(cx, |pane, cx| pane.retire(cx));
+        }
         self.child = self.child.after_dismissal();
+        if self.child == Child::Catalog && self.catalog.is_none() {
+            self.child = Child::None;
+        }
         self.status = None;
+        self.notify_child_mount(cx);
+    }
+
+    pub(super) fn children_moving(&self, cx: &App) -> bool {
+        [self.catalog.as_ref(), self.action_editor.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|pane| pane.read(cx).rehosting())
+    }
+
+    pub(super) fn close_children(&mut self, cx: &mut Context<Self>) {
+        for pane in [self.catalog.take(), self.action_editor.take()]
+            .into_iter()
+            .flatten()
+        {
+            pane.update(cx, |pane, cx| pane.retire(cx));
+        }
+        self.child = Child::None;
+        self.notify_child_mount(cx);
     }
 
     pub(super) fn begin_transfer(
@@ -1058,6 +1121,35 @@ impl Manager {
     }
 
     #[inline(never)]
+    fn native_manager_children(&self, window: &Window, cx: &App) -> Vec<AnyElement> {
+        if !self.popout || self.close_prompt {
+            return Vec::new();
+        }
+        [self.catalog.as_ref(), self.action_editor.as_ref()]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, pane)| Some((index, pane?)))
+            .filter(|(_, pane)| pane.read(cx).in_host(window))
+            .map(|(index, pane)| {
+                let panel = div()
+                    .id(("mkmacro-native-child", index as u64))
+                    .absolute()
+                    .top(px(46.))
+                    .w(px(330.))
+                    .h(px(250.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(pane.clone());
+                if index == 0 {
+                    panel.right_2().into_any_element()
+                } else {
+                    panel.left_2().into_any_element()
+                }
+            })
+            .collect()
+    }
+    #[inline(never)]
     fn child_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let panel = div()
             .id("mkmacro-child-panel")
@@ -1113,111 +1205,7 @@ impl Manager {
                     .into_any_element(),
             );
         }
-        match self.child {
-            Child::None => None,
-            Child::Catalog => Some(
-                panel
-                    .child(Label::new("Add Action").id("mkmacro-catalog-title"))
-                    .child(Label::new("Timing").id("mkmacro-timing-heading"))
-                    .child(self.button(
-                        "mkmacro-catalog-delay",
-                        "Delay",
-                        false,
-                        cx,
-                        |view, window, cx| view.begin_delay(None, window, cx),
-                    ))
-                    .child(self.button(
-                        "mkmacro-catalog-close",
-                        "Close",
-                        false,
-                        cx,
-                        |view, _, cx| {
-                            view.child = Child::None;
-                            cx.notify();
-                        },
-                    ))
-                    .into_any_element(),
-            ),
-            Child::Delay { editor, step, mode } => {
-                let number = |index, label: &'static str| {
-                    div()
-                        .id(("mkmacro-delay-field", index as u64))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Label::new(label).id("mkmacro-delay-field-label"))
-                        .child(
-                            div().w(px(100.)).child(
-                                Input::new(&self.fields[index])
-                                    .aria_label(label)
-                                    .readonly(self.busy()),
-                            ),
-                        )
-                };
-                let mut panel = panel
-                    .child(Label::new("Action Editor").id("mkmacro-action-editor-title"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Label::new("Mode").id("mkmacro-delay-mode-label"))
-                            .children(
-                                [
-                                    ("mkmacro-delay-fixed", "Fixed", MkDelayMode::Fixed),
-                                    (
-                                        "mkmacro-delay-random",
-                                        "Random Range",
-                                        MkDelayMode::RandomRange,
-                                    ),
-                                ]
-                                .map(|(id, label, new_mode)| {
-                                    self.button(id, label, false, cx, move |view, _, cx| {
-                                        view.child = Child::Delay {
-                                            editor,
-                                            step,
-                                            mode: new_mode,
-                                        };
-                                        cx.notify();
-                                    })
-                                    .selected(mode == new_mode)
-                                }),
-                            ),
-                    );
-                panel = match mode {
-                    MkDelayMode::Fixed => panel.child(number(FIXED, "Duration (ms)")),
-                    MkDelayMode::RandomRange => panel
-                        .child(number(MINIMUM, "Minimum (ms)"))
-                        .child(number(MAXIMUM, "Maximum (ms)")),
-                };
-                Some(
-                    panel
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(self.button(
-                                    "mkmacro-delay-apply",
-                                    "Apply",
-                                    false,
-                                    cx,
-                                    |view, _, cx| view.apply_delay(cx),
-                                ))
-                                .child(self.button(
-                                    "mkmacro-delay-cancel",
-                                    "Cancel",
-                                    false,
-                                    cx,
-                                    |view, _, cx| {
-                                        view.dismiss_child();
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .into_any_element(),
-                )
-            }
-        }
+        None
     }
 }
 
@@ -1233,7 +1221,7 @@ impl Manager {
             .child(self.button(
                 "mkmacro-rehost",
                 if self.popout { "Dock" } else { "Pop Out" },
-                self.close_prompt,
+                scoped,
                 cx,
                 |view, window, cx| view.request_rehost(window, cx),
             ))
@@ -1249,10 +1237,7 @@ impl Manager {
                 "+ Action",
                 scoped || self.selected.is_none(),
                 cx,
-                |view, _, cx| {
-                    view.child = Child::Catalog;
-                    cx.notify();
-                },
+                |view, window, cx| view.open_catalog(window, cx),
             ))
             .into_any_element()
     }
@@ -1331,6 +1316,7 @@ impl Render for Manager {
             .child(self.toolbar(cx))
             .children(notice.map(|notice| Label::new(notice).id("mkmacro-status")))
             .child(self.editor_body(cx))
+            .children(self.native_manager_children(window, cx))
             .children(self.child_panel(cx))
             .into_any_element()
     }
@@ -1500,12 +1486,10 @@ mod tests {
         let added = Child::Delay {
             editor: 1,
             step: None,
-            mode: MkDelayMode::Fixed,
         };
         let direct = Child::Delay {
             editor: 2,
             step: Some(3),
-            mode: MkDelayMode::RandomRange,
         };
         assert!(matches!(added.after_dismissal(), Child::Catalog));
         assert!(matches!(direct.after_dismissal(), Child::None));

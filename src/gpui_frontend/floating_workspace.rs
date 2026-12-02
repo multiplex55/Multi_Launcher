@@ -38,6 +38,8 @@ pub(super) enum FloatingWindowKey {
     Favorites,
     PasteSequences,
     MkMacro,
+    MkMacroCatalog,
+    MkMacroActionEditor,
     FileSearch,
     FilePreview,
     TimerFinished,

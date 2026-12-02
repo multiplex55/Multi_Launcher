@@ -21,6 +21,8 @@ pub(super) enum UtilityKind {
     Settings,
     PasteSequences,
     MkMacro,
+    MkMacroCatalog,
+    MkMacroActionEditor,
     PastePlaybackSettings,
     FileSearch,
     FolderSize,

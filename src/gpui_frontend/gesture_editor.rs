@@ -1702,6 +1702,7 @@ fn floating_owner_has_focus(
         floating_workspace::FloatingWindowKey::DashboardEditor => root.dashboard_editor.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         paste_sequences::FLOATING_KEY => root.paste_sequences.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search::FLOATING_KEY => root.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => root.mkmacro_child(key, cx).is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         mkmacro::FLOATING_KEY => root.mkmacro.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search_preview::FLOATING_KEY => root.attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

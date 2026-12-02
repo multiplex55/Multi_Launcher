@@ -1,0 +1,883 @@
+use super::*;
+use floating_workspace::{
+    FittedFloatingRect, FloatingWindowKey, MountIdentity, PointerCapturePayload, PointerKind,
+};
+
+mod native;
+pub(in crate::gpui_frontend) use native::{ChildHosts, NativeChild};
+
+pub(in crate::gpui_frontend) const CATALOG_KEY: FloatingWindowKey =
+    FloatingWindowKey::MkMacroCatalog;
+pub(in crate::gpui_frontend) const EDITOR_KEY: FloatingWindowKey =
+    FloatingWindowKey::MkMacroActionEditor;
+
+pub(in crate::gpui_frontend) fn dimensions(
+    key: FloatingWindowKey,
+) -> (
+    PreferredWindowSize,
+    PreferredWindowSize,
+    PreferredWindowSize,
+) {
+    let (width, height) = if key == CATALOG_KEY {
+        (520., 620.)
+    } else {
+        (640., 720.)
+    };
+    (
+        PreferredWindowSize {
+            width: 300.,
+            height: 240.,
+        },
+        PreferredWindowSize {
+            width: 2000.,
+            height: 1600.,
+        },
+        PreferredWindowSize { width, height },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Receipt {
+    pub(super) macro_id: u64,
+    pub(super) origin: Child,
+}
+
+impl Receipt {
+    pub(super) fn matches(self, selected: Option<u64>, active: Child) -> bool {
+        selected == Some(self.macro_id) && self.origin == active
+    }
+
+    fn admits(
+        self,
+        selected: Option<u64>,
+        active: Child,
+        shown: bool,
+        mount: &utility_mount::MountReceipt,
+    ) -> bool {
+        shown && mount.is_current() && self.matches(selected, active)
+    }
+}
+
+struct Delay {
+    original: MkDelayPayload,
+    mode: MkDelayMode,
+    fields: [Entity<InputState>; 3],
+    error: Option<String>,
+}
+
+pub(in crate::gpui_frontend) struct Pane {
+    manager: WeakEntity<Manager>,
+    root: WeakEntity<RootWindow>,
+    receipt: Receipt,
+    host: AnyWindowHandle,
+    field_host: WindowId,
+    native_host: Option<NativeWindow>,
+    popout: bool,
+    rehosting: bool,
+    host_error: Rc<RefCell<Option<String>>>,
+    transfer: Option<native::Transfer>,
+    focus_field: Option<usize>,
+    focus_when_active: bool,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    focus: FocusHandle,
+    resize: FocusHandle,
+    trigger: FocusHandle,
+    filter: Option<Entity<InputState>>,
+    _filter_observer: Option<Subscription>,
+    delay: Option<Delay>,
+}
+
+enum Action {
+    OpenDelay,
+    Close,
+    Apply(MkDelayPayload),
+}
+
+impl Pane {
+    fn new(
+        manager: WeakEntity<Manager>,
+        root: WeakEntity<RootWindow>,
+        receipt: Receipt,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        Self {
+            manager,
+            root,
+            receipt,
+            host: window.window_handle(),
+            field_host: window.window_handle().window_id(),
+            native_host: checked_native_window(window).ok().flatten(),
+            popout: false,
+            rehosting: false,
+            host_error: Rc::default(),
+            transfer: None,
+            focus_field: None,
+            focus_when_active: false,
+            mount: owner.attach(),
+            owner,
+            focus: cx.focus_handle(),
+            resize: cx.focus_handle(),
+            trigger: cx.focus_handle(),
+            filter: None,
+            _filter_observer: None,
+            delay: None,
+        }
+    }
+
+    pub(super) fn catalog(
+        manager: WeakEntity<Manager>,
+        root: WeakEntity<RootWindow>,
+        receipt: Receipt,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::new(manager, root, receipt, window, cx);
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search actions")
+                .default_value(query)
+        });
+        pane._filter_observer = Some(cx.observe(&filter, |_, _, cx| cx.notify()));
+        pane.filter = Some(filter);
+        pane
+    }
+
+    pub(super) fn catalog_query(&self, cx: &App) -> String {
+        self.filter
+            .as_ref()
+            .map(|filter| filter.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn editor(
+        manager: WeakEntity<Manager>,
+        root: WeakEntity<RootWindow>,
+        receipt: Receipt,
+        original: MkDelayPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::new(manager, root, receipt, window, cx);
+        let fields = [original.fixed_ms, original.minimum_ms, original.maximum_ms]
+            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.to_string())));
+        pane.delay = Some(Delay {
+            mode: original.mode,
+            original,
+            fields,
+            error: None,
+        });
+        pane
+    }
+
+    fn title(&self) -> &'static str {
+        if self.delay.is_some() {
+            "Action Editor"
+        } else {
+            "Add Action"
+        }
+    }
+    fn mount_id(&self) -> Option<MountIdentity> {
+        self.mount.is_current().then(|| MountIdentity {
+            generation: self.mount.generation(),
+            session_epoch: self.mount.owner_identity(),
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn retire(&mut self, cx: &mut Context<Self>) {
+        let popup = self.popout.then_some(self.host);
+        self.owner.retire();
+        if let Some(popup) = popup {
+            cx.defer(move |app| {
+                let _ = popup.update(app, |_, window, _| window.remove_window());
+            });
+        }
+        cx.notify();
+    }
+
+    fn deliver(&self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_host(window) || !self.interactive(cx) {
+            return;
+        }
+        let owner = self.manager.clone();
+        let receipt = self.receipt;
+        let mount = self.mount.clone();
+        let entity = cx.entity_id();
+        window.defer(cx, move |window, app| {
+            let _ = owner.update(app, |manager, cx| {
+                let pane = if matches!(receipt.origin, Child::Catalog) {
+                    manager.catalog.as_ref()
+                } else {
+                    manager.action_editor.as_ref()
+                };
+                if !manager.open
+                    || manager.busy()
+                    || manager.fenced()
+                    || manager.close_prompt
+                    || !receipt.admits(
+                        manager.selected,
+                        manager.child,
+                        pane.is_some_and(|pane| {
+                            pane.entity_id() == entity && pane.read(cx).in_host(window)
+                        }),
+                        &mount,
+                    )
+                {
+                    return;
+                }
+                match action {
+                    Action::OpenDelay => manager.begin_delay(None, window, cx),
+                    Action::Apply(payload) => manager.apply_delay(receipt, payload, cx),
+                    Action::Close => manager.dismiss_child(cx),
+                }
+                let next = manager.action_editor.as_ref().or(manager.catalog.as_ref());
+                if let Some(next) = next {
+                    next.update(cx, |pane, cx| {
+                        if pane.in_host(window) {
+                            pane.focus_trigger(window, cx);
+                        } else {
+                            pane.focus_when_active = true;
+                            cx.notify();
+                        }
+                    });
+                } else if manager.host.window_id() == window.window_handle().window_id() {
+                    manager.focus_host(window, cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn interactive(&self, cx: &App) -> bool {
+        !self.rehosting
+            && self.manager.upgrade().is_some_and(|owner| {
+                let owner = owner.read(cx);
+                owner.open
+                    && !owner.busy()
+                    && !owner.fenced()
+                    && !owner.close_prompt
+                    && self.receipt.matches(owner.selected, owner.child)
+            })
+    }
+
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(delay) = self.delay.as_mut() else {
+            return;
+        };
+        let values = delay.fields.each_ref().map(|field| field.read(cx).value());
+        match update_delay(
+            delay.original.clone(),
+            delay.mode,
+            values.each_ref().map(|value| value.as_str()),
+        ) {
+            Ok(payload) => self.deliver(Action::Apply(payload), window, cx),
+            Err(error) => {
+                delay.error = Some(error.into());
+                cx.notify();
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn catalog_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = !self.interactive(cx);
+        let Some(filter) = self.filter.as_ref() else {
+            return Empty.into_any_element();
+        };
+        let query = filter.read(cx).value().trim().to_lowercase();
+        let matches = "delay".contains(&query) || "timing".contains(&query);
+        let close = self.footer(cx);
+        div()
+            .id("mkmacro-catalog-results")
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .p_2()
+            .child(
+                div().id("mkmacro-action-query").w(px(280.)).child(
+                    Input::new(filter)
+                        .aria_label("Search actions")
+                        .disabled(disabled),
+                ),
+            )
+            .children(matches.then(|| Label::new("Timing").id("mkmacro-catalog-timing")))
+            .children(matches.then(|| {
+                Button::new("mkmacro-catalog-delay")
+                    .label("Delay")
+                    .track_focus(&self.trigger)
+                    .disabled(disabled)
+                    .tab_stop(!disabled)
+                    .on_click(cx.listener(|pane, _, window, cx| {
+                        pane.deliver(Action::OpenDelay, window, cx)
+                    }))
+            }))
+            .child(close)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn delay_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(delay) = &self.delay else {
+            return Empty.into_any_element();
+        };
+        let disabled = !self.interactive(cx);
+        let field = |index: usize, label: &'static str| {
+            div()
+                .id(("mkmacro-delay-field", index as u64))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Label::new(label).id("mkmacro-delay-label"))
+                .child(
+                    div().w(px(100.)).child(
+                        Input::new(&delay.fields[index])
+                            .aria_label(label)
+                            .disabled(disabled),
+                    ),
+                )
+        };
+        let mode = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Mode").id("mkmacro-delay-mode"))
+            .children(
+                [
+                    ("mkmacro-delay-fixed", "Fixed", MkDelayMode::Fixed),
+                    (
+                        "mkmacro-delay-random",
+                        "Random Range",
+                        MkDelayMode::RandomRange,
+                    ),
+                ]
+                .map(|(id, label, mode)| {
+                    Button::new(id)
+                        .label(label)
+                        .disabled(disabled)
+                        .selected(delay.mode == mode)
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |pane, _, _, cx| {
+                            if let Some(delay) = pane.delay.as_mut() {
+                                delay.mode = mode;
+                                delay.error = None;
+                                cx.notify();
+                            }
+                        }))
+                }),
+            );
+        let mut fields = div().flex().flex_1().flex_col().gap_2().p_2().child(mode);
+        fields = match delay.mode {
+            MkDelayMode::Fixed => fields.child(field(0, "Duration (ms)")),
+            MkDelayMode::RandomRange => fields
+                .child(field(1, "Minimum (ms)"))
+                .child(field(2, "Maximum (ms)")),
+        };
+        fields
+            .children(
+                delay
+                    .error
+                    .as_ref()
+                    .map(|error| Label::new(error.clone()).id("mkmacro-delay-error")),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = !self.interactive(cx);
+        let mut footer = div().flex().gap_2().p_2();
+        if self.delay.is_some() {
+            footer = footer.child(
+                Button::new("mkmacro-delay-apply")
+                    .label("Apply")
+                    .disabled(disabled)
+                    .tab_stop(true)
+                    .on_click(cx.listener(|pane, _, window, cx| pane.apply(window, cx))),
+            );
+        }
+        footer
+            .child(
+                Button::new("mkmacro-child-dismiss")
+                    .label(if self.delay.is_some() {
+                        "Cancel"
+                    } else {
+                        "Close"
+                    })
+                    .tab_stop(true)
+                    .disabled(disabled)
+                    .on_click(
+                        cx.listener(|pane, _, window, cx| pane.deliver(Action::Close, window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Child, Receipt, utility_mount::MountOwner};
+
+    #[test]
+    fn mkmacro_child_apply_rejects_retired_mount_reopened_editor_and_changed_selection() {
+        let owner = MountOwner::default();
+        let mount = owner.attach();
+        let phase = Child::Delay {
+            editor: 1,
+            step: Some(51),
+        };
+        let receipt = Receipt {
+            macro_id: 41,
+            origin: phase,
+        };
+        assert!(receipt.admits(Some(41), phase, true, &mount));
+        assert!(!receipt.admits(Some(42), phase, true, &mount));
+        assert!(!receipt.admits(
+            Some(41),
+            Child::Delay {
+                editor: 2,
+                step: Some(51)
+            },
+            true,
+            &mount
+        ));
+        assert!(!receipt.admits(Some(41), phase, false, &mount));
+        owner.retire();
+        assert!(!receipt.admits(Some(41), phase, true, &mount));
+    }
+}
+
+impl RootWindow {
+    pub(in crate::gpui_frontend) fn mkmacro_child(
+        &self,
+        key: FloatingWindowKey,
+        cx: &App,
+    ) -> Option<Entity<Pane>> {
+        let manager = self.mkmacro.as_ref()?.read(cx);
+        if !manager.open {
+            return None;
+        }
+        match key {
+            CATALOG_KEY => manager.catalog.clone(),
+            EDITOR_KEY => manager.action_editor.clone(),
+            _ => None,
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn sync_mkmacro_child_mount(
+        &mut self,
+        key: FloatingWindowKey,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<Pane>, MountIdentity)> {
+        let view = self.mkmacro_child(key, cx);
+        let current = view.and_then(|view| {
+            let pane = view.read(cx);
+            if pane.popout || self.root_window?.window_id() != pane.host.window_id() {
+                return None;
+            }
+            Some((view.clone(), pane.mount_id()?))
+        });
+        let Some((view, mount)) = current else {
+            self.floating_workspace.unmount(key);
+            return None;
+        };
+        if !self.floating_workspace.is_mounted(key, mount) {
+            let available = self
+                .root_body_viewport
+                .unwrap_or_else(|| root_scroll_viewport_size(self.root_scroll.bounds()));
+            let base = self
+                .floating_workspace
+                .fitted_rect(FLOATING_KEY, DEFAULT_SIZE, available)
+                .map(|rect| rect.fitted);
+            let catalog_is_native = key == EDITOR_KEY
+                && self.mkmacro_child(CATALOG_KEY, cx).is_some_and(|catalog| {
+                    let catalog = catalog.read(cx);
+                    catalog.popout && catalog.open()
+                });
+            let position = base.map(|base| {
+                if key == CATALOG_KEY || catalog_is_native {
+                    let (_, _, size) = dimensions(key);
+                    floating_workspace::adjacent_right_position(base, size, available, 16.)
+                        .unwrap_or(((available.width - size.width).max(0.), base.y))
+                } else {
+                    (base.x, base.y + 169.)
+                }
+            });
+            self.floating_workspace
+                .mount_at_initial_position(key, mount, position);
+            let tool = if key == EDITOR_KEY {
+                NativeChild::<true>::TOOL
+            } else {
+                NativeChild::<false>::TOOL
+            };
+            if let Ok(tool) = UtilityToolKey::parse(tool) {
+                let preference = self
+                    .utility_size_store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .preference(tool);
+                if let multi_launcher::settings::UtilitySizePreference::Preferred(size) = preference
+                {
+                    self.floating_workspace.seed_preferred_size(key, size);
+                }
+            }
+        }
+        Some((view, mount))
+    }
+
+    pub(in crate::gpui_frontend) fn mkmacro_child_mount_current(
+        &self,
+        key: FloatingWindowKey,
+        mount: MountIdentity,
+        cx: &App,
+    ) -> bool {
+        self.mkmacro_child(key, cx)
+            .is_some_and(|pane| pane.read(cx).mount_id() == Some(mount))
+    }
+}
+
+impl Pane {
+    pub(super) fn focus_trigger(&self, window: &mut Window, cx: &mut App) {
+        if let Some(filter) = &self.filter {
+            let query = filter.read(cx).value().trim().to_lowercase();
+            if "delay".contains(&query) || "timing".contains(&query) {
+                self.trigger.focus(window, cx);
+            } else {
+                filter.focus_handle(cx).focus(window, cx);
+            }
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn in_host(&self, window: &Window) -> bool {
+        self.mount.is_current() && self.host.window_id() == window.window_handle().window_id()
+    }
+
+    pub(in crate::gpui_frontend) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.host.window_id() == window.window_handle().window_id()
+            && self.mount.is_current()
+            && (self.focus.is_focused(window)
+                || self.focus.contains_focused(window, cx)
+                || self.resize.is_focused(window))
+    }
+    pub(in crate::gpui_frontend) fn resize_focused(&self, window: &Window) -> bool {
+        self.resize.is_focused(window)
+    }
+    pub(in crate::gpui_frontend) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.interactive(cx) && !self.owns_focus(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+    pub(in crate::gpui_frontend) fn focus_pointer(
+        &self,
+        kind: PointerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interactive(cx) {
+            match kind {
+                PointerKind::Move => self.focus(window, cx),
+                PointerKind::Resize => self.resize.focus(window, cx),
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(in crate::gpui_frontend) fn render_frame(
+    root: &mut RootWindow,
+    key: FloatingWindowKey,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let (view, mount) = root.sync_mkmacro_child_mount(key, cx)?;
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace = &mut root.floating_workspace;
+    let fitted = workspace.fitted_rect(key, dimensions(key).2, available)?;
+    let movement = workspace.reserve_capture(key, mount, PointerKind::Move)?;
+    let resize = workspace.reserve_capture(key, mount, PointerKind::Resize)?;
+    Some(
+        Frame {
+            root: cx.weak_entity(),
+            view,
+            key,
+            mount,
+            fitted,
+            movement,
+            resize,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct Frame {
+    root: WeakEntity<RootWindow>,
+    view: Entity<Pane>,
+    key: FloatingWindowKey,
+    mount: MountIdentity,
+    fitted: FittedFloatingRect,
+    movement: PointerCapturePayload,
+    resize: PointerCapturePayload,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for Frame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .clone()
+            .update(app, |root, cx| {
+                root.floating_workspace_mount_is_current(self.key, self.mount, cx)
+                    .then(|| self.frame(cx))
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+impl Frame {
+    #[inline(never)]
+    fn title(&self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let view = self.view.downgrade();
+        let title = self.view.read(cx).title();
+        let active = self.view.read(cx).interactive(cx);
+        let drag = div()
+            .id("mkmacro-child-title-drag")
+            .flex()
+            .flex_1()
+            .h_full()
+            .justify_center()
+            .items_center()
+            .child(
+                Label::new(title)
+                    .id("mkmacro-child-title")
+                    .text_size(px(self.metrics.heading_text_size)),
+            );
+        let drag = if active {
+            floating_workspace::pointer_region(drag, self.movement, self.fitted, cx)
+                .into_any_element()
+        } else {
+            drag.into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .px_2()
+            .child(drag)
+            .child(
+                Button::new("mkmacro-child-title-close")
+                    .label("×")
+                    .accessibility_label(format!("Close {title}"))
+                    .tab_stop(active)
+                    .disabled(!active)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let _ = view.update(cx, |pane, cx| pane.deliver(Action::Close, window, cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn body(&self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let key = self.key;
+        let mount = self.mount;
+        let title = self.view.read(cx).title();
+        let body = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(self.view.clone());
+        if !self.view.read(cx).interactive(cx) {
+            return body.into_any_element();
+        }
+        let grip = div()
+            .id("mkmacro-child-resize")
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(px(20.))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .role(Role::Button)
+            .aria_label(format!("Resize {title}"))
+            .track_focus(&self.view.read(cx).resize)
+            .tab_index(0)
+            .child(Label::new("↘").id("mkmacro-child-grip"))
+            .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers == Modifiers::default()
+                    && root.resize_floating_workspace_by_key(
+                        key,
+                        mount,
+                        event.keystroke.key.as_str(),
+                        window,
+                        cx,
+                    )
+                {
+                    cx.stop_propagation();
+                }
+            }));
+        body.child(floating_workspace::pointer_region(
+            grip,
+            self.resize,
+            self.fitted,
+            cx,
+        ))
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn frame(self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let key = self.key;
+        let mount = self.mount;
+        let title = self.view.read(cx).title();
+        let active = self.view.read(cx).interactive(cx);
+        let title_row = self.title(cx);
+        let body = self.body(cx);
+        let element_id = if key == CATALOG_KEY {
+            "mkmacro-catalog-frame"
+        } else {
+            "mkmacro-editor-frame"
+        };
+        let frame = floating_workspace::floating_frame(
+            element_id.into(),
+            title,
+            self.fitted,
+            appearance::to_hsla(self.palette.panel_surface),
+            appearance::to_hsla(self.palette.control_border),
+            self.metrics.corner_radius,
+            title_row,
+            body,
+        );
+        if !active {
+            return frame.into_any_element();
+        }
+        frame
+            .capture_any_mouse_down(
+                cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, _, window, cx| {
+                    root.raise_floating_utility_preserving_child_focus(key, mount, window, cx)
+                }),
+            )
+            .on_drag_move(cx.listener(
+                move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                    let payload = event.drag(cx).clone();
+                    root.update_floating_workspace_pointer_drag(
+                        key,
+                        &payload,
+                        event.event.position,
+                        cx,
+                    );
+                },
+            ))
+            .into_any_element()
+    }
+}
+
+impl Pane {
+    #[inline(never)]
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.interactive(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .child(
+                Button::new("mkmacro-child-rehost")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .tab_stop(enabled)
+                    .disabled(!enabled)
+                    .on_click(cx.listener(|pane, _, window, cx| pane.request_rehost(window, cx))),
+            )
+            .children(
+                self.host_error
+                    .borrow()
+                    .clone()
+                    .map(|error| Label::new(error).id("mkmacro-child-host-error")),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for Pane {
+    #[inline(never)]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.in_host(window) {
+            return Empty.into_any_element();
+        }
+        if self.field_host != window.window_handle().window_id() {
+            return div()
+                .id("mkmacro-child-transfer")
+                .role(Role::Group)
+                .aria_label(self.title())
+                .track_focus(&self.focus)
+                .size_full()
+                .into_any_element();
+        }
+        if self.focus_when_active
+            && window.is_window_active()
+            && self.interactive(cx)
+            && self
+                .native_host
+                .is_none_or(|host| current_foreground_identity() == Some(host.identity))
+        {
+            self.focus_when_active = false;
+            self.focus_trigger(window, cx);
+        }
+        if !self.rehosting {
+            self.remember_field_focus(window, cx);
+        }
+        let toolbar = self.toolbar(cx);
+        let body = if self.delay.is_some() {
+            self.delay_fields(cx)
+        } else {
+            self.catalog_body(cx)
+        };
+        let footer = self.delay.is_some().then(|| self.footer(cx));
+        div()
+            .id("mkmacro-child-body")
+            .role(Role::Group)
+            .aria_label(self.title())
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .size_full()
+            .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && !event.is_held
+                    && pane.interactive(cx)
+                    && !window.has_active_dialog(cx)
+                {
+                    pane.deliver(Action::Close, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(toolbar)
+            .child(body)
+            .children(footer)
+            .into_any_element()
+    }
+}

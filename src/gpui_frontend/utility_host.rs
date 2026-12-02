@@ -701,6 +701,100 @@ impl HostedUtility for super::paste_sequences::PasteSequencesView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+macro_rules! impl_mkmacro_child_host {
+    ($editor:literal, $lane:ident) => {
+impl HostedUtility for super::mkmacro::children::NativeChild<$editor> {
+    const KIND: utility_mount::UtilityKind = if $editor { utility_mount::UtilityKind::MkMacroActionEditor } else { utility_mount::UtilityKind::MkMacroCatalog };
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = Self::TOOL;
+    const TITLE: &'static str = Self::DISPLAY_TITLE;
+    const INITIAL: (f32, f32) = if $editor { (640., 720.) } else { (520., 580.) };
+    const MINIMUM: (f32, f32) = (300., 240.);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.mkmacro_children.$lane.view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.mkmacro_children.$lane.popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.mkmacro_children.$lane.popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.mkmacro_children.$lane.retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(pane) = root.mkmacro_child(Self::KEY, cx) { pane.update(cx, |pane, cx| pane.set_host_error(message, cx)); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout { root.floating_workspace.unmount(Self::KEY); }
+        else { root.sync_mkmacro_child_mount(Self::KEY, cx); }
+        root.remember_host_presentation(Self::TOOL, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, _: &mut Context<RootWindow>) { root.floating_workspace.unmount(Self::KEY); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_mkmacro_child_mount(Self::KEY, cx); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.mkmacro_children.$lane.view.take() {
+            let pane = view.read(cx).pane.clone();
+            root.retire_mkmacro_child(Self::KEY, &pane, cx);
+        }
+        root.floating_workspace.unmount(Self::KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.receipt.is_current() }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.receipt.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.open() && self.popout == popout && self.host.window_id() == id && self.receipt.is_current() }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        let host = self.host; Some((host, root.root_window.is_none_or(|root| root.window_id() != host.window_id())))
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn transfer_source_current(&self, _: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        let pane = self.pane.read(cx);
+        !modal && pane.scope_current(cx) && pane.source_host().0.window_id() == window.window_handle().window_id()
+    }
+    fn transfer_commit_current(&self, _: &RootWindow, cx: &App) -> bool { self.pane.read(cx).scope_current(cx) }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> { self.pane.update(cx, |pane, _| pane.begin_transfer(source)) }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.pane.update(cx, |pane, cx| { pane.set_popout(self.popout); pane.prepare_transfer(ticket, source, destination, window, cx) }) }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.pane.update(cx, |pane, cx| pane.commit_transfer(ticket, source, destination, window, cx)) }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.pane.update(cx, |pane, cx| { pane.set_popout(self.popout); pane.restore_transfer(ticket, source, destination, window, cx) }) }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> { self.pane.update(cx, |pane, cx| pane.restore_transfer(ticket, source, destination, window, cx).map(|()| true)) }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { self.pending_cancel = Some((ticket, source.clone())); }
+    fn close_blocked(&self, cx: &App) -> bool { !self.pane.read(cx).scope_current(cx) }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        self.pane.update(cx, |pane, cx| pane.defer_native_close(id, cx));
+        false
+    }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) {
+        self.host = host;
+        self.receipt = self.pane.update(cx, |pane, _| { pane.replace_mount(host, native); pane.receipt() });
+    }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        let cancel = self.pending_cancel.take();
+        let popout = self.popout;
+        self.pane.update(cx, |pane, cx| {
+            if let Some((ticket, source)) = cancel { pane.cancel_transfer(ticket, &source); }
+            pane.set_popout(popout);
+            pane.set_rehosting(value, cx);
+        });
+    }
+    fn set_error(&mut self, value: Option<String>) { *self.error.borrow_mut() = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { *self.error.borrow_mut() = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let popout = self.popout;
+        self.pane.update(cx, |pane, cx| {
+            pane.set_popout(popout);
+            pane.finish_focus(window, cx);
+        });
+    }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.pane.update(cx, |pane, cx| pane.retire(cx)); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+    };
+}
+impl_mkmacro_child_host!(false, catalog);
+impl_mkmacro_child_host!(true, editor);
+
 impl HostedUtility for super::mkmacro::Manager {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MkMacro;
     const PANEL: Option<Panel> = None;
@@ -766,7 +860,7 @@ impl HostedUtility for super::mkmacro::Manager {
     fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
-    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.close_children(cx); self.retire(); }
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
@@ -1626,7 +1720,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -1940,6 +2034,8 @@ fn retiring_utilities(
         utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::PastePlaybackSettings => &mut root.paste_sequences_retiring,
         utility_mount::UtilityKind::FileSearch => &mut root.file_search_retiring,
         utility_mount::UtilityKind::MkMacro => &mut root.mkmacro_retiring,
+        utility_mount::UtilityKind::MkMacroCatalog => &mut root.mkmacro_children.catalog.retiring,
+        utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::Xml => &mut root.xml_retiring,
@@ -2316,6 +2412,38 @@ impl RootWindow {
         }).detach();
     }
     pub(super) fn drain_mkmacro_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::mkmacro::Manager>(cx, detach); }
+    pub(super) fn drain_mkmacro_child_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<super::mkmacro::children::NativeChild<false>>(cx, detach);
+        self.drain_host_geometry::<super::mkmacro::children::NativeChild<true>>(cx, detach);
+    }
+    pub(super) fn start_mkmacro_child_rehost(&mut self, key: floating_workspace::FloatingWindowKey, pane: Entity<super::mkmacro::children::Pane>, popout: bool, source: utility_mount::MountReceipt, gesture: hash_dock::Gesture, cx: &mut Context<Self>) {
+        use super::mkmacro::{CATALOG_KEY, EDITOR_KEY, children::NativeChild};
+        if !source.is_current() || !pane.read(cx).scope_current(cx)
+            || !self.mkmacro_child(key, cx).is_some_and(|current| current.entity_id() == pane.entity_id()) {
+            pane.update(cx, |pane, cx| pane.set_rehosting(false, cx));
+            return;
+        }
+        macro_rules! start {
+            ($lane:ident, $editor:literal) => {{
+                let current = self.mkmacro_children.$lane.view.as_ref().is_some_and(|view| view.read(cx).pane.entity_id() == pane.entity_id());
+                if !current {
+                    if self.mkmacro_children.$lane.popup.is_some() || !self.mkmacro_children.$lane.retiring.is_empty() {
+                        pane.update(cx, |pane, cx| {
+                            pane.set_rehosting(false, cx);
+                            pane.set_host_error(Some("The previous companion window is still closing.".into()), cx);
+                        });
+                        return;
+                    }
+                    let admission = self.restart_admission.clone();
+                    self.mkmacro_children.$lane.view = Some(cx.new(|cx| NativeChild::<$editor>::new(pane.clone(), admission, cx)));
+                } else if let Some(view) = &self.mkmacro_children.$lane.view {
+                    view.update(cx, |view, _| view.rehosting = true);
+                }
+                self.start_hosted_rehost::<NativeChild<$editor>>(popout, Some(gesture), source, None, None, cx);
+            }};
+        }
+        match key { CATALOG_KEY => start!(catalog, false), EDITOR_KEY => start!(editor, true), _ => {} }
+    }
     pub(super) fn start_mkmacro_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::mkmacro::Manager>(popout, gesture, source, None, None, cx);
     }
