@@ -7,6 +7,7 @@ use multi_launcher::mkmacro::{
     MkMacroDocument, MkMacroStore, MkStep, repair_ids,
 };
 
+mod action_draft;
 mod authoring;
 pub(super) mod children;
 mod floating;
@@ -104,13 +105,13 @@ struct Transfer {
 enum Child {
     None,
     Catalog,
-    Delay { editor: u64, step: Option<u64> },
+    Editor { editor: u64, step: Option<u64> },
 }
 
 impl Child {
     fn after_dismissal(self) -> Self {
         match self {
-            Self::Delay { step: None, .. } => Self::Catalog,
+            Self::Editor { step: None, .. } => Self::Catalog,
             _ => Self::None,
         }
     }
@@ -264,7 +265,7 @@ impl Manager {
                 || self.dirty()
                 || self.preserves_numeric_text(cx)
                 || self.delete_confirmation.is_some()
-                || matches!(self.child, Child::Delay { .. }))
+                || matches!(self.child, Child::Editor { .. }))
     }
 
     pub(super) fn fenced(&self) -> bool {
@@ -350,7 +351,7 @@ impl Manager {
         }
         if self.dirty()
             || self.preserves_numeric_text(cx)
-            || matches!(self.child, Child::Delay { .. })
+            || matches!(self.child, Child::Editor { .. })
         {
             self.close_prompt = true;
             cx.notify();
@@ -658,7 +659,13 @@ impl Manager {
         self.notify_child_mount(cx);
     }
 
-    fn begin_delay(&mut self, step: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_action(
+        &mut self,
+        step: Option<u64>,
+        action: action_draft::Kind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.preserves_numeric_text(cx) {
             return;
         }
@@ -670,21 +677,21 @@ impl Manager {
             let Some(step) = item.steps.iter().find(|step| step.id == id) else {
                 return;
             };
-            let MkAction::Delay(delay) = &step.action else {
-                return;
-            };
-            (delay.clone(), step_fields::Common::read(step))
+            (step.action.clone(), step_fields::Common::read(step))
         } else {
             (
-                MkDelayPayload::default(),
+                action.default_action(),
                 step_fields::Common {
                     repeat: 1,
                     delay: 0,
                 },
             )
         };
+        let Some(payload) = action_draft::Payload::from_action(payload) else {
+            return;
+        };
         self.next_editor = self.next_editor.wrapping_add(1);
-        let phase = Child::Delay {
+        let phase = Child::Editor {
             editor: self.next_editor,
             step,
         };
@@ -710,28 +717,27 @@ impl Manager {
         self.notify_child_mount(cx);
     }
 
-    fn apply_delay(
+    fn apply_action(
         &mut self,
         preview: children::Receipt,
-        payload: MkDelayPayload,
+        payload: MkAction,
         common: step_fields::Common,
         cx: &mut Context<Self>,
     ) {
-        let Child::Delay { step, .. } = preview.origin else {
+        let Child::Editor { step, .. } = preview.origin else {
             return;
         };
         let Some(item) = self.selected_mut() else {
             return;
         };
         if let Some(id) = step {
-            let Some(step) = item
-                .steps
-                .iter_mut()
-                .find(|step| step.id == id && matches!(step.action, MkAction::Delay(_)))
-            else {
+            let Some(step) = item.steps.iter_mut().find(|step| {
+                step.id == id
+                    && action_draft::Kind::of(&step.action) == action_draft::Kind::of(&payload)
+            }) else {
                 return;
             };
-            step.action = MkAction::Delay(payload);
+            step.action = payload;
             common.apply(step);
         } else {
             item.steps.push(MkStep {
@@ -742,7 +748,7 @@ impl Manager {
                 delay_after_ms: common.delay,
                 on_error: Default::default(),
                 metadata: Default::default(),
-                action: MkAction::Delay(payload),
+                action: payload,
             });
             repair_ids(&mut self.draft);
         }
@@ -828,7 +834,7 @@ impl Manager {
     }
 
     fn dismiss_child(&mut self, cx: &mut Context<Self>) {
-        let pane = if matches!(self.child, Child::Delay { .. }) {
+        let pane = if matches!(self.child, Child::Editor { .. }) {
             self.action_editor.take()
         } else {
             let catalog = self.catalog.take();
@@ -1203,6 +1209,18 @@ impl Manager {
                         }
                     },
                 ),
+                MkAction::KeyPress(key) => (
+                    "Key Press",
+                    multi_launcher::mkmacro::keyboard::display_name(key),
+                ),
+                MkAction::KeyDown(key) => (
+                    "Key Down",
+                    multi_launcher::mkmacro::keyboard::display_name(key),
+                ),
+                MkAction::KeyUp(key) => (
+                    "Key Up",
+                    multi_launcher::mkmacro::keyboard::display_name(key),
+                ),
                 _ => ("Other action", String::new()),
             };
             let status = match snapshot
@@ -1217,13 +1235,13 @@ impl Manager {
             let row = self.step_row(item.id, step, index, kind, text, status, locked, cx);
             let id = step.id;
             area = area.child(div().flex().items_center().gap_2().child(row).children(
-                matches!(step.action, MkAction::Delay(_)).then(|| {
+                action_draft::Kind::of(&step.action).map(|kind| {
                     self.button(
                         ("mkmacro-edit-delay", id),
                         "Edit",
                         locked || self.preserves_numeric_text(cx),
                         cx,
-                        move |view, window, cx| view.begin_delay(Some(id), window, cx),
+                        move |view, window, cx| view.begin_action(Some(id), kind, window, cx),
                     )
                 }),
             ));
@@ -1790,11 +1808,11 @@ mod tests {
 
     #[test]
     fn mkmacro_delay_dismissal_returns_to_its_exact_origin() {
-        let added = Child::Delay {
+        let added = Child::Editor {
             editor: 1,
             step: None,
         };
-        let direct = Child::Delay {
+        let direct = Child::Editor {
             editor: 2,
             step: Some(3),
         };

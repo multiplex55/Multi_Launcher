@@ -149,7 +149,7 @@ impl Pane {
     }
 
     fn inputs(&self) -> Vec<Entity<InputState>> {
-        if let Some(delay) = &self.delay {
+        if let Some(delay) = &self.editor {
             delay.fields.to_vec()
         } else {
             self.filter.iter().cloned().collect()
@@ -205,7 +205,7 @@ impl Pane {
         let mut fields = Vec::new();
         for field in self.inputs() {
             let value = field.read(cx).value();
-            let catalog = self.delay.is_none();
+            let catalog = self.editor.is_none();
             let target = cx.new(|cx| {
                 let state = InputState::new(window, cx).default_value(value);
                 if catalog {
@@ -275,10 +275,13 @@ impl Pane {
                 .map_err(|_| "Could not transfer macro companion input.".to_owned())?;
             adopted.push(target);
         }
-        if let Some(delay) = self.delay.as_mut() {
+        if let Some(delay) = self.editor.as_mut() {
             delay.fields = adopted
                 .try_into()
-                .map_err(|_| "The Delay fields changed during transfer.".to_owned())?;
+                .map_err(|_| "The action fields changed during transfer.".to_owned())?;
+            if matches!(&delay.payload, action_draft::Payload::Key { .. }) {
+                self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
+            }
         } else {
             let filter = adopted
                 .pop()
@@ -407,7 +410,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         let root = self.root.clone();
-        let key = if self.delay.is_some() {
+        let key = if self.editor.is_some() {
             NativeChild::<true>::TOOL
         } else {
             NativeChild::<false>::TOOL
@@ -451,7 +454,7 @@ impl Pane {
         self.remember_field_focus(window, cx);
         self.rehosting = true;
         self.host_error.borrow_mut().take();
-        let key = if self.delay.is_some() {
+        let key = if self.editor.is_some() {
             EDITOR_KEY
         } else {
             CATALOG_KEY
@@ -563,7 +566,7 @@ impl RootWindow {
             if !current.is_some_and(|current| current.entity_id() == pane.entity_id()) {
                 return;
             }
-            if key == CATALOG_KEY && matches!(manager.child, Child::Delay { .. }) {
+            if key == CATALOG_KEY && matches!(manager.child, Child::Editor { .. }) {
                 if let Some(catalog) = manager.catalog.take() {
                     catalog.update(cx, |catalog, cx| catalog.retire(cx));
                 }

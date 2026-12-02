@@ -268,3 +268,5 @@ P1.08 MkMacro now has Duplicate, Enabled and checked Delete in the retained draf
 P1.07 Playback Settings can now replace the exact Next/Cancel generation during quiescent Manual AwaitAdvance. Focused tests verify fencing, cancellation and rollback, and Windows verified the idle Settings path. Paste Sequences remains Stage 2 pending isolated physical and clipboard replay. [Checkpoint](CHECKPOINTS.md#p107-quiescent-manual-playback-settings-shortcut-replacement)
 
 P1.08 MkMacro now has retained common step fields in the table and Delay editor. Windows verified pointer input in both manager hosts, child selection transfer, invalid-only close, and stock-identical Save. MkMacro remains Stage 2. Next reuse the retained Action Editor for the stock single-key family. [Checkpoint](CHECKPOINTS.md#p108-mkmacro-common-step-fields)
+
+P1.08 MkMacro now authors Key Press, Key Down and Key Up in the retained Action Editor. Windows verified native picker selection, exact draft behavior, and byte-identical stock Save and cold readback. Stage 2 continues with multiline Text authoring next. [Checkpoint](CHECKPOINTS.md#p108-retained-mkmacro-single-key-authoring)

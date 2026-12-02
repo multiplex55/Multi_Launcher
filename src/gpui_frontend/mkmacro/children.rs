@@ -58,9 +58,8 @@ impl Receipt {
     }
 }
 
-struct Delay {
-    original: MkDelayPayload,
-    mode: MkDelayMode,
+struct Editor {
+    payload: action_draft::Payload,
     fields: [Entity<InputState>; 5],
     error: Option<String>,
 }
@@ -82,16 +81,18 @@ pub(in crate::gpui_frontend) struct Pane {
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     resize: FocusHandle,
-    trigger: FocusHandle,
+    key_picker_focus: FocusHandle,
+    triggers: [FocusHandle; 4],
+    catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
-    delay: Option<Delay>,
+    editor: Option<Editor>,
 }
 
 enum Action {
-    OpenDelay,
+    Open(action_draft::Kind),
     Close,
-    Apply(MkDelayPayload, step_fields::Common),
+    Apply(MkAction, step_fields::Common),
 }
 
 impl Pane {
@@ -120,10 +121,12 @@ impl Pane {
             owner,
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
-            trigger: cx.focus_handle(),
+            key_picker_focus: cx.focus_handle(),
+            triggers: std::array::from_fn(|_| cx.focus_handle()),
+            catalog_trigger: action_draft::Kind::Delay,
             filter: None,
             _filter_observer: None,
-            delay: None,
+            editor: None,
         }
     }
 
@@ -157,23 +160,26 @@ impl Pane {
         manager: WeakEntity<Manager>,
         root: WeakEntity<RootWindow>,
         receipt: Receipt,
-        original: MkDelayPayload,
+        payload: action_draft::Payload,
         common: step_fields::Common,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut pane = Self::new(manager, root, receipt, window, cx);
+        let [first, second, third] = payload.values();
         let fields = [
-            original.fixed_ms,
-            original.minimum_ms,
-            original.maximum_ms,
-            u64::from(common.repeat),
-            common.delay,
+            first,
+            second,
+            third,
+            common.repeat.to_string(),
+            common.delay.to_string(),
         ]
-        .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.to_string())));
-        pane.delay = Some(Delay {
-            mode: original.mode,
-            original,
+        .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
+        if matches!(&payload, action_draft::Payload::Key { .. }) {
+            pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
+        }
+        pane.editor = Some(Editor {
+            payload,
             fields,
             error: None,
         });
@@ -181,7 +187,7 @@ impl Pane {
     }
 
     fn title(&self) -> &'static str {
-        if self.delay.is_some() {
+        if self.editor.is_some() {
             "Action Editor"
         } else {
             "Add Action"
@@ -236,9 +242,9 @@ impl Pane {
                     return;
                 }
                 match action {
-                    Action::OpenDelay => manager.begin_delay(None, window, cx),
+                    Action::Open(kind) => manager.begin_action(None, kind, window, cx),
                     Action::Apply(payload, common) => {
-                        manager.apply_delay(receipt, payload, common, cx)
+                        manager.apply_action(receipt, payload, common, cx)
                     }
                     Action::Close => manager.dismiss_child(cx),
                 }
@@ -273,19 +279,17 @@ impl Pane {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(delay) = self.delay.as_mut() else {
+        let Some(delay) = self.editor.as_mut() else {
             return;
         };
         let values = delay.fields.each_ref().map(|field| field.read(cx).value());
-        let result = update_delay(
-            delay.original.clone(),
-            delay.mode,
-            [values[0].as_str(), values[1].as_str(), values[2].as_str()],
-        )
-        .and_then(|payload| {
-            step_fields::Common::parse(values[3].as_str(), values[4].as_str())
-                .map(|common| (payload, common))
-        });
+        let result = delay
+            .payload
+            .compose([values[0].as_str(), values[1].as_str(), values[2].as_str()])
+            .and_then(|payload| {
+                step_fields::Common::parse(values[3].as_str(), values[4].as_str())
+                    .map(|common| (payload, common))
+            });
         match result {
             Ok((payload, common)) => self.deliver(Action::Apply(payload, common), window, cx),
             Err(error) => {
@@ -302,7 +306,6 @@ impl Pane {
             return Empty.into_any_element();
         };
         let query = filter.read(cx).value().trim().to_lowercase();
-        let matches = "delay".contains(&query) || "timing".contains(&query);
         let close = self.footer(cx);
         div()
             .id("mkmacro-catalog-results")
@@ -321,24 +324,223 @@ impl Pane {
                         .disabled(disabled),
                 ),
             )
-            .children(matches.then(|| Label::new("Timing").id("mkmacro-catalog-timing")))
-            .children(matches.then(|| {
-                Button::new("mkmacro-catalog-delay")
-                    .label("Delay")
-                    .track_focus(&self.trigger)
-                    .disabled(disabled)
-                    .tab_stop(!disabled)
-                    .on_click(cx.listener(|pane, _, window, cx| {
-                        pane.deliver(Action::OpenDelay, window, cx)
-                    }))
+            .children([false, true].into_iter().filter_map(|timing| {
+                let actions = action_draft::Kind::ALL
+                    .into_iter()
+                    .filter(|kind| {
+                        (*kind == action_draft::Kind::Delay) == timing && kind.matches_query(&query)
+                    })
+                    .collect::<Vec<_>>();
+                if actions.is_empty() {
+                    return None;
+                }
+                let heading = if timing { "Timing" } else { "Keyboard & Text" };
+                Some(
+                    div()
+                        .id(("mkmacro-catalog-action-group", u64::from(timing)))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .child(Label::new(heading).id("mkmacro-action-group-title"))
+                        .children(actions.into_iter().map(|kind| {
+                            Button::new(("mkmacro-catalog-action", kind.index() as u64))
+                                .label(kind.name())
+                                .track_focus(&self.triggers[kind.index()])
+                                .disabled(disabled)
+                                .tab_stop(!disabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    pane.catalog_trigger = kind;
+                                    pane.deliver(Action::Open(kind), window, cx);
+                                }))
+                        })),
+                )
             }))
             .child(close)
             .into_any_element()
     }
 
     #[inline(never)]
-    fn delay_fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(delay) = &self.delay else {
+    fn key_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use multi_launcher::mkmacro::keyboard::display_name;
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let action_draft::Payload::Key {
+            kind,
+            key,
+            picker,
+            extended,
+        } = &editor.payload
+        else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let mut section = div()
+            .id("mkmacro-key-fields")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new(kind.name()).id("mkmacro-current-key-action"))
+            .child(Label::new(display_name(key)).id("mkmacro-current-key"))
+            .child(
+                Button::new("mkmacro-key-picker")
+                    .label("Key Picker")
+                    .track_focus(&self.key_picker_focus)
+                    .selected(*picker)
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .on_click(cx.listener(|pane, _, window, cx| {
+                        if !pane.interactive(cx) {
+                            return;
+                        }
+                        if let Some(editor) = pane.editor.as_mut()
+                            && let action_draft::Payload::Key { picker, .. } = &mut editor.payload
+                        {
+                            *picker = !*picker;
+                            if *picker {
+                                editor.fields[0].focus_handle(cx).focus(window, cx);
+                            } else {
+                                pane.focus_field = None;
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        if *picker {
+            let query = editor.fields[0].read(cx).value();
+            let keys = action_draft::matching_keys(query.as_str());
+            section = section
+                .child(
+                    div().id("mkmacro-key-query").w(px(280.)).child(
+                        Input::new(&editor.fields[0])
+                            .aria_label("Search keys")
+                            .disabled(!enabled),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("mkmacro-key-options")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(keys.into_iter().map(|(index, choice, label)| {
+                            let selected = *key == choice;
+                            Button::new(("mkmacro-key-choice", index as u64))
+                                .label(label)
+                                .selected(selected)
+                                .disabled(!enabled)
+                                .tab_stop(enabled)
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    if !pane.interactive(cx) {
+                                        return;
+                                    }
+                                    if let Some(editor) = pane.editor.as_mut()
+                                        && let action_draft::Payload::Key { key, .. } =
+                                            &mut editor.payload
+                                    {
+                                        *key = choice.clone();
+                                        editor.error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+                .child(self.raw_key_fields(*extended, enabled, cx));
+        }
+        section.into_any_element()
+    }
+
+    #[inline(never)]
+    fn raw_key_fields(&self, extended: bool, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        div()
+            .id("mkmacro-raw-key")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Raw Windows Key").id("mkmacro-raw-key-title"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("VK").id("mkmacro-raw-vk-label"))
+                    .child(
+                        div().id("mkmacro-raw-vk-field").w(px(72.)).child(
+                            Input::new(&editor.fields[1])
+                                .aria_label("VK")
+                                .disabled(!enabled),
+                        ),
+                    )
+                    .child(Label::new("Scan").id("mkmacro-raw-scan-label"))
+                    .child(
+                        div().id("mkmacro-raw-scan-field").w(px(72.)).child(
+                            Input::new(&editor.fields[2])
+                                .aria_label("Scan")
+                                .disabled(!enabled),
+                        ),
+                    )
+                    .child(
+                        Button::new("mkmacro-raw-extended")
+                            .label("Extended")
+                            .selected(extended)
+                            .disabled(!enabled)
+                            .tab_stop(enabled)
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                if !pane.interactive(cx) {
+                                    return;
+                                }
+                                if let Some(editor) = pane.editor.as_mut()
+                                    && let action_draft::Payload::Key { extended, .. } =
+                                        &mut editor.payload
+                                {
+                                    *extended = !*extended;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("mkmacro-use-raw-key")
+                            .label("Use Raw Key")
+                            .disabled(!enabled)
+                            .tab_stop(enabled)
+                            .on_click(cx.listener(|pane, _, _, cx| {
+                                if !pane.interactive(cx) {
+                                    return;
+                                }
+                                let Some(editor) = pane.editor.as_mut() else {
+                                    return;
+                                };
+                                let action_draft::Payload::Key { key, extended, .. } =
+                                    &mut editor.payload
+                                else {
+                                    return;
+                                };
+                                let vk = editor.fields[1].read(cx).value();
+                                let scan = editor.fields[2].read(cx).value();
+                                match action_draft::raw_key(vk.as_str(), scan.as_str(), *extended) {
+                                    Ok(raw) => {
+                                        *key = raw;
+                                        editor.error = None;
+                                    }
+                                    Err(error) => editor.error = Some(error.into()),
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(delay) = &self.editor else {
             return Empty.into_any_element();
         };
         let disabled = !self.interactive(cx);
@@ -357,41 +559,58 @@ impl Pane {
                     ),
                 )
         };
-        let mode = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(Label::new("Mode").id("mkmacro-delay-mode"))
-            .children(
-                [
-                    ("mkmacro-delay-fixed", "Fixed", MkDelayMode::Fixed),
-                    (
-                        "mkmacro-delay-random",
-                        "Random Range",
-                        MkDelayMode::RandomRange,
-                    ),
-                ]
-                .map(|(id, label, mode)| {
-                    Button::new(id)
-                        .label(label)
-                        .disabled(disabled)
-                        .selected(delay.mode == mode)
-                        .tab_stop(true)
-                        .on_click(cx.listener(move |pane, _, _, cx| {
-                            if let Some(delay) = pane.delay.as_mut() {
-                                delay.mode = mode;
-                                delay.error = None;
-                                cx.notify();
-                            }
-                        }))
-                }),
-            );
-        let mut fields = div().flex().flex_1().flex_col().gap_2().p_2().child(mode);
-        fields = match delay.mode {
-            MkDelayMode::Fixed => fields.child(field(0, "Duration (ms)")),
-            MkDelayMode::RandomRange => fields
-                .child(field(1, "Minimum (ms)"))
-                .child(field(2, "Maximum (ms)")),
+        let fields = if let action_draft::Payload::Delay {
+            mode: current_mode, ..
+        } = &delay.payload
+        {
+            let mode = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Label::new("Mode").id("mkmacro-delay-mode"))
+                .children(
+                    [
+                        ("mkmacro-delay-fixed", "Fixed", MkDelayMode::Fixed),
+                        (
+                            "mkmacro-delay-random",
+                            "Random Range",
+                            MkDelayMode::RandomRange,
+                        ),
+                    ]
+                    .map(|(id, label, mode)| {
+                        Button::new(id)
+                            .label(label)
+                            .disabled(disabled)
+                            .selected(*current_mode == mode)
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                if let Some(editor) = pane.editor.as_mut()
+                                    && let action_draft::Payload::Delay { mode: current, .. } =
+                                        &mut editor.payload
+                                {
+                                    *current = mode;
+                                    editor.error = None;
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                );
+            let mut fields = div().flex().flex_1().flex_col().gap_2().p_2().child(mode);
+            fields = match current_mode {
+                MkDelayMode::Fixed => fields.child(field(0, "Duration (ms)")),
+                MkDelayMode::RandomRange => fields
+                    .child(field(1, "Minimum (ms)"))
+                    .child(field(2, "Maximum (ms)")),
+            };
+            fields
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .child(self.key_fields(cx))
         };
         fields
             .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
@@ -417,7 +636,7 @@ impl Pane {
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let disabled = !self.interactive(cx);
         let mut footer = div().flex().gap_2().p_2();
-        if self.delay.is_some() {
+        if self.editor.is_some() {
             footer = footer.child(
                 Button::new("mkmacro-delay-apply")
                     .label("Apply")
@@ -429,7 +648,7 @@ impl Pane {
         footer
             .child(
                 Button::new("mkmacro-child-dismiss")
-                    .label(if self.delay.is_some() {
+                    .label(if self.editor.is_some() {
                         "Cancel"
                     } else {
                         "Close"
@@ -452,7 +671,7 @@ mod tests {
     fn mkmacro_child_apply_rejects_retired_mount_reopened_editor_and_changed_selection() {
         let owner = MountOwner::default();
         let mount = owner.attach();
-        let phase = Child::Delay {
+        let phase = Child::Editor {
             editor: 1,
             step: Some(51),
         };
@@ -464,7 +683,7 @@ mod tests {
         assert!(!receipt.admits(Some(42), phase, true, &mount));
         assert!(!receipt.admits(
             Some(41),
-            Child::Delay {
+            Child::Editor {
                 editor: 2,
                 step: Some(51)
             },
@@ -570,11 +789,18 @@ impl Pane {
     pub(super) fn focus_trigger(&self, window: &mut Window, cx: &mut App) {
         if let Some(filter) = &self.filter {
             let query = filter.read(cx).value().trim().to_lowercase();
-            if "delay".contains(&query) || "timing".contains(&query) {
-                self.trigger.focus(window, cx);
+            if self.catalog_trigger.matches_query(&query) {
+                self.triggers[self.catalog_trigger.index()].focus(window, cx);
             } else {
                 filter.focus_handle(cx).focus(window, cx);
             }
+        } else if let Some(editor) = &self.editor
+            && matches!(
+                editor.payload,
+                action_draft::Payload::Key { picker: true, .. }
+            )
+        {
+            editor.fields[0].focus_handle(cx).focus(window, cx);
         } else {
             self.focus.focus(window, cx);
         }
@@ -871,12 +1097,12 @@ impl Render for Pane {
             self.remember_field_focus(window, cx);
         }
         let toolbar = self.toolbar(cx);
-        let body = if self.delay.is_some() {
-            self.delay_fields(cx)
+        let body = if self.editor.is_some() {
+            self.action_fields(cx)
         } else {
             self.catalog_body(cx)
         };
-        let footer = self.delay.is_some().then(|| self.footer(cx));
+        let footer = self.editor.is_some().then(|| self.footer(cx));
         div()
             .id("mkmacro-child-body")
             .role(Role::Group)
@@ -894,7 +1120,17 @@ impl Render for Pane {
                     && pane.interactive(cx)
                     && !window.has_active_dialog(cx)
                 {
-                    pane.deliver(Action::Close, window, cx);
+                    if let Some(editor) = pane.editor.as_mut()
+                        && let action_draft::Payload::Key { picker, .. } = &mut editor.payload
+                        && *picker
+                    {
+                        *picker = false;
+                        pane.focus_field = None;
+                        pane.key_picker_focus.focus(window, cx);
+                        cx.notify();
+                    } else {
+                        pane.deliver(Action::Close, window, cx);
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
