@@ -29,7 +29,7 @@ The initial program has 27 goals. All remain on **one migration branch**, with o
 | G18 | [Screenshot editor, crop, comparison, colors, and QR](goals/G18-images-and-screenshots.md) | G00–G05; G01 native capability findings | Not started |
 | G19 | [MkMacro, authoring children, macro tools, and recording](goals/G19-mkmacro-and-recording.md) | G00–G05; reuse relevant G18/G22 capabilities | Not started |
 | G20 | [Radial runtime, designer, preview, and assets](goals/G20-radial-interfaces.md) | G00–G05; G01 native capability findings | Not started |
-| G21 | [Paste Sequences, gestures, and Hot Folder](goals/G21-automation-tools.md) | G00–G05; G13 clipboard contracts | Not started |
+| G21 | [Paste Sequences, gestures, and Hot Folder](goals/G21-automation-tools.md) | G00–G05; G13 clipboard contracts | In implementation for Paste Sequences and Mouse Gestures |
 | G22 | [Pinboard, Screen Draw, OCR, and coordinate surfaces](goals/G22-native-overlays.md) | G00–G05; native proof started in G01 | Not started |
 | G23 | [Dashboard, calendar, todos, timers, notifications, and activity](goals/G23-dashboard-and-organizers.md) | G00–G05; relevant feature adapters | In implementation for Toast Log and Activity Center |
 | G24 | [MultiManager, layouts, processes, shell, and system controls](goals/G24-system-tools.md) | G00–G05; G01 native integration | In implementation for MultiManager authoring, checked Reconnect and placement, and one-shot capture |

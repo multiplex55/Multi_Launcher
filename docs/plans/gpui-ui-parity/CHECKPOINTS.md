@@ -3056,3 +3056,9 @@ The [paired Windows replay](evidence/visual/window-search/README.md) verified or
 ## P1.07 G21-A1 shared saved Paste Sequences catalog
 
 The stock editor now uses the canonical revisioned catalog of stable IDs, names and step counts. The checked click resolves the exact ID against the owner snapshot. The [paired visual baseline and stock replay](evidence/visual/paste-sequences/README.md) verify exact Alpha and Beta selections, Idle playback, and unchanged disposable bytes. The locked executable and all three focused cases passed. This is the stock and shared foundation. The next checkpoint adds checked GPUI Open and retained authoring with standard attached and native hosting. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)
+
+## P1.07 checked GPUI Paste Sequences authoring
+
+The [paired Windows replay](evidence/visual/paste-sequences/README.md#gpui-authoring-replay) verified the ordinary Open command, exact saved drafts, the preserved Paste-to-Advance delay, immediate Undo and Redo through Pop Out and Dock, one revision-checked Save and compact scrolling with a fixed footer. A second fixture verified remembered native placement, new literal focus, editor selection across Dock and collapse, and Cancel preserving the canonical file. The final locked build also verified visible Expand and Close with scoped dismissal. The protected invocation capture stays on the accepting Windows UI apartment, outside the GPUI App lease, and publishes only for the exact current Open.
+
+All four focused cases passed in the locked Nextest run. Paste Sequences reached Stage 2 for checked authoring. Continue with authentic literal Preview from shared preflight before reference pickers and shared playback. The P0 physical and environment gates remain open. [Priorities](USER_PRIORITIES.md) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution strategy](EXECUTION_STRATEGY.md) · [Visual parity](VISUAL_PARITY.md)

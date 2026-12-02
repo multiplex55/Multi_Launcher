@@ -19,6 +19,16 @@ impl Default for PasteSequencePlugin {
     }
 }
 
+/// The passive editor action can be used without loading runnable sequences.
+pub fn open_action() -> Action {
+    Action {
+        label: "Open Paste Sequences".into(),
+        desc: "Create and manage paste sequences".into(),
+        action: "paste:open".into(),
+        args: None,
+    }
+}
+
 impl Plugin for PasteSequencePlugin {
     fn search(&self, query: &str) -> Vec<Action> {
         let query = query.trim();
@@ -33,12 +43,7 @@ impl Plugin for PasteSequencePlugin {
         };
         let mut actions = Vec::new();
         if needle.is_empty() {
-            actions.push(Action {
-                label: "Open Paste Sequences".into(),
-                desc: "Create and manage paste sequences".into(),
-                action: "paste:open".into(),
-                args: None,
-            });
+            actions.push(open_action());
         }
         let Ok(snapshot) = SequenceStore::new(&self.path).load() else {
             return actions;

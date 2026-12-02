@@ -1795,30 +1795,8 @@ fn select_snippet_origin_window(
     crate::snippet_prompt::select_origin_window(source, root_visible, observed, cached)
 }
 
-fn select_sequence_origin_window(
-    source: crate::commands::ActivationSource,
-    root_visible: bool,
-    observed: crate::active_window::ForegroundWindowObservation,
-    cached: Option<crate::active_window::ExternalForegroundWindow>,
-) -> Option<crate::active_window::ExternalForegroundWindow> {
-    match observed {
-        crate::active_window::ForegroundWindowObservation::External(window) => Some(window),
-        crate::active_window::ForegroundWindowObservation::Launcher
-            if root_visible
-                && matches!(
-                    source,
-                    crate::commands::ActivationSource::Click
-                        | crate::commands::ActivationSource::Enter
-                        | crate::commands::ActivationSource::Dashboard
-                        | crate::commands::ActivationSource::Hotkey
-                ) =>
-        {
-            cached
-        }
-        crate::active_window::ForegroundWindowObservation::Launcher
-        | crate::active_window::ForegroundWindowObservation::Unavailable => None,
-    }
-}
+#[cfg(test)]
+use crate::paste_sequence::select_sequence_origin_window;
 
 fn command_accepts_query_override(command: &Command) -> bool {
     !matches!(
@@ -1910,27 +1888,11 @@ impl LauncherApp {
                 "test forbids capture_sequence_context before any OS clipboard access"
             );
         }
-        let timestamp = chrono::Local::now().fixed_offset();
-        let origin = select_sequence_origin_window(
+        crate::paste_sequence::capture_sequence_invocation(
             source,
             self.visible_flag.load(Ordering::SeqCst),
-            crate::active_window::observe_foreground_window(),
             self.snippet_origin_window.clone(),
-        );
-        let target = origin
-            .map(|origin| {
-                crate::paste_sequence::SequenceTarget::from_external_window(
-                    origin,
-                    std::process::id(),
-                )
-            })
-            .transpose()?;
-        let clipboard_text = crate::actions::clipboard::get_text().ok();
-        Ok(crate::paste_sequence::SequenceInvocationContext::new(
-            timestamp,
-            clipboard_text,
-            target,
-        ))
+        )
     }
 
     /// Start preflight from an already inspected sequence and provider snapshots.

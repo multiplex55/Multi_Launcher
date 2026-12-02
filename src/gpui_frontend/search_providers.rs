@@ -499,6 +499,7 @@ pub(super) struct InstalledLauncherProviders {
     snippets: SnippetsBare,
     tempfile: TempfileBare,
     clipboard_modify: ClipboardModifyBare,
+    paste_sequences: super::paste_sequences::OpenPlugin,
     file_search: FileSearchBarePlugin,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
@@ -643,6 +644,7 @@ impl InstalledLauncherProviders {
                 ready: std::sync::atomic::AtomicBool::new(false),
                 projected: std::sync::Mutex::new(None),
             },
+            paste_sequences: super::paste_sequences::OpenPlugin,
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
             ),
@@ -693,6 +695,7 @@ impl InstalledLauncherProviders {
             Some(&self.snippets as &dyn multi_launcher::plugin::Plugin),
             Some(&self.tempfile as &dyn multi_launcher::plugin::Plugin),
             Some(&self.clipboard_modify as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.paste_sequences as &dyn multi_launcher::plugin::Plugin),
             Some(&self.file_search as &dyn multi_launcher::plugin::Plugin),
             Some(&self.folder_size as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),

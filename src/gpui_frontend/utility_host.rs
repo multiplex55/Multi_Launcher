@@ -619,6 +619,88 @@ impl HostedUtility for super::snippets::SnippetsView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::paste_sequences::PasteSequencesView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::PasteSequences;
+    const PANEL: Option<Panel> = Some(Panel::PasteSequenceDialog);
+    const KEY: &'static str = "paste-sequences";
+    const TITLE: &'static str = "Paste Sequences";
+    const INITIAL: (f32, f32) = (760.0, 640.0);
+    const MINIMUM: (f32, f32) = (520.0, 420.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.paste_sequences.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.paste_sequences_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.paste_sequences_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.paste_sequences_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => {
+                root.floating_workspace.unmount(paste_sequences::FLOATING_KEY);
+            }
+            RememberedPresentation::Docked => {
+                if root.sync_paste_sequences_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(paste_sequences::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(paste_sequences::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_paste_sequences_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
+        root.floating_workspace.unmount(paste_sequences::FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_transfer(source)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_transfer(ticket, source, destination, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_transfer(ticket, source, destination, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.restore_transfer(ticket, source, restored, window, cx)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_transfer(ticket, source);
+    }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.paste_sequences_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.paste_sequences.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn close_blocked(&self, _: &App) -> bool { self.busy() }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { super::paste_sequences::PasteSequencesView::fenced(self) }
+    fn receipt(&self) -> utility_mount::MountReceipt { super::paste_sequences::PasteSequencesView::receipt(self) }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { super::paste_sequences::PasteSequencesView::mounted(self, id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { super::paste_sequences::PasteSequencesView::replace(self, host, native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.rehosting = value; cx.notify(); }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { self.shutdown(cx); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::file_search::FileSearchView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileSearch;
     const PANEL: Option<Panel> = Some(Panel::FileSearchDialog);
@@ -1475,7 +1557,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -1786,6 +1868,7 @@ fn retiring_utilities(
     kind: utility_mount::UtilityKind,
 ) -> &mut Vec<RetiringHashWindow> {
     match kind {
+        utility_mount::UtilityKind::PasteSequences => &mut root.paste_sequences_retiring,
         utility_mount::UtilityKind::FileSearch => &mut root.file_search_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
@@ -2161,6 +2244,10 @@ impl RootWindow {
                 root.file_search_origin_error(&origin, "The window could not be activated.", cx);
             }); }
         }).detach();
+    }
+    pub(super) fn drain_paste_sequences_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::paste_sequences::PasteSequencesView>(cx, detach); }
+    pub(super) fn start_paste_sequences_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::paste_sequences::PasteSequencesView>(popout, gesture, source, None, None, cx);
     }
     pub(super) fn drain_file_search_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_search::FileSearchView>(cx, detach); }
     pub(super) fn start_file_search_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {

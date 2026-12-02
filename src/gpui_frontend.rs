@@ -18,6 +18,7 @@ mod history_clear;
 mod note_remove;
 mod multi_manager_auto;
 mod multi_manager_hotkeys;
+mod paste_sequences;
 mod file_search;
 mod folder_size;
 mod file_lock;
@@ -698,6 +699,8 @@ impl LauncherSearchCatalog {
                 let folder_command = provider == "folders" && matches!(parse_action(&action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_))));
                 let folder_size_result = provider == "folder_size" && folder_size::current_provider(raw_query, &action, None, None);
                 let file_lock_result = cfg!(windows) && provider == "file_lock" && file_lock::current_provider(raw_query, &action, None, None);
+                let paste_result = provider == "paste_sequence" && paste_sequences::current_provider(raw_query, &action, None, None);
+                if provider == "paste_sequence" && !paste_result { return None; }
                 let file_result = provider == "file_search" && file_search::typed_action_matches(raw_query, &action);
                 if provider == "file_search" && !file_result && !is_file_search_opener(raw_query, &action) {
                     return None;
@@ -705,7 +708,7 @@ impl LauncherSearchCatalog {
                 let settings_result = provider == "settings" && (settings_navigation::current_provider(raw_query, &action, None, None).is_some() || dashboard_editor::current_provider(raw_query, &action, None, None));
                 let clipboard_modify_result = provider == "clipboard_modify";
                 let score = if external_launch::AssociationKind::from_provider_name(&provider)
-                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
+                    .is_some() || date_result || base_result || unit_result || calculator_result || window_result || file_result || paste_result || provider == "tempfile" || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || calculation_pad_result || timer_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || clipboard_modify_result || folder_command || bookmark_command || omni_source.is_some() || (provider == "favorites" && favorite_search::is_executable(&action))
                 {
                     let cached = CachedSearchEntry::from_action(&action);
                     multi_launcher::actions::search::score_provider_candidate(
@@ -714,7 +717,7 @@ impl LauncherSearchCatalog {
                         raw_query,
                         &provider_term,
                         self.match_exact || self.fuzzy_weight <= 0.0,
-                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
+                        (date_result && multi_launcher::actions::search::date_resolved_postfilter_bypass(raw_query, &action.action)) || file_result || paste_result || folder_size_result || file_lock_result || duplicate_result || quick_notes_result || multi_manager_result || note_source.is_some() || note_remove_source.is_some() || note_new.is_some() || settings_result || folder_command
                             || bookmark_authoring::normalized_add_bypass(&action, bookmark_command)
                             || (clipboard_modify_result && multi_launcher::actions::search::clipboard_modify_resolved_postfilter_bypass(raw_query, &action.action)),
                         &self.matcher,
@@ -2654,6 +2657,7 @@ struct RootWindow {
     hash_clipboard_pending: Arc<HashClipboardPendingState>,
     hash_clipboard_operation: Option<HashClipboardOperation>,
     hash_clipboard_operation_counter: u64,
+    paste_sequences: Option<Entity<paste_sequences::PasteSequencesView>>,
     file_search: Option<Entity<file_search::FileSearchView>>,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
@@ -2708,6 +2712,8 @@ struct RootWindow {
     file_lock_retiring: Vec<RetiringHashWindow>,
     folder_size_popup: Option<utility_mount::UtilityPopup>,
     folder_size_retiring: Vec<RetiringHashWindow>,
+    paste_sequences_popup: Option<utility_mount::UtilityPopup>,
+    paste_sequences_retiring: Vec<RetiringHashWindow>,
     file_search_popup: Option<utility_mount::UtilityPopup>,
     file_search_retiring: Vec<RetiringHashWindow>,
     #[cfg(windows)]
@@ -3943,6 +3949,7 @@ enum RootCloseBlocker {
     TimerRehost,
     GestureEditor,
     DashboardEditor,
+    PasteSequences,
     FileSearchEffect,
     FolderSize,
     FileLock,
@@ -5736,6 +5743,8 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::DashboardEditor => self
                     .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 favorites::KEY => self.result_favorites.current_mount() == Some(mount),
+                paste_sequences::FLOATING_KEY => self
+                    .paste_sequences.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search::FLOATING_KEY => self
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search_preview::FLOATING_KEY => self
@@ -6051,6 +6060,11 @@ impl RootWindow {
                     }
                 }
                 favorites::KEY => self.focus_favorites_frame(window, cx),
+                paste_sequences::FLOATING_KEY => {
+                    if let Some(view) = &self.paste_sequences {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 file_search::FLOATING_KEY => {
                     if let Some(view) = &self.file_search {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6099,6 +6113,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | favorites::KEY
+                | paste_sequences::FLOATING_KEY
                 | file_search::FLOATING_KEY
                 | file_search_preview::FLOATING_KEY
         )
@@ -6203,6 +6218,11 @@ impl RootWindow {
             favorites::KEY => {
                 panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
                 self.focus_favorites_frame(window, cx);
+            }
+            paste_sequences::FLOATING_KEY => {
+                if let Some(view) = &self.paste_sequences {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
             }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
@@ -6444,6 +6464,11 @@ impl RootWindow {
                 panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
                 self.focus_favorites_pointer(payload.capture.kind, window, cx);
             }
+            paste_sequences::FLOATING_KEY => {
+                if let Some(view) = &self.paste_sequences {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -6638,6 +6663,11 @@ impl RootWindow {
                 favorites::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, favorites::DEFAULT_SIZE),
             )),
+            paste_sequences::FLOATING_KEY => Some((
+                paste_sequences::MIN_SIZE,
+                paste_sequences::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, paste_sequences::DEFAULT_SIZE),
+            )),
             file_search::FLOATING_KEY => Some((
                 file_search::FLOATING_MIN_SIZE,
                 file_search::FLOATING_MAX_SIZE,
@@ -6731,6 +6761,8 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::DashboardEditor => self
                 .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             favorites::KEY => self.favorites_resize_focused(window),
+            paste_sequences::FLOATING_KEY => self
+                .paste_sequences.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search::FLOATING_KEY => self
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search_preview::FLOATING_KEY => self
@@ -6768,6 +6800,7 @@ impl RootWindow {
         if preferred != before {
             match key {
                 favorites::KEY => self.save_favorites_attached_size(preferred, cx),
+                paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
                 _ => {}
@@ -6842,6 +6875,7 @@ impl RootWindow {
                 if size != capture.starting_size() {
                     match key {
                         favorites::KEY => self.save_favorites_attached_size(size, cx),
+                        paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
                         _ => {}
@@ -6883,6 +6917,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | favorites::KEY
+            | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => {
@@ -6991,6 +7026,11 @@ impl RootWindow {
                 }
             }
             Some(favorites::KEY) => self.focus_favorites_frame(window, cx),
+            Some(paste_sequences::FLOATING_KEY) => {
+                if let Some(view) = &self.paste_sequences {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
             Some(file_search::FLOATING_KEY) => {
                 if let Some(view) = &self.file_search {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -8017,6 +8057,14 @@ impl RootWindow {
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Folder Size window has no checked native handle.".to_owned()); }
         }
+        if self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Err(paste_sequences::WAIT.to_owned()); }
+        self.paste_sequences_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.paste_sequences_retiring.is_empty() { return Err("A previous Paste Sequences window has not retired.".to_owned()); }
+        if let Some(popup) = &self.paste_sequences_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("Paste Sequences has no checked native handle.".to_owned()); }
+        }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Search is changing presentation. Wait for it to finish before restarting.".to_owned()); }
         self.file_search_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.file_search_retiring.is_empty() { return Err("A previous File Search window has not retired.".to_owned()); }
@@ -8447,6 +8495,7 @@ impl RootWindow {
         self.omni_search.retire(); self.search_catalog.providers.omni.install(None);
         self.indexed_applications.retire();
         self.retire_search_jump_mode();
+        self.drain_paste_sequences_geometry(cx, true);
         self.drain_file_search_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
@@ -9793,6 +9842,8 @@ impl RootWindow {
                     cfg!(windows) && file_lock::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "folder_size" {
                     folder_size::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "paste_sequence" {
+                    paste_sequences::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "file_search" {
                     is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
@@ -10989,6 +11040,12 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "folder_size") {
             if folder_size::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_folder_size(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "paste_sequence") {
+            if paste_sequences::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_paste_sequences(source, query, generation, search_command_epoch, window, cx);
             }
             return;
         }
@@ -13611,6 +13668,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsRehost) => { self.restart_status = Some("Wait for the Settings window transition or retirement to finish before quitting.".into()); }
             Some(RootCloseBlocker::LauncherHotkeySave) => { self.restart_status = Some(settings_hotkey::WAIT.to_owned()); }
             Some(RootCloseBlocker::LauncherHotkeyDraft) => { self.restart_status = Some("Save the launcher hotkey or cancel Settings before closing.".into()); }
+            Some(RootCloseBlocker::PasteSequences) => { self.restart_status = Some(paste_sequences::WAIT.to_owned()); }
             Some(RootCloseBlocker::FileSearchEffect) => { self.restart_status = Some(file_search_preview::WAIT.to_owned()); }
             Some(RootCloseBlocker::FolderSize) => { self.restart_status = Some(folder_size::WAIT.to_owned()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
@@ -13687,6 +13745,8 @@ impl RootWindow {
             || !self.file_lock_retiring.is_empty()
             || self.folder_size_popup.is_some()
             || !self.folder_size_retiring.is_empty()
+            || self.paste_sequences_popup.is_some()
+            || !self.paste_sequences_retiring.is_empty()
             || self.file_search_popup.is_some()
             || !self.file_search_retiring.is_empty()
             || self.regex_popup.is_some()
@@ -13745,6 +13805,7 @@ impl RootWindow {
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
+        if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
         self.window_search.retire();
@@ -13802,6 +13863,10 @@ impl RootWindow {
         if let Some(view) = &self.clipboard_modify_view { view.update(cx, |view, _| view.shutdown_host()); }
         if let Some(view) = &self.clipboard_history { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_search = self.file_search.clone().map(|view| view.update(cx, |view, _| view.take_preview_retiring())).unwrap_or_default();
+        retiring_search.extend(std::mem::take(&mut self.paste_sequences_retiring));
+        if let Some(popup) = self.paste_sequences_popup.take() {
+            retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native });
+        }
         retiring_search.extend(std::mem::take(&mut self.file_search_retiring));
         if let Some(popup) = self.file_search_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.folder_size_retiring));
@@ -13894,6 +13959,7 @@ impl RootWindow {
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
+        if self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
         if self.external_launch.auxiliary_effect_pending() || self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).host_effect_pending(cx)) { return Some(RootCloseBlocker::FileSearchEffect); }
         if self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::TempfileAlias); }
         if self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).pending) { return Some(RootCloseBlocker::TempfileSave); }
@@ -14672,6 +14738,7 @@ impl Render for RootWindow {
         let floating_gesture_editor_frame =
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
+        let floating_paste_sequences_frame = paste_sequences::render_current_frame(self, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
@@ -15125,6 +15192,7 @@ impl Render for RootWindow {
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_favorites_frame.is_some()
+            || floating_paste_sequences_frame.is_some()
             || floating_file_search_frame.is_some()
             || floating_file_preview_frame.is_some()
         {
@@ -15212,6 +15280,7 @@ impl Render for RootWindow {
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
         let mut floating_favorites_frame = floating_favorites_frame;
+        let mut floating_paste_sequences_frame = floating_paste_sequences_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
         let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
@@ -15284,6 +15353,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == favorites::KEY
                 && let Some(frame) = floating_favorites_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == paste_sequences::FLOATING_KEY
+                && let Some(frame) = floating_paste_sequences_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == file_search::FLOATING_KEY
@@ -16788,6 +16861,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::PasteSequences => self.paste_sequences.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.mounted(window, false) && receipt.matches(&view.receipt()) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::FileSearch => self.file_search.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 (view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current())
@@ -17641,10 +17718,12 @@ pub(crate) fn run_foundation_window(
                     if let Some(token) = root.settings_search.as_ref().and_then(|view| view.read(cx).pending_token()) { token.request_cancel(); }
                     if let Some(view) = &root.settings_hotkey { view.read(cx).cancel_pending(); }
                     root.retire_search_jump_mode();
+                    root.drain_paste_sequences_geometry(cx, true);
                     root.drain_file_search_geometry(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     root.drain_file_preview_geometry(cx, true);
+                    if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -17936,6 +18015,7 @@ pub(crate) fn run_foundation_window(
                 hash_clipboard_pending: hash_clipboard_pending_for_root,
                 hash_clipboard_operation: None,
                 hash_clipboard_operation_counter: 0,
+                paste_sequences: None,
                 file_search: None,
                 folder_size_view: None,
                 file_lock_view: None,
@@ -17991,6 +18071,8 @@ pub(crate) fn run_foundation_window(
                 file_lock_retiring: Vec::new(),
                 folder_size_popup: None,
                 folder_size_retiring: Vec::new(),
+                paste_sequences_popup: None,
+                paste_sequences_retiring: Vec::new(),
                 file_search_popup: None,
                 file_search_retiring: Vec::new(),
                 #[cfg(windows)]
@@ -18533,6 +18615,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsRehost) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Settings window transition or retirement to finish before closing Multi Launcher.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::LauncherHotkeySave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_hotkey::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::LauncherHotkeyDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save the launcher hotkey or cancel Settings before closing.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::PasteSequences) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(paste_sequences::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileSearchEffect) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_search_preview::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FolderSize) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(folder_size::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
@@ -18683,6 +18766,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
+                        root.drain_paste_sequences_geometry(cx, false);
                         root.drain_file_search_geometry(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
@@ -19206,6 +19290,11 @@ pub(crate) fn run_foundation_window(
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
+                                let paste_sequences_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasteSequences)
+                                    .map(|(receipt, _)| receipt);
+                                let paste_sequences_view = paste_sequences_receipt.and_then(|receipt| {
+                                    root.paste_sequences.as_ref().filter(|view| receipt.matches(&view.read(cx).receipt())).cloned()
+                                });
                                 let file_search_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileSearch)
                                     .map(|(receipt, _)| receipt);
                                 let file_search_view = file_search_receipt.and_then(|receipt| {
@@ -19236,7 +19325,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PluginEditor).map(|(mount, _)| mount.clone());
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !note_requested;
                                 if settings_requested {
                                     utility_focus_delivered = utility.is_some_and(|(mount, _)| {
                                         root.settings_dock_destination_current(
@@ -19372,6 +19461,19 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = folder_size_view {
                                     root.reveal_folder_size(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
+                                } else if let (Some(view), Some(receipt)) = (paste_sequences_view, paste_sequences_receipt) {
+                                    let kind = utility_mount::UtilityKind::PasteSequences;
+                                    let key = paste_sequences::FLOATING_KEY;
+                                    if let Some(mount) = root.sync_paste_sequences_workspace_mount(cx)
+                                        && root.floating_workspace.raise(key)
+                                    {
+                                        utility_focus_delivered = view.update(cx, |view, cx| view.focus_dock_frame(window, cx))
+                                            && receipt.is_current()
+                                            && root.floating_workspace.is_mounted(key, mount)
+                                            && root.floating_workspace.focused_window() == Some(key)
+                                            && root.utility_destination_current(kind, receipt, window.window_handle().window_id(), cx);
+                                        cx.notify();
+                                    }
                                 } else if let Some(view) = file_search_view {
                                     root.raise_file_search_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.host_focus_is_exact(window, cx) });
@@ -22414,9 +22516,9 @@ mod tests {
             .map(|provider| provider.name.as_str())
             .collect::<Vec<_>>();
         #[cfg(not(windows))]
-        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "duplicate_finder", "favorites", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "xml_toolkit", "youtube"]);
+        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "duplicate_finder", "favorites", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "paste_sequence", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "xml_toolkit", "youtube"]);
         #[cfg(windows)]
-        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "downloads_triage", "duplicate_finder", "favorites", "file_lock", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "windows", "xml_toolkit", "youtube"]);
+        assert_eq!(help_names, ["MultiManager", "activity", "base_convert", "calculator", "calendar", "date_arithmetic", "downloads_triage", "duplicate_finder", "favorites", "file_lock", "file_search", "folder_size", "hash_generator", "help", "json_utility", "mouse_gestures", "notes", "omni_search", "paste_sequence", "reddit", "regex_tester", "runescape_search", "settings", "timer", "todo", "unit_convert", "weather", "web_search", "wikipedia", "windows", "xml_toolkit", "youtube"]);
         let settings_help = catalog
             .command_help_providers
             .iter()

@@ -911,9 +911,55 @@ impl fmt::Debug for SequenceTarget {
 /// Immutable invocation inputs, captured before preflight takes focus. The
 /// optional origin supplies template variables, never a playback destination.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct SequenceInvocationContext {
+pub struct SequenceInvocationContext {
     snippet_context: SnippetInvocationContext,
     origin: Option<SequenceTarget>,
+}
+
+/// Capture protected inputs without exposing clipboard data or a playback handle.
+pub fn capture_protected_sequence_invocation(
+    source: crate::commands::ActivationSource,
+    root_visible: bool,
+    cached: Option<crate::active_window::ExternalForegroundWindow>,
+) -> Result<SequenceInvocationContext, String> {
+    capture_sequence_invocation(source, root_visible, cached)
+        .map_err(|error| error.message().to_owned())
+}
+
+pub(crate) fn capture_sequence_invocation(
+    source: crate::commands::ActivationSource,
+    root_visible: bool,
+    cached: Option<crate::active_window::ExternalForegroundWindow>,
+) -> Result<SequenceInvocationContext, SequencePreflightError> {
+    let timestamp = chrono::Local::now().fixed_offset();
+    let origin = select_sequence_origin_window(
+        source,
+        root_visible,
+        crate::active_window::observe_foreground_window(),
+        cached,
+    );
+    let target = origin
+        .map(|origin| SequenceTarget::from_external_window(origin, std::process::id()))
+        .transpose()?;
+    let clipboard_text = crate::actions::clipboard::get_text().ok();
+    Ok(SequenceInvocationContext::new(timestamp, clipboard_text, target))
+}
+
+pub(crate) fn select_sequence_origin_window(
+    source: crate::commands::ActivationSource,
+    root_visible: bool,
+    observed: crate::active_window::ForegroundWindowObservation,
+    cached: Option<crate::active_window::ExternalForegroundWindow>,
+) -> Option<crate::active_window::ExternalForegroundWindow> {
+    use crate::{active_window::ForegroundWindowObservation as Observation, commands::ActivationSource};
+    match observed {
+        Observation::External(window) => Some(window),
+        Observation::Launcher if root_visible && matches!(
+            source,
+            ActivationSource::Click | ActivationSource::Enter | ActivationSource::Dashboard | ActivationSource::Hotkey
+        ) => cached,
+        Observation::Launcher | Observation::Unavailable => None,
+    }
 }
 
 impl SequenceInvocationContext {

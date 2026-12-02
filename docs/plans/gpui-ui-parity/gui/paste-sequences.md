@@ -13,4 +13,8 @@ Select `search_actions_contain_only_stable_ids_and_command_opens_editor`, `paste
 
 ## Shared saved catalog
 
-The existing SequenceStore supplies the ordered revision, stable IDs, names and step counts for the stock saved list. Selecting a row resolves its ID in the owner snapshot before opening its draft. The catalog excludes step data, clipboard references and shortcut state. The next GPUI checkpoint uses this catalog through the ordinary checked Open route. [Matched Windows reference](../evidence/visual/paste-sequences/README.md)
+The existing SequenceStore supplies the ordered revision, stable IDs, names and step counts for both saved lists. Selecting a row resolves its ID in the owner snapshot before opening its draft. The catalog excludes step data, clipboard references and shortcut state. [Matched Windows reference](../evidence/visual/paste-sequences/README.md)
+
+## Checked GPUI authoring
+
+GPUI Open uses the shared saved catalog and keeps protected invocation context in the existing domain type. The checked editor supports literal authoring with canonical revision-checked saves, preserves existing bindings, and transfers the live draft, text selection and Undo history between attached and native hosts. The compact body scrolls independently of Save and Cancel. Preview, source pickers, shortcut authoring, Playback Settings and the active run controls remain open. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay)

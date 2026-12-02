@@ -19,6 +19,7 @@ pub(super) enum UtilityKind {
     PluginEditor,
     DashboardEditor,
     Settings,
+    PasteSequences,
     FileSearch,
     FolderSize,
     FileLock,

@@ -1,0 +1,1332 @@
+use super::*;
+use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme as _;
+use multi_launcher::paste_sequence::{
+    MAX_STEPS_PER_SEQUENCE, PASTE_SEQUENCES_FILE, PlaybackMode, SequenceDraft, SequenceId,
+    SequenceInvocationContext, SequenceSnapshot, SequenceStore, Step,
+};
+
+mod floating;
+mod transfer;
+pub(super) use floating::{
+    DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
+};
+
+const PROVIDER: &str = "paste_sequence";
+pub(super) const TOOL: &str = "paste-sequences";
+pub(super) const WAIT: &str = "Wait for Paste Sequences to finish saving or moving.";
+
+pub(super) fn opener(query: &str) -> Option<Action> {
+    use multi_launcher::common::strip_prefix_ci;
+    let query = query.trim();
+    let rest = strip_prefix_ci(query, "paste")?;
+    if !rest.is_empty()
+        && !(rest.starts_with(char::is_whitespace) && rest.trim().eq_ignore_ascii_case("open"))
+        && !rest.eq_ignore_ascii_case(":open")
+    {
+        return None;
+    }
+    Some(multi_launcher::plugins::paste_sequence::open_action())
+}
+
+pub(super) fn current_provider(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    enabled.is_none_or(|plugins| plugins.contains(PROVIDER))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, PROVIDER)
+        && opener(query).as_ref() == Some(action)
+        && matches!(
+            parse_action(action),
+            Ok(Command::PasteSequence(
+                multi_launcher::commands::PasteSequenceCommand::Open
+            ))
+        )
+}
+
+pub(super) struct OpenPlugin;
+impl multi_launcher::plugin::Plugin for OpenPlugin {
+    fn name(&self) -> &str {
+        PROVIDER
+    }
+    fn description(&self) -> &str {
+        "Create and manage paste sequences"
+    }
+    fn capabilities(&self) -> &[&str] {
+        &["search"]
+    }
+    fn query_prefixes(&self) -> &[&str] {
+        &["paste", "paste:open"]
+    }
+    fn search(&self, query: &str) -> Vec<Action> {
+        opener(query).into_iter().collect()
+    }
+    fn commands(&self) -> Vec<Action> {
+        vec![Action {
+            label: "paste".into(),
+            desc: "Paste Sequences".into(),
+            action: "query:paste".into(),
+            args: None,
+        }]
+    }
+}
+
+enum StepEditor {
+    Literal(Entity<TextareaState>),
+    Reference(Step),
+}
+struct DraftEditor {
+    source: SequenceDraft,
+    name: Entity<InputState>,
+    delay: Entity<InputState>,
+    steps: Vec<(u64, StepEditor)>,
+    next_step: u64,
+    selected: Option<u64>,
+}
+
+enum AuthoringChange {
+    Save(SequenceDraft),
+    Remove(SequenceId),
+}
+
+fn prepare_authoring_change(
+    current: &SequenceSnapshot,
+    change: AuthoringChange,
+) -> Result<(SequenceSnapshot, Option<SequenceId>), String> {
+    let mut candidate = current.clone();
+    let selected = match change {
+        AuthoringChange::Save(draft) => {
+            let binding = draft
+                .id
+                .and_then(|id| current.sequence(id))
+                .and_then(|sequence| sequence.hotkey.as_ref());
+            if draft.hotkey.as_ref() != binding {
+                return Err(
+                    "Changing a start hotkey requires the playback shortcut editor.".into(),
+                );
+            }
+            Some(candidate.upsert(draft).map_err(|error| error.to_string())?)
+        }
+        AuthoringChange::Remove(id) => {
+            if current
+                .sequence(id)
+                .is_none_or(|sequence| sequence.hotkey.is_some())
+                || !candidate.remove(id)
+            {
+                return Err("This sequence changed or has a start hotkey.".into());
+            }
+            None
+        }
+    };
+    Ok((candidate, selected))
+}
+
+impl DraftEditor {
+    fn new(
+        draft: SequenceDraft,
+        window: &mut Window,
+        cx: &mut Context<PasteSequencesView>,
+    ) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(draft.name.clone()));
+        let delay =
+            cx.new(|cx| InputState::new(window, cx).default_value(draft.delay_ms.to_string()));
+        let mut editor = Self {
+            source: draft,
+            name,
+            delay,
+            steps: Vec::new(),
+            next_step: 0,
+            selected: None,
+        };
+        for step in std::mem::take(&mut editor.source.steps) {
+            editor.add_step(step, window, cx);
+        }
+        editor.selected = None;
+        editor
+    }
+
+    fn add_step(&mut self, step: Step, window: &mut Window, cx: &mut Context<PasteSequencesView>) {
+        self.next_step += 1;
+        self.selected = Some(self.next_step);
+        let editor = match step {
+            Step::LiteralText { text } => StepEditor::Literal(cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 5)
+                    .default_value(text)
+            })),
+            reference => StepEditor::Reference(reference),
+        };
+        self.steps.push((self.next_step, editor));
+    }
+
+    fn compose(&self, cx: &App) -> Result<SequenceDraft, String> {
+        let mut draft = self.source.clone();
+        draft.name = self.name.read(cx).value().to_string();
+        draft.delay_ms = self
+            .delay
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .map_err(|_| "Enter a whole number of milliseconds for the delay.".to_owned())?;
+        draft.steps = self
+            .steps
+            .iter()
+            .map(|(_, step)| match step {
+                StepEditor::Literal(input) => Step::LiteralText {
+                    text: input.read(cx).value().to_string(),
+                },
+                StepEditor::Reference(step) => step.clone(),
+            })
+            .collect();
+        Ok(draft)
+    }
+
+    fn index(&self, key: u64) -> Option<usize> {
+        self.steps.iter().position(|(id, _)| *id == key)
+    }
+    fn move_selected(&mut self, delta: isize) {
+        let Some(index) = self.selected.and_then(|id| self.index(id)) else {
+            return;
+        };
+        if let Some(next) = index
+            .checked_add_signed(delta)
+            .filter(|&next| next < self.steps.len())
+        {
+            self.steps.swap(index, next);
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some(index) = self.index(key) {
+            self.steps.remove(index);
+            if self.selected == Some(key) {
+                self.selected = None;
+            }
+        }
+    }
+}
+
+pub(super) struct PasteSequencesView {
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    admission: Arc<RestartAdmission>,
+    owner: utility_mount::MountOwner,
+    mount: utility_mount::MountReceipt,
+    pub(super) open: bool,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    focus: FocusHandle,
+    title_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    collapsed: bool,
+    outer_scroll: ScrollHandle,
+    pending_scroll: Option<Point<Pixels>>,
+    restore_focus: Option<FocusHandle>,
+    last_editor_focus: Option<FocusHandle>,
+    editor_host: WindowId,
+    transfer: Option<transfer::Transfer>,
+    _invocation: Option<SequenceInvocationContext>,
+    snapshot: Option<SequenceSnapshot>,
+    draft: DraftEditor,
+    pending_write: Option<Arc<()>>,
+    reset_after_removal: bool,
+    status: Option<String>,
+    pub(super) presentation_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
+    remove_confirmation: Option<SequenceId>,
+}
+
+impl PasteSequencesView {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        native: Option<NativeWindow>,
+        invocation: SequenceInvocationContext,
+        loaded: Result<SequenceSnapshot, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let (snapshot, status) = match loaded {
+            Ok(s) => (Some(s), None),
+            Err(e) => (None, Some(e)),
+        };
+        Self {
+            root,
+            host: window.window_handle(),
+            native,
+            admission,
+            owner,
+            mount,
+            open: true,
+            popout: false,
+            rehosting: false,
+            focus: cx.focus_handle(),
+            title_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            collapsed: false,
+            outer_scroll: ScrollHandle::new(),
+            pending_scroll: None,
+            restore_focus: None,
+            last_editor_focus: None,
+            editor_host: window.window_handle().window_id(),
+            transfer: None,
+            _invocation: Some(invocation),
+            snapshot,
+            pending_write: None,
+            reset_after_removal: false,
+            status,
+            draft: DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx),
+            presentation_error: None,
+            geometry_error: None,
+            remove_confirmation: None,
+        }
+    }
+
+    pub(super) fn receipt(&self) -> utility_mount::MountReceipt {
+        self.mount.clone()
+    }
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            && (self.focus.contains_focused(window, cx)
+                || (!self.popout
+                    && (self.title_focus.contains_focused(window, cx)
+                        || self.resize_focus.is_focused(window))))
+    }
+    fn live(&self, receipt: &utility_mount::MountReceipt, window: &Window) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && self.mount.matches(receipt)
+            && !self.rehosting
+            && !self.busy()
+            && !self.reset_after_removal
+            && !self.admission.is_fenced()
+    }
+    pub(super) fn replace(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.title_focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.pending_write.is_some()
+    }
+    pub(super) fn fenced(&self) -> bool {
+        self.admission.is_fenced()
+    }
+    pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.open = false;
+        self._invocation.take();
+        self.owner.retire();
+        cx.notify();
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_host != window.window_handle().window_id() {
+            return;
+        }
+        if let Some(offset) = self.pending_scroll.take() {
+            self.outer_scroll.set_offset(offset);
+        }
+        if let Some(focus) = self.restore_focus.take() {
+            focus.focus(window, cx);
+        } else if !self.owns_focus(window, cx) {
+            if self.collapsed && !self.popout {
+                self.title_focus.focus(window, cx);
+            } else {
+                self.draft.name.focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn focus_dock_frame(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.mounted(window.window_handle().window_id(), false) {
+            return false;
+        }
+        self.title_focus.focus(window, cx);
+        self.title_focus.is_focused(window)
+    }
+
+    pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
+        if self.busy()
+            || self.rehosting
+            || self.popout == popout
+            || self.fenced()
+            || !self.mount.is_current()
+        {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let visibility_revision = root
+            .read(cx)
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source,
+            foreground_authorized: native_window_is_valid(source)
+                && current_foreground_identity() == Some(source.identity),
+            visibility_revision,
+        });
+        self.pending_scroll = Some(self.outer_scroll.offset());
+        self.rehosting = true;
+        let source = self.receipt();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_paste_sequences_rehost(popout, gesture, source, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live(&self.mount, window) {
+            return;
+        }
+        if self.popout {
+            let _ = self
+                .root
+                .update(cx, |root, cx| root.drain_paste_sequences_geometry(cx, true));
+            self.shutdown(cx);
+            window.remove_window();
+        } else {
+            self.shutdown(cx);
+            let _ = self.root.update(cx, |root, cx| {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                root.query.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        }
+    }
+
+    fn select(
+        &mut self,
+        id: SequenceId,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sequence) = self
+            .snapshot
+            .as_ref()
+            .filter(|s| s.revision() == revision)
+            .and_then(|s| s.sequence(id))
+        else {
+            return;
+        };
+        self.draft = DraftEditor::new(SequenceDraft::from_sequence(sequence), window, cx);
+        self.last_editor_focus = None;
+        self.restore_focus = None;
+        self.remove_confirmation = None;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn commit(&mut self, remove: Option<SequenceId>, cx: &mut Context<Self>) {
+        let Some(current) = self.snapshot.as_ref() else {
+            return;
+        };
+        let change = remove.map_or_else(
+            || self.draft.compose(cx).map(AuthoringChange::Save),
+            |id| Ok(AuthoringChange::Remove(id)),
+        );
+        let (mut candidate, selected) =
+            match change.and_then(|change| prepare_authoring_change(current, change)) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    self.status = Some(error);
+                    cx.notify();
+                    return;
+                }
+            };
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let operation = Arc::new(());
+        self.pending_write = Some(operation.clone());
+        self.remove_confirmation = None;
+        let mount = self.receipt();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = SequenceStore::new(PASTE_SEQUENCES_FILE);
+                    store
+                        .commit(&mut candidate)
+                        .map(|_| candidate)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if !view
+                    .pending_write
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &operation))
+                {
+                    return;
+                }
+                view.pending_write = None;
+                let live = view.open && view.mount.matches(&mount) && mount.is_current();
+                match result {
+                    Ok(snapshot) => {
+                        view.snapshot = Some(snapshot);
+                        if live {
+                            if let Some(id) = selected {
+                                // Keep the same editor entities and undo state after Save.
+                                view.draft.source.id = Some(id);
+                            } else {
+                                view.reset_after_removal = true;
+                            }
+                            view.status = Some(
+                                if selected.is_some() {
+                                    "Sequence saved."
+                                } else {
+                                    "Sequence removed."
+                                }
+                                .into(),
+                            );
+                        }
+                    }
+                    Err(error) if live => view.status = Some(error),
+                    Err(_) => {}
+                }
+                drop(permit);
+                let _ = view.root.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl RootWindow {
+    fn reveal_paste_sequences_popup(&mut self, cx: &mut Context<Self>) {
+        let (Some(popup), Some(view), Some(root_native)) = (
+            &self.paste_sequences_popup,
+            &self.paste_sequences,
+            self.native_window,
+        ) else {
+            return;
+        };
+        let Some(native) = popup.native else {
+            return;
+        };
+        if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let handle = popup.window;
+        let view = view.clone();
+        let mount = view.read(cx).receipt();
+        let worker_mount = mount.clone();
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let command_epoch = self.search_command_epoch;
+        let epoch = self.search_command_epoch_signal.clone();
+        let admission = self.restart_admission.clone();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let activated = cx
+                .background_executor()
+                .spawn(async move {
+                    activate_for_secondary_window_if(
+                        &epoch,
+                        command_epoch,
+                        native,
+                        Some(root_native.identity),
+                        &|| {
+                            worker_mount.is_current()
+                                && !admission.is_fenced()
+                                && json_utility::native_host_current(
+                                    &visibility,
+                                    revision,
+                                    Some(root_native),
+                                    false,
+                                )
+                        },
+                    )
+                })
+                .await;
+            if activated && current_foreground_identity() == Some(native.identity) {
+                let _ = update_kit_window_content(handle, &view, cx, |view, window, cx| {
+                    if view.live(&mount, window) {
+                        view.focus_host(window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn open_paste_sequences(
+        &mut self,
+        source: ActivationSource,
+        query: String,
+        generation: u64,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .paste_sequences
+            .as_ref()
+            .is_some_and(|view| view.read(cx).open)
+        {
+            if self.paste_sequences_popup.is_some() {
+                self.reveal_paste_sequences_popup(cx);
+            } else {
+                self.raise_paste_sequences_workspace(window, cx);
+            }
+            return;
+        }
+        if self
+            .paste_sequences
+            .as_ref()
+            .is_some_and(|view| view.read(cx).busy())
+        {
+            self.launcher_search_error = Some(WAIT.into());
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let visibility = self.root_visibility.clone();
+        let visibility_revision = visibility.request_revision.load(Ordering::Acquire);
+        let origin = visibility.snippet_origin.lock().ok().and_then(|value| {
+            value
+                .as_ref()
+                .filter(|(issued, _)| *issued == visibility_revision)
+                .map(|(_, window)| window.clone())
+        });
+        let native = self.native_window;
+        cx.spawn_in(window, async move |root, cx| {
+            let is_current = |root: &RootWindow, window: &Window, cx: &App| {
+                !root.restart_admission.is_fenced()
+                    && root.search_command_epoch == epoch
+                    && root.launcher_results.generation == generation
+                    && root.query.read(cx).value().as_str() == query
+                    && root.native_window == native
+                    && window.is_window_active()
+                    && json_utility::native_host_current(
+                        &visibility,
+                        visibility_revision,
+                        native,
+                        false,
+                    )
+                    && native
+                        .is_none_or(|native| current_foreground_identity() == Some(native.identity))
+                    && !root
+                        .plugin_membership_pending
+                        .is_some_and(|plugin| plugin.id() == PROVIDER)
+                    && !root.paste_sequences.as_ref().is_some_and(|view| {
+                        let view = view.read(cx);
+                        view.open || view.busy()
+                    })
+                    && opener(&query).is_some_and(|action| {
+                        current_provider(
+                            &query,
+                            &action,
+                            root.enabled_plugins.as_ref(),
+                            root.enabled_capabilities.as_ref(),
+                        )
+                    })
+            };
+            if !root
+                .update_in(cx, |root, window, cx| is_current(root, window, cx))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            // WinRT can dispatch window messages while reading. Keep the accepting
+            // UI apartment, with all GPUI app and window leases released.
+            let invocation =
+                match multi_launcher::paste_sequence::capture_protected_sequence_invocation(
+                    source, true, origin,
+                ) {
+                    Ok(invocation) => invocation,
+                    Err(error) => {
+                        let _ = root.update_in(cx, |root, window, cx| {
+                            if is_current(root, window, cx) {
+                                root.launcher_search_error = Some(error);
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                };
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    SequenceStore::new(PASTE_SEQUENCES_FILE)
+                        .load()
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                if !is_current(root, window, cx) {
+                    return;
+                }
+                let weak = cx.weak_entity();
+                let admission = root.restart_admission.clone();
+                let view = cx.new(|cx| {
+                    PasteSequencesView::new(weak, admission, native, invocation, loaded, window, cx)
+                });
+                root.paste_sequences = Some(view.clone());
+                root.raise_paste_sequences_workspace(window, cx);
+                if UtilityToolKey::parse(TOOL).ok().is_some_and(|key| {
+                    root.utility_presentations.preference(key)
+                        == Some(multi_launcher::settings::RememberedPresentation::Popout)
+                }) {
+                    let mount = view.read(cx).receipt();
+                    let host = window.window_handle().window_id();
+                    cx.defer(move |cx| {
+                        view.update(cx, |view, cx| {
+                            if view.mounted(host, false) && view.mount.matches(&mount) {
+                                view.request_rehost(true, cx);
+                            }
+                        });
+                    });
+                }
+                cx.notify();
+            });
+            drop(permit);
+        })
+        .detach();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EditorIntent {
+    New,
+    Select(SequenceId, u64),
+    Mode(PlaybackMode),
+    Add,
+    ChooseStep(u64),
+    Move(isize),
+    RemoveStep(u64),
+    AskRemove(SequenceId),
+    Keep,
+    ConfirmRemove(SequenceId),
+    Save,
+    Cancel,
+    Rehost,
+}
+
+impl PasteSequencesView {
+    fn apply_intent(&mut self, intent: EditorIntent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            EditorIntent::New => {
+                self.draft =
+                    DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
+                self.last_editor_focus = None;
+                self.restore_focus = None;
+                self.remove_confirmation = None;
+                self.draft.name.focus_handle(cx).focus(window, cx);
+            }
+            EditorIntent::Select(id, revision) => self.select(id, revision, window, cx),
+            EditorIntent::Mode(mode) => self.draft.source.mode = mode,
+            EditorIntent::Add if self.draft.steps.len() < MAX_STEPS_PER_SEQUENCE => {
+                self.draft.add_step(
+                    Step::LiteralText {
+                        text: String::new(),
+                    },
+                    window,
+                    cx,
+                );
+                if let Some((_, StepEditor::Literal(field))) = self.draft.steps.last() {
+                    field.focus_handle(cx).focus(window, cx);
+                }
+            }
+            EditorIntent::Add => {}
+            EditorIntent::ChooseStep(id) if self.draft.index(id).is_some() => {
+                self.draft.selected = Some(id)
+            }
+            EditorIntent::ChooseStep(_) => {}
+            EditorIntent::Move(offset) => self.draft.move_selected(offset),
+            EditorIntent::RemoveStep(id) => self.draft.remove(id),
+            EditorIntent::AskRemove(id) if self.draft.source.id == Some(id) => {
+                self.remove_confirmation = Some(id)
+            }
+            EditorIntent::AskRemove(_) => {}
+            EditorIntent::Keep => self.remove_confirmation = None,
+            EditorIntent::ConfirmRemove(id) if self.remove_confirmation == Some(id) => {
+                self.commit(Some(id), cx)
+            }
+            EditorIntent::ConfirmRemove(_) => {}
+            EditorIntent::Save => self.commit(None, cx),
+            EditorIntent::Cancel => self.close(window, cx),
+            EditorIntent::Rehost => {
+                self.restore_focus = window.focused(cx).filter(|focus| {
+                    self.draft.name.focus_handle(cx) == *focus
+                        || self.draft.delay.focus_handle(cx) == *focus
+                        || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == *focus))
+                }).or_else(|| self.last_editor_focus.clone());
+                self.request_rehost(!self.popout, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    #[inline(never)]
+    fn button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        disabled: bool,
+        intent: EditorIntent,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let receipt = self.receipt();
+        let draft = self.draft.name.entity_id();
+        Button::new(id)
+            .label(label)
+            .tab_stop(true)
+            .disabled(disabled || self.busy() || self.rehosting)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.live(&receipt, window) && view.draft.name.entity_id() == draft {
+                    view.apply_intent(intent, window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn catalog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let catalog = self
+            .snapshot
+            .as_ref()
+            .map(SequenceSnapshot::saved_sequence_catalog);
+        let saved_id = self.draft.source.id;
+        let new = self.button(
+            "paste-new",
+            "New",
+            self.snapshot.is_none(),
+            EditorIntent::New,
+            cx,
+        );
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Saved sequences"))
+            .child(new);
+        if let Some(id) = saved_id {
+            let protected = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.sequence(id))
+                .is_none_or(|s| s.hotkey.is_some());
+            header = header.child(self.button(
+                "paste-remove-saved",
+                "Remove Saved",
+                protected,
+                EditorIntent::AskRemove(id),
+                cx,
+            ));
+        }
+        let mut rows = div()
+            .id("paste-saved-rows")
+            .flex()
+            .flex_col()
+            .items_start()
+            .max_h(px(118.0))
+            .overflow_y_scroll();
+        if let Some(catalog) = catalog {
+            if catalog.sequences.is_empty() {
+                rows = rows.child(Label::new("No saved sequences yet."));
+            }
+            for row in catalog.sequences {
+                let description = format!("{}  ·  {} steps", row.name, row.step_count);
+                let receipt = self.receipt();
+                let id = row.id;
+                let revision = catalog.revision;
+                rows = rows.child(
+                    Button::new(("paste-saved", id.get() as usize))
+                        .label(description)
+                        .tab_stop(true)
+                        .selected(saved_id == Some(id))
+                        .disabled(self.busy() || self.rehosting)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if view.live(&receipt, window) {
+                                view.apply_intent(EditorIntent::Select(id, revision), window, cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(header.into_any_element())
+            .child(rows.into_any_element());
+        if let Some(id) = self.remove_confirmation {
+            let confirm = self.button(
+                "paste-confirm-remove",
+                "Confirm Remove",
+                false,
+                EditorIntent::ConfirmRemove(id),
+                cx,
+            );
+            let keep = self.button("paste-keep", "Keep", false, EditorIntent::Keep, cx);
+            group = group.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Remove saved sequence?"))
+                    .child(confirm)
+                    .child(keep)
+                    .into_any_element(),
+            );
+        }
+        group.into_any_element()
+    }
+
+    #[inline(never)]
+    fn fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        let locked = self.busy() || self.rehosting || self.snapshot.is_none();
+        let shortcut = self
+            .draft
+            .source
+            .hotkey
+            .as_ref()
+            .map(|key| key.as_str())
+            .unwrap_or("None")
+            .to_owned();
+        let mut modes = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(Label::new("Playback"));
+        for (id, label, mode) in [
+            ("paste-mode-auto", "Automatic", PlaybackMode::Automatic),
+            (
+                "paste-mode-manual",
+                "Manual advance",
+                PlaybackMode::ManualAdvance,
+            ),
+            (
+                "paste-mode-paste",
+                "Paste-to-Advance (Ctrl+V)",
+                PlaybackMode::PasteToAdvance,
+            ),
+        ] {
+            let active = self.draft.source.mode == mode;
+            let receipt = self.receipt();
+            let draft = self.draft.name.entity_id();
+            modes = modes.child(
+                Button::new(id)
+                    .label(label)
+                    .tab_stop(true)
+                    .selected(active)
+                    .disabled(locked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.live(&receipt, window) && view.draft.name.entity_id() == draft {
+                            view.apply_intent(EditorIntent::Mode(mode), window, cx);
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let name = Input::new(&self.draft.name)
+            .aria_label("Name")
+            .readonly(locked)
+            .into_any_element();
+        let delay = Input::new(&self.draft.delay)
+            .aria_label("Delay between steps")
+            .readonly(locked || self.draft.source.mode == PlaybackMode::PasteToAdvance)
+            .into_any_element();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Name"))
+                    .child(div().w(px(280.0)).child(name))
+                    .into_any_element(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Optional start hotkey"))
+                    .child(Label::new(shortcut))
+                    .into_any_element(),
+            )
+            .child(modes.into_any_element())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Delay between steps"))
+                    .child(div().w(px(100.0)).child(delay))
+                    .child(Label::new("ms"))
+                    .into_any_element(),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn step_tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let index = self.draft.selected.and_then(|key| self.draft.index(key));
+        let unavailable = self.snapshot.is_none();
+        let add = self.button(
+            "paste-add-text",
+            "Add Temporary Text",
+            unavailable || self.draft.steps.len() >= MAX_STEPS_PER_SEQUENCE,
+            EditorIntent::Add,
+            cx,
+        );
+        let up = self.button(
+            "paste-move-up",
+            "Move Up",
+            unavailable || index.is_none_or(|i| i == 0),
+            EditorIntent::Move(-1),
+            cx,
+        );
+        let down = self.button(
+            "paste-move-down",
+            "Move Down",
+            unavailable || index.is_none_or(|i| i + 1 == self.draft.steps.len()),
+            EditorIntent::Move(1),
+            cx,
+        );
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(add)
+            .child(up)
+            .child(down);
+        if let Some(key) = self.draft.selected {
+            row = row.child(self.button(
+                "paste-remove-step",
+                "Remove",
+                unavailable,
+                EditorIntent::RemoveStep(key),
+                cx,
+            ));
+        }
+        row.into_any_element()
+    }
+
+    #[inline(never)]
+    fn step_row(
+        &self,
+        index: usize,
+        id: u64,
+        editor: &StepEditor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (kind, field) = match editor {
+            StepEditor::Literal(field) => (
+                "Temporary text · saved sequences store this text in plaintext",
+                Some(
+                    Textarea::new(field)
+                        .aria_label(format!("Step {} temporary text", index + 1))
+                        .readonly(self.busy() || self.rehosting)
+                        .into_any_element(),
+                ),
+            ),
+            StepEditor::Reference(Step::SnippetRef { .. }) => ("Snippet reference", None),
+            StepEditor::Reference(_) => ("Clipboard history reference", None),
+        };
+        let choice = self.button(
+            ("paste-step-select", id as usize),
+            format!("{}.", index + 1),
+            false,
+            EditorIntent::ChooseStep(id),
+            cx,
+        );
+        let remove = self.button(
+            ("paste-step-remove", id as usize),
+            "Remove",
+            false,
+            EditorIntent::RemoveStep(id),
+            cx,
+        );
+        div()
+            .id(("paste-step", id as usize))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(choice)
+                    .child(Label::new(kind))
+                    .child(remove)
+                    .into_any_element(),
+            )
+            .children(field)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn steps(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut group = div()
+            .id("paste-ordered-steps")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Ordered steps"));
+        for (index, (id, step)) in self.draft.steps.iter().enumerate() {
+            group = group.child(self.step_row(index, *id, step, cx));
+        }
+        if self.draft.steps.is_empty() {
+            group = group.child(Label::new("Add at least one step."));
+        }
+        group.into_any_element()
+    }
+
+    #[inline(never)]
+    fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let save = self.button(
+            "paste-save",
+            "Save",
+            self.snapshot.is_none(),
+            EditorIntent::Save,
+            cx,
+        );
+        let cancel = self.button(
+            "paste-cancel-editor",
+            "Cancel Editor",
+            false,
+            EditorIntent::Cancel,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(save)
+                    .child(cancel)
+                    .into_any_element(),
+            )
+            .children(
+                self.status
+                    .as_ref()
+                    .map(|message| Label::new(message.clone())),
+            )
+            .children(
+                self.presentation_error
+                    .as_ref()
+                    .map(|message| Label::new(message.clone())),
+            )
+            .children(
+                self.geometry_error
+                    .as_ref()
+                    .map(|message| Label::new(message.clone())),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for PasteSequencesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.mounted(window.window_handle().window_id(), self.popout)
+            || self.editor_host != window.window_handle().window_id()
+        {
+            return Empty.into_any_element();
+        }
+        if std::mem::take(&mut self.reset_after_removal) {
+            self.draft = DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
+            self.last_editor_focus = None;
+            self.restore_focus = None;
+        }
+        if let Some(focus) = window.focused(cx) {
+            if self.draft.name.focus_handle(cx) == focus || self.draft.delay.focus_handle(cx) == focus
+                || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == focus))
+            {
+                self.last_editor_focus = Some(focus);
+            }
+        }
+        let receipt = self.receipt();
+        let rehost = self.button(
+            "paste-rehost",
+            if self.popout { "Dock" } else { "Pop Out" },
+            false,
+            EditorIntent::Rehost,
+            cx,
+        );
+        let scroll = div()
+            .id("paste-editor-scroll")
+            .flex()
+            .flex_col()
+            .min_h(px(0.0))
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.outer_scroll)
+            .gap_2()
+            .child(self.catalog(cx))
+            .child(self.fields(cx))
+            .child(self.step_tools(cx))
+            .child(self.steps(cx))
+            .into_any_element();
+        let footer = self.footer(cx);
+        div()
+            .id("paste-sequences-editor")
+            .track_focus(&self.focus)
+            .size_full()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if !event.is_held
+                    && event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && view.owns_focus(window, cx)
+                    && view.live(&receipt, window)
+                {
+                    if view.remove_confirmation.take().is_none() {
+                        view.close(window, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .child(rehost)
+                    .into_any_element(),
+            )
+            .child(scroll)
+            .child(footer)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AuthoringChange, OpenPlugin, PROVIDER, current_provider, opener, prepare_authoring_change,
+    };
+    use multi_launcher::paste_sequence::{
+        PASTE_SEQUENCES_FILE, SequenceDraft, SequenceStore, Step,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn paste_authoring_open_routes_exclude_named_runs_and_forged_actions() {
+        use multi_launcher::plugin::{Plugin, search_filtered_plugins_with_origin};
+        let search = |query, enabled, capabilities| {
+            search_filtered_plugins_with_origin(
+                [&OpenPlugin as &dyn Plugin],
+                query,
+                enabled,
+                capabilities,
+            )
+        };
+        let disabled = HashSet::new();
+        let capabilities = HashMap::from([(PROVIDER.to_owned(), Vec::new())]);
+        for query in ["paste", " PASTE Open ", "paste:open"] {
+            let action = opener(query).unwrap();
+            assert!(current_provider(query, &action, None, None));
+            assert_eq!(
+                search(query, None, None),
+                vec![(PROVIDER.to_owned(), action.clone())]
+            );
+            assert!(search(query, Some(&disabled), None).is_empty());
+            assert!(search(query, None, Some(&capabilities)).is_empty());
+            assert!(!current_provider(
+                query,
+                &action,
+                Some(&HashSet::new()),
+                None
+            ));
+            let mut forged = action;
+            forged.args = Some("forged".to_owned());
+            assert!(!current_provider(query, &forged, None, None));
+        }
+        for query in ["paste Beta", "paste:run:2", "pasteopen"] {
+            assert!(opener(query).is_none());
+            assert!(search(query, None, None).is_empty());
+        }
+    }
+
+    #[test]
+    fn paste_authoring_preserves_bound_rows_and_refuses_stale_canonical_saves() {
+        use multi_launcher::paste_sequence::HotkeyChord;
+        let directory = tempfile::tempdir().unwrap();
+        let store = SequenceStore::new(directory.path().join(PASTE_SEQUENCES_FILE));
+        let mut current = store.load().unwrap();
+        let reference = Step::clipboard_history_reference("synthetic protected step");
+        let mut original = SequenceDraft::new("Original", vec![reference.clone()]);
+        original.hotkey = HotkeyChord::new("Ctrl+Shift+F12").ok();
+        assert!(original.hotkey.is_some());
+        let id = current.upsert(original).unwrap();
+        store.commit(&mut current).unwrap();
+
+        assert!(prepare_authoring_change(&current, AuthoringChange::Remove(id)).is_err());
+        let mut draft = SequenceDraft::from_sequence(current.sequence(id).unwrap());
+        let mut changed_binding = draft.clone();
+        changed_binding.hotkey = None;
+        assert!(
+            prepare_authoring_change(&current, AuthoringChange::Save(changed_binding)).is_err()
+        );
+        draft.name = "Renamed".into();
+        let (mut candidate, selected) =
+            prepare_authoring_change(&current, AuthoringChange::Save(draft)).unwrap();
+        assert_eq!(selected, Some(id));
+        assert_eq!(candidate.sequence(id).unwrap().steps, vec![reference]);
+        assert!(candidate.sequence(id).unwrap().hotkey.is_some());
+        current
+            .upsert(SequenceDraft::new(
+                "Another",
+                vec![Step::LiteralText {
+                    text: "Safe".into(),
+                }],
+            ))
+            .unwrap();
+        store.commit(&mut current).unwrap();
+        assert!(store.commit(&mut candidate).is_err());
+        assert_eq!(store.load().unwrap().sequence(id).unwrap().name, "Original");
+    }
+}

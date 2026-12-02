@@ -1,6 +1,6 @@
 # G21 — Paste Sequences, Mouse Gestures, and Hot Folder
 
-**Status: not started.** Checkpoints A–D are not started. Use the initiative's single branch. Keep egui as the no-argument default and GPUI as the opt-in native frontend.
+**Status: in progress.** The shared Paste Sequences catalog and checked native/attached authoring are available. The original A–D acceptance remains open. Use the initiative's single branch. Keep egui as the no-argument default and GPUI as the opt-in native frontend.
 
 ## Objective and dependencies
 
@@ -33,7 +33,7 @@ Hot Folder includes rule list, new/edit forms, root/destination pickers, filters
 
 ### G21-A — Establish explicit service/view boundaries
 
-**Status: not started.** **Owner:** G21 implementer; existing automation services own execution.
+**Status: in progress.** The shared sequence catalog and checked GPUI editor are available. The three-host completion criterion remains open. **Owner:** G21 implementer. Existing automation services own execution.
 
 **Work:** inventory every UI entry and settings callback; map draft, saved, acknowledged-runtime, and transient states; bind GPUI to existing service snapshots and typed intents.
 
@@ -47,7 +47,7 @@ Hot Folder includes rule list, new/edit forms, root/destination pickers, filters
 
 Project the existing `SequenceSnapshot` revision and ordered rows of stable `SequenceId`, name and step count in `src/paste_sequence.rs`. Preserve empty and load-error states. Keep `SequenceStore` as persistence owner. The projection excludes step bodies, protected clipboard content, prepared runs and shortcut state. In the existing egui `PasteSequenceDialog::saved_sequence_list`, render the lightweight rows and resolve an accepted ID against the owner snapshot before selecting it. Preserve directory reveal, native widget and Jump Mode identities, drafts and playback state.
 
-The real Open route captures the foreground origin and protected clipboard context before focusing the editor. The current GPUI startup returns before common plugin, invocation and playback owner construction. The first production GPUI host depends on shared routing and an owned protected capture boundary. Runtime status comes from actual playback and main's acknowledged `SequenceRoutePresentation`.
+The real Open route captures the foreground origin and protected clipboard context before focusing the editor. The retained GPUI host uses the shared capture boundary. Production playback ownership and its acknowledged `SequenceRoutePresentation` remain part of G21-B.
 
 Verify exact order, IDs, counts and exclusion of synthetic body data, then select `paste_saved_row_native_identity_survives_removal_of_an_earlier_row` and `search_actions_contain_only_stable_ids_and_command_opens_editor`. Use only a temporary data store and synthetic context with both Paste Sequence shortcut settings disabled before application construction. A1 ends when the actual egui list uses the projection, selection leaves playback idle and fixture bytes stay unchanged. G21-A still requires the three actual GPUI inspection hosts.
 
@@ -55,7 +55,9 @@ G21-A1 passed the locked build, three focused library cases and a Windows replay
 
 ### G21-B — Complete Paste Sequences
 
-**Status: not started.** **Owner:** GPUI sequence editor/pickers; shared playback remains authoritative.
+**Status: in progress.** Checked Open, saved draft selection, literal authoring, canonical persistence and retained host transfer passed matched Windows replay. Continue with authentic literal Preview, then source selection, prompts, settings and shared playback. [Authoring evidence](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay)
+
+**Owner:** GPUI sequence editor/pickers; shared playback remains authoritative.
 
 **Work:** implement every source, mode, preview, shortcut, status, settings, and cancellation path. Connect normal and Hotkey Directory entry points without overwriting an open draft.
 
