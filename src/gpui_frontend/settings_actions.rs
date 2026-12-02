@@ -641,6 +641,8 @@ impl ActionsSettings {
         if self.busy() || !self.mount.is_current() {
             return;
         }
+        // Playback can save before the Actions section renders its loaded duration.
+        self.sync_pending_control(window, cx);
         let (Some(baseline), Some(mut desired)) = (self.baseline.clone(), self.draft.clone())
         else {
             return;
