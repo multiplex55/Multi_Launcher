@@ -1,10 +1,11 @@
 //! Explicit playback for a frontend-owned application session.
 use super::admission::{ObservedPastePolicy, PasteAdmissionBridge, PhysicalPasteAdmission, SessionCapabilities, physical_paste_bridge};
 use super::playback::{
-    NativeSequencePlaybackPlatform, SequencePlaybackController, SequencePlaybackError,
+    NativeSequencePlaybackPlatform, PinnedNextGuard, SequencePlaybackController, SequencePlaybackError,
     SequencePlaybackPlatform, SequencePlaybackStatus, SequenceStartError, SessionInputLease,
 };
 use super::{PlaybackMode, PreparedSequenceRun};
+use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +26,7 @@ impl ExplicitPlaybackReady {
 
 /// Identity of one admitted run. Its cleanup retains the same receipt.
 #[derive(Clone)]
-pub struct ExplicitRunReceipt(Arc<()>, Option<SessionInputLease>, bool);
+pub struct ExplicitRunReceipt(Arc<()>, Option<SessionInputLease>, bool, Option<u64>);
 
 impl std::fmt::Debug for ExplicitRunReceipt {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,6 +35,9 @@ impl std::fmt::Debug for ExplicitRunReceipt {
 }
 
 impl ExplicitRunReceipt {
+    /// Use this generation when publishing the active run's observer scope.
+    pub fn shortcut_run(&self) -> Option<u64> { self.3 }
+
     pub fn owns_physical_notice(&self, owner: u64, generation: u64) -> bool {
         self.2 && self.owns_input_notice(owner, generation)
     }
@@ -103,6 +107,7 @@ pub struct ExplicitPlaybackSnapshot {
     pub step: Option<(usize, usize)>,
     /// A terminal run can still own a deadline that must be drained.
     pub pending: bool,
+    pub pinned_next: bool,
 }
 
 /// One facade belongs to the application session. The caller serializes
@@ -140,6 +145,7 @@ impl ExplicitPlayback {
             status,
             step: self.controller.current_step_number(),
             pending: self.controller.has_pending_cleanup(),
+            pinned_next: self.controller.pinned_next_pending(),
         }
     }
 
@@ -239,7 +245,8 @@ impl ExplicitPlayback {
                 message: error.message(),
             },
         };
-        let receipt = ExplicitRunReceipt(Arc::new(()), input_session, physical);
+        let shortcut_run = self.controller.started_run().map(|run| run.generation);
+        let receipt = ExplicitRunReceipt(Arc::new(()), input_session, physical, shortcut_run);
         self.receipt = Some(receipt.clone());
         ExplicitStart::Accepted {
             receipt,
@@ -289,6 +296,29 @@ impl ExplicitPlayback {
         self.controller
             .next(platform, now)
             .map_err(|error| error.message())
+    }
+
+    /// The root HWND owns the clipboard. The hook receipt owns the destination.
+    pub fn next_from_shortcut(
+        &mut self, receipt: &ExplicitRunReceipt, notice: PlaybackShortcutNotice,
+        bridge: Arc<PlaybackShortcutBridge>, clipboard_owner: NonZeroUsize,
+    ) -> Result<(), &'static str> {
+        if notice.shortcut != PlaybackShortcut::Next {
+            return Err("This shortcut does not advance playback.");
+        }
+        if !self.owns(receipt) || receipt.shortcut_run() != Some(notice.scope.run) {
+            bridge.refuse(notice);
+            return Err("This playback session is no longer current.");
+        }
+        self.controller.next_pinned(
+            notice.focus, PinnedNextGuard::Shortcut { notice, bridge },
+            &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())),
+        ).map_err(|error| error.message())
+    }
+
+    pub fn take_pinned_next_refusal(&mut self, receipt: &ExplicitRunReceipt) -> Option<&'static str> {
+        if self.receipt.as_ref() != Some(receipt) { return None; }
+        self.controller.take_pinned_next_refusal().map(SequencePlaybackError::message)
     }
 
     pub fn cancel(&mut self, receipt: &ExplicitRunReceipt, now: Instant) -> bool {

@@ -1,5 +1,6 @@
-use super::admission::{PasteAdmissionBridge, PhysicalPasteAdmission};
+use super::admission::{PasteAdmissionBridge, PasteFocus, PhysicalPasteAdmission};
 use super::{PlaybackMode, PreparedSequenceRun, SequenceTarget};
+use crate::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 mod paste_input;
@@ -88,6 +89,7 @@ pub(crate) trait SequencePlaybackPlatform {
 struct PlaybackSession {
     input_lease: Option<SessionInputLease>,
     physical_paste: Option<PendingPhysicalPaste>,
+    pinned_next: Option<PendingPinnedNext>,
     generation: u64,
     run: PreparedSequenceRun,
     next_step: usize,
@@ -95,6 +97,48 @@ struct PlaybackSession {
     next_step_at: Option<Instant>,
     cleanup_at: Option<Instant>,
     target_wait_deadline: Option<Instant>,
+}
+
+pub(crate) enum PinnedNextGuard {
+    Shortcut { notice: PlaybackShortcutNotice, bridge: Arc<PlaybackShortcutBridge> },
+    #[cfg(test)]
+    Fake(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl PinnedNextGuard {
+    fn same_edge(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shortcut { notice, bridge }, Self::Shortcut { notice: other_notice, bridge: other_bridge }) => {
+                notice == other_notice && Arc::ptr_eq(bridge, other_bridge)
+            }
+            #[cfg(test)]
+            (Self::Fake(current), Self::Fake(other)) => Arc::ptr_eq(current, other),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+
+    fn current(&self) -> bool {
+        match self {
+            Self::Shortcut { notice, bridge } => notice.shortcut == PlaybackShortcut::Next && bridge.is_current(*notice),
+            #[cfg(test)]
+            Self::Fake(current) => current.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn refuse(&self) {
+        match self {
+            Self::Shortcut { notice, bridge } if notice.shortcut == PlaybackShortcut::Next => { bridge.refuse(*notice); }
+            _ => {}
+        }
+    }
+}
+
+struct PendingPinnedNext {
+    target: SequenceTarget,
+    guard: PinnedNextGuard,
+    due: Instant,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +175,7 @@ pub(crate) struct SequencePlaybackController {
     status: SequencePlaybackStatus,
     prepared: Option<PreparedSequenceRun>,
     session: Option<PlaybackSession>,
+    pinned_next_refusal: Option<SequencePlaybackError>,
 }
 
 impl Default for SequencePlaybackController {
@@ -140,6 +185,7 @@ impl Default for SequencePlaybackController {
             status: SequencePlaybackStatus::Idle,
             prepared: None,
             session: None,
+            pinned_next_refusal: None,
         }
     }
 }
@@ -261,6 +307,7 @@ impl SequencePlaybackController {
             return Err(SequencePlaybackError::Busy);
         }
         self.generation = self.generation.wrapping_add(1);
+        self.pinned_next_refusal = None;
         self.status = SequencePlaybackStatus::Preparing;
         Ok(())
     }
@@ -329,6 +376,7 @@ impl SequencePlaybackController {
         self.session = Some(PlaybackSession {
             input_lease: None,
             physical_paste: None,
+            pinned_next: None,
             generation: self.generation,
             run,
             next_step: 0,
@@ -388,6 +436,9 @@ impl SequencePlaybackController {
         if session.next_step_at.is_some_and(|deadline| now < deadline) {
             return Err(SequencePlaybackError::TooSoon);
         }
+        if session.pinned_next.is_some() {
+            return Err(SequencePlaybackError::Busy);
+        }
         session.next_step_at = None;
         self.status = SequencePlaybackStatus::Running;
         if let Err(error) = self.paste_next_step(platform) {
@@ -397,7 +448,82 @@ impl SequencePlaybackController {
         Ok(())
     }
 
+    pub(crate) fn pinned_next_pending(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| session.pinned_next.is_some())
+    }
+
+    pub(crate) fn take_pinned_next_refusal(&mut self) -> Option<SequencePlaybackError> {
+        self.pinned_next_refusal.take()
+    }
+
+    /// An observer-triggered Next is tied to the original HWND, process and
+    /// thread, even while waiting for the shortcut modifiers to release.
+    pub(crate) fn next_pinned(
+        &mut self, focus: PasteFocus, guard: PinnedNextGuard,
+        platform: &mut impl SequencePlaybackPlatform,
+    ) -> Result<(), SequencePlaybackError> {
+        let now = platform.now();
+        if self.session.as_ref().and_then(|session| session.pinned_next.as_ref())
+            .is_some_and(|pending| pending.guard.same_edge(&guard))
+        {
+            return Err(SequencePlaybackError::InvalidState);
+        }
+        let target = (|| {
+            let session = self.session.as_ref().filter(|session| {
+                self.status == SequencePlaybackStatus::AwaitAdvance
+                    && session.generation == self.generation && session.pinned_next.is_none()
+            }).ok_or(SequencePlaybackError::InvalidState)?;
+            if session.next_step_at.is_some_and(|deadline| now < deadline) {
+                return Err(SequencePlaybackError::TooSoon);
+            }
+            SequenceTarget::from_external_window(crate::active_window::ExternalForegroundWindow {
+                hwnd: focus.hwnd, process_id: focus.process_id, thread_id: focus.thread_id, title: None,
+            }, std::process::id()).map_err(|_| SequencePlaybackError::InvalidTarget)
+        })();
+        let target = match target {
+            Ok(target) => target,
+            Err(error) => { guard.refuse(); return Err(error); }
+        };
+        self.pinned_next_refusal = None;
+        if let Some(session) = &mut self.session { session.next_step_at = None; }
+        self.advance_pinned(PendingPinnedNext { target, guard, due: now, deadline: now + TARGET_WAIT_LIMIT }, platform)
+    }
+
+    fn advance_pinned(&mut self, mut pending: PendingPinnedNext, platform: &mut impl SequencePlaybackPlatform) -> Result<(), SequencePlaybackError> {
+        let now = platform.now();
+        let valid = || pending.guard.current() && self.session.as_ref().is_some_and(|session| {
+            session.input_lease.as_ref().is_none_or(|lease| lease.bridge.session_execution_valid(lease.owner, lease.generation))
+        });
+        let checked = if !valid() {
+            Err(SequencePlaybackError::InvalidState)
+        } else if now >= pending.deadline {
+            Err(SequencePlaybackError::FocusChanged)
+        } else {
+            Self::ensure_observed_target(platform, &pending.target)
+        };
+        if let Err(error) = checked {
+            pending.guard.refuse();
+            return Err(error);
+        }
+        if !platform.input_is_eligible() {
+            pending.due = (now + TARGET_RETRY_INTERVAL).min(pending.deadline);
+            if let Some(session) = &mut self.session { session.pinned_next = Some(pending); }
+            return Ok(());
+        }
+        let mut effect_attempted = false;
+        let result = self.paste_step_guarded(platform, &pending.target, None, || pending.guard.current(), Some(pending.deadline), &mut effect_attempted);
+        if let Err(error) = result {
+            if effect_attempted {
+                self.fail(error, platform.now());
+            } else {
+                pending.guard.refuse();
+            }
+        }
+        result
+    }
+
     pub(crate) fn cancel(&mut self, now: Instant) {
+        self.pinned_next_refusal = None;
         if let Some(lease) = self
             .session
             .as_ref()
@@ -425,6 +551,7 @@ impl SequencePlaybackController {
                 self.generation = self.generation.wrapping_add(1);
                 if let Some(session) = self.session.as_mut() {
                     session.next_step_at = None;
+                    session.pinned_next = None;
                     if let Some(cleanup_at) = Self::safe_cleanup_deadline(session, now) {
                         session.cleanup_at = Some(cleanup_at);
                     } else {
@@ -447,6 +574,14 @@ impl SequencePlaybackController {
         now: Instant,
     ) -> Option<Duration> {
         let now = now.max(platform.now());
+        if self.status == SequencePlaybackStatus::AwaitAdvance
+            && let Some(session) = &mut self.session
+            && session.pinned_next.as_ref().is_some_and(|pending| pending.due <= now)
+            && let Some(pending) = session.pinned_next.take()
+            && let Err(error) = self.advance_pinned(pending, platform)
+        {
+            self.pinned_next_refusal = Some(error);
+        }
         if self.status == SequencePlaybackStatus::Running
             && self
                 .session
@@ -505,6 +640,7 @@ impl SequencePlaybackController {
                 [
                     session.next_step_at,
                     session.cleanup_at,
+                    session.pinned_next.as_ref().map(|pending| pending.due),
                     session
                         .physical_paste
                         .as_ref()
@@ -612,12 +748,25 @@ impl SequencePlaybackController {
         target: &SequenceTarget,
         physical: Option<(&PhysicalPasteAdmission, &Arc<PasteAdmissionBridge>)>,
     ) -> Result<(), SequencePlaybackError> {
+        let mut effect_attempted = false;
+        self.paste_step_guarded(platform, target, physical, || true, None, &mut effect_attempted)
+    }
+
+    fn paste_step_guarded(
+        &mut self,
+        platform: &mut impl SequencePlaybackPlatform,
+        target: &SequenceTarget,
+        physical: Option<(&PhysicalPasteAdmission, &Arc<PasteAdmissionBridge>)>,
+        current: impl Fn() -> bool,
+        deadline: Option<Instant>,
+        effect_attempted: &mut bool,
+    ) -> Result<(), SequencePlaybackError> {
         let input_lease = self
             .session
             .as_ref()
             .and_then(|session| session.input_lease.clone());
         let check_lease = || {
-            if physical.is_none_or(|(admission, bridge)| bridge.valid(admission))
+            if current() && physical.is_none_or(|(admission, bridge)| bridge.valid(admission))
                 && input_lease.as_ref().is_none_or(|lease| {
                     lease
                         .bridge
@@ -630,7 +779,7 @@ impl SequencePlaybackController {
             }
         };
         check_lease()?;
-        Self::ensure_target(platform, target)?;
+        if deadline.is_none() { Self::ensure_target(platform, target)?; }
         let text = {
             let session = self
                 .session
@@ -643,7 +792,10 @@ impl SequencePlaybackController {
                 .to_owned()
         };
 
+        if deadline.is_some() { Self::ensure_target(platform, target)?; }
         check_lease()?;
+        if deadline.is_some_and(|deadline| platform.now() >= deadline) { return Err(SequencePlaybackError::FocusChanged); }
+        *effect_attempted = true;
         platform.publish_text(&text)?;
         let published_at = platform.now();
         if let Some(session) = self.session.as_mut() {
@@ -655,6 +807,7 @@ impl SequencePlaybackController {
         // launcher or unrelated foreground transition after publication fails.
         Self::ensure_target(platform, target)?;
         check_lease()?;
+        if deadline.is_some_and(|deadline| platform.now() >= deadline) { return Err(SequencePlaybackError::FocusChanged); }
         let input_result = platform.paste_chord();
         let pasted_at = platform.now();
 
@@ -738,6 +891,13 @@ impl SequencePlaybackController {
         if !platform.input_is_eligible() {
             return Err(SequencePlaybackError::InputRejected);
         }
+        Self::ensure_observed_target(platform, target)
+    }
+
+    fn ensure_observed_target(
+        platform: &mut impl SequencePlaybackPlatform,
+        target: &SequenceTarget,
+    ) -> Result<(), SequencePlaybackError> {
         match platform.observe_target(target) {
             TargetObservation::Target {
                 password_control: true,
@@ -813,6 +973,109 @@ mod tests {
     use crate::plugins::snippets::{SnippetEntry, SnippetFieldDefinition};
     use chrono::DateTime;
     use std::time::{Duration, Instant};
+
+    fn pinned_fixture() -> (SequencePlaybackController, FakePlatform, crate::paste_sequence::admission::PasteFocus) {
+        let mut controller = ready_controller(prepared_run(PlaybackMode::ManualAdvance, 250, &["first", "second"]));
+        let mut platform = FakePlatform::at(Instant::now());
+        controller.start_with_admission(&mut platform, |_| Ok(None)).unwrap();
+        let target = &platform.foreground;
+        let focus = crate::paste_sequence::admission::PasteFocus {
+            hwnd: target.hwnd(), process_id: target.process_id(), thread_id: target.thread_id(),
+        };
+        (controller, platform, focus)
+    }
+
+    fn pinned_guard() -> (super::PinnedNextGuard, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        (super::PinnedNextGuard::Fake(current.clone()), current)
+    }
+
+    fn replacement_target(hwnd: isize, process_id: u32, thread_id: u32) -> SequenceTarget {
+        SequenceTarget::from_external_window(ExternalForegroundWindow { hwnd, process_id, thread_id, title: None }, std::process::id()).unwrap()
+    }
+
+    #[test]
+    fn pinned_next_refuses_cooldown_then_waits_for_modifiers_on_exact_target() {
+        let (mut controller, mut platform, focus) = pinned_fixture();
+        assert_eq!(controller.next_pinned(focus, pinned_guard().0, &mut platform), Err(SequencePlaybackError::TooSoon));
+        assert!(!controller.pinned_next_pending());
+        platform.advance_by(Duration::from_millis(250));
+        platform.input_eligible = false;
+        controller.next_pinned(focus, pinned_guard().0, &mut platform).unwrap();
+        assert!(controller.pinned_next_pending());
+        assert_eq!(controller.next_pinned(focus, pinned_guard().0, &mut platform), Err(SequencePlaybackError::InvalidState));
+        let now = platform.clock;
+        assert_eq!(controller.next(&mut platform, now), Err(SequencePlaybackError::Busy));
+        assert_eq!(controller.next_wake_after(now), Some(super::TARGET_RETRY_INTERVAL));
+        assert_eq!((platform.publication_count(), platform.paste_count()), (1, 1));
+        platform.advance_by(super::TARGET_RETRY_INTERVAL);
+        platform.input_eligible = true;
+        let now = platform.clock;
+        controller.tick(&mut platform, now);
+        assert_eq!(controller.status(), SequencePlaybackStatus::Completed);
+        assert_eq!(platform.pasted_targets, [focus.hwnd, focus.hwnd]);
+    }
+
+    #[test]
+    fn pinned_next_refuses_changed_hwnd_process_or_thread_and_never_retargets() {
+        for changed in [(11, 20, 30), (10, 21, 30), (10, 20, 31)] {
+            let (mut controller, mut platform, focus) = pinned_fixture();
+            platform.advance_by(Duration::from_millis(250));
+            platform.input_eligible = false;
+            controller.next_pinned(focus, pinned_guard().0, &mut platform).unwrap();
+            platform.foreground = replacement_target(changed.0, changed.1, changed.2);
+            platform.advance_by(super::TARGET_RETRY_INTERVAL);
+            let now = platform.clock;
+            controller.tick(&mut platform, now);
+            assert_eq!(controller.take_pinned_next_refusal(), Some(SequencePlaybackError::FocusChanged));
+            assert_eq!(controller.status(), SequencePlaybackStatus::AwaitAdvance);
+            assert!(!controller.pinned_next_pending());
+            platform.foreground = target();
+            platform.input_eligible = true;
+            platform.advance_by(super::TARGET_RETRY_INTERVAL);
+            let now = platform.clock;
+            assert_eq!(controller.tick(&mut platform, now), None);
+            assert_eq!((platform.publication_count(), platform.paste_count()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn pinned_next_revocation_timeout_and_cancel_do_not_publish() {
+        for scenario in ["revoked", "timeout", "cancel"] {
+            let (mut controller, mut platform, focus) = pinned_fixture();
+            platform.advance_by(Duration::from_millis(250));
+            platform.input_eligible = false;
+            let (guard, current) = pinned_guard();
+            controller.next_pinned(focus, guard, &mut platform).unwrap();
+            let expected = match scenario {
+                "revoked" => { current.store(false, std::sync::atomic::Ordering::Release); Some(SequencePlaybackError::InvalidState) }
+                "timeout" => Some(SequencePlaybackError::FocusChanged),
+                _ => { controller.cancel(platform.clock); None }
+            };
+            platform.advance_by(if scenario == "timeout" { super::TARGET_WAIT_LIMIT } else { super::TARGET_RETRY_INTERVAL });
+            platform.input_eligible = true;
+            let now = platform.clock;
+            controller.tick(&mut platform, now);
+            assert_eq!(controller.take_pinned_next_refusal(), expected);
+            assert!(!controller.pinned_next_pending());
+            assert_eq!((platform.publication_count(), platform.paste_count()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn pinned_next_focus_loss_after_publication_sends_no_input_or_clipboard_restore() {
+        let (mut controller, mut platform, focus) = pinned_fixture();
+        platform.advance_by(Duration::from_millis(250));
+        platform.switch_after_publication = Some(replacement_target(11, 20, 30));
+        assert_eq!(controller.next_pinned(focus, pinned_guard().0, &mut platform), Err(SequencePlaybackError::FocusChanged));
+        assert_eq!(controller.status(), SequencePlaybackStatus::Failed(SequencePlaybackError::FocusChanged));
+        assert_eq!((platform.publication_count(), platform.paste_count()), (2, 1));
+        platform.external_copy("external owner");
+        platform.advance_by(super::CLIPBOARD_CONSUMPTION_SETTLE);
+        let now = platform.clock;
+        controller.tick(&mut platform, now);
+        assert_eq!(platform.clipboard.as_deref(), Some("external owner"));
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Event {
