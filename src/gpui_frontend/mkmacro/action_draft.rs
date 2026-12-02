@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkKey, MkTextMode, MkTextPayload,
+    MkKey, MkMouseScrollAxis, MkTextMode, MkTextPayload,
     keyboard::{display_name, key_inventory, key_validation_error},
 };
 
@@ -12,16 +12,18 @@ pub(super) enum Kind {
     Up,
     Hotkey,
     Text,
+    MouseScroll,
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Delay,
         Self::Press,
         Self::Down,
         Self::Up,
         Self::Hotkey,
         Self::Text,
+        Self::MouseScroll,
     ];
     pub fn index(self) -> usize {
         match self {
@@ -31,6 +33,7 @@ impl Kind {
             Self::Up => 3,
             Self::Hotkey => 4,
             Self::Text => 5,
+            Self::MouseScroll => 6,
         }
     }
     pub fn name(self) -> &'static str {
@@ -41,6 +44,7 @@ impl Kind {
             Self::Up => "Key Up",
             Self::Hotkey => "Hotkey",
             Self::Text => "Text",
+            Self::MouseScroll => "Mouse Scroll",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -51,6 +55,7 @@ impl Kind {
             MkAction::KeyUp(_) => Some(Self::Up),
             MkAction::Hotkey(_) => Some(Self::Hotkey),
             MkAction::Text(_) => Some(Self::Text),
+            MkAction::MouseScroll { .. } => Some(Self::MouseScroll),
             _ => None,
         }
     }
@@ -65,16 +70,22 @@ impl Kind {
                 text: String::new(),
                 mode: MkTextMode::Type,
             }),
+            Self::MouseScroll => MkAction::MouseScroll {
+                axis: MkMouseScrollAxis::Vertical,
+                i32_delta: -120,
+            },
+        }
+    }
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::Delay => "Timing",
+            Self::MouseScroll => "Mouse",
+            Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
     }
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
-            || (if self == Self::Delay {
-                "timing"
-            } else {
-                "keyboard & text"
-            })
-            .contains(query)
+            || self.category().to_ascii_lowercase().contains(query)
     }
 }
 
@@ -93,6 +104,10 @@ pub(super) enum Payload {
         keys: Vec<MkKey>,
         picker: bool,
         extended: bool,
+    },
+    MouseScroll {
+        axis: MkMouseScrollAxis,
+        i32_delta: i32,
     },
     Text(MkTextPayload),
 }
@@ -119,6 +134,7 @@ impl Payload {
                 picker: false,
                 extended: false,
             },
+            MkAction::MouseScroll { axis, i32_delta } => Self::MouseScroll { axis, i32_delta },
             MkAction::Text(payload) => Self::Text(payload),
             _ => return None,
         })
@@ -137,6 +153,12 @@ impl Payload {
             } => vec![String::new(), format!("{vk:X}"), format!("{scan_code:X}")],
             Self::Key { .. } => vec![String::new(); 3],
             Self::Hotkey { .. } => vec![String::new(); 3],
+            Self::MouseScroll { i32_delta, .. } => vec![
+                multi_launcher::mkmacro::editor_mutation::mouse_scroll_notches(*i32_delta)
+                    .map_or_else(String::new, |notches| notches.to_string()),
+                String::new(),
+                String::new(),
+            ],
             Self::Text(_) => Vec::new(),
         }
     }
@@ -154,12 +176,28 @@ impl Payload {
                     Kind::Press => MkAction::KeyPress(key.clone()),
                     Kind::Down => MkAction::KeyDown(key.clone()),
                     Kind::Up => MkAction::KeyUp(key.clone()),
-                    Kind::Delay | Kind::Hotkey | Kind::Text => {
+                    Kind::Delay | Kind::Hotkey | Kind::Text | Kind::MouseScroll => {
                         return Err("The action type changed.");
                     }
                 })
             }
             Self::Hotkey { keys, .. } => Ok(MkAction::Hotkey(keys.clone())),
+            Self::MouseScroll { axis, i32_delta } => {
+                let mut delta = *i32_delta;
+                if multi_launcher::mkmacro::editor_mutation::mouse_scroll_notches(delta).is_some() {
+                    let notches = fields[0]
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a whole notch count within the supported range.")?;
+                    multi_launcher::mkmacro::editor_mutation::apply_mouse_scroll_notches(
+                        *axis, &mut delta, notches,
+                    )?;
+                }
+                Ok(MkAction::MouseScroll {
+                    axis: *axis,
+                    i32_delta: delta,
+                })
+            }
             Self::Text(_) => Err("The Text editor is unavailable."),
         }
     }
@@ -276,7 +314,7 @@ mod tests {
                 Kind::Press => MkAction::KeyPress(raw),
                 Kind::Down => MkAction::KeyDown(raw),
                 Kind::Up => MkAction::KeyUp(raw),
-                Kind::Delay | Kind::Hotkey | Kind::Text => unreachable!(),
+                Kind::Delay | Kind::Hotkey | Kind::Text | Kind::MouseScroll => unreachable!(),
             };
             let editor = Payload::from_action(action.clone()).unwrap();
             assert_eq!(editor.compose(["", "0", "0"]).unwrap(), action);
@@ -342,5 +380,62 @@ mod tests {
             empty.compose(["", "", ""]).unwrap(),
             MkAction::Hotkey(Vec::new())
         );
+    }
+
+    #[test]
+    fn mkmacro_mouse_scroll_draft_roundtrips_direction_notches_and_raw_delta() {
+        use multi_launcher::mkmacro::{
+            MkMouseScrollAxis::{Horizontal, Vertical},
+            editor_mutation::{MouseScrollDirection as Direction, apply_mouse_scroll_direction},
+        };
+
+        let default = Kind::MouseScroll.default_action();
+        assert_eq!(
+            default,
+            MkAction::MouseScroll {
+                axis: Vertical,
+                i32_delta: -120,
+            }
+        );
+        let default_draft = Payload::from_action(default.clone()).unwrap();
+        assert_eq!(default_draft.values(), ["1", "", ""]);
+        assert_eq!(default_draft.compose(["1", "", ""]).unwrap(), default);
+
+        let mut axis = Vertical;
+        let mut delta = -360;
+        apply_mouse_scroll_direction(&mut axis, &mut delta, Direction::HorizontalLeft);
+        let horizontal = MkAction::MouseScroll {
+            axis,
+            i32_delta: delta,
+        };
+        assert_eq!(
+            horizontal,
+            MkAction::MouseScroll {
+                axis: Horizontal,
+                i32_delta: -360
+            }
+        );
+        assert_eq!(
+            Payload::from_action(horizontal.clone())
+                .unwrap()
+                .compose(["3", "", ""])
+                .unwrap(),
+            horizontal
+        );
+
+        let raw = MkAction::MouseScroll {
+            axis: Horizontal,
+            i32_delta: -137,
+        };
+        let raw_draft = Payload::from_action(raw.clone()).unwrap();
+        assert_eq!(raw_draft.values(), ["", "", ""]);
+        assert_eq!(raw_draft.compose(["", "", ""]).unwrap(), raw);
+        assert_eq!(
+            raw_draft.compose(["2", "", ""]).unwrap(),
+            raw,
+            "an untouched legacy raw value must stay exact"
+        );
+        assert!(default_draft.compose(["0", "", ""]).is_err());
+        assert!(default_draft.compose(["17895698", "", ""]).is_err());
     }
 }

@@ -83,7 +83,7 @@ pub(in crate::gpui_frontend) struct Pane {
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
-    triggers: [FocusHandle; 6],
+    triggers: [FocusHandle; action_draft::Kind::ALL.len()],
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
@@ -410,38 +410,39 @@ impl Pane {
                         .disabled(disabled),
                 ),
             )
-            .children([false, true].into_iter().filter_map(|timing| {
-                let actions = action_draft::Kind::ALL
+            .children(
+                [(0u64, "Keyboard & Text"), (2, "Mouse"), (1, "Timing")]
                     .into_iter()
-                    .filter(|kind| {
-                        (*kind == action_draft::Kind::Delay) == timing && kind.matches_query(&query)
-                    })
-                    .collect::<Vec<_>>();
-                if actions.is_empty() {
-                    return None;
-                }
-                let heading = if timing { "Timing" } else { "Keyboard & Text" };
-                Some(
-                    div()
-                        .id(("mkmacro-catalog-action-group", u64::from(timing)))
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_1()
-                        .child(Label::new(heading).id("mkmacro-action-group-title"))
-                        .children(actions.into_iter().map(|kind| {
-                            Button::new(("mkmacro-catalog-action", kind.index() as u64))
-                                .label(kind.name())
-                                .track_focus(&self.triggers[kind.index()])
-                                .disabled(disabled)
-                                .tab_stop(!disabled)
-                                .on_click(cx.listener(move |pane, _, window, cx| {
-                                    pane.catalog_trigger = kind;
-                                    pane.deliver(Action::Open(kind), window, cx);
-                                }))
-                        })),
-                )
-            }))
+                    .filter_map(|(index, heading)| {
+                        let actions = action_draft::Kind::ALL
+                            .into_iter()
+                            .filter(|kind| kind.category() == heading && kind.matches_query(&query))
+                            .collect::<Vec<_>>();
+                        if actions.is_empty() {
+                            return None;
+                        }
+                        Some(
+                            div()
+                                .id(("mkmacro-catalog-action-group", index))
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap_1()
+                                .child(Label::new(heading).id("mkmacro-action-group-title"))
+                                .children(actions.into_iter().map(|kind| {
+                                    Button::new(("mkmacro-catalog-action", kind.index() as u64))
+                                        .label(kind.name())
+                                        .track_focus(&self.triggers[kind.index()])
+                                        .disabled(disabled)
+                                        .tab_stop(!disabled)
+                                        .on_click(cx.listener(move |pane, _, window, cx| {
+                                            pane.catalog_trigger = kind;
+                                            pane.deliver(Action::Open(kind), window, cx);
+                                        }))
+                                })),
+                        )
+                    }),
+            )
             .child(close)
             .into_any_element()
     }
@@ -567,6 +568,106 @@ impl Pane {
                         })),
                 )
                 .child(self.raw_key_fields(*extended, enabled, cx));
+        }
+        section.into_any_element()
+    }
+
+    #[inline(never)]
+    fn mouse_scroll_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use multi_launcher::mkmacro::editor_mutation::{
+            MouseScrollDirection, apply_mouse_scroll_direction, mouse_scroll_direction,
+            mouse_scroll_notches,
+        };
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let action_draft::Payload::MouseScroll { axis, i32_delta } = &editor.payload else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let direction = mouse_scroll_direction(*axis, *i32_delta);
+        let directions = [
+            ("Vertical Up", MouseScrollDirection::VerticalUp),
+            ("Vertical Down", MouseScrollDirection::VerticalDown),
+            ("Horizontal Left", MouseScrollDirection::HorizontalLeft),
+            ("Horizontal Right", MouseScrollDirection::HorizontalRight),
+        ];
+        let mut section = div()
+            .id("mkmacro-mouse-scroll-fields")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(Label::new("Mouse Scroll").id("mkmacro-mouse-scroll-title"))
+            .child(Label::new("Direction").id("mkmacro-mouse-scroll-direction-label"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(directions.into_iter().enumerate().map(
+                        |(index, (label, choice))| {
+                            Button::new(("mkmacro-mouse-scroll-direction", index))
+                                .label(label)
+                                .xsmall()
+                                .selected(direction == choice)
+                                .disabled(!enabled)
+                                .tab_stop(enabled)
+                                .on_click(cx.listener(move |pane, _, window, cx| {
+                                    if !pane.interactive(cx) {
+                                        return;
+                                    }
+                                    if let Some(editor) = pane.editor.as_mut()
+                                        && let action_draft::Payload::MouseScroll {
+                                            axis,
+                                            i32_delta,
+                                        } = &mut editor.payload
+                                    {
+                                        if mouse_scroll_direction(*axis, *i32_delta) == choice {
+                                            return;
+                                        }
+                                        let was_raw = mouse_scroll_notches(*i32_delta).is_none();
+                                        apply_mouse_scroll_direction(axis, i32_delta, choice);
+                                        if was_raw {
+                                            editor.fields[0].update(cx, |field, cx| {
+                                                field.set_value("1", window, cx);
+                                            });
+                                        }
+                                        editor.error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        },
+                    )),
+            );
+        if mouse_scroll_notches(*i32_delta).is_some() {
+            section = section.child(
+                div()
+                    .id("mkmacro-mouse-scroll-notches")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Notches").id("mkmacro-mouse-scroll-notches-label"))
+                    .child(
+                        div().w(px(112.)).child(
+                            Input::new(&editor.fields[0])
+                                .aria_label("Notches")
+                                .disabled(!enabled),
+                        ),
+                    ),
+            );
+        } else {
+            section = section
+                .child(
+                    Label::new(format!("Legacy raw wheel delta: {i32_delta}"))
+                        .id("mkmacro-mouse-scroll-raw-delta"),
+                )
+                .child(
+                    Label::new(
+                        "The raw delta is preserved. Select a direction to normalize it to one whole notch.",
+                    )
+                    .id("mkmacro-mouse-scroll-raw-hint"),
+                );
         }
         section.into_any_element()
     }
@@ -740,6 +841,8 @@ impl Pane {
                 .p_2()
                 .child(if delay.text.is_some() {
                     self.text_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {
+                    self.mouse_scroll_fields(cx)
                 } else {
                     self.key_fields(cx)
                 })

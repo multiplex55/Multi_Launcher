@@ -1,10 +1,78 @@
 //! Atomic editor operations. Step identity is local to the destination macro.
 use super::{
-    MkAction, MkCondition, MkCoordinateTarget, MkMacroDocument, MkStep, StructureAnalysis, analyze_structure,
-    model::next_unused_id,
+    MkAction, MkCondition, MkCoordinateTarget, MkMacroDocument, MkMouseScrollAxis, MkStep,
+    StructureAnalysis, analyze_structure, model::next_unused_id,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
+
+pub const MOUSE_WHEEL_DELTA: i32 = 120;
+pub const MAX_MOUSE_SCROLL_NOTCHES: u32 = i32::MAX as u32 / MOUSE_WHEEL_DELTA as u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseScrollDirection {
+    VerticalUp,
+    VerticalDown,
+    HorizontalLeft,
+    HorizontalRight,
+}
+
+pub fn mouse_scroll_direction(axis: MkMouseScrollAxis, delta: i32) -> MouseScrollDirection {
+    match (axis, delta.is_negative()) {
+        (MkMouseScrollAxis::Vertical, false) => MouseScrollDirection::VerticalUp,
+        (MkMouseScrollAxis::Vertical, true) => MouseScrollDirection::VerticalDown,
+        (MkMouseScrollAxis::Horizontal, true) => MouseScrollDirection::HorizontalLeft,
+        (MkMouseScrollAxis::Horizontal, false) => MouseScrollDirection::HorizontalRight,
+    }
+}
+
+/// Change axis/direction while retaining whole-notch magnitude. A legacy raw
+/// wheel delta normalizes to one notch only when the user selects a direction.
+pub fn apply_mouse_scroll_direction(
+    axis: &mut MkMouseScrollAxis,
+    delta: &mut i32,
+    direction: MouseScrollDirection,
+) {
+    let (selected_axis, positive) = match direction {
+        MouseScrollDirection::VerticalUp => (MkMouseScrollAxis::Vertical, true),
+        MouseScrollDirection::VerticalDown => (MkMouseScrollAxis::Vertical, false),
+        MouseScrollDirection::HorizontalLeft => (MkMouseScrollAxis::Horizontal, false),
+        MouseScrollDirection::HorizontalRight => (MkMouseScrollAxis::Horizontal, true),
+    };
+    let max_delta = (MAX_MOUSE_SCROLL_NOTCHES as i32) * MOUSE_WHEEL_DELTA;
+    let magnitude = if *delta % MOUSE_WHEEL_DELTA == 0 {
+        delta
+            .unsigned_abs()
+            .max(MOUSE_WHEEL_DELTA as u32)
+            .min(max_delta as u32) as i32
+    } else {
+        MOUSE_WHEEL_DELTA
+    };
+    *axis = selected_axis;
+    *delta = if positive { magnitude } else { -magnitude };
+}
+
+pub fn mouse_scroll_notches(delta: i32) -> Option<u32> {
+    (delta % MOUSE_WHEEL_DELTA == 0)
+        .then_some((delta.unsigned_abs() / MOUSE_WHEEL_DELTA as u32).max(1))
+}
+
+pub fn apply_mouse_scroll_notches(
+    axis: MkMouseScrollAxis,
+    delta: &mut i32,
+    notches: u32,
+) -> Result<(), &'static str> {
+    if !(1..=MAX_MOUSE_SCROLL_NOTCHES).contains(&notches) {
+        return Err("Notches must be a whole number within the supported range.");
+    }
+    let direction = mouse_scroll_direction(axis, *delta);
+    let magnitude = (notches as i32) * MOUSE_WHEEL_DELTA;
+    *delta = match direction {
+        MouseScrollDirection::VerticalUp | MouseScrollDirection::HorizontalRight => magnitude,
+        MouseScrollDirection::VerticalDown | MouseScrollDirection::HorizontalLeft => -magnitude,
+    };
+    Ok(())
+}
 
 /// Append a same-folder draft copy with fresh local step identities and no shortcut.
 pub fn duplicate_macro(document: &mut MkMacroDocument, id: u64) -> Result<Option<u64>, MutationError> {
@@ -550,6 +618,83 @@ pub fn unwrap_block(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mouse_scroll_direction_and_notch_roundtrip_preserve_typed_wheel_values() {
+        use super::{
+            MouseScrollDirection as Direction, apply_mouse_scroll_direction,
+            apply_mouse_scroll_notches, mouse_scroll_direction, mouse_scroll_notches,
+        };
+        use crate::mkmacro::MkMouseScrollAxis::{Horizontal, Vertical};
+
+        for (axis, delta, direction) in [
+            (Vertical, 120, Direction::VerticalUp),
+            (Vertical, -120, Direction::VerticalDown),
+            (Horizontal, -240, Direction::HorizontalLeft),
+            (Horizontal, 360, Direction::HorizontalRight),
+        ] {
+            assert_eq!(mouse_scroll_direction(axis, delta), direction);
+            assert_eq!(
+                mouse_scroll_notches(delta),
+                Some(delta.unsigned_abs() / 120)
+            );
+            let mut round_trip = delta;
+            apply_mouse_scroll_notches(axis, &mut round_trip, mouse_scroll_notches(delta).unwrap())
+                .unwrap();
+            assert_eq!(round_trip, delta);
+        }
+
+        let mut axis = Vertical;
+        let mut delta = -360;
+        apply_mouse_scroll_direction(&mut axis, &mut delta, Direction::HorizontalRight);
+        assert_eq!((axis, delta), (Horizontal, 360));
+        assert_eq!(mouse_scroll_notches(0), Some(1));
+    }
+
+    #[test]
+    fn mouse_scroll_keeps_legacy_raw_delta_until_direction_is_explicit() {
+        use super::{
+            MouseScrollDirection as Direction, apply_mouse_scroll_direction, mouse_scroll_notches,
+        };
+        use crate::mkmacro::MkMouseScrollAxis::Vertical;
+
+        let mut axis = Vertical;
+        let mut delta = -37;
+        assert_eq!(mouse_scroll_notches(delta), None);
+        // Merely projecting a legacy action does not mutate its stored delta.
+        assert_eq!((axis, delta), (Vertical, -37));
+        apply_mouse_scroll_direction(&mut axis, &mut delta, Direction::HorizontalLeft);
+        assert_eq!(
+            (axis, delta),
+            (crate::mkmacro::MkMouseScrollAxis::Horizontal, -120)
+        );
+
+        let mut extreme = i32::MIN;
+        assert_eq!(mouse_scroll_notches(extreme), None);
+        apply_mouse_scroll_direction(&mut axis, &mut extreme, Direction::VerticalUp);
+        assert_eq!((axis, extreme), (Vertical, 120));
+    }
+
+    #[test]
+    fn mouse_scroll_notch_bounds_saturate_without_overflow() {
+        use super::{MAX_MOUSE_SCROLL_NOTCHES, apply_mouse_scroll_notches, mouse_scroll_notches};
+        use crate::mkmacro::MkMouseScrollAxis::{Horizontal, Vertical};
+
+        let max_delta = (MAX_MOUSE_SCROLL_NOTCHES as i32) * 120;
+        assert_eq!(
+            mouse_scroll_notches(max_delta),
+            Some(MAX_MOUSE_SCROLL_NOTCHES)
+        );
+        let mut delta = 0;
+        apply_mouse_scroll_notches(Vertical, &mut delta, MAX_MOUSE_SCROLL_NOTCHES).unwrap();
+        assert_eq!(delta, max_delta);
+        assert!(apply_mouse_scroll_notches(Vertical, &mut delta, 0).is_err());
+        assert!(
+            apply_mouse_scroll_notches(Vertical, &mut delta, MAX_MOUSE_SCROLL_NOTCHES + 1).is_err()
+        );
+        apply_mouse_scroll_notches(Horizontal, &mut delta, MAX_MOUSE_SCROLL_NOTCHES).unwrap();
+        assert_eq!(delta, max_delta);
+    }
+
     #[test]
     fn delete_macro_selects_successor_predecessor_then_nothing() {
         let mut document: super::MkMacroDocument = serde_json::from_value(serde_json::json!({

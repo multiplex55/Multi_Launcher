@@ -1230,6 +1230,24 @@ impl Manager {
                         .collect::<Vec<_>>()
                         .join(" + "),
                 ),
+                MkAction::MouseScroll { axis, i32_delta } => {
+                    use multi_launcher::mkmacro::editor_mutation::{
+                        MouseScrollDirection, mouse_scroll_direction, mouse_scroll_notches,
+                    };
+                    let direction = match mouse_scroll_direction(*axis, *i32_delta) {
+                        MouseScrollDirection::VerticalUp => "Vertical Up",
+                        MouseScrollDirection::VerticalDown => "Vertical Down",
+                        MouseScrollDirection::HorizontalLeft => "Horizontal Left",
+                        MouseScrollDirection::HorizontalRight => "Horizontal Right",
+                    };
+                    (
+                        "Mouse Scroll",
+                        mouse_scroll_notches(*i32_delta).map_or_else(
+                            || format!("{direction} · raw {i32_delta}"),
+                            |notches| format!("{direction} × {notches}"),
+                        ),
+                    )
+                }
                 MkAction::Text(payload) => {
                     use multi_launcher::mkmacro::MkTextMode;
                     let mode = match payload.mode {
