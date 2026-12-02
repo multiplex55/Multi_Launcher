@@ -130,7 +130,7 @@ impl HashMountIntent {
 pub(super) fn startup_order(saved: &[Panel]) -> Vec<Panel> {
     let mut order = Vec::new();
     for panel in saved.iter().copied() {
-        if matches!(panel, Panel::FavDialog | Panel::HashGeneratorDialog | Panel::JsonUtilityDialog | Panel::XmlToolkitDialog) {
+        if matches!(panel, Panel::FavDialog | Panel::MacroDialog | Panel::HashGeneratorDialog | Panel::JsonUtilityDialog | Panel::XmlToolkitDialog) {
             panel_stack::ensure(&mut order, panel);
         }
     }

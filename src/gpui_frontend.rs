@@ -20,6 +20,7 @@ mod multi_manager_auto;
 mod multi_manager_hotkeys;
 mod paste_sequences;
 mod mkmacro;
+mod legacy_macros;
 mod file_search;
 mod folder_size;
 mod file_lock;
@@ -998,6 +999,8 @@ struct LauncherMenuBar {
     favorites_toolbar_disabled: bool,
     favorites_unpin_status: Option<String>,
     saved_pin_order: Vec<Panel>,
+    legacy_macros_pinned: bool,
+    legacy_macros_pin_focus: FocusHandle,
     hash_pin_focus_handle: FocusHandle,
     hash_pinned: bool,
     hash_toolbar_disabled: bool,
@@ -1184,6 +1187,7 @@ impl RenderOnce for LauncherMenuBar {
                 Panel::FavDialog if self.favorites_pinned => {
                     (&self.favorites_pin_focus_handle, self.favorites_toolbar_disabled)
                 }
+                Panel::MacroDialog if self.legacy_macros_pinned => (&self.legacy_macros_pin_focus, false),
                 Panel::HashGeneratorDialog if self.hash_pinned => {
                     (&self.hash_pin_focus_handle, self.hash_toolbar_disabled)
                 }
@@ -1252,6 +1256,7 @@ impl RenderOnce for LauncherPinnedButton {
         let panel = self.panel;
         let (id, constrain_width) = match panel {
             Panel::FavDialog => ("pinned-favorites-toolbar", true),
+            Panel::MacroDialog => ("pinned-macros-toolbar", true),
             Panel::HashGeneratorDialog => ("pinned-hash-toolbar", true),
             Panel::JsonUtilityDialog => ("pinned-json-toolbar", false),
             Panel::XmlToolkitDialog => ("pinned-xml-toolbar", false),
@@ -1267,6 +1272,7 @@ impl RenderOnce for LauncherPinnedButton {
             .on_click(move |_, window, app| {
                 let _ = root.update(app, |root, cx| match panel {
                     Panel::FavDialog => root.pinned_favorites_click(window, cx),
+                    Panel::MacroDialog => root.pinned_legacy_macros_click(window, cx),
                     Panel::HashGeneratorDialog => root.pinned_hash_click(window, cx),
                     Panel::JsonUtilityDialog | Panel::XmlToolkitDialog => {
                         root.pinned_structured_click(panel, window, cx);
@@ -2664,6 +2670,9 @@ struct RootWindow {
     named_paste: Option<paste_sequences::named_run::NamedRun>,
     file_search: Option<Entity<file_search::FileSearchView>>,
     mkmacro: Option<Entity<mkmacro::Manager>>,
+    legacy_macros: Option<Entity<legacy_macros::LegacyMacrosView>>,
+    legacy_macros_pinned: bool,
+    legacy_macros_pin_focus: FocusHandle,
     mkmacro_store: Option<Arc<multi_launcher::mkmacro::MkMacroStore>>,
     mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
@@ -3985,6 +3994,7 @@ enum RootCloseBlocker {
     PasteSequences,
     FileSearchEffect,
     MkMacro,
+    LegacyMacrosWrite,
     FolderSize,
     FileLock,
     DuplicateFinder,
@@ -5784,6 +5794,8 @@ impl RootWindow {
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 mkmacro::FLOATING_KEY => self
                     .mkmacro.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                legacy_macros::KEY => self
+                    .legacy_macros.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
@@ -6113,6 +6125,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                legacy_macros::KEY => {
+                    if let Some(view) = &self.legacy_macros {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                     if let Some(view) = self.mkmacro_child(key, cx) {
                         view.update(cx, |view, cx| view.focus(window, cx));
@@ -6164,6 +6181,7 @@ impl RootWindow {
                 | paste_sequences::FLOATING_KEY
                 | file_search::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
+                | legacy_macros::KEY
                 | mkmacro::CATALOG_KEY
                 | mkmacro::EDITOR_KEY
                 | file_search_preview::FLOATING_KEY
@@ -6282,6 +6300,13 @@ impl RootWindow {
             }
             mkmacro::FLOATING_KEY => {
                 if let Some(view) = &self.mkmacro {
+                    view.update(cx, |view, cx| {
+                        if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
+                    });
+                }
+            }
+            legacy_macros::KEY => {
+                if let Some(view) = &self.legacy_macros {
                     view.update(cx, |view, cx| {
                         if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
                     });
@@ -6542,6 +6567,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            legacy_macros::KEY => {
+                if let Some(view) = &self.legacy_macros {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -6751,6 +6781,11 @@ impl RootWindow {
                 mkmacro::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, mkmacro::DEFAULT_SIZE),
             )),
+            legacy_macros::KEY => Some((
+                legacy_macros::MIN_SIZE,
+                legacy_macros::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, legacy_macros::DEFAULT_SIZE),
+            )),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
@@ -6849,6 +6884,8 @@ impl RootWindow {
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             mkmacro::FLOATING_KEY => self
                 .mkmacro.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            legacy_macros::KEY => self
+                .legacy_macros.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child(child, cx).is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
@@ -6888,6 +6925,7 @@ impl RootWindow {
                 paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(preferred, cx),
+                legacy_macros::KEY => self.save_legacy_macros_attached_size(preferred, cx),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
                 _ => {}
@@ -6965,6 +7003,7 @@ impl RootWindow {
                         paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(size, cx),
+                        legacy_macros::KEY => self.save_legacy_macros_attached_size(size, cx),
                         child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
                         _ => {}
@@ -7009,6 +7048,7 @@ impl RootWindow {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | mkmacro::FLOATING_KEY
+            | legacy_macros::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
@@ -7130,6 +7170,11 @@ impl RootWindow {
             }
             Some(mkmacro::FLOATING_KEY) => {
                 if let Some(view) = &self.mkmacro {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(legacy_macros::KEY) => {
+                if let Some(view) = &self.legacy_macros {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
@@ -10006,6 +10051,8 @@ impl RootWindow {
                     folder_size::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "paste_sequence" {
                     self.search_catalog.providers.paste_sequence_row_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "macros" {
+                    legacy_macros::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "mkmacro" {
                     mkmacro::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "file_search" {
@@ -11214,6 +11261,12 @@ impl RootWindow {
                 } else {
                     self.open_paste_sequences(source, query, generation, search_command_epoch, window, cx);
                 }
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "macros") {
+            if legacy_macros::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_legacy_macros(false, window, cx);
             }
             return;
         }
@@ -13845,6 +13898,7 @@ impl RootWindow {
             Some(RootCloseBlocker::PasteSequences) => { self.restart_status = Some(paste_sequences::WAIT.to_owned()); }
             Some(RootCloseBlocker::FileSearchEffect) => { self.restart_status = Some(file_search_preview::WAIT.to_owned()); }
             Some(RootCloseBlocker::MkMacro) => self.block_mkmacro_close(cx),
+            Some(RootCloseBlocker::LegacyMacrosWrite) => { self.restart_status = Some("Wait for Macros to finish updating.".into()); }
             Some(RootCloseBlocker::FolderSize) => { self.restart_status = Some(folder_size::WAIT.to_owned()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
@@ -14147,6 +14201,7 @@ impl RootWindow {
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
         if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
+        if self.legacy_macros.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LegacyMacrosWrite); }
         if self.mkmacro_child_rehosting(cx) || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) { return Some(RootCloseBlocker::MkMacro); }
         if self.external_launch.auxiliary_effect_pending() || self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).host_effect_pending(cx)) { return Some(RootCloseBlocker::FileSearchEffect); }
         if self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::TempfileAlias); }
@@ -14906,6 +14961,8 @@ impl Render for RootWindow {
             favorites_toolbar_disabled: self.result_favorites.toolbar_disabled(&self.panel_stack) || self.structured_pins.busy(),
             favorites_unpin_status: self.result_favorites.unpin_status().map(str::to_owned),
             saved_pin_order: self.hash_pin.order.clone(),
+            legacy_macros_pinned: self.legacy_macros_pinned,
+            legacy_macros_pin_focus: self.legacy_macros_pin_focus.clone(),
             hash_pin_focus_handle: self.hash_pin_focus_handle.clone(),
             hash_pinned: self.hash_pin.is_saved(),
             hash_toolbar_disabled: self.hash_pin.pending.is_some() || self.structured_pins.busy(),
@@ -14929,6 +14986,7 @@ impl Render for RootWindow {
         let floating_paste_sequences_frame = paste_sequences::render_current_frame(self, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let floating_mkmacro_frame = mkmacro::render_current_frame(self, cx, metrics, palette);
+        let floating_legacy_macros = legacy_macros::render_frame(self, cx, metrics, palette);
         let floating_mkmacro_catalog = mkmacro::children::render_frame(self, mkmacro::CATALOG_KEY, cx, metrics, palette);
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
@@ -15386,6 +15444,7 @@ impl Render for RootWindow {
             || floating_paste_sequences_frame.is_some()
             || floating_file_search_frame.is_some()
             || floating_mkmacro_frame.is_some()
+            || floating_legacy_macros.is_some()
             || floating_mkmacro_catalog.is_some()
             || floating_mkmacro_action.is_some()
             || floating_file_preview_frame.is_some()
@@ -15477,6 +15536,7 @@ impl Render for RootWindow {
         let mut floating_paste_sequences_frame = floating_paste_sequences_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
         let mut floating_mkmacro_frame = floating_mkmacro_frame;
+        let mut floating_legacy_macros = floating_legacy_macros;
         let mut floating_mkmacro_catalog = floating_mkmacro_catalog;
         let mut floating_mkmacro_action = floating_mkmacro_action;
         let mut floating_file_preview_frame = floating_file_preview_frame;
@@ -15563,6 +15623,8 @@ impl Render for RootWindow {
             } else if key == mkmacro::FLOATING_KEY
                 && let Some(frame) = floating_mkmacro_frame.take()
             {
+                workspace = workspace.child(frame);
+            } else if key == legacy_macros::KEY && let Some(frame) = floating_legacy_macros.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::CATALOG_KEY && let Some(frame) = floating_mkmacro_catalog.take() {
                 workspace = workspace.child(frame);
@@ -18338,6 +18400,9 @@ pub(crate) fn run_foundation_window(
                 file_search_popup: None,
                 file_search_retiring: Vec::new(),
                 mkmacro: None,
+                legacy_macros: None,
+                legacy_macros_pinned: saved_pinned_panels.contains(&Panel::MacroDialog),
+                legacy_macros_pin_focus: cx.focus_handle(),
                 mkmacro_store: None,
                 mkmacro_playback: mkmacro::playback::Owner::new(mkmacro_runtime_for_run.clone()),
                 mkmacro_popup: None,
@@ -18886,6 +18951,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::PasteSequences) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(paste_sequences::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileSearchEffect) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_search_preview::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::MkMacro) => { let _ = root_for_window_close.update(app, |root, cx| root.block_mkmacro_close(cx)); false }
+                    Some(RootCloseBlocker::LegacyMacrosWrite) => false,
                     Some(RootCloseBlocker::FolderSize) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(folder_size::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
@@ -18950,6 +19016,7 @@ pub(crate) fn run_foundation_window(
                     for panel in startup_pin_order {
                         match panel {
                             Panel::FavDialog => root.mount_pinned_favorites(window, cx),
+                            Panel::MacroDialog => root.open_legacy_macros(true, window, cx),
                             Panel::JsonUtilityDialog if root.structured_pins.saved(Panel::JsonUtilityDialog) => root.mount_pinned_json(window, cx),
                             Panel::XmlToolkitDialog if root.structured_pins.saved(Panel::XmlToolkitDialog) => root.mount_pinned_xml(window, cx),
                             Panel::HashGeneratorDialog if root.hash_pin.is_saved() => {

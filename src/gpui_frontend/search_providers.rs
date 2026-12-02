@@ -288,6 +288,15 @@ impl multi_launcher::plugin::Plugin for WindowsMetadata {
     }
 }
 
+struct LegacyMacroOpener;
+impl multi_launcher::plugin::Plugin for LegacyMacroOpener {
+    fn name(&self) -> &str { "macros" }
+    fn description(&self) -> &str { "Run command macros (prefix: `macro`)" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["macro"] }
+    fn search(&self, query: &str) -> Vec<Action> { super::legacy_macros::opener(query).into_iter().collect() }
+}
+
 struct MkMacroBarePlugin;
 
 impl multi_launcher::plugin::Plugin for MkMacroBarePlugin {
@@ -561,6 +570,7 @@ pub(super) struct InstalledLauncherProviders {
     paste_sequences: PasteSequenceCatalogProvider,
     file_search: FileSearchBarePlugin,
     mkmacro: MkMacroBarePlugin,
+    legacy_macros: LegacyMacroOpener,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     quick_notes: QuickNotesBare,
@@ -721,6 +731,7 @@ impl InstalledLauncherProviders {
             },
             paste_sequences: PasteSequenceCatalogProvider::default(),
             mkmacro: MkMacroBarePlugin,
+            legacy_macros: LegacyMacroOpener,
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
             ),
@@ -774,6 +785,7 @@ impl InstalledLauncherProviders {
             Some(&self.paste_sequences as &dyn multi_launcher::plugin::Plugin),
             Some(&self.file_search as &dyn multi_launcher::plugin::Plugin),
             Some(&self.mkmacro as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.legacy_macros as &dyn multi_launcher::plugin::Plugin),
             Some(&self.folder_size as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
             Some(&self.quick_notes as &dyn multi_launcher::plugin::Plugin),

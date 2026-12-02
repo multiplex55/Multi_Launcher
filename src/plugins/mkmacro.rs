@@ -36,20 +36,20 @@ impl MkMacroPlugin {
             settings: Default::default(),
         }
     }
-    fn results(&self, filter: &str, enabled_only: bool) -> Vec<Action> {
-        if !self.settings.enabled {
-            return vec![];
-        }
-        let mut matches: Vec<_> = self
-            .store
-            .snapshot()
+    fn results(
+        document: &crate::mkmacro::MkMacroDocument,
+        matcher: &SkimMatcherV2,
+        filter: &str,
+        enabled_only: bool,
+    ) -> Vec<Action> {
+        let mut matches: Vec<_> = document
             .macros
             .iter()
             .filter(|m| {
                 (!enabled_only || m.enabled)
                     && (filter.is_empty()
-                        || self.matcher.fuzzy_match(&m.name, filter).is_some()
-                        || self.matcher.fuzzy_match(&m.description, filter).is_some())
+                        || matcher.fuzzy_match(&m.name, filter).is_some()
+                        || matcher.fuzzy_match(&m.description, filter).is_some())
             })
             .cloned()
             .collect();
@@ -57,8 +57,7 @@ impl MkMacroPlugin {
             if filter.is_empty() {
                 0
             } else {
-                -self
-                    .matcher
+                -matcher
                     .fuzzy_match(&format!("{} {}", m.name, m.description), filter)
                     .unwrap_or(i64::MIN)
             }
@@ -85,12 +84,11 @@ impl MkMacroPlugin {
             })
             .collect()
     }
-}
-impl Plugin for MkMacroPlugin {
-    fn search(&self, query: &str) -> Vec<Action> {
-        if !self.settings.enabled {
-            return vec![];
-        }
+    fn project(
+        document: &crate::mkmacro::MkMacroDocument,
+        matcher: &SkimMatcherV2,
+        query: &str,
+    ) -> Vec<Action> {
         let q = query.trim();
         if q.eq_ignore_ascii_case("mkmacro") {
             return vec![open_action()];
@@ -99,10 +97,43 @@ impl Plugin for MkMacroPlugin {
             return vec![];
         };
         if rest.trim().eq_ignore_ascii_case("list") {
-            self.results("", true)
+            Self::results(document, matcher, "", true)
         } else {
-            self.results(rest.trim(), false)
+            Self::results(document, matcher, rest.trim(), false)
         }
+    }
+}
+
+pub fn project_macro_search(
+    document: &crate::mkmacro::MkMacroDocument,
+    query: &str,
+) -> Vec<Action> {
+    MkMacroPlugin::project(document, &SkimMatcherV2::default(), query)
+}
+
+pub fn macro_search_commands() -> Vec<Action> {
+    vec![
+        Action {
+            label: "mkmacro".into(),
+            desc: "Mouse and keyboard automation macros".into(),
+            action: "query:mkmacro".into(),
+            args: None,
+        },
+        Action {
+            label: "mkmacro list".into(),
+            desc: "Mouse and keyboard automation macros".into(),
+            action: "query:mkmacro list".into(),
+            args: None,
+        },
+    ]
+}
+
+impl Plugin for MkMacroPlugin {
+    fn search(&self, query: &str) -> Vec<Action> {
+        if !self.settings.enabled {
+            return vec![];
+        }
+        Self::project(&self.store.snapshot(), &self.matcher, query)
     }
     fn name(&self) -> &str {
         <Self as crate::plugin::BuiltinIdentity>::ID
@@ -117,20 +148,7 @@ impl Plugin for MkMacroPlugin {
         &["mkmacro"]
     }
     fn commands(&self) -> Vec<Action> {
-        vec![
-            Action {
-                label: "mkmacro".into(),
-                desc: self.description().into(),
-                action: "query:mkmacro".into(),
-                args: None,
-            },
-            Action {
-                label: "mkmacro list".into(),
-                desc: self.description().into(),
-                action: "query:mkmacro list".into(),
-                args: None,
-            },
-        ]
+        macro_search_commands()
     }
     fn default_settings(&self) -> Option<serde_json::Value> {
         serde_json::to_value(MkMacroPluginSettings::default()).ok()

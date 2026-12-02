@@ -8,10 +8,17 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use once_cell::sync::{Lazy, OnceCell};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const MACROS_FILE: &str = "macros.json";
+
+pub fn legacy_macro_open_action() -> Action {
+    Action { label: "macro: edit macros".into(), desc: "Macro".into(), action: "macro:dialog".into(), args: None }
+}
 pub static STEP_MESSAGES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 pub static ERROR_MESSAGES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
@@ -85,6 +92,24 @@ pub struct MacroEntry {
     pub steps: Vec<MacroStep>,
 }
 
+/// A typed snapshot of the canonical legacy macros document used to fence an
+/// edit session from stale list rows. Legacy rows intentionally have no IDs,
+/// so callers must retain this whole document and the selected row value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMacroDocument {
+    path: std::path::PathBuf,
+    baseline_bytes: Option<Vec<u8>>,
+    entries: Vec<MacroEntry>,
+}
+
+impl LegacyMacroDocument {
+    /// Read the rows captured when this canonical document was opened or
+    /// committed. Mutations must go through the checked operations below.
+    pub fn entries(&self) -> &[MacroEntry] {
+        &self.entries
+    }
+}
+
 pub fn load_macros(path: &str) -> anyhow::Result<Vec<MacroEntry>> {
     match load_macros_typed(path)? {
         LoadState::Missing | LoadState::Empty => Ok(Vec::new()),
@@ -116,6 +141,222 @@ pub fn update_macros(
     update_macros_with_save(path, mutate, |path, macros| {
         save_json_atomic(path, macros).map_err(Into::into)
     })
+}
+
+/// Open the current canonical legacy macro document for a checked authoring
+/// operation. Missing and empty files are represented as an empty document;
+/// malformed files remain errors and are never replaced by authoring.
+pub fn open_legacy_macro_document(path: impl AsRef<Path>) -> anyhow::Result<LegacyMacroDocument> {
+    let path = super::live_snapshot::normalized_path(path.as_ref());
+    let (entries, baseline_bytes) = read_legacy_macros_exact(&path)?;
+    Ok(LegacyMacroDocument {
+        entries,
+        path,
+        baseline_bytes,
+    })
+}
+
+/// Append a new legacy macro only if the document shown to the caller is still
+/// the exact canonical document when the transaction acquires its lock.
+pub fn add_legacy_macro(
+    opened: &LegacyMacroDocument,
+    entry: MacroEntry,
+) -> anyhow::Result<LegacyMacroDocument> {
+    let entry = normalize_legacy_macro(entry)?;
+    checked_legacy_macro_update(opened, move |entries| {
+        entries.push(entry);
+        Ok(())
+    })
+}
+
+/// Replace the exact selected row from an opened document. Index and row value
+/// together identify the selection; duplicate identical rows are refused.
+pub fn edit_legacy_macro(
+    opened: &LegacyMacroDocument,
+    index: usize,
+    expected: &MacroEntry,
+    replacement: MacroEntry,
+) -> anyhow::Result<LegacyMacroDocument> {
+    let replacement = normalize_legacy_macro(replacement)?;
+    checked_legacy_macro_update(opened, move |entries| {
+        let selected = checked_legacy_macro_row(entries, opened, index, expected)?;
+        entries[selected] = replacement;
+        Ok(())
+    })
+}
+
+/// Remove the exact selected row from an opened document. Duplicate identical
+/// rows are refused because the legacy format does not provide stable IDs.
+pub fn remove_legacy_macro(
+    opened: &LegacyMacroDocument,
+    index: usize,
+    expected: &MacroEntry,
+) -> anyhow::Result<LegacyMacroDocument> {
+    checked_legacy_macro_update(opened, move |entries| {
+        let selected = checked_legacy_macro_row(entries, opened, index, expected)?;
+        entries.remove(selected);
+        Ok(())
+    })
+}
+
+fn checked_legacy_macro_update(
+    opened: &LegacyMacroDocument,
+    mutate: impl FnOnce(&mut Vec<MacroEntry>) -> anyhow::Result<()>,
+) -> anyhow::Result<LegacyMacroDocument> {
+    checked_legacy_macro_update_with_save(opened, mutate, save_legacy_macros_if_current)
+}
+
+fn checked_legacy_macro_update_with_save(
+    opened: &LegacyMacroDocument,
+    mutate: impl FnOnce(&mut Vec<MacroEntry>) -> anyhow::Result<()>,
+    save: impl FnOnce(&Path, &[u8], Option<&[u8]>) -> anyhow::Result<()>,
+) -> anyhow::Result<LegacyMacroDocument> {
+    let _transaction = macros_transaction_guard();
+    let (mut entries, current_bytes) = read_legacy_macros_exact(&opened.path)?;
+    anyhow::ensure!(
+        current_bytes == opened.baseline_bytes,
+        "legacy macros changed after the document was opened"
+    );
+    anyhow::ensure!(
+        entries == opened.entries,
+        "legacy macros changed after the document was opened"
+    );
+    mutate(&mut entries)?;
+    let bytes = serde_json::to_vec_pretty(&entries)?;
+    save(&opened.path, &bytes, opened.baseline_bytes.as_deref())?;
+    LIVE_MACROS.publish(&opened.path, &entries);
+    Ok(LegacyMacroDocument {
+        path: opened.path.clone(),
+        baseline_bytes: Some(bytes),
+        entries,
+    })
+}
+
+fn read_legacy_macros_exact(
+    path: &Path,
+) -> Result<(Vec<MacroEntry>, Option<Vec<u8>>), PersistenceError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(source) if source.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(PersistenceError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let Some(bytes) = bytes else {
+        return Ok((Vec::new(), None));
+    };
+    let entries = if bytes.iter().all(u8::is_ascii_whitespace) {
+        Vec::new()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|source| PersistenceError::MalformedJson {
+            path: path.to_path_buf(),
+            source,
+        })?
+    };
+    Ok((entries, Some(bytes)))
+}
+
+fn save_legacy_macros_if_current(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<&[u8]>,
+) -> anyhow::Result<()> {
+    save_legacy_macros_with_writer(path, bytes, expected, |path, bytes, is_current| {
+        crate::common::atomic_file::save_atomic_if(path, bytes, is_current)
+    })
+}
+
+fn save_legacy_macros_with_writer(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<&[u8]>,
+    writer: impl FnOnce(&Path, &[u8], &dyn Fn() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Some(expected) = expected {
+        let refused = RefCell::new(None);
+        let is_current = || match fs::read(path) {
+            Ok(current) if current.as_slice() == expected => true,
+            Ok(_) => {
+                refused.replace(Some(anyhow::anyhow!(
+                    "legacy macros changed before the write could be published"
+                )));
+                false
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                refused.replace(Some(anyhow::anyhow!(
+                    "legacy macros disappeared before the write could be published"
+                )));
+                false
+            }
+            Err(error) => {
+                refused.replace(Some(anyhow::Error::new(error)));
+                false
+            }
+        };
+        let result = writer(path, bytes, &is_current);
+        return result.map_err(|error| refused.into_inner().unwrap_or(error));
+    }
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(path).map_err(|error| {
+        if error.error.kind() == ErrorKind::AlreadyExists {
+            anyhow::anyhow!("legacy macros appeared before the first write could be published")
+        } else {
+            anyhow::Error::new(error.error)
+        }
+    })?;
+    Ok(())
+}
+
+fn checked_legacy_macro_row(
+    current: &[MacroEntry],
+    opened: &LegacyMacroDocument,
+    index: usize,
+    expected: &MacroEntry,
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        current == opened.entries,
+        "legacy macros changed after the document was opened"
+    );
+    anyhow::ensure!(
+        opened.entries.get(index) == Some(expected),
+        "selected legacy macro row no longer matches the opened document"
+    );
+    anyhow::ensure!(
+        opened
+            .entries
+            .iter()
+            .filter(|entry| *entry == expected)
+            .count()
+            == 1,
+        "selected legacy macro row is ambiguous"
+    );
+    Ok(index)
+}
+
+fn normalize_legacy_macro(mut entry: MacroEntry) -> anyhow::Result<MacroEntry> {
+    anyhow::ensure!(!entry.label.trim().is_empty(), "Label required");
+    for step in &mut entry.steps {
+        if step
+            .args
+            .as_deref()
+            .is_some_and(|args| args.trim().is_empty())
+        {
+            step.args = None;
+        }
+    }
+    Ok(entry)
 }
 
 fn update_macros_with_save(
@@ -384,12 +625,7 @@ impl Plugin for MacrosPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
         let trimmed = query.trim();
         if trimmed.eq_ignore_ascii_case("macro") {
-            return vec![Action {
-                label: "macro: edit macros".into(),
-                desc: "Macro".into(),
-                action: "macro:dialog".into(),
-                args: None,
-            }];
+            return vec![legacy_macro_open_action()];
         }
 
         const LIST_PREFIX: &str = "macro list";
@@ -550,6 +786,121 @@ mod persistence_tests {
         assert_eq!(std::fs::read(path).unwrap(), invalid);
         assert!(update_macros(directory.path().to_str().unwrap(), |_| Ok(true)).is_err());
         assert!(save_macros(directory.path().to_str().unwrap(), &[entry("replacement")]).is_err());
+    }
+
+    #[test]
+    fn checked_legacy_macro_mutations_preserve_other_rows_and_stock_normalization() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(MACROS_FILE);
+        let path = path.to_str().unwrap();
+        let witness = entry("Legacy witness");
+        let original = entry("Inert legacy fixture");
+        save_macros(path, &[original.clone(), witness.clone()]).unwrap();
+
+        let opened = open_legacy_macro_document(path).unwrap();
+        let mut replacement = original.clone();
+        replacement.desc = "edited description".into();
+        replacement.auto_delay_ms = Some(1_000);
+        replacement.steps = vec![MacroStep {
+            label: "mkmacro list".into(),
+            command: "query:mkmacro list".into(),
+            args: Some(" \t".into()),
+            delay_ms: 300,
+        }];
+        let edited = edit_legacy_macro(&opened, 0, &original, replacement).unwrap();
+        assert_eq!(edited.entries[0].auto_delay_ms, Some(1_000));
+        assert_eq!(edited.entries[0].steps[0].args, None);
+        assert_eq!(edited.entries[0].steps[0].delay_ms, 300);
+        assert_eq!(edited.entries[1], witness);
+
+        let added = add_legacy_macro(&edited, entry("Another macro")).unwrap();
+        assert_eq!(added.entries.len(), 3);
+        assert_eq!(added.entries[0], edited.entries[0]);
+        assert_eq!(added.entries[1], witness);
+        assert_eq!(added.entries[2], entry("Another macro"));
+
+        let removed = remove_legacy_macro(&added, 0, &edited.entries[0]).unwrap();
+        assert_eq!(removed.entries, vec![witness, entry("Another macro")]);
+    }
+
+    #[test]
+    fn checked_legacy_macro_refusals_keep_canonical_bytes_unchanged() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(MACROS_FILE);
+        let path = path.to_str().unwrap();
+        let selected = entry("selected");
+        save_macros(path, std::slice::from_ref(&selected)).unwrap();
+        let opened = open_legacy_macro_document(path).unwrap();
+
+        let invalid_bytes = std::fs::read(path).unwrap();
+        let mut invalid = entry(" \t");
+        invalid.desc = "invalid blank label".into();
+        assert!(add_legacy_macro(&opened, invalid).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), invalid_bytes);
+
+        update_macros(path, |entries| {
+            entries.push(entry("concurrent change"));
+            Ok(true)
+        })
+        .unwrap();
+        let stale_bytes = std::fs::read(path).unwrap();
+        assert!(remove_legacy_macro(&opened, 0, &selected).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), stale_bytes);
+
+        save_macros(path, &[selected.clone(), selected.clone()]).unwrap();
+        let ambiguous = open_legacy_macro_document(path).unwrap();
+        let duplicate_bytes = std::fs::read(path).unwrap();
+        assert!(remove_legacy_macro(&ambiguous, 0, &selected).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), duplicate_bytes);
+    }
+
+    #[test]
+    fn checked_legacy_macro_detects_same_rows_with_changed_bytes_and_late_write_race() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(MACROS_FILE);
+        let path = path.to_str().unwrap();
+        let selected = entry("selected");
+        save_macros(path, std::slice::from_ref(&selected)).unwrap();
+        let opened = open_legacy_macro_document(path).unwrap();
+
+        // Whitespace/formatting changes decode to identical entries but must
+        // still invalidate a document opened against different canonical bytes.
+        let same_rows_different_bytes =
+            serde_json::to_vec(std::slice::from_ref(&selected)).unwrap();
+        std::fs::write(path, &same_rows_different_bytes).unwrap();
+        assert_eq!(load_macros(path).unwrap(), vec![selected.clone()]);
+        assert!(add_legacy_macro(&opened, entry("stale")).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), same_rows_different_bytes);
+        assert_eq!(LIVE_MACROS.snapshot(path).unwrap(), vec![selected.clone()]);
+
+        let reopened = open_legacy_macro_document(path).unwrap();
+        let late_winner = vec![entry("External winner")];
+        let late_bytes = serde_json::to_vec_pretty(&late_winner).unwrap();
+        let result = checked_legacy_macro_update_with_save(
+            &reopened,
+            |entries| {
+                entries.push(entry("not published"));
+                Ok(())
+            },
+            |path, candidate, expected| {
+                save_legacy_macros_with_writer(
+                    path,
+                    candidate,
+                    expected,
+                    |path, _candidate, is_current| {
+                        std::fs::write(path, &late_bytes)?;
+                        anyhow::ensure!(is_current(), "prepublication baseline became stale");
+                        unreachable!("the external bytes differ from the accepted baseline")
+                    },
+                )
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), late_bytes);
+        assert_eq!(LIVE_MACROS.snapshot(path).unwrap(), vec![selected]);
     }
 
     #[test]

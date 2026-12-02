@@ -2,9 +2,9 @@
 
 Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) and required [Execution Strategy](EXECUTION_STRATEGY.md). G00–G07 have active or completed checkpoints. G10 has Folder Size, File Lock and Duplicate Finder work. G11 has the checked Downloads Triage Inspect route. G13 includes Clipboard History, Clipboard Modify, Snippets and Create Temp File. G14 covers JSON, XML and Regex workflows. G23 includes Toast Log and Activity Center.
 
-The overall goal is temporarily paused for the user’s agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Current resumption checkpoint](CHECKPOINTS.md#temporary-pause-for-agent-configuration-on-2026-11-29)
+The goal resumed after the agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Resumption checkpoint](CHECKPOINTS.md#p018-retained-mouse-gestures-operation-settlement)
 
-The initial program has 27 goals. All remain on **one migration branch**, with one active source writer. The numerical table records ownership and dependencies. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
+The initial program has 27 goals. All remain on **one migration branch** with a single writer for shared source and [balanced allocation](EXECUTION_STRATEGY.md#balanced-agent-allocation) for independent work. The numerical table records ownership and dependencies. User priorities govern execution order. Record dependency-driven resequencing and preserve evidence ownership.
 
 | Goal | Outcome and packet | Dependencies | Current stage |
 | --- | --- | --- | --- |
@@ -27,7 +27,7 @@ The initial program has 27 goals. All remain on **one migration branch**, with o
 | G16 | [Table Utility, date/time, and conversion interfaces](goals/G16-tables-and-conversion.md) | G00–G05; G15 only for shared chart/data handoffs | Not started |
 | G17 | [Diagram Studio, visual/Mermaid editing, and child tools](goals/G17-diagram-studio.md) | G00–G05 | Not started |
 | G18 | [Screenshot editor, crop, comparison, colors, and QR](goals/G18-images-and-screenshots.md) | G00–G05; G01 native capability findings | Not started |
-| G19 | [MkMacro, authoring children, macro tools, and recording](goals/G19-mkmacro-and-recording.md) | G00–G05; reuse relevant G18/G22 capabilities | Not started |
+| G19 | [MkMacro, authoring children, macro tools, and recording](goals/G19-mkmacro-and-recording.md) | G00–G05; reuse relevant G18/G22 capabilities | In implementation for MkMacro authoring and scoped Run, and Legacy Macros authoring |
 | G20 | [Radial runtime, designer, preview, and assets](goals/G20-radial-interfaces.md) | G00–G05; G01 native capability findings | Not started |
 | G21 | [Paste Sequences, gestures, and Hot Folder](goals/G21-automation-tools.md) | G00–G05; G13 clipboard contracts | In implementation for Paste Sequences and Mouse Gestures |
 | G22 | [Pinboard, Screen Draw, OCR, and coordinate surfaces](goals/G22-native-overlays.md) | G00–G05; native proof started in G01 | Not started |
