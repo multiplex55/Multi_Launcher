@@ -1,6 +1,6 @@
 use super::{model::*, validation::*};
 use crate::common::{
-    atomic_file::save_atomic,
+    atomic_file::{save_atomic, save_atomic_if},
     json_watch::{JsonWatcher, watch_json},
 };
 use anyhow::{Context, Result};
@@ -81,6 +81,47 @@ pub struct MkMacroStore {
     inner: Arc<Inner>,
     _watcher: Option<JsonWatcher>,
 }
+
+/// An editor's exact canonical starting point. The bytes distinguish external
+/// changes that happen to decode to the same document, including missing files.
+pub struct MkMacroAuthoringBaseline {
+    owner: std::sync::Weak<Inner>,
+    bytes: Option<Vec<u8>>,
+    document: Arc<MkMacroDocument>,
+}
+
+impl MkMacroAuthoringBaseline {
+    pub fn document(&self) -> &Arc<MkMacroDocument> {
+        &self.document
+    }
+}
+
+#[derive(Debug)]
+pub enum MkMacroAuthoringSaveError {
+    Conflict,
+    StoreChanged,
+    Storage(anyhow::Error),
+}
+
+impl std::fmt::Display for MkMacroAuthoringSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Conflict => f.write_str("The saved macro document changed. Review the current document before saving."),
+            Self::StoreChanged => f.write_str("The MkMacro editor store changed. Reopen the editor before saving."),
+            Self::Storage(error) => std::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for MkMacroAuthoringSaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
 impl MkMacroStore {
     #[cfg(any(test, feature = "perf-harness"))]
     pub(crate) fn empty_for_test(directory: impl AsRef<Path>) -> Self {
@@ -214,17 +255,134 @@ impl MkMacroStore {
     pub fn save(&self, mut doc: MkMacroDocument) -> Result<Arc<MkMacroDocument>> {
         self.save_transaction(&mut doc, || {})
     }
+
+    /// Capture current persisted authoring data without waiting for the watcher.
+    /// The normal open path owns migrations and recovery.
+    pub fn authoring_baseline(&self) -> Result<MkMacroAuthoringBaseline> {
+        let _transaction = self.inner.transaction.lock().unwrap();
+        let bytes = self.package_document_bytes()?;
+        let document = match bytes.as_deref() {
+            None => MkMacroDocument::default(),
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .context("mkmacros.json is not valid UTF-8")?;
+                if text.trim().is_empty() {
+                    MkMacroDocument::default()
+                } else {
+                    let value: serde_json::Value = serde_json::from_str(text).context(
+                        "mkmacros.json is malformed; keep it for recovery or correct the JSON",
+                    )?;
+                    anyhow::ensure!(
+                        value.get("schema_version").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(SCHEMA_VERSION)),
+                        "Reopen MkMacro to load the current document version."
+                    );
+                    decode_document(&self.inner.path, value)?.0
+                }
+            }
+        };
+        Ok(MkMacroAuthoringBaseline {
+            owner: Arc::downgrade(&self.inner),
+            bytes,
+            document: Arc::new(document),
+        })
+    }
+
+    /// Commit only while the exact baseline remains canonical. Return the
+    /// receipt for the bytes this save wrote, even if a later writer races it.
+    pub fn save_authoring(
+        &self,
+        baseline: &MkMacroAuthoringBaseline,
+        mut document: MkMacroDocument,
+    ) -> Result<MkMacroAuthoringBaseline, MkMacroAuthoringSaveError> {
+        use MkMacroAuthoringSaveError::{Conflict, Storage, StoreChanged};
+        if !baseline.owner.ptr_eq(&Arc::downgrade(&self.inner)) {
+            return Err(StoreChanged);
+        }
+        let _transaction = self.inner.transaction.lock().unwrap();
+        if self.package_document_bytes().map_err(Storage)? != baseline.bytes {
+            return Err(Conflict);
+        }
+        let (document, bytes) = self
+            .save_locked(&mut document, |path, bytes| {
+                self.write_authoring(path, bytes, baseline.bytes.as_deref())
+                    .map_err(Into::into)
+            }, || {})
+            .map_err(|error| error.downcast().unwrap_or_else(Storage))?;
+        Ok(MkMacroAuthoringBaseline {
+            owner: baseline.owner.clone(),
+            bytes: Some(bytes),
+            document,
+        })
+    }
+
+    fn write_authoring(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(), MkMacroAuthoringSaveError> {
+        use MkMacroAuthoringSaveError::{Conflict, Storage};
+        if let Some(expected) = expected {
+            // The destination is checked after staging, before each replacement
+            // attempt, including retries for transient Windows file sharing.
+            let refused = std::cell::RefCell::new(None);
+            let result = save_atomic_if(path, bytes, || {
+                let error = match self.package_document_bytes() {
+                    Ok(current) if current.as_deref() == Some(expected) => return true,
+                    Ok(_) => Conflict,
+                    Err(error) => Storage(error),
+                };
+                refused.replace(Some(error));
+                false
+            });
+            return result.map_err(|error| refused.into_inner().unwrap_or(Storage(error)));
+        }
+
+        // A first save cannot replace a file that appears during staging.
+        let parent = path.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let staged = (|| -> std::io::Result<_> {
+            fs::create_dir_all(parent)?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            staged.write_all(bytes)?;
+            staged.flush()?;
+            staged.as_file().sync_all()?;
+            Ok(staged)
+        })().map_err(|error| Storage(error.into()))?;
+        staged.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                Conflict
+            } else {
+                Storage(error.error.into())
+            }
+        })?;
+        Ok(())
+    }
+
     fn save_transaction(
         &self,
         doc: &mut MkMacroDocument,
         before_publication: impl FnOnce(),
     ) -> Result<Arc<MkMacroDocument>> {
         let _transaction = self.inner.transaction.lock().unwrap();
+        self.save_locked(doc, save_atomic, before_publication)
+            .map(|(document, _)| document)
+    }
+
+    fn save_locked(
+        &self,
+        doc: &mut MkMacroDocument,
+        write: impl FnOnce(&Path, &[u8]) -> Result<()>,
+        before_publication: impl FnOnce(),
+    ) -> Result<(Arc<MkMacroDocument>, Vec<u8>)> {
         let before = self.snapshot().macros.len();
         doc.schema_version = SCHEMA_VERSION;
         doc.settings.recorder.clamp();
         repair_ids(doc);
-        persist(&self.inner.path, doc)?;
+        let bytes = serde_json::to_vec_pretty(doc)?;
+        write(&self.inner.path, &bytes)
+            .with_context(|| format!("save {}", self.inner.path.display()))?;
         before_publication();
         publish(&self.inner, doc.clone());
         let saved = self.snapshot();
@@ -235,7 +393,7 @@ impl MkMacroStore {
             snapshot_macro_count_after = saved.macros.len(),
             "mkmacro save"
         );
-        Ok(saved)
+        Ok((saved, bytes))
     }
     pub fn image_path(&self, image: &MkImageRef) -> Result<PathBuf> {
         let root = self.asset_root();
@@ -1653,6 +1811,39 @@ mod tests {
     use super::*;
     use crate::mkmacro::{AlphaPolicy, MkPoint, MkValue, ReturnPoint, ScreenRect, SearchRegion};
     use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn checked_mkmacro_authoring_rejects_change_after_initial_admission() {
+        for has_file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+            if has_file {
+                store.save(document()).unwrap();
+            }
+            let baseline = store.authoring_baseline().unwrap();
+            let saved = store.snapshot();
+            assert_eq!(store.package_document_bytes().unwrap(), baseline.bytes);
+            let mut draft = document();
+            draft.macros[0].name = "Local draft".into();
+            let external = b"externally edited after admission";
+            let result = store.save_locked(
+                &mut draft,
+                |path, bytes| {
+                    fs::write(path, external)?;
+                    store.write_authoring(path, bytes, baseline.bytes.as_deref())?;
+                    Ok(())
+                },
+                || panic!("a refused write must not publish"),
+            );
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<MkMacroAuthoringSaveError>(),
+                Some(MkMacroAuthoringSaveError::Conflict)
+            ));
+            assert_eq!(fs::read(&store.inner.path).unwrap(), external);
+            assert!(Arc::ptr_eq(&store.snapshot(), &saved));
+        }
+    }
 
     #[test]
     fn hotkey_reservation_read_is_passive_and_rejects_migration() {

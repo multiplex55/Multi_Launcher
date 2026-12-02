@@ -34,6 +34,61 @@ fn invalid_doc() -> MkMacroDocument {
 }
 
 #[test]
+fn checked_mkmacro_authoring_save_returns_the_exact_published_baseline() {
+    let dir = tempdir().unwrap();
+    let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+    let empty = store.authoring_baseline().unwrap();
+    assert!(empty.document().macros.is_empty());
+    assert!(!dir.path().join(MKMACROS_FILE).exists());
+    let draft = invalid_doc();
+    let saved = store.save_authoring(&empty, draft.clone()).unwrap();
+    assert!(Arc::ptr_eq(saved.document(), &store.snapshot()));
+    assert_eq!(saved.document().as_ref(), &draft);
+    assert!(matches!(store.save_authoring(&empty, draft.clone()), Err(MkMacroAuthoringSaveError::Conflict)));
+    let mut next = draft;
+    next.macros[0].name = "Checked second edit".into();
+    let second = store.save_authoring(&saved, next.clone()).unwrap();
+    assert_eq!(second.document().as_ref(), &next);
+    assert_eq!(store.authoring_baseline().unwrap().document().as_ref(), &next);
+}
+
+#[test]
+fn checked_mkmacro_authoring_save_refuses_external_bytes_before_watcher_settles() {
+    let dir = tempdir().unwrap();
+    let (store, _) = MkMacroStore::open(dir.path()).unwrap();
+    let draft = invalid_doc();
+    store.save(draft.clone()).unwrap();
+    let baseline = store.authoring_baseline().unwrap();
+    let path = dir.path().join(MKMACROS_FILE);
+    let external = serde_json::to_vec(&draft).unwrap();
+    fs::write(&path, &external).unwrap();
+    let mut changed = draft;
+    changed.macros[0].name = "Local edit".into();
+    assert!(matches!(store.save_authoring(&baseline, changed.clone()), Err(MkMacroAuthoringSaveError::Conflict)));
+    assert_eq!(fs::read(&path).unwrap(), external);
+
+    let (other, _) = MkMacroStore::open(dir.path()).unwrap();
+    let fresh = store.authoring_baseline().unwrap();
+    assert!(matches!(other.save_authoring(&fresh, changed), Err(MkMacroAuthoringSaveError::StoreChanged)));
+    assert_eq!(fs::read(path).unwrap(), external);
+}
+
+#[test]
+fn checked_mkmacro_authoring_matches_stock_empty_document_decoding() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(MKMACROS_FILE);
+    let initial = "\u{2003}\n";
+    fs::write(&path, initial).unwrap();
+    let (store, disposition) = MkMacroStore::open(dir.path()).unwrap();
+    assert!(matches!(disposition, LoadDisposition::Empty));
+    let baseline = store.authoring_baseline().unwrap();
+    assert!(baseline.document().macros.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), initial.as_bytes());
+    let saved = store.save_authoring(&baseline, invalid_doc()).unwrap();
+    assert_eq!(saved.document().macros.len(), 1);
+}
+
+#[test]
 fn invalid_draft_survives_save_reload_but_is_not_runnable() {
     let dir = tempdir().unwrap();
     let (store, _) = MkMacroStore::open(dir.path()).unwrap();
