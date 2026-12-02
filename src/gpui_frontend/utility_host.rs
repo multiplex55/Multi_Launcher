@@ -701,6 +701,75 @@ impl HostedUtility for super::paste_sequences::PasteSequencesView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::mkmacro::Manager {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MkMacro;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = super::mkmacro::KEY;
+    const TITLE: &'static str = super::mkmacro::TITLE;
+    const INITIAL: (f32, f32) = (920.0, 620.0);
+    const MINIMUM: (f32, f32) = (660.0, 420.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.mkmacro.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.mkmacro_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.mkmacro_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.mkmacro_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.mkmacro.as_ref() { view.update(cx, |view, cx| { view.geometry_error = message; cx.notify(); }); }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(super::mkmacro::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_mkmacro_workspace_mount(cx).is_some() { root.floating_workspace.raise(super::mkmacro::FLOATING_KEY); }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, _: &mut Context<RootWindow>) { root.floating_workspace.unmount(super::mkmacro::FLOATING_KEY); }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.sync_mkmacro_workspace_mount(cx); }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = &root.mkmacro { view.update(cx, |view, cx| { view.retire(); cx.notify(); }); }
+        root.floating_workspace.unmount(super::mkmacro::FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> { self.begin_transfer(source) }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.prepare_transfer(ticket, source, destination, window, cx) }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> { self.commit_transfer(ticket, source, destination, window, cx) }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> { self.cancel_transfer(ticket, source); Ok(()) }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.prepare_transfer(ticket, source, destination, window, cx)?;
+        self.commit_transfer(ticket, source, destination, window, cx)?;
+        Ok(true)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { self.cancel_transfer(ticket, source); }
+    fn close_blocked(&self, _: &App) -> bool { self.busy() || self.dirty() }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        root.mkmacro_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+            && root.mkmacro.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))
+    }
+    fn allow_native_close(&mut self, id: WindowId, cx: &mut Context<Self>) -> bool {
+        self.mounted(id, true) && self.allow_close(cx)
+    }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { super::mkmacro::Manager::fenced(self) }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { super::mkmacro::Manager::mounted(self, id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, _: &mut Context<Self>) { self.replace_mount(host, native); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) { self.rehosting = value; cx.notify(); }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.retire(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::file_search::FileSearchView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileSearch;
     const PANEL: Option<Panel> = Some(Panel::FileSearchDialog);
@@ -1557,7 +1626,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -1870,6 +1939,7 @@ fn retiring_utilities(
     match kind {
         utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::PastePlaybackSettings => &mut root.paste_sequences_retiring,
         utility_mount::UtilityKind::FileSearch => &mut root.file_search_retiring,
+        utility_mount::UtilityKind::MkMacro => &mut root.mkmacro_retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::Xml => &mut root.xml_retiring,
@@ -2244,6 +2314,10 @@ impl RootWindow {
                 root.file_search_origin_error(&origin, "The window could not be activated.", cx);
             }); }
         }).detach();
+    }
+    pub(super) fn drain_mkmacro_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::mkmacro::Manager>(cx, detach); }
+    pub(super) fn start_mkmacro_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::mkmacro::Manager>(popout, gesture, source, None, None, cx);
     }
     pub(super) fn drain_paste_sequences_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::paste_sequences::PasteSequencesView>(cx, detach); }
     pub(super) fn start_paste_sequences_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {

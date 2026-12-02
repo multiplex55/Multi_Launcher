@@ -20,6 +20,7 @@ pub(super) enum UtilityKind {
     DashboardEditor,
     Settings,
     PasteSequences,
+    MkMacro,
     PastePlaybackSettings,
     FileSearch,
     FolderSize,

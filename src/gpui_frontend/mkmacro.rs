@@ -1,0 +1,1567 @@
+use super::*;
+use gpui_kit::base::Selectable;
+use gpui_kit::base::input::InputTransferReceipt;
+use gpui_kit::component::ActiveTheme as _;
+use multi_launcher::mkmacro::{
+    MAX_DELAY_MS, MkAction, MkDelayMode, MkDelayPayload, MkMacro, MkMacroAuthoringBaseline,
+    MkMacroDocument, MkMacroStore, MkStep, repair_ids,
+};
+
+mod floating;
+pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
+
+pub(super) const TITLE: &str = "Mouse/Keyboard Macros";
+pub(super) const KEY: &str = "mkmacro";
+
+pub(super) fn opener(query: &str) -> Option<Action> {
+    query
+        .trim()
+        .eq_ignore_ascii_case(KEY)
+        .then(multi_launcher::plugins::mkmacro::open_action)
+}
+
+pub(super) fn current_provider(
+    query: &str,
+    action: &Action,
+    enabled: Option<&std::collections::HashSet<String>>,
+    capabilities: Option<&std::collections::HashMap<String, Vec<String>>>,
+) -> bool {
+    enabled.is_none_or(|plugins| plugins.contains(KEY))
+        && multi_launcher::settings::provider_search_capability_enabled(capabilities, KEY)
+        && opener(query).as_ref() == Some(action)
+}
+
+fn add_macro(document: &mut MkMacroDocument) -> Option<u64> {
+    document.macros.push(MkMacro {
+        id: 0,
+        name: "New Macro".into(),
+        description: String::new(),
+        enabled: true,
+        hotkey: None,
+        hotkey_scope: Default::default(),
+        folder_id: None,
+        playback: Default::default(),
+        signature: Default::default(),
+        steps: Vec::new(),
+    });
+    repair_ids(document);
+    document.macros.last().map(|item| item.id)
+}
+
+fn update_delay(
+    mut payload: MkDelayPayload,
+    mode: MkDelayMode,
+    values: [&str; 3],
+) -> Result<MkDelayPayload, &'static str> {
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value <= MAX_DELAY_MS)
+            .ok_or("Enter a whole delay from 0 to 86400000 milliseconds.")
+    };
+    payload.mode = mode;
+    match mode {
+        MkDelayMode::Fixed => payload.fixed_ms = parse(values[0])?,
+        MkDelayMode::RandomRange => {
+            payload.minimum_ms = parse(values[1])?;
+            payload.maximum_ms = parse(values[2])?;
+            if payload.minimum_ms > payload.maximum_ms {
+                return Err("Minimum cannot exceed maximum.");
+            }
+        }
+    }
+    Ok(payload)
+}
+
+const FILTER: usize = 0;
+const NAME: usize = 1;
+const FIXED: usize = 2;
+const MINIMUM: usize = 3;
+const MAXIMUM: usize = 4;
+type FieldPair = (Entity<InputState>, InputTransferReceipt);
+
+struct RefreshReceipt {
+    epoch: Arc<()>,
+    publication: Arc<MkMacroDocument>,
+}
+
+impl RefreshReceipt {
+    fn is_current(&self, epoch: &Arc<()>, publication: &Arc<MkMacroDocument>) -> bool {
+        Arc::ptr_eq(epoch, &self.epoch) && Arc::ptr_eq(publication, &self.publication)
+    }
+}
+
+struct Transfer {
+    source: utility_mount::MountReceipt,
+    prepared: Option<(utility_mount::MountReceipt, Vec<FieldPair>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Child {
+    None,
+    Catalog,
+    Delay {
+        editor: u64,
+        step: Option<u64>,
+        mode: MkDelayMode,
+    },
+}
+
+impl Child {
+    fn after_dismissal(self) -> Self {
+        match self {
+            Self::Delay { step: None, .. } => Self::Catalog,
+            _ => Self::None,
+        }
+    }
+}
+
+pub(super) struct Manager {
+    pub(super) root: WeakEntity<RootWindow>,
+    admission: Arc<RestartAdmission>,
+    pub(super) host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    field_host: WindowId,
+    owner: utility_mount::MountOwner,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) open: bool,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) geometry_error: Option<String>,
+    pub(super) presentation_error: Option<String>,
+    store: Option<Arc<MkMacroStore>>,
+    baseline: Option<MkMacroAuthoringBaseline>,
+    observed: Option<Arc<MkMacroDocument>>,
+    refresh_epoch: Arc<()>,
+    draft: MkMacroDocument,
+    selected: Option<u64>,
+    child: Child,
+    close_prompt: bool,
+    next_editor: u64,
+    status: Option<String>,
+    pending: Option<Arc<()>>,
+    fields: [Entity<InputState>; 5],
+    subscriptions: Vec<Subscription>,
+    focus: FocusHandle,
+    resize: FocusHandle,
+    prior_focus: Option<usize>,
+    transfer: Option<Transfer>,
+    list_scroll: ScrollHandle,
+    property_scroll: ScrollHandle,
+}
+
+impl Manager {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mut view = Self {
+            root,
+            admission,
+            host: window.window_handle(),
+            native,
+            field_host: window.window_handle().window_id(),
+            mount: owner.attach(),
+            owner,
+            open: true,
+            popout: false,
+            rehosting: false,
+            geometry_error: None,
+            presentation_error: None,
+            store: None,
+            baseline: None,
+            observed: None,
+            refresh_epoch: Arc::new(()),
+            draft: MkMacroDocument::default(),
+            selected: None,
+            child: Child::None,
+            close_prompt: false,
+            next_editor: 0,
+            status: None,
+            pending: None,
+            fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
+            subscriptions: Vec::new(),
+            focus: cx.focus_handle(),
+            resize: cx.focus_handle(),
+            prior_focus: None,
+            transfer: None,
+            list_scroll: ScrollHandle::new(),
+            property_scroll: ScrollHandle::new(),
+        };
+        view.watch(cx);
+        view
+    }
+
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        self.subscriptions = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                cx.observe(field, move |view, field, cx| {
+                    if index == NAME && !view.busy() && view.child == Child::None {
+                        let value = field.read(cx).value().to_string();
+                        if let Some(item) = view.selected_mut() {
+                            item.name = value;
+                        }
+                    }
+                    cx.notify();
+                })
+            })
+            .collect();
+    }
+
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
+    }
+
+    fn live(&self, receipt: &utility_mount::MountReceipt, window: &Window) -> bool {
+        !self.admission.is_fenced()
+            && !self.rehosting
+            && receipt.matches(&self.mount)
+            && self.mounted(window.window_handle().window_id(), self.popout)
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline.document().as_ref() != &self.draft)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some() || self.rehosting
+    }
+
+    pub(super) fn blocks_root_close(&self) -> bool {
+        self.open && (self.busy() || self.dirty() || matches!(self.child, Child::Delay { .. }))
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.admission.is_fenced()
+    }
+
+    fn selected(&self) -> Option<&MkMacro> {
+        self.draft
+            .macros
+            .iter()
+            .find(|item| Some(item.id) == self.selected)
+    }
+
+    fn selected_mut(&mut self) -> Option<&mut MkMacro> {
+        self.draft
+            .macros
+            .iter_mut()
+            .find(|item| Some(item.id) == self.selected)
+    }
+
+    fn select(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
+        let name = self
+            .selected()
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        self.fields[NAME].update(cx, |field, cx| field.set_value(name, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_host != window.window_handle().window_id() {
+            self.focus.focus(window, cx);
+            return;
+        }
+        if let Some(index) = self.prior_focus.take() {
+            self.fields[index].focus_handle(cx).focus(window, cx);
+        } else if !self.focus_is_exact(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn focus_is_exact(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self.focus.contains_focused(window, cx)
+            || self
+                .fields
+                .iter()
+                .any(|field| field.focus_handle(cx).is_focused(window))
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && (self.focus_is_exact(window, cx) || self.resize.is_focused(window))
+    }
+
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>) {
+        self.host = host;
+        self.native = native;
+        self.mount = self.owner.attach();
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.open = false;
+        self.owner.retire();
+    }
+
+    pub(super) fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy() || self.fenced() {
+            return false;
+        }
+        if self.dirty() || matches!(self.child, Child::Delay { .. }) {
+            self.close_prompt = true;
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_close(cx) {
+            self.finish_close(window, cx);
+        }
+    }
+
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popout {
+            let _ = self
+                .root
+                .update(cx, |root, cx| root.drain_mkmacro_geometry(cx, true));
+            self.retire();
+            window.remove_window();
+        } else {
+            self.retire();
+            let _ = self.root.update(cx, |root, cx| {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                root.query.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn load(
+        &mut self,
+        directory: PathBuf,
+        prior: Option<Arc<MkMacroStore>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let operation = Arc::new(());
+        self.pending = Some(operation.clone());
+        let mount = self.mount.clone();
+        let host = self.host;
+        cx.spawn(async move |view, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = match prior {
+                        Some(store) => store,
+                        None => Arc::new(MkMacroStore::open(directory)?.0),
+                    };
+                    let baseline = store.authoring_baseline()?;
+                    Ok::<_, anyhow::Error>((store, baseline))
+                })
+                .await;
+            let Some(entity) = view.upgrade() else {
+                return;
+            };
+            let ready = entity.update(cx, |view, cx| {
+                if !view
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(&operation, pending))
+                {
+                    return false;
+                }
+                view.pending = None;
+                let ready = loaded.is_ok();
+                match loaded {
+                    Ok((store, baseline)) => {
+                        let _ = view
+                            .root
+                            .update(cx, |root, _| root.mkmacro_store = Some(store.clone()));
+                        view.store = Some(store.clone());
+                        view.observed = Some(store.snapshot());
+                        view.draft = baseline.document().as_ref().clone();
+                        view.baseline = Some(baseline);
+                        view.status = None;
+                    }
+                    Err(error) => view.status = Some(error.to_string()),
+                }
+                cx.notify();
+                ready
+            });
+            if ready {
+                let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                    if !view.live(&mount, window) {
+                        return;
+                    }
+                    view.select(view.selected, window, cx);
+                    view.observe_store(cx);
+                    if view
+                        .root
+                        .upgrade()
+                        .is_some_and(|root| root.read(cx).mkmacro_prefers_popout())
+                    {
+                        view.request_rehost(window, cx);
+                    }
+                });
+            }
+            drop(permit);
+        })
+        .detach();
+        self.focus_host(window, cx);
+    }
+
+    fn observe_store(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let Some((store, host, mount, epoch)) = view
+                    .update(cx, |view, _| {
+                        if !view.open {
+                            return None;
+                        }
+                        Some((
+                            view.store.clone()?,
+                            view.host,
+                            view.mount.clone(),
+                            view.refresh_epoch.clone(),
+                        ))
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    return;
+                };
+                let current = store.snapshot();
+                let check = view
+                    .update(cx, |view, _| {
+                        !view.busy()
+                            && view
+                                .observed
+                                .as_ref()
+                                .is_some_and(|old| !Arc::ptr_eq(old, &current))
+                    })
+                    .unwrap_or(false);
+                if !check {
+                    continue;
+                }
+                let receipt = RefreshReceipt {
+                    epoch,
+                    publication: current,
+                };
+                let fresh = cx
+                    .background_executor()
+                    .spawn(async move { store.authoring_baseline() })
+                    .await;
+                let Some(entity) = view.upgrade() else {
+                    return;
+                };
+                let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                    if !view.live(&mount, window)
+                        || view.busy()
+                        || !view.store.as_ref().is_some_and(|store| {
+                            receipt.is_current(&view.refresh_epoch, &store.snapshot())
+                        })
+                    {
+                        return;
+                    }
+                    view.observed = Some(receipt.publication);
+                    match fresh {
+                        Ok(fresh)
+                            if !view.dirty()
+                                && view.child == Child::None
+                                && view.baseline.as_ref().is_some_and(|baseline| {
+                                    baseline.document().as_ref() == fresh.document().as_ref()
+                                }) =>
+                        {
+                            view.baseline = Some(fresh);
+                        }
+                        Ok(_) if view.dirty() || view.child != Child::None => {
+                            view.status = Some(
+                                "The saved macro document changed. Your draft is still open."
+                                    .into(),
+                            );
+                        }
+                        Ok(fresh) => {
+                            view.draft = fresh.document().as_ref().clone();
+                            view.baseline = Some(fresh);
+                            view.select(view.selected, window, cx);
+                        }
+                        Err(error) => view.status = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save(&mut self, closing: bool, cx: &mut Context<Self>) {
+        if self.busy() || self.fenced() {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let Some(baseline) = self.baseline.take() else {
+            return;
+        };
+        self.refresh_epoch = Arc::new(());
+        let document = self.draft.clone();
+        let mount = self.mount.clone();
+        let host = self.host;
+        let operation = Arc::new(());
+        self.pending = Some(operation.clone());
+        cx.spawn(async move |view, cx| {
+            let (baseline, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = store.save_authoring(&baseline, document);
+                    (baseline, result)
+                })
+                .await;
+            let Some(entity) = view.upgrade() else {
+                return;
+            };
+            let committed = entity.update(cx, |view, cx| {
+                if !view
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(&operation, pending))
+                {
+                    return false;
+                }
+                view.pending = None;
+                let committed = result.is_ok();
+                match result {
+                    Ok(saved) => {
+                        view.draft = saved.document().as_ref().clone();
+                        view.observed = Some(saved.document().clone());
+                        view.baseline = Some(saved);
+                        view.status = Some("Macro document saved.".into());
+                        view.close_prompt = false;
+                    }
+                    Err(error) => {
+                        view.baseline = Some(baseline);
+                        view.status = Some(error.to_string());
+                        view.close_prompt = closing;
+                    }
+                }
+                cx.notify();
+                committed
+            });
+            if committed && closing {
+                let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
+                    if view.live(&mount, window) && !view.busy() && !view.dirty() {
+                        view.finish_close(window, cx);
+                    }
+                });
+            }
+            drop(permit);
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn begin_delay(&mut self, step: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let payload = if let Some(id) = step {
+            let Some(MkAction::Delay(delay)) = item
+                .steps
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| &step.action)
+            else {
+                return;
+            };
+            delay.clone()
+        } else {
+            MkDelayPayload::default()
+        };
+        for (index, value) in [
+            (FIXED, payload.fixed_ms),
+            (MINIMUM, payload.minimum_ms),
+            (MAXIMUM, payload.maximum_ms),
+        ] {
+            self.fields[index].update(cx, |field, cx| {
+                field.set_value(value.to_string(), window, cx)
+            });
+        }
+        self.next_editor = self.next_editor.wrapping_add(1);
+        self.child = Child::Delay {
+            editor: self.next_editor,
+            step,
+            mode: payload.mode,
+        };
+        cx.notify();
+    }
+
+    fn apply_delay(&mut self, cx: &mut Context<Self>) {
+        let Child::Delay { step, mode, .. } = self.child else {
+            return;
+        };
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let payload = if let Some(id) = step {
+            let Some(MkAction::Delay(delay)) = item
+                .steps
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| &step.action)
+            else {
+                return;
+            };
+            delay.clone()
+        } else {
+            MkDelayPayload::default()
+        };
+        let values = [FIXED, MINIMUM, MAXIMUM].map(|index| self.fields[index].read(cx).value());
+        let payload =
+            match update_delay(payload, mode, values.each_ref().map(|value| value.as_str())) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    self.status = Some(error.into());
+                    cx.notify();
+                    return;
+                }
+            };
+        let Some(item) = self.selected_mut() else {
+            return;
+        };
+        if let Some(id) = step {
+            let Some(step) = item.steps.iter_mut().find(|step| step.id == id) else {
+                return;
+            };
+            step.action = MkAction::Delay(payload);
+        } else {
+            item.steps.push(MkStep {
+                id: 0,
+                enabled: true,
+                breakpoint: false,
+                repeat: 1,
+                delay_after_ms: 0,
+                on_error: Default::default(),
+                metadata: Default::default(),
+                action: MkAction::Delay(payload),
+            });
+            repair_ids(&mut self.draft);
+        }
+        self.child = self.child.after_dismissal();
+        self.status = None;
+        cx.notify();
+    }
+
+    pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.close_prompt || !self.live(&self.mount, window) {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let visibility_revision = root
+            .read(cx)
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let gesture = self
+            .native
+            .filter(|source| native_window_is_valid(*source))
+            .map(|source| hash_dock::Gesture {
+                source,
+                foreground_authorized: current_foreground_identity() == Some(source.identity),
+                visibility_revision,
+            });
+        if cfg!(windows) && gesture.is_none() {
+            self.presentation_error =
+                Some("The current macro editor window is unavailable.".into());
+            cx.notify();
+            return;
+        }
+        self.prior_focus = self
+            .fields
+            .iter()
+            .position(|field| field.focus_handle(cx).is_focused(window))
+            .or(self.prior_focus);
+        let target = !self.popout;
+        let source = self.mount.clone();
+        self.rehosting = true;
+        self.presentation_error = None;
+        let root = root.downgrade();
+        window.defer(cx, move |_, app| {
+            let _ = root.update(app, |root, cx| {
+                root.start_mkmacro_rehost(target, gesture, source, cx)
+            });
+        });
+        cx.notify();
+    }
+
+    pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.live(&self.mount, window) || !self.focus_is_exact(window, cx) {
+            return false;
+        }
+        if self.busy() {
+            return true;
+        }
+        if self.close_prompt {
+            self.close_prompt = false;
+        } else if self.child != Child::None {
+            self.dismiss_child();
+        } else {
+            self.close(window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    fn dismiss_child(&mut self) {
+        self.child = self.child.after_dismissal();
+        self.status = None;
+    }
+
+    pub(super) fn begin_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+    ) -> Result<Option<u64>, String> {
+        if !source.matches(&self.mount)
+            || !source.is_current()
+            || self.pending.is_some()
+            || self.transfer.is_some()
+            || self.close_prompt
+        {
+            return Err("The macro editor changed before it could move.".into());
+        }
+        self.transfer = Some(Transfer {
+            source: source.clone(),
+            prepared: None,
+        });
+        Ok(Some(source.generation()))
+    }
+
+    pub(super) fn prepare_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.transfer_current(ticket, source, destination, window) {
+            return Err("The macro editor destination changed.".into());
+        }
+        let mut prepared = Vec::new();
+        for source in &self.fields {
+            let value = source.read(cx).value();
+            let target = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            let receipt = source
+                .read(cx)
+                .preflight_transfer_to(target.read(cx))
+                .map_err(|_| "Could not prepare the macro editor inputs.".to_owned())?;
+            prepared.push((target, receipt));
+        }
+        if let Some(transfer) = self.transfer.as_mut() {
+            transfer.prepared = Some((destination.clone(), prepared));
+        }
+        Ok(())
+    }
+
+    fn transfer_current(
+        &self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        target: &utility_mount::MountReceipt,
+        window: &Window,
+    ) -> bool {
+        self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.source.matches(source) && ticket == Some(source.generation())
+        }) && self.mount.matches(target)
+            && target.is_current()
+            && self.host.window_id() == window.window_handle().window_id()
+    }
+
+    pub(super) fn commit_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.transfer_current(ticket, source, destination, window) {
+            return Err("The macro editor destination changed.".into());
+        }
+        let (prepared_for, prepared) = self
+            .transfer
+            .as_mut()
+            .and_then(|transfer| transfer.prepared.take())
+            .ok_or_else(|| "The macro editor move was not prepared.".to_owned())?;
+        if !prepared_for.matches(destination) {
+            return Err("The macro editor destination changed.".into());
+        }
+        let mut checked = Vec::new();
+        for (source, (target, receipt)) in self.fields.iter().zip(prepared) {
+            let receipt = source
+                .read(cx)
+                .validate_transfer_to(target.read(cx), receipt)
+                .map_err(|_| "The macro editor inputs changed before the move.".to_owned())?;
+            checked.push((target, receipt));
+        }
+        for (source, (target, receipt)) in self.fields.iter_mut().zip(checked) {
+            source
+                .update(cx, |source, cx| {
+                    target.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
+                    })
+                })
+                .map_err(|_| "Could not transfer the macro editor inputs.".to_owned())?;
+            *source = target;
+        }
+        self.transfer = None;
+        self.field_host = window.window_handle().window_id();
+        self.watch(cx);
+        Ok(())
+    }
+
+    pub(super) fn cancel_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+    ) {
+        if self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.source.matches(source) && ticket == Some(source.generation())
+        }) {
+            self.transfer = None;
+        }
+    }
+
+    fn button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        disabled: bool,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        let mount = self.mount.clone();
+        let selected = self.selected;
+        let child = self.child;
+        let prompt = self.close_prompt;
+        Button::new(id)
+            .label(label)
+            .tab_stop(true)
+            .disabled(disabled || self.busy() || self.fenced())
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.live(&mount, window)
+                    && !view.busy()
+                    && view.selected == selected
+                    && view.child == child
+                    && view.close_prompt == prompt
+                {
+                    run(view, window, cx);
+                }
+            }))
+    }
+
+    fn filter_field(&self) -> Input {
+        Input::new(&self.fields[FILTER]).aria_label("Names and descriptions")
+    }
+
+    #[inline(never)]
+    fn macro_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.fields[FILTER].read(cx).value().trim().to_lowercase();
+        let mut list = div()
+            .id("mkmacro-macro-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll);
+        for (folder, title) in std::iter::once((None, "Unfiled")).chain(
+            self.draft
+                .folders
+                .iter()
+                .map(|folder| (Some(folder.id), folder.name.as_str())),
+        ) {
+            let rows = self.draft.macros.iter().filter(|item| {
+                item.folder_id == folder
+                    && (query.is_empty()
+                        || item.name.to_lowercase().contains(&query)
+                        || item.description.to_lowercase().contains(&query))
+            });
+            let mut group = div()
+                .id(match folder {
+                    Some(id) => ElementId::from(("mkmacro-folder", id)),
+                    None => ElementId::from("mkmacro-unfiled"),
+                })
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .child(Label::new(title.to_owned()).id("mkmacro-folder-title"));
+            for item in rows {
+                let id = item.id;
+                group = group.child(
+                    self.button(
+                        ("mkmacro-row", id),
+                        item.name.clone(),
+                        self.child != Child::None || self.close_prompt,
+                        cx,
+                        move |view, window, cx| view.select(Some(id), window, cx),
+                    )
+                    .selected(self.selected == Some(id)),
+                );
+            }
+            list = list.child(group);
+        }
+        div()
+            .w(px(220.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new("Macros").id("mkmacro-list-title"))
+            .child(div().child(self.button(
+                "mkmacro-new",
+                "New Macro",
+                self.baseline.is_none() || self.child != Child::None || self.close_prompt,
+                cx,
+                |view, window, cx| {
+                    let id = add_macro(&mut view.draft);
+                    view.select(id, window, cx);
+                    view.fields[NAME].focus_handle(cx).focus(window, cx);
+                },
+            )))
+            .child(Label::new("Search").id("mkmacro-filter-label"))
+            .child(
+                div().id("mkmacro-filter-field").child(
+                    self.filter_field()
+                        .readonly(self.child != Child::None || self.close_prompt),
+                ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn properties(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut area = div()
+            .id("mkmacro-properties")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .gap_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.property_scroll)
+            .child(Label::new("Macro Properties").id("mkmacro-properties-title"));
+        let Some(item) = self.selected() else {
+            return area
+                .child(
+                    Label::new("Select a macro to edit its properties and steps.")
+                        .id("mkmacro-properties-empty"),
+                )
+                .into_any_element();
+        };
+        let cells = |id: ElementId, values: [String; 7]| {
+            let mut row = div().id(id).flex().items_center().gap_1();
+            for (index, value) in values.into_iter().enumerate() {
+                let width = [28., 59., 94., 157., 50., 57., 44.][index];
+                row = row.child(
+                    div()
+                        .w(px(width))
+                        .overflow_hidden()
+                        .child(Label::new(value).id(("mkmacro-step-cell", index as u64))),
+                );
+            }
+            row
+        };
+        let locked = self.child != Child::None || self.close_prompt || self.busy();
+        area = area
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Name").id("mkmacro-name-label"))
+                    .child(
+                        div().id("mkmacro-name-field").w(px(280.)).child(
+                            Input::new(&self.fields[NAME])
+                                .aria_label("Name")
+                                .readonly(locked),
+                        ),
+                    ),
+            )
+            .child(cells(
+                "mkmacro-step-columns".into(),
+                [
+                    "#", "Enabled", "Action", "Details", "Repeat", "Delay", "Status",
+                ]
+                .map(str::to_owned),
+            ));
+        for (index, step) in item.steps.iter().enumerate() {
+            let (kind, text) = match &step.action {
+                MkAction::Delay(delay) => (
+                    "Delay",
+                    match delay.mode {
+                        MkDelayMode::Fixed => format!("Fixed {} ms", delay.fixed_ms),
+                        MkDelayMode::RandomRange => {
+                            format!("{}–{} ms", delay.minimum_ms, delay.maximum_ms)
+                        }
+                    },
+                ),
+                _ => ("Other action", String::new()),
+            };
+            let row = cells(
+                ("mkmacro-step-row", step.id).into(),
+                [
+                    (index + 1).to_string(),
+                    if step.enabled { "Yes" } else { "No" }.into(),
+                    kind.into(),
+                    text,
+                    step.repeat.to_string(),
+                    step.delay_after_ms.to_string(),
+                    String::new(),
+                ],
+            );
+            let id = step.id;
+            area = area.child(div().flex().items_center().gap_2().child(row).children(
+                matches!(step.action, MkAction::Delay(_)).then(|| {
+                    self.button(
+                        ("mkmacro-edit-delay", id),
+                        "Edit",
+                        locked,
+                        cx,
+                        move |view, window, cx| view.begin_delay(Some(id), window, cx),
+                    )
+                }),
+            ));
+        }
+        area.into_any_element()
+    }
+
+    #[inline(never)]
+    fn child_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = div()
+            .id("mkmacro-child-panel")
+            .absolute()
+            .top(px(46.))
+            .right_2()
+            .w(px(330.))
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .flex()
+            .flex_col()
+            .gap_2();
+        if self.close_prompt {
+            return Some(
+                panel
+                    .child(Label::new("Unsaved MkMacro changes").id("mkmacro-unsaved-title"))
+                    .child(
+                        Label::new("Save changes to this macro document before closing?")
+                            .id("mkmacro-unsaved-instructions"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.button(
+                                "mkmacro-close-save",
+                                "Save",
+                                false,
+                                cx,
+                                |view, _, cx| view.save(true, cx),
+                            ))
+                            .child(self.button(
+                                "mkmacro-close-discard",
+                                "Discard",
+                                false,
+                                cx,
+                                |view, window, cx| view.finish_close(window, cx),
+                            ))
+                            .child(self.button(
+                                "mkmacro-close-cancel",
+                                "Cancel",
+                                false,
+                                cx,
+                                |view, _, cx| {
+                                    view.close_prompt = false;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        match self.child {
+            Child::None => None,
+            Child::Catalog => Some(
+                panel
+                    .child(Label::new("Add Action").id("mkmacro-catalog-title"))
+                    .child(Label::new("Timing").id("mkmacro-timing-heading"))
+                    .child(self.button(
+                        "mkmacro-catalog-delay",
+                        "Delay",
+                        false,
+                        cx,
+                        |view, window, cx| view.begin_delay(None, window, cx),
+                    ))
+                    .child(self.button(
+                        "mkmacro-catalog-close",
+                        "Close",
+                        false,
+                        cx,
+                        |view, _, cx| {
+                            view.child = Child::None;
+                            cx.notify();
+                        },
+                    ))
+                    .into_any_element(),
+            ),
+            Child::Delay { editor, step, mode } => {
+                let number = |index, label: &'static str| {
+                    div()
+                        .id(("mkmacro-delay-field", index as u64))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new(label).id("mkmacro-delay-field-label"))
+                        .child(
+                            div().w(px(100.)).child(
+                                Input::new(&self.fields[index])
+                                    .aria_label(label)
+                                    .readonly(self.busy()),
+                            ),
+                        )
+                };
+                let mut panel = panel
+                    .child(Label::new("Action Editor").id("mkmacro-action-editor-title"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new("Mode").id("mkmacro-delay-mode-label"))
+                            .children(
+                                [
+                                    ("mkmacro-delay-fixed", "Fixed", MkDelayMode::Fixed),
+                                    (
+                                        "mkmacro-delay-random",
+                                        "Random Range",
+                                        MkDelayMode::RandomRange,
+                                    ),
+                                ]
+                                .map(|(id, label, new_mode)| {
+                                    self.button(id, label, false, cx, move |view, _, cx| {
+                                        view.child = Child::Delay {
+                                            editor,
+                                            step,
+                                            mode: new_mode,
+                                        };
+                                        cx.notify();
+                                    })
+                                    .selected(mode == new_mode)
+                                }),
+                            ),
+                    );
+                panel = match mode {
+                    MkDelayMode::Fixed => panel.child(number(FIXED, "Duration (ms)")),
+                    MkDelayMode::RandomRange => panel
+                        .child(number(MINIMUM, "Minimum (ms)"))
+                        .child(number(MAXIMUM, "Maximum (ms)")),
+                };
+                Some(
+                    panel
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(self.button(
+                                    "mkmacro-delay-apply",
+                                    "Apply",
+                                    false,
+                                    cx,
+                                    |view, _, cx| view.apply_delay(cx),
+                                ))
+                                .child(self.button(
+                                    "mkmacro-delay-cancel",
+                                    "Cancel",
+                                    false,
+                                    cx,
+                                    |view, _, cx| {
+                                        view.dismiss_child();
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+}
+
+impl Manager {
+    #[inline(never)]
+    fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scoped = self.child != Child::None || self.close_prompt;
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .child(self.button(
+                "mkmacro-rehost",
+                if self.popout { "Dock" } else { "Pop Out" },
+                self.close_prompt,
+                cx,
+                |view, window, cx| view.request_rehost(window, cx),
+            ))
+            .child(self.button(
+                "mkmacro-save",
+                "Save",
+                scoped || self.baseline.is_none() || !self.dirty(),
+                cx,
+                |view, _, cx| view.save(false, cx),
+            ))
+            .child(self.button(
+                "mkmacro-add-action",
+                "+ Action",
+                scoped || self.selected.is_none(),
+                cx,
+                |view, _, cx| {
+                    view.child = Child::Catalog;
+                    cx.notify();
+                },
+            ))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn editor_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let list = self.macro_list(cx);
+        let properties = self.properties(cx);
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_3()
+            .child(list)
+            .child(properties)
+            .into_any_element()
+    }
+}
+
+impl Render for Manager {
+    #[inline(never)]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.mounted(window.window_handle().window_id(), self.popout) {
+            return Empty.into_any_element();
+        }
+        if self.field_host != window.window_handle().window_id() {
+            return div()
+                .id("mkmacro-transfer")
+                .role(Role::Group)
+                .aria_label(TITLE)
+                .track_focus(&self.focus)
+                .size_full()
+                .into_any_element();
+        }
+        if !self.rehosting
+            && let Some(index) = self
+                .fields
+                .iter()
+                .position(|field| field.focus_handle(cx).is_focused(window))
+        {
+            self.prior_focus = Some(index);
+        }
+        let notice = self
+            .status
+            .as_deref()
+            .or(self.presentation_error.as_deref())
+            .or(self.geometry_error.as_deref())
+            .or(self.dirty().then_some("Unsaved changes"))
+            .or((self.baseline.is_none() && self.busy()).then_some("Loading macro document…"))
+            .map(str::to_owned);
+        let mount = self.mount.clone();
+        div()
+            .id("mkmacro-manager")
+            .role(Role::Group)
+            .aria_label(TITLE)
+            .key_context("MkMacroPane")
+            .track_focus(&self.focus)
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .p_2()
+            .gap_2()
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && view.live(&mount, window)
+                    && !window.has_active_dialog(cx)
+                    && view.handle_escape(window, cx)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.toolbar(cx))
+            .children(notice.map(|notice| Label::new(notice).id("mkmacro-status")))
+            .child(self.editor_body(cx))
+            .children(self.child_panel(cx))
+            .into_any_element()
+    }
+}
+
+impl RootWindow {
+    fn mkmacro_prefers_popout(&self) -> bool {
+        UtilityToolKey::parse(KEY).ok().is_some_and(|key| {
+            self.utility_presentations.preference(key)
+                == Some(multi_launcher::settings::RememberedPresentation::Popout)
+        })
+    }
+
+    pub(super) fn open_mkmacro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() {
+            return;
+        }
+        if let Some(view) = self
+            .mkmacro
+            .as_ref()
+            .filter(|view| view.read(cx).open)
+            .cloned()
+        {
+            if view.read(cx).popout {
+                self.reveal_mkmacro_popup(&view, cx);
+            } else if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
+                self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+            }
+            return;
+        }
+        let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
+        let directory = self.app_data_root.path().to_path_buf();
+        let store = self.mkmacro_store.clone();
+        let prior_selection = self
+            .mkmacro
+            .as_ref()
+            .and_then(|view| view.read(cx).selected);
+        let native = self.native_window;
+        let view = cx.new(|cx| Manager::new(root, admission, native, window, cx));
+        self.mkmacro = Some(view.clone());
+        view.update(cx, |view, cx| {
+            view.selected = prior_selection;
+            view.load(directory, store, window, cx);
+        });
+        if let Some(mount) = self.sync_mkmacro_workspace_mount(cx) {
+            self.raise_floating_workspace_window(FLOATING_KEY, mount, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_mkmacro_popup(&mut self, view: &Entity<Manager>, cx: &mut Context<Self>) {
+        let (Some(popup), Some(source)) = (&self.mkmacro_popup, self.native_window) else {
+            return;
+        };
+        let Some(native) = popup.native else {
+            return;
+        };
+        let host = popup.window;
+        let mount = view.read(cx).mount.clone();
+        if !view.read(cx).mounted(host.window_id(), true)
+            || view.read(cx).rehosting
+            || current_foreground_identity() != Some(source.identity)
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let admission = self.restart_admission.clone();
+        let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let view = view.downgrade();
+        let worker_mount = mount.clone();
+        cx.spawn(async move |_, cx| {
+            let activated = cx
+                .background_executor()
+                .spawn(async move {
+                    let guard = AtomicU64::new(1);
+                    activate_for_secondary_window_if(
+                        &guard,
+                        1,
+                        native,
+                        Some(source.identity),
+                        &|| {
+                            worker_mount.is_current()
+                                && !admission.is_fenced()
+                                && json_utility::native_host_current(
+                                    &visibility,
+                                    revision,
+                                    Some(source),
+                                    false,
+                                )
+                        },
+                    )
+                })
+                .await;
+            if activated && let Some(view) = view.upgrade() {
+                let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                    if view.live(&mount, window)
+                        && current_foreground_identity() == Some(native.identity)
+                    {
+                        view.focus_host(window, cx);
+                    }
+                });
+            }
+            drop(permit);
+        })
+        .detach();
+    }
+
+    pub(super) fn block_mkmacro_close(&mut self, cx: &mut Context<Self>) {
+        self.restart_status =
+            Some("Finish closing Mouse/Keyboard Macros before continuing.".into());
+        if let Some(view) = self.mkmacro.clone() {
+            view.update(cx, |view, cx| {
+                let _ = view.allow_close(cx);
+            });
+            if view.read(cx).popout {
+                self.reveal_mkmacro_popup(&view, cx);
+            } else if self.sync_mkmacro_workspace_mount(cx).is_some() {
+                self.floating_workspace.raise(FLOATING_KEY);
+            }
+        }
+        cx.notify();
+    }
+
+    #[inline(never)]
+    pub(super) fn focus_mkmacro_dock(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.mkmacro.as_ref().cloned() else {
+            return false;
+        };
+        if !self.utility_destination_current(
+            utility_mount::UtilityKind::MkMacro,
+            receipt,
+            window.window_handle().window_id(),
+            cx,
+        ) || self.sync_mkmacro_workspace_mount(cx).is_none()
+            || !self.floating_workspace.raise(FLOATING_KEY)
+        {
+            return false;
+        }
+        let focused = view.update(cx, |view, cx| {
+            view.focus.focus(window, cx);
+            view.focus.is_focused(window)
+        });
+        cx.notify();
+        focused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Child, MkDelayMode, MkDelayPayload, MkMacroDocument, RefreshReceipt, add_macro,
+        current_provider, opener, update_delay,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn mkmacro_delay_dismissal_returns_to_its_exact_origin() {
+        let added = Child::Delay {
+            editor: 1,
+            step: None,
+            mode: MkDelayMode::Fixed,
+        };
+        let direct = Child::Delay {
+            editor: 2,
+            step: Some(3),
+            mode: MkDelayMode::RandomRange,
+        };
+        assert!(matches!(added.after_dismissal(), Child::Catalog));
+        assert!(matches!(direct.after_dismissal(), Child::None));
+        assert!(matches!(Child::Catalog.after_dismissal(), Child::None));
+    }
+
+    #[test]
+    fn mkmacro_watch_completion_cannot_replace_a_newer_save_or_publication() {
+        let epoch = Arc::new(());
+        let published = Arc::new(MkMacroDocument::default());
+        let refresh = RefreshReceipt {
+            epoch: epoch.clone(),
+            publication: published.clone(),
+        };
+        assert!(refresh.is_current(&epoch, &published));
+        assert!(!refresh.is_current(&Arc::new(()), &published));
+        assert!(!refresh.is_current(&epoch, &Arc::new(published.as_ref().clone())));
+    }
+
+    #[test]
+    fn mkmacro_opener_accepts_only_exact_stock_manager_action() {
+        let row = opener("  MKMACRO ").unwrap();
+        assert_eq!(row.action, "mkmacro:dialog");
+        assert!(current_provider("mkmacro", &row, None, None));
+        assert!(opener("mkmacro list").is_none());
+        assert!(!current_provider(
+            "mkmacro",
+            &row,
+            Some(&Default::default()),
+            None
+        ));
+        let mut forged = row;
+        forged.action = "mkmacro:run:1".into();
+        assert!(!current_provider("mkmacro", &forged, None, None));
+    }
+
+    #[test]
+    fn mkmacro_new_and_delay_are_draft_only_and_preserve_inactive_fields() {
+        let baseline = MkMacroDocument::default();
+        let mut draft = baseline.clone();
+        let first = add_macro(&mut draft).unwrap();
+        let second = add_macro(&mut draft).unwrap();
+        assert_ne!(first, second);
+        assert!(baseline.macros.is_empty());
+        let delay = update_delay(
+            MkDelayPayload::default(),
+            MkDelayMode::Fixed,
+            ["750", "garbage", ""],
+        )
+        .unwrap();
+        let random =
+            update_delay(delay, MkDelayMode::RandomRange, ["garbage", "25", "50"]).unwrap();
+        assert_eq!(
+            (random.fixed_ms, random.minimum_ms, random.maximum_ms),
+            (750, 25, 50)
+        );
+        assert!(update_delay(random, MkDelayMode::RandomRange, ["", "51", "50"]).is_err());
+    }
+}

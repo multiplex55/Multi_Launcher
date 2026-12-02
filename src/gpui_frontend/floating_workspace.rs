@@ -37,6 +37,7 @@ pub(super) enum FloatingWindowKey {
     DashboardEditor,
     Favorites,
     PasteSequences,
+    MkMacro,
     FileSearch,
     FilePreview,
     TimerFinished,
@@ -192,7 +193,7 @@ impl FloatingWorkspace {
         let index = self.window_index(key).unwrap_or_else(|| {
             let stagger = self.windows.len() as f32 * 24.0;
             let (x, y) = initial_position.unwrap_or_else(|| match key {
-                FloatingWindowKey::PasteSequences | FloatingWindowKey::FileSearch => (16.0, 12.0),
+                FloatingWindowKey::PasteSequences | FloatingWindowKey::MkMacro | FloatingWindowKey::FileSearch => (16.0, 12.0),
                 FloatingWindowKey::FilePreview => (36.0, 32.0),
                 _ => (20.0 + stagger, 20.0 + stagger),
             });

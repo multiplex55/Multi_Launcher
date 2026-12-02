@@ -4,6 +4,15 @@ use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub fn open_action() -> Action {
+    Action {
+        label: "Open Mouse/Keyboard Macros".into(),
+        desc: "Mouse and keyboard automation macros".into(),
+        action: "mkmacro:dialog".into(),
+        args: None,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MkMacroPluginSettings {
     pub enabled: bool,
@@ -84,12 +93,7 @@ impl Plugin for MkMacroPlugin {
         }
         let q = query.trim();
         if q.eq_ignore_ascii_case("mkmacro") {
-            return vec![Action {
-                label: "Open Mouse/Keyboard Macros".into(),
-                desc: "Mouse and keyboard automation macros".into(),
-                action: "mkmacro:dialog".into(),
-                args: None,
-            }];
+            return vec![open_action()];
         }
         let Some(rest) = crate::common::strip_prefix_ci(q, "mkmacro ") else {
             return vec![];

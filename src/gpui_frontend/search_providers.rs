@@ -288,6 +288,18 @@ impl multi_launcher::plugin::Plugin for WindowsMetadata {
     }
 }
 
+struct MkMacroBarePlugin;
+
+impl multi_launcher::plugin::Plugin for MkMacroBarePlugin {
+    fn name(&self) -> &str { "mkmacro" }
+    fn description(&self) -> &str { "Mouse and keyboard automation macros" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["mkmacro"] }
+    fn search(&self, query: &str) -> Vec<Action> {
+        super::mkmacro::opener(query).into_iter().collect()
+    }
+}
+
 struct FileSearchBarePlugin(multi_launcher::plugins::file_search::FileSearchPlugin);
 
 impl multi_launcher::plugin::Plugin for FileSearchBarePlugin {
@@ -548,6 +560,7 @@ pub(super) struct InstalledLauncherProviders {
     clipboard_modify: ClipboardModifyBare,
     paste_sequences: PasteSequenceCatalogProvider,
     file_search: FileSearchBarePlugin,
+    mkmacro: MkMacroBarePlugin,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     quick_notes: QuickNotesBare,
@@ -707,6 +720,7 @@ impl InstalledLauncherProviders {
                 projected: std::sync::Mutex::new(None),
             },
             paste_sequences: PasteSequenceCatalogProvider::default(),
+            mkmacro: MkMacroBarePlugin,
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
             ),
@@ -759,6 +773,7 @@ impl InstalledLauncherProviders {
             Some(&self.clipboard_modify as &dyn multi_launcher::plugin::Plugin),
             Some(&self.paste_sequences as &dyn multi_launcher::plugin::Plugin),
             Some(&self.file_search as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.mkmacro as &dyn multi_launcher::plugin::Plugin),
             Some(&self.folder_size as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
             Some(&self.quick_notes as &dyn multi_launcher::plugin::Plugin),
