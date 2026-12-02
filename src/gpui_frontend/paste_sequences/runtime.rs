@@ -75,6 +75,10 @@ impl Playback {
         !self.retired && !self.busy && !self.snapshot.pending
     }
 
+    fn can_start_with(&self, owner: &invocation::Owner) -> bool {
+        self.can_start() && !owner.playback_edit_blocked()
+    }
+
     fn can_control(&self, control: Control) -> bool {
         !self.retired && self.receipt.is_some() && match control {
             Control::Next => !self.busy && !self.snapshot.pinned_next && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
@@ -212,7 +216,7 @@ impl PasteSequencesView {
         let root = self.root.upgrade()?;
         let root = root.read(cx);
         (root.native_window.is_some() && !root.restart_admission.is_fenced() && !root.named_preparation_active()
-            && root.paste_playback.can_start()).then_some(root.paste_playback.generation)
+            && root.can_start_named_paste()).then_some(root.paste_playback.generation)
     }
 
     pub(super) fn playback_controls(&self, cx: &App) -> (bool, bool, bool, String) {
@@ -225,7 +229,7 @@ impl PasteSequencesView {
             preview::DraftPreview::Ready { content, .. } => content.playback.as_ref(),
             _ => None,
         };
-        let can_start = state.native_window.is_some() && runtime.can_start()
+        let can_start = state.native_window.is_some() && state.can_start_named_paste()
             && ready.is_some_and(|run| supported(run.mode()));
         let status = match runtime.snapshot.status {
             ExplicitPlaybackStatus::Idle => self.preview.run_status().into(),
@@ -312,6 +316,10 @@ impl PasteSequencesView {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn paste_escape_preference(&self) -> bool {
+        self.paste_playback.escape_preference()
+    }
+
     pub(in crate::gpui_frontend) fn apply_paste_escape_preference(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.paste_playback.adopt_escape_preference(enabled);
         self.refresh_explicit_paste(cx);
@@ -362,6 +370,7 @@ impl RootWindow {
 
     pub(in crate::gpui_frontend) fn playback_shortcut_owner_current(&self) -> bool {
         !self.restart_admission.is_fenced()
+            && !self.invocation.playback_edit_blocked()
             && !self.plugin_membership_uncertain
             && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == PROVIDER)
             && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains(PROVIDER))
@@ -387,7 +396,21 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn can_start_named_paste(&self) -> bool { self.paste_playback.can_start() }
+    pub(super) fn can_start_named_paste(&self) -> bool {
+        self.paste_playback.can_start_with(&self.invocation)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn reserve_paste_shortcut_edit(&self, cx: &App) -> Option<invocation::PlaybackRouteEdit> {
+        if !self.can_start_named_paste() || self.named_preparation_active()
+            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.paste_sequences.as_ref().is_some_and(|editor| {
+                let editor = editor.read(cx);
+                editor.preview.preparing() || editor.prompt.is_some()
+            }) || !self.playback_shortcut_owner_current()
+        { return None; }
+        self.invocation.reserve_playback_edit()
+    }
 
     pub(super) fn start_named_paste(&mut self, ready: ExplicitPlaybackReady, host: named_run::Host, cx: &mut Context<Self>) -> bool {
         let native = host.native;
@@ -405,7 +428,7 @@ impl RootWindow {
             return Some(ready);
         };
         let Some(hwnd) = NonZeroUsize::new(native.identity.hwnd) else { return Some(ready); };
-        if !self.paste_playback.can_start()
+        if !self.can_start_named_paste()
             || match &authority {
                 StartAuthority::Editor { current, .. } => self.named_preparation_active()
                     || !self.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == *current),
@@ -452,6 +475,7 @@ impl RootWindow {
             let escape = focus_current.then(|| root.update(cx, |root, cx| {
                 let live = root.native_window == Some(native)
                     && !root.paste_playback.retired
+                    && !root.invocation.playback_edit_blocked()
                     && !root.restart_admission.is_fenced()
                     && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
                     && match &authority {
@@ -803,6 +827,23 @@ mod tests {
     use super::{hide_edge_current, supported, Control, EffectQueue, Playback, settings_actions};
     use multi_launcher::paste_sequence::PlaybackMode;
     use multi_launcher::paste_sequence::explicit_playback::ExplicitPlaybackStatus;
+
+    #[test]
+    #[cfg(windows)]
+    fn playback_route_edit_reservation_fences_start_until_settled_or_reconciled() {
+        let owner = std::sync::Arc::new(super::invocation::Owner::default());
+        let playback = Playback::new(true);
+        assert!(playback.can_start_with(&owner));
+        let lease = owner.reserve_playback_edit().unwrap();
+        assert!(!playback.can_start_with(&owner));
+        assert!(owner.reserve_playback_edit().is_none());
+        drop(lease);
+        assert!(playback.can_start_with(&owner));
+        let mut uncertain = owner.reserve_playback_edit().unwrap();
+        uncertain.mark_uncertain();
+        drop(uncertain);
+        assert!(!playback.can_start_with(&owner));
+    }
 
     #[test]
     fn paste_runtime_start_uses_acknowledged_escape_even_after_persistence() {

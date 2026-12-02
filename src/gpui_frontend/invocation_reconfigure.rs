@@ -4,7 +4,10 @@ use multi_launcher::hotkey::reconfiguration::{
     AppliedHotkeyReconfiguration, HotkeyReconfigurationError as Error, HotkeyReconfigurationId,
     HotkeyRuntimeGeneration, HotkeyRuntimeMessage, PreparedHotkeyReconfiguration,
 };
-use multi_launcher::settings::Settings;
+use multi_launcher::settings::{PlaybackChordSnapshot, Settings};
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{
+    PlaybackShortcutInstallation, PlaybackShortcutReducer, PlaybackShortcutReplacementError, PlaybackShortcutRoute,
+};
 use multi_launcher::paste_sequence::{SequenceHotkeyBinding, SequenceStore, PASTE_SEQUENCES_FILE};
 use multi_launcher::paste_sequence::admission::{ObservedPastePolicy, PhysicalPasteAvailability, PhysicalPastePolicy, physical_paste_bridge};
 
@@ -116,6 +119,147 @@ fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], setting
                 parse_gpui_bound_chord(binding.chord).is_some_and(|local| polling_hotkey_can_cofire_with_exact_binding(hotkey, local))
             })).then_some((shortcut, hotkey))
     }).collect()
+}
+
+type PlaybackChords = [Option<String>; 2];
+
+#[derive(Debug)]
+pub(super) struct PlaybackChordEditError {
+    pub(super) message: String,
+    pub(super) uncertain: bool,
+}
+
+impl PlaybackChordEditError {
+    fn refused(message: impl ToString) -> Self { Self { message: message.to_string(), uncertain: false } }
+    fn uncertain(message: impl ToString) -> Self {
+        Self { message: format!("{} Restart to reconcile Playback Settings.", message.to_string()), uncertain: true }
+    }
+}
+
+enum PlaybackReplacement {
+    Applied(PlaybackShortcutInstallation),
+    NotApplied(String),
+    Unknown(String),
+}
+
+fn validated_playback_edit(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+    active: (u64, Hotkey, Option<Hotkey>),
+) -> anyhow::Result<Vec<PlaybackShortcutRoute>> {
+    let (base, routes, _) = read_route_reservations(root, settings).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let help = admit_quick_help_shortcut(settings.help_hotkey.as_deref(), base.launcher,
+        settings.experimental_jump_mode_enabled, settings.jump_mode_activation_chord).shortcut.map(|help| help.hotkey);
+    anyhow::ensure!(base.launcher == active.1 && help == active.2, "Launcher or Quick Help reservations changed.");
+    let prepared = supported_playback_routes(&routes, settings).into_iter().map(|(shortcut, hotkey)| PlaybackShortcutRoute { shortcut, hotkey }).collect::<Vec<_>>();
+    for (shortcut, configured) in [
+        (invocation::PlaybackShortcut::Next, &settings.paste_sequence.next_hotkey),
+        (invocation::PlaybackShortcut::Cancel, &settings.paste_sequence.cancel_hotkey),
+    ] {
+        if let Some(chord) = configured {
+            let expected = parse_hotkey(chord).ok_or_else(|| anyhow::anyhow!("Enter a valid {shortcut:?} shortcut."))?;
+            anyhow::ensure!(prepared.iter().any(|route| route.shortcut == shortcut && route.hotkey == expected),
+                "The {shortcut:?} shortcut conflicts with a reservation or cannot be installed.");
+        }
+    }
+    PlaybackShortcutReducer::new(prepared.clone(), |_| false).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok(prepared)
+}
+
+fn replace_playback_installation(
+    owner: &invocation::Owner,
+    expected: &PlaybackShortcutInstallation,
+    routes: &[PlaybackShortcutRoute],
+) -> PlaybackReplacement {
+    let mut ticket = match owner.begin_playback_edit_replacement(expected, routes.to_vec()) {
+        Ok(ticket) => ticket,
+        Err(PlaybackShortcutReplacementError::Rejected { installed, reason }) if installed == *expected => {
+            return PlaybackReplacement::NotApplied(reason);
+        }
+        Err(error) => return PlaybackReplacement::Unknown(format!("Playback shortcut installation could not be confirmed: {error:?}")),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(result) = ticket.try_complete() {
+            return match result {
+                Ok(receipt) if receipt.request == ticket.request() && receipt.previous == *expected
+                    && receipt.installed.routes == routes
+                    && owner.playback_installation().is_some_and(|(_, installed)| installed == receipt.installed) =>
+                    PlaybackReplacement::Applied(receipt.installed),
+                _ => PlaybackReplacement::Unknown("Playback shortcut installation could not be confirmed.".into()),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    PlaybackReplacement::Unknown("The playback shortcut acknowledgement timed out.".into())
+}
+
+fn playback_chord_transaction(
+    path: &str, prior: &PlaybackChordSnapshot, desired: PlaybackChords, previous: &PlaybackShortcutInstallation,
+    validate: impl Fn(&Settings) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
+    current: impl Fn() -> bool, fence: impl Fn(),
+    mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
+) -> Result<PlaybackChordSnapshot, PlaybackChordEditError> {
+    let candidate = prior.replacement(desired).map_err(PlaybackChordEditError::refused)?;
+    let mut routes = Vec::new();
+    let write_admitted = std::cell::Cell::new(false);
+    let persist = Settings::compare_exchange_playback_chords(path, prior, &candidate, |settings| {
+        routes = validate(settings)?;
+        Ok(())
+    }, || {
+        if !current() { return false; }
+        fence();
+        write_admitted.set(true);
+        true
+    });
+    let written = match persist {
+        Ok((written, _)) => written,
+        Err(error) => {
+            if !write_admitted.get() || Settings::playback_chord_snapshot(path).is_ok_and(|observed| observed == *prior) {
+                return Err(PlaybackChordEditError::refused(error));
+            }
+            return Err(PlaybackChordEditError::uncertain(error));
+        }
+    };
+    let inverse = |reason: String| match Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current) {
+        Ok(_) => Err(PlaybackChordEditError::refused(reason)),
+        Err(error) => Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))),
+    };
+    let canonical_current = || Settings::with_exact_playback_chords(path, &written, |settings| {
+        Ok(current() && validate(settings)? == routes)
+    }).unwrap_or(false);
+    if !canonical_current() {
+        return inverse("Shortcut reservations changed before installation.".into());
+    }
+    match replace(previous, &routes) {
+        PlaybackReplacement::NotApplied(reason) => inverse(reason),
+        PlaybackReplacement::Unknown(reason) => Err(PlaybackChordEditError::uncertain(reason)),
+        PlaybackReplacement::Applied(_) if canonical_current() => Ok(written),
+        PlaybackReplacement::Applied(installed) => match replace(&installed, &previous.routes) {
+            PlaybackReplacement::Applied(restored) if restored.routes == previous.routes =>
+                inverse("Shortcut reservations changed during installation. Prior shortcuts restored.".into()),
+            _ => Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")),
+        },
+    }
+}
+
+pub(super) fn save_playback_chords(
+    owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
+    baseline: PlaybackChordSnapshot, desired: PlaybackChords, admission: &RestartAdmission,
+) -> Result<PlaybackChordSnapshot, PlaybackChordEditError> {
+    let (_, previous) = owner.playback_installation().ok_or_else(|| PlaybackChordEditError::refused("The playback shortcut observer is unavailable."))?;
+    let active = owner.active_routes().ok_or_else(|| PlaybackChordEditError::refused("The launcher shortcut owner is unavailable."))?;
+    let fenced = std::cell::Cell::new(false);
+    let result = playback_chord_transaction(path, &baseline, desired, &previous,
+        |settings| validated_playback_edit(root, settings, active),
+        || !admission.is_fenced() && owner.active_routes() == Some(active),
+        || if !fenced.replace(true) { physical_paste_bridge().begin_source_publication(); },
+        |expected, routes| replace_playback_installation(owner, expected, routes),
+    );
+    if fenced.get() && !result.as_ref().is_err_and(|error| error.uncertain) {
+        physical_paste_bridge().finish_source_publication();
+        let _ = settle_passive_policy(owner, root, path, admission);
+    }
+    result
 }
 
 #[derive(PartialEq)]
@@ -410,7 +554,7 @@ impl Runtime {
                         return Err(Error::StaleGeneration);
                     }
                     let (launcher, fingerprint) = self.reservations(&proposed)?;
-                    if self.owner.playback_replacement_fenced() {
+                    if self.owner.playback_replacement_fenced() || self.owner.playback_edit_blocked() {
                         return Err(Error::Validation("Wait for the playback shortcut replacement to settle.".into()));
                     }
                     if self.owner.playback_route_conflicts(launcher) {
@@ -478,7 +622,7 @@ impl Runtime {
                 }
                 let mut owner_error: Option<(bool, String)> = None;
                 let claim = Settings::with_current(&self.settings_path, |current, recheck| {
-                    if self.admission.is_fenced() {
+                    if self.admission.is_fenced() || self.owner.playback_edit_blocked() {
                         return Err("hotkey transaction cancelled".into());
                     }
                     if !exact_launcher_leaf(
@@ -580,6 +724,73 @@ mod tests {
     use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
     use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
     use multi_launcher::settings::Settings;
+
+    fn shortcut_transaction_fixture() -> (tempfile::TempDir, String, super::PlaybackShortcutInstallation) {
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutGeneration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json").to_string_lossy().into_owned();
+        std::fs::write(&path, br#"{"paste_sequence":{"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":true,"opaque":123456789012345678901}}"#).unwrap();
+        let installation = super::PlaybackShortcutInstallation {
+            generation: PlaybackShortcutGeneration { observer: 1, routes: 1 }, routes: Vec::new(),
+        };
+        (directory, path, installation)
+    }
+
+    fn fake_playback_route_validation(settings: &Settings) -> anyhow::Result<Vec<super::PlaybackShortcutRoute>> {
+        use super::invocation::PlaybackShortcut::Next;
+        Ok(settings.paste_sequence.next_hotkey.as_deref().map(|chord| super::PlaybackShortcutRoute {
+            shortcut: Next, hotkey: super::parse_hotkey(chord).unwrap(),
+        }).into_iter().collect())
+    }
+
+    #[test]
+    fn playback_shortcut_transaction_requires_current_baseline_and_exact_native_adoption() {
+        let (_directory, path, previous) = shortcut_transaction_fixture();
+        let desired = [Some("F13".into()), None];
+        let fenced = std::cell::Cell::new(false);
+        let (_, opened) = Settings::read_current_with_playback_chords(&path).unwrap();
+        let opened = opened.unwrap();
+        let result = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || fenced.set(true), |prior, routes| {
+                assert!(fenced.get());
+                assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
+                let mut installed = prior.clone();
+                installed.generation.routes += 1;
+                installed.routes = routes.to_vec();
+                super::PlaybackReplacement::Applied(installed)
+            }).unwrap();
+        assert_eq!(result.chords, desired);
+        let edited = std::fs::read_to_string(&path).unwrap().replace(r#""F13""#, r#""\u004613""#);
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, result.chords);
+        let stale = super::playback_chord_transaction(&path, &result, [None, None], &previous,
+            fake_playback_route_validation, || true, || panic!("stale raw edit cannot fence"), |_, _| panic!("stale raw edit cannot install"));
+        assert!(stale.is_err_and(|error| !error.uncertain));
+    }
+
+    #[test]
+    fn playback_shortcut_inverse_preserves_new_sibling_and_lost_receipt_keeps_candidate() {
+        use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
+        let (_directory, path, previous) = shortcut_transaction_fixture();
+        let desired = [Some("F13".into()), None];
+        let opened = Settings::playback_chord_snapshot(&path).unwrap();
+        let refused = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || {}, |_, _| {
+                Settings::save_scoped_preferences_checked(&path, &[ScopedSettingChange {
+                    field: ScopedSetting::PasteSequencesEscapeCancelEnabled,
+                    baseline: ScopedSettingValue::Bool(true), desired: ScopedSettingValue::Bool(false),
+                }]).unwrap();
+                super::PlaybackReplacement::NotApplied("Confirmed refusal".into())
+            });
+        assert!(refused.is_err_and(|error| !error.uncertain));
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, [None, None]);
+        assert!(!Settings::read_current(&path).unwrap().paste_sequence.escape_cancel_enabled);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
+        let lost = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+            fake_playback_route_validation, || true, || {}, |_, _| super::PlaybackReplacement::Unknown("Lost receipt.".into()));
+        assert!(lost.is_err_and(|error| error.uncertain && error.message.contains("Restart")));
+        assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
+    }
 
     #[test]
     fn stock_default_playback_controls_are_startup_observer_candidates() {

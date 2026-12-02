@@ -1034,6 +1034,16 @@ impl SettingsSaveWorkerRegistry {
         Ok(receiver)
     }
 
+    pub fn begin_actions_preferences_read(&self, settings_path: String)
+        -> Result<Receiver<Result<(Settings, Result<crate::settings::PlaybackChordSnapshot, String>), String>>, String>
+    {
+        let (sender, receiver) = mpsc::channel();
+        self.spawn(move || {
+            let _ = sender.send(Settings::read_current_with_playback_chords(&settings_path).map_err(|error| error.to_string()));
+        }).map_err(|error| format!("could not start the Settings baseline reader: {error}"))?;
+        Ok(receiver)
+    }
+
     /// Read the exact Omni Search baseline under the registered Settings owner.
     pub fn begin_omni_preferences_read(&self, settings_path: String) -> Result<Receiver<Result<crate::settings::OmniPreferencesSnapshot, String>>, String> {
         let (sender, receiver) = mpsc::channel();

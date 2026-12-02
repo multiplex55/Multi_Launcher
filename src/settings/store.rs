@@ -3,7 +3,7 @@ mod scoped_preferences;
 pub use scoped_preferences::{ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError};
 #[path = "launcher_hotkey.rs"]
 mod launcher_hotkey;
-pub use launcher_hotkey::LauncherHotkeySnapshot;
+pub use launcher_hotkey::{LauncherHotkeySnapshot, PlaybackChordSnapshot};
 #[path = "omni_preferences.rs"]
 mod omni_preferences;
 pub use omni_preferences::{OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified};

@@ -2,8 +2,15 @@
 use super::*;
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
-    ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
+    PlaybackChordSnapshot, ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
 };
+
+fn normalize_playback_chords(chords: [Option<String>; 2]) -> [Option<String>; 2] {
+    chords.map(|chord| chord.and_then(|chord| {
+        let trimmed = chord.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }))
+}
 
 pub(super) const WAIT: &str = "Wait for Actions and Feedback settings to finish.";
 
@@ -24,6 +31,13 @@ struct Values {
     errors: bool,
 }
 impl Values {
+    fn playback_chords(&self) -> [Option<String>; 2] {
+        [self.paste_next_chord.clone(), self.paste_cancel_chord.clone()]
+    }
+    fn set_playback_chords(&mut self, [next, cancel]: [Option<String>; 2]) {
+        self.paste_next_chord = next;
+        self.paste_cancel_chord = cancel;
+    }
     fn from_settings(settings: &Settings) -> Self {
         Self {
             preserve: settings.preserve_command,
@@ -142,6 +156,10 @@ pub(super) struct ActionsSettings {
     _duration_sub: Subscription,
     reading: bool,
     pending: Option<(SettingsBooleanSaveToken, Vec<Change>)>,
+    playback_edit_pending: bool,
+    playback_chord_baseline: Option<Result<PlaybackChordSnapshot, String>>,
+    playback_chord_controls: Option<(WindowId, [Entity<InputState>; 2], Vec<Subscription>)>,
+    playback_enable_focus: [FocusHandle; 2],
     status: Option<String>,
     clipboard_status: Option<String>,
 }
@@ -191,6 +209,10 @@ impl ActionsSettings {
             _duration_sub: sub,
             reading: false,
             pending: None,
+            playback_edit_pending: false,
+            playback_chord_baseline: None,
+            playback_chord_controls: None,
+            playback_enable_focus: [cx.focus_handle(), cx.focus_handle()],
             status: None,
             clipboard_status: None,
         }
@@ -253,6 +275,8 @@ impl ActionsSettings {
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.checkbox_focus.values().any(|focus| focus.is_focused(window))
             || self.duration.focus_handle(cx).is_focused(window)
+            || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
+            || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
     }
     pub(super) fn focus_control(
         &mut self,
@@ -295,7 +319,7 @@ impl ActionsSettings {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.reading || self.pending.is_some()
+        self.reading || self.pending.is_some() || self.playback_edit_pending
     }
     pub(super) fn attempt_is_current(&self, attempt: u64) -> bool {
         self.attempt == attempt
@@ -381,7 +405,7 @@ impl ActionsSettings {
         self.attempt = attempt;
         self.reading = true;
         self.status = None;
-        let receiver = match workers.begin_scoped_preferences_read(path) {
+        let receiver = match workers.begin_actions_preferences_read(path) {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.reading = false;
@@ -430,7 +454,7 @@ impl ActionsSettings {
                 }
                 view.reading = false;
                 match result {
-                    Ok(settings) => {
+                    Ok((settings, chords)) => {
                         let values = Values::from_settings(&settings);
                         view.pending_duration_sync = Some((
                             receipt.clone(),
@@ -438,6 +462,8 @@ impl ActionsSettings {
                         ));
                         view.baseline = Some(values.clone());
                         view.draft = Some(values);
+                        view.playback_chord_controls = None;
+                        view.playback_chord_baseline = Some(chords);
                         view.status = None;
                     }
                     Err(error) => {
@@ -647,6 +673,14 @@ impl ActionsSettings {
         else {
             return;
         };
+        if paste_only {
+            let chords = normalize_playback_chords(desired.playback_chords());
+            if chords != desired.playback_chords() {
+                desired.set_playback_chords(chords.clone());
+                if let Some(draft) = &mut self.draft { draft.set_playback_chords(chords); }
+                self.playback_chord_controls = None;
+            }
+        }
         if !paste_only {
             let text = self.duration.read(cx).value().to_string();
             desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
@@ -661,7 +695,8 @@ impl ActionsSettings {
         let changes: Vec<_> = baseline.changes(&desired).into_iter()
             .filter(|change| is_playback_field(change.field) == paste_only)
             .collect();
-        if changes.is_empty() {
+        let chord_change = paste_only && baseline.playback_chords() != desired.playback_chords();
+        if changes.is_empty() && !chord_change {
             if !paste_only {
                 self.duration.update(cx, |input, cx| {
                     input.set_value(baseline.duration.to_string(), window, cx)
@@ -705,6 +740,22 @@ impl ActionsSettings {
             return;
         };
         self.attempt = attempt;
+        if chord_change {
+            #[cfg(windows)]
+            if let Some(Ok(exact)) = self.playback_chord_baseline.clone()
+                && let Some(lease) = state.reserve_paste_shortcut_edit(cx)
+            {
+                self.save_playback_chord_changes(&root, receipt, permit, lease, exact, desired, changes, cx);
+                return;
+            }
+            if changes.is_empty() {
+                let reason = self.playback_chord_baseline.as_ref().and_then(|value| value.as_ref().err()).map(String::as_str);
+                self.status = Some(reason.map_or_else(|| "Finish playback or its preparation before changing Next or Cancel. If reconciliation is pending, restart first.".into(),
+                    |error| format!("Could not validate the saved playback shortcuts: {error}")));
+                cx.notify();
+                return;
+            }
+        }
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
@@ -764,10 +815,16 @@ impl ActionsSettings {
                                 baseline.paste_keep_visible = desired.paste_keep_visible;
                                 baseline.paste_escape = desired.paste_escape;
                             }
-                            view.status = Some("Playback Settings saved.".into());
+                            view.status = Some(match (escape_ack_requires_restart(&changes, ack), chord_change) {
+                                (true, true) => "Escape already matched on disk. Restart to apply it to playback. Shortcut changes remain unsaved.",
+                                (true, false) => "Escape already matched on disk. Restart to apply it to playback.",
+                                (false, true) => "Playback preferences saved. Shortcut changes remain unsaved. Finish playback or resolve the shortcut settings before trying again.",
+                                (false, false) => "Playback Settings saved.",
+                            }.into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
                             desired.paste_escape = baseline.paste_escape;
+                            desired.set_playback_chords(baseline.playback_chords());
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
                                 draft.duration = desired.duration;
@@ -829,6 +886,104 @@ impl ActionsSettings {
         .detach();
         cx.notify();
     }
+
+    #[cfg(windows)]
+    fn save_playback_chord_changes(
+        &mut self, root: &Entity<RootWindow>, receipt: settings_editor::SettingsOperationReceipt,
+        permit: EffectPermit, lease: invocation::PlaybackRouteEdit, baseline: PlaybackChordSnapshot,
+        desired: Values, changes: Vec<Change>, cx: &mut Context<Self>,
+    ) {
+        let state = root.read(cx);
+        let owner = state.invocation.clone();
+        let profile = state.app_data_root.clone();
+        let path = state.settings_path.clone();
+        let admission = state.restart_admission.clone();
+        let mount = self.mount.clone();
+        let attempt = self.attempt;
+        let section_id = cx.entity_id();
+        let workers = state.settings_save_workers.clone();
+        let root_owner = self.root.clone();
+        let preference_path = path.clone();
+        let desired_chords = desired.playback_chords();
+        self.playback_edit_pending = true;
+        self.status = None;
+        cx.spawn(async move |section, cx| {
+            let _permit = permit;
+            let (result, lease) = cx.background_executor().spawn(async move {
+                let mut lease = lease;
+                let result = invocation_reconfigure::save_playback_chords(&owner, &profile, &path, baseline, desired_chords, &admission);
+                if result.as_ref().is_err_and(|error| error.uncertain) { lease.mark_uncertain(); }
+                (result, lease)
+            }).await;
+            let preferences = if result.is_ok() && !changes.is_empty() {
+                let result = match workers.begin_scoped_preferences_save(preference_path, changes.clone()) {
+                    Ok((receiver, token)) => {
+                        let result = loop { match receiver.try_recv() {
+                            Ok(result) => break result,
+                            Err(TryRecvError::Disconnected) => break Err(ScopedSettingsError::Store("Settings writer ended without an acknowledgement.".into())),
+                            Err(TryRecvError::Empty) => cx.background_executor().timer(Duration::from_millis(20)).await,
+                        }};
+                        workers.acknowledge_boolean_preference_save(token.id());
+                        result
+                    }
+                    Err(error) => Err(ScopedSettingsError::Store(error)),
+                };
+                Some(result)
+            } else { None };
+            let mut adopted = false;
+            let _ = section.update(cx, |view, cx| {
+                if !receipt.session_current(cx.entity_id(), &mount, attempt)
+                    || !view.mount.matches(&mount) || view.attempt != attempt || !view.playback_edit_pending
+                { return; }
+                view.playback_edit_pending = false;
+                match result {
+                    Ok(exact) => {
+                        let chords = exact.chords.clone();
+                        if let Some(baseline) = &mut view.baseline { baseline.set_playback_chords(chords.clone()); }
+                        if let Some(draft) = &mut view.draft { draft.set_playback_chords(chords); }
+                        view.playback_chord_controls = None;
+                        view.playback_chord_baseline = Some(Ok(exact));
+                        view.status = Some(match &preferences {
+                            Some(Ok(ack)) if ack_matches(&changes, ack) => {
+                                if let Some(baseline) = &mut view.baseline {
+                                    baseline.paste_escape = desired.paste_escape;
+                                    baseline.paste_keep_visible = desired.paste_keep_visible;
+                                }
+                                adopted = true;
+                                if escape_ack_requires_restart(&changes, ack) {
+                                    "Playback shortcuts saved. Escape already matched on disk. Restart to apply it to playback.".into()
+                                } else {
+                                    "Playback Settings saved.".into()
+                                }
+                            }
+                            Some(Ok(_)) => "Playback shortcuts saved. The other preferences were not acknowledged. Reopen Settings before retrying.".into(),
+                            Some(Err(ScopedSettingsError::CommittedUnverified(error))) => {
+                                view.baseline = None;
+                                view.draft = None;
+                                format!("Playback shortcuts saved. Other preferences were written but could not be verified: {error}. Reopen Settings to read the file, and restart to reconcile live behavior.")
+                            }
+                            Some(Err(error)) => format!("Playback shortcuts saved. Could not verify the other preferences: {error}"),
+                            None => "Playback shortcuts saved.".into(),
+                        });
+                    }
+                    Err(error) => view.status = Some(error.message),
+                }
+                view.clear_wait(cx);
+                cx.notify();
+            });
+            if adopted && let Some(Ok(ack)) = preferences {
+                let _ = root_owner.update(cx, |root, cx| {
+                    if root.settings_operation_session_current(&receipt, section_id, &mount, attempt)
+                        && let Some(enabled) = acknowledged_escape_preference(&changes, &ack)
+                    {
+                        root.apply_paste_escape_preference(enabled, cx);
+                    }
+                });
+            }
+            drop(lease);
+        }).detach();
+        cx.notify();
+    }
 }
 
 pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> bool {
@@ -850,6 +1005,10 @@ pub(super) fn acknowledged_escape_preference(changes: &[Change], ack: &ScopedSet
         (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(enabled)) => Some(*enabled),
         _ => None,
     })
+}
+
+fn escape_ack_requires_restart(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> bool {
+    !ack.persisted && changes.iter().any(|change| change.field == Field::PasteSequencesEscapeCancelEnabled)
 }
 fn apply_if_acknowledged(
     settings: &mut external_launch::Settings,
@@ -1039,6 +1198,72 @@ pub(super) struct PastePlaybackSettings {
     pub owner: Entity<ActionsSettings>,
 }
 
+impl ActionsSettings {
+    fn chord_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> [Entity<InputState>; 2] {
+        let host = window.window_handle().window_id();
+        if let Some((current, inputs, _)) = &self.playback_chord_controls && *current == host {
+            return inputs.clone();
+        }
+        let chords = self.draft.as_ref().map(Values::playback_chords).unwrap_or_default();
+        let defaults = multi_launcher::settings::PasteSequencePreferences::default();
+        let mut defaults = [defaults.next_hotkey, defaults.cancel_hotkey].into_iter();
+        let inputs = chords.map(|chord| {
+            let default = defaults.next().flatten();
+            cx.new(|cx| InputState::new(window, cx).default_value(chord.or(default).unwrap_or_default()))
+        });
+        let subscriptions = inputs.iter().enumerate().map(|(index, input)| {
+            let mount = self.mount.clone();
+            cx.subscribe_in(input, window, move |view, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) || !view.paste_control_current(&mount, window, cx)
+                    || view.playback_chord_controls.as_ref().is_none_or(|(current, controls, _)| {
+                        *current != host || controls[index].entity_id() != input.entity_id()
+                    })
+                { return; }
+                if let Some(draft) = &mut view.draft {
+                    let mut chords = draft.playback_chords();
+                    if chords[index].is_some() {
+                        chords[index] = Some(input.read(cx).value().to_string());
+                        draft.set_playback_chords(chords);
+                        view.status = None;
+                        cx.notify();
+                    }
+                }
+            })
+        }).collect();
+        self.playback_chord_controls = Some((host, inputs.clone(), subscriptions));
+        inputs
+    }
+}
+
+fn playback_shortcut_control(
+    view: &ActionsSettings, index: usize, id: &'static str, label: &'static str,
+    enabled: bool, input: Entity<InputState>, cx: &mut Context<ActionsSettings>,
+) -> impl IntoElement {
+    let mount = view.mount.clone();
+    let owner = cx.entity().downgrade();
+    let field = input.clone();
+    let busy = view.busy() || !cfg!(windows);
+    div().flex().items_center().gap_2()
+        .child(Checkbox::new(id).checked(enabled).track_focus(&view.playback_enable_focus[index])
+            .disabled(busy).accessibility_label(label)
+            .on_change(move |state, _, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if !view.paste_control_current(&mount, window, cx) { return; }
+                    let Some(draft) = &mut view.draft else { return; };
+                    let mut chords = draft.playback_chords();
+                    chords[index] = (state == CheckboxState::Checked).then(|| field.read(cx).value().to_string());
+                    draft.set_playback_chords(chords);
+                    view.status = None;
+                    cx.notify();
+                });
+            })
+            .child(div().flex().items_center().gap_2()
+                .child(CheckboxIndicator::new().checked(enabled))
+                .child(Label::new(label))))
+        .child(Input::new(&input).aria_label(if index == 0 { "Next shortcut chord" } else { "Cancel shortcut chord" })
+            .tab_index(0).readonly(busy || !enabled))
+}
+
 fn playback_binding_status(configured: Option<&str>, binding: (Option<Hotkey>, bool)) -> &'static str {
     let Some(configured) = configured.filter(|chord| !chord.trim().is_empty()) else { return "Disabled"; };
     let (candidate, observer_live) = binding;
@@ -1089,20 +1314,24 @@ fn playback_checkbox(
 }
 
 impl RenderOnce for PastePlaybackSettings {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
             let mut panel = div().id("settings-paste-playback").flex().flex_col().gap_2();
+            let [next_input, cancel_input] = view.chord_inputs(window, cx);
             let (Some(draft), Some(baseline)) = (&view.draft, &view.baseline) else {
                 return panel.child(Label::new(view.status.clone().unwrap_or_else(|| "Reading Playback Settings…".into())));
             };
-            let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape;
+            let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape
+                || draft.playback_chords() != baseline.playback_chords();
             let busy = view.busy();
             let binding = |shortcut| view.root.upgrade().map(|root| {
                 let root = root.read(cx);
                 let (candidate, active) = root.invocation.playback_binding(shortcut);
                 (candidate, active && root.playback_shortcut_owner_current())
             }).unwrap_or_default();
-            let escape = if !baseline.paste_escape { "Disabled" }
+            let live_escape = view.root.upgrade().map_or(baseline.paste_escape, |root| root.read(cx).paste_escape_preference());
+            let escape = if live_escape != baseline.paste_escape { "Saved preference awaits restart" }
+                else if !live_escape { "Disabled" }
                 else if multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch().is_some() {
                     "Enabled for active playback"
                 } else { "Configured, input observer unavailable" };
@@ -1120,12 +1349,16 @@ impl RenderOnce for PastePlaybackSettings {
                 .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
+                .child(playback_shortcut_control(view, 0, "settings-paste-enable-next", "Enable Next shortcut", draft.paste_next_chord.is_some(), next_input, cx))
+                .child(playback_shortcut_control(view, 1, "settings-paste-enable-cancel", "Enable Cancel shortcut", draft.paste_cancel_chord.is_some(), cancel_input, cx))
                 .child(playback_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
                     "settings-paste-escape", "Escape cancels active playback", draft.paste_escape, cx))
                 .child(playback_checkbox(view, Field::PasteSequencesKeepDialogVisible,
                     "settings-paste-keep-visible", "Keep dialog visible during playback", draft.paste_keep_visible, cx))
                 .child(Label::new("Leave this editor open when starting playback into another application."));
             panel.children(view.status.clone().map(|message| Label::new(message).id("settings-paste-status")))
+                .children(view.playback_chord_baseline.as_ref().and_then(|baseline| baseline.as_ref().err())
+                    .map(|error| Label::new(format!("Could not validate the saved playback shortcuts: {error}"))))
                 .child(div().flex().gap_2()
                     .child(Button::new("settings-paste-cancel").label("Cancel changes")
                         .disabled(busy || !dirty)
@@ -1135,6 +1368,8 @@ impl RenderOnce for PastePlaybackSettings {
                             {
                                 draft.paste_keep_visible = baseline.paste_keep_visible;
                                 draft.paste_escape = baseline.paste_escape;
+                                draft.set_playback_chords(baseline.playback_chords());
+                                view.playback_chord_controls = None;
                                 view.status = None;
                                 cx.notify();
                             }
@@ -1152,9 +1387,10 @@ impl RenderOnce for PastePlaybackSave {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
             let dirty = view.baseline.as_ref().zip(view.draft.as_ref())
-                .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible || base.paste_escape != draft.paste_escape);
+                .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible || base.paste_escape != draft.paste_escape
+                    || base.playback_chords() != draft.playback_chords());
             Button::new("settings-paste-save")
-                .label(if view.pending.as_ref().is_some_and(|(_, changes)| {
+                .label(if view.playback_edit_pending || view.pending.as_ref().is_some_and(|(_, changes)| {
                     changes.iter().any(|change| is_playback_field(change.field))
                 }) { "Saving…" } else { "Save Playback Settings" })
                 .small()
@@ -1343,8 +1579,10 @@ mod tests {
         assert_eq!(changes, [Change { field, baseline: Value::Bool(baseline.paste_escape), desired: Value::Bool(desired.paste_escape) }]);
         let mut ack = ScopedSettingsAcknowledgement { values: vec![(field, Value::Bool(desired.paste_escape))], persisted: false };
         assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
+        assert!(super::escape_ack_requires_restart(&changes, &ack));
         ack.persisted = true;
         assert_eq!(acknowledged_escape_preference(&changes, &ack), Some(desired.paste_escape));
+        assert!(!super::escape_ack_requires_restart(&changes, &ack));
         ack.values[0].1 = Value::Bool(baseline.paste_escape);
         assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
     }
@@ -1396,5 +1634,11 @@ mod tests {
         let settings = multi_launcher::settings::Settings::default();
         let baseline = Values::from_settings(&settings);
         assert!(baseline.changes(&baseline).is_empty());
+    }
+
+    #[test]
+    fn playback_shortcut_blank_enabled_text_disables_binding_like_stock() {
+        assert_eq!(super::normalize_playback_chords([Some(" \t ".into()), Some(" F14 ".into())]), [None, Some("F14".into())]);
+        assert_eq!(super::normalize_playback_chords([None, Some(String::new())]), [None, None]);
     }
 }

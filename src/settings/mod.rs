@@ -19,7 +19,7 @@ pub use io::{set_settings_path, settings_path};
 pub use model::*;
 pub(crate) use store::LauncherClosePreferences;
 pub use store::{
-    LauncherHotkeySnapshot,
+    LauncherHotkeySnapshot, PlaybackChordSnapshot,
     OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified,
     ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError,
     SearchCapabilityError, SearchCapabilitySaveAcknowledgement, SearchCapabilitySaveRequest,

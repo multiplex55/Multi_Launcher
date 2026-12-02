@@ -20,11 +20,28 @@ pub(super) struct Owner {
     revision: AtomicU64,
     installed: Mutex<Option<Installed>>,
     playback_candidates: Vec<PlaybackShortcutRoute>,
+    playback_edit: std::sync::atomic::AtomicU8,
     #[cfg(windows)]
     passive: Mutex<PassiveObserver>,
 }
 
 pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
+
+#[cfg(windows)]
+pub(super) struct PlaybackRouteEdit {
+    owner: Arc<Owner>,
+    uncertain: bool,
+}
+
+#[cfg(windows)]
+impl PlaybackRouteEdit {
+    pub(super) fn mark_uncertain(&mut self) { self.uncertain = true; }
+}
+
+#[cfg(windows)]
+impl Drop for PlaybackRouteEdit {
+    fn drop(&mut self) { self.owner.playback_edit.store(if self.uncertain { 2 } else { 0 }, Ordering::Release); }
+}
 
 const STARTUP_PLAYBACK_ROUTES: u64 = 1;
 
@@ -56,6 +73,24 @@ pub(super) struct Turn {
 }
 
 impl Owner {
+    pub(super) fn playback_edit_blocked(&self) -> bool { self.playback_edit.load(Ordering::Acquire) != 0 }
+
+    #[cfg(windows)]
+    pub(super) fn reserve_playback_edit(self: &Arc<Self>) -> Option<PlaybackRouteEdit> {
+        self.playback_edit.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(PlaybackRouteEdit { owner: self.clone(), uncertain: false })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn begin_playback_edit_replacement(
+        &self, expected: &PlaybackShortcutInstallation, routes: Vec<NativePlaybackRoute>,
+    ) -> Result<multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutReplacementTicket,
+        multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutReplacementError> {
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutReplacementError::Unavailable;
+        let passive = self.passive.lock().map_err(|_| Unavailable("Playback observer state is unavailable.".into()))?;
+        let PassiveObserver::Live(service) = &*passive else { return Err(Unavailable("Playback observer is unavailable.".into())); };
+        service.begin_playback_replacement(expected, routes)
+    }
     pub(super) fn with_playback_candidates(playback_candidates: Vec<PlaybackShortcutRoute>) -> Self {
         Self { playback_candidates, ..Self::default() }
     }

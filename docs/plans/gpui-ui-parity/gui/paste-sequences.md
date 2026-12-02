@@ -55,4 +55,4 @@ Escape cancellation uses the current run's checked input lease. Automatic and Ma
 
 ## Global Next and Cancel
 
-Supported startup-configured chords use the shared checked Windows observer for an active run. Next is pinned to the exact eligible foreground captured at the physical edge. Cancel fences effects for the same run. Live shortcut edits, Cancel during a pending prompt and saved Start remain open. [Checkpoint](../CHECKPOINTS.md#p107-gpui-startup-global-next-and-cancel)
+Supported startup-configured chords use the shared checked Windows observer for an active run. Next is pinned to the exact eligible foreground captured at the physical edge. Cancel fences effects for the same run. Playback Settings edits use a checked native handoff while playback is idle. Cancel during a pending prompt, active-run shortcut editing and saved Start remain open. [Live Settings replay](../evidence/visual/paste-sequences/README.md#live-next-and-cancel-settings-replay)
