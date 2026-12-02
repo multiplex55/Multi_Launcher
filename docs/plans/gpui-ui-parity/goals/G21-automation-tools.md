@@ -51,6 +51,8 @@ The real Open route captures the foreground origin and protected clipboard conte
 
 Verify exact order, IDs, counts and exclusion of synthetic body data, then select `paste_saved_row_native_identity_survives_removal_of_an_earlier_row` and `search_actions_contain_only_stable_ids_and_command_opens_editor`. Use only a temporary data store and synthetic context with both Paste Sequence shortcut settings disabled before application construction. A1 ends when the actual egui list uses the projection, selection leaves playback idle and fixture bytes stay unchanged. G21-A still requires the three actual GPUI inspection hosts.
 
+G21-A1 passed the locked build, three focused library cases and a Windows replay of the actual egui saved list. Alpha and Beta each selected their exact draft and playback stayed Idle. Cancel left the fixture bytes unchanged. Continue with checked GPUI Open and retained authoring. [Evidence](../evidence/visual/paste-sequences/README.md#shared-saved-catalog-replay).
+
 ### G21-B — Complete Paste Sequences
 
 **Status: not started.** **Owner:** GPUI sequence editor/pickers; shared playback remains authoritative.

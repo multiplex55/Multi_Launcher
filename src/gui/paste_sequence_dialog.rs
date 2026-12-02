@@ -1249,25 +1249,26 @@ impl PasteSequenceDialog {
         jump_scope: Option<&crate::gui::jump_mode::ui::JumpModeScope>,
         jump_visual_order: &mut u64,
     ) {
-        let sequences = self
+        let catalog = self
             .snapshot
             .as_ref()
-            .map(|snapshot| snapshot.sequences().to_vec())
+            .map(|snapshot| snapshot.saved_sequence_catalog())
             .unwrap_or_default();
+        let mut clicked_sequence = None;
         egui::ScrollArea::vertical()
             .id_salt("paste_sequence_saved_list")
             .max_height(118.0)
             .show(ui, |ui| {
-                if sequences.is_empty() {
+                if catalog.sequences.is_empty() {
                     ui.weak("No saved sequences yet.");
                 }
-                for sequence in sequences {
+                for sequence in &catalog.sequences {
                     let selected = self.selected_id == Some(sequence.id);
                     let row_id = ui.id().with(("saved-sequence-row", sequence.id.get()));
                     let response = ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
                         ui.selectable_label(
                             selected,
-                            format!("{}  ·  {} steps", sequence.name, sequence.steps.len()),
+                            format!("{}  ·  {} steps", sequence.name, sequence.step_count),
                         )
                     });
                     let response = response.inner;
@@ -1280,16 +1281,25 @@ impl PasteSequenceDialog {
                         ui,
                         &response,
                         format!("saved-sequence-{}", sequence.id.get()),
-                        format!("{}  ·  {} steps", sequence.name, sequence.steps.len()),
+                        format!("{}  ·  {} steps", sequence.name, sequence.step_count),
                         crate::gui::jump_mode::TargetKind::Button,
                         jump_visual_order,
                     );
                     if response.clicked() {
-                        self.select_saved_sequence(&sequence);
-                        self.inline_error = None;
+                        clicked_sequence = Some(sequence.id);
                     }
                 }
             });
+        if let Some(id) = clicked_sequence
+            && let Some(sequence) = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.sequence(id))
+                .cloned()
+        {
+            self.select_saved_sequence(&sequence);
+            self.inline_error = None;
+        }
     }
 
     fn select_saved_sequence(&mut self, sequence: &crate::paste_sequence::Sequence) {

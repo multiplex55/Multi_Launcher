@@ -473,9 +473,44 @@ pub struct SequenceSnapshot {
     dirty: bool,
 }
 
+/// Lightweight saved-sequence metadata for list and routing surfaces.
+///
+/// This projection deliberately omits step bodies, clipboard references,
+/// prepared runs, and shortcut state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSequenceSummary {
+    pub id: SequenceId,
+    pub name: String,
+    pub step_count: usize,
+}
+
+/// Ordered, payload-free view of the saved sequences at one document revision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedSequenceCatalog {
+    pub revision: u64,
+    pub sequences: Vec<SavedSequenceSummary>,
+}
+
 impl SequenceSnapshot {
     pub fn sequences(&self) -> &[Sequence] {
         self.document.sequences()
+    }
+
+    /// Project the saved list without exposing sequence step or shortcut data.
+    pub fn saved_sequence_catalog(&self) -> SavedSequenceCatalog {
+        SavedSequenceCatalog {
+            revision: self.revision(),
+            sequences: self
+                .document
+                .sequences
+                .iter()
+                .map(|sequence| SavedSequenceSummary {
+                    id: sequence.id,
+                    name: sequence.name.clone(),
+                    step_count: sequence.steps.len(),
+                })
+                .collect(),
+        }
     }
 
     pub fn sequence(&self, id: SequenceId) -> Option<&Sequence> {
@@ -1425,6 +1460,65 @@ mod tests {
         assert_eq!(routes[1].action, PasteSequenceHotkeyAction::Start(SequenceId::from_raw(9).unwrap()));
         settings.enabled_plugins = Some(std::collections::HashSet::new());
         assert!(paste_sequence_hotkey_routes_from_bindings(&settings, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_sequence_catalog_preserves_metadata_order_without_exposing_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(super::PASTE_SEQUENCES_FILE);
+        let store = SequenceStore::new(&path);
+        let mut snapshot = store.load().unwrap();
+
+        let first_id = snapshot
+            .upsert(SequenceDraft::new(
+                "First sequence",
+                vec![Step::LiteralText {
+                    text: "private synthetic sequence body".into(),
+                }],
+            ))
+            .unwrap();
+        let mut second = SequenceDraft::new(
+            "Second sequence",
+            vec![
+                Step::SnippetRef {
+                    alias: "private-alias".into(),
+                },
+                Step::clipboard_history_reference("private clipboard payload"),
+            ],
+        );
+        second.hotkey = Some(HotkeyChord::new("Ctrl+Shift+F12").unwrap());
+        let second_id = snapshot.upsert(second).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        let fixture_bytes = std::fs::read(&path).unwrap();
+
+        let catalog = snapshot.saved_sequence_catalog();
+
+        assert_eq!(catalog.revision, snapshot.revision());
+        assert_eq!(
+            catalog.sequences,
+            vec![
+                super::SavedSequenceSummary {
+                    id: first_id,
+                    name: "First sequence".into(),
+                    step_count: 1,
+                },
+                super::SavedSequenceSummary {
+                    id: second_id,
+                    name: "Second sequence".into(),
+                    step_count: 2,
+                },
+            ]
+        );
+        let debug = format!("{catalog:?}");
+        for private_value in [
+            "private synthetic sequence body",
+            "private-alias",
+            "private clipboard payload",
+            "Ctrl+Shift+F12",
+        ] {
+            assert!(!debug.contains(private_value));
+        }
+        assert_eq!(std::fs::read(path).unwrap(), fixture_bytes);
     }
 
     fn clipboard_step(text: &str) -> Step {
