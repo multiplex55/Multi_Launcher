@@ -270,3 +270,5 @@ P1.07 Playback Settings can now replace the exact Next/Cancel generation during 
 P1.08 MkMacro now has retained common step fields in the table and Delay editor. Windows verified pointer input in both manager hosts, child selection transfer, invalid-only close, and stock-identical Save. MkMacro remains Stage 2. Next reuse the retained Action Editor for the stock single-key family. [Checkpoint](CHECKPOINTS.md#p108-mkmacro-common-step-fields)
 
 P1.08 MkMacro now authors Key Press, Key Down and Key Up in the retained Action Editor. Windows verified native picker selection, exact draft behavior, and byte-identical stock Save and cold readback. Stage 2 continues with multiline Text authoring next. [Checkpoint](CHECKPOINTS.md#p108-retained-mkmacro-single-key-authoring)
+
+P1.08 MkMacro now authors multiline Text with exact Type/Paste mode. Windows verified native selection transfer and exact stock Save and cold readback. Stage 2 continues with an exact target handoff for ordinary effectful Run next. [Checkpoint](CHECKPOINTS.md#p108-retained-mkmacro-text-authoring)

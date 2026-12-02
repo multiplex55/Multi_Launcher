@@ -60,7 +60,8 @@ impl Receipt {
 
 struct Editor {
     payload: action_draft::Payload,
-    fields: [Entity<InputState>; 5],
+    fields: Vec<Entity<InputState>>,
+    text: Option<Entity<TextareaState>>,
     error: Option<String>,
 }
 
@@ -75,18 +76,24 @@ pub(in crate::gpui_frontend) struct Pane {
     rehosting: bool,
     host_error: Rc<RefCell<Option<String>>>,
     transfer: Option<native::Transfer>,
-    focus_field: Option<usize>,
+    focus_field: Option<FieldFocus>,
     focus_when_active: bool,
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     resize: FocusHandle,
     key_picker_focus: FocusHandle,
-    triggers: [FocusHandle; 4],
+    triggers: [FocusHandle; 5],
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
     editor: Option<Editor>,
+}
+
+#[derive(Clone, Copy)]
+enum FieldFocus {
+    Input(usize),
+    Text,
 }
 
 enum Action {
@@ -166,24 +173,91 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut pane = Self::new(manager, root, receipt, window, cx);
-        let [first, second, third] = payload.values();
-        let fields = [
-            first,
-            second,
-            third,
-            common.repeat.to_string(),
-            common.delay.to_string(),
-        ]
-        .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)));
+        let text = if let action_draft::Payload::Text(original) = &payload {
+            Some(cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(8, 10)
+                    .default_value(original.text.clone())
+            }))
+        } else {
+            None
+        };
+        let fields: Vec<_> = payload
+            .values()
+            .into_iter()
+            .chain([common.repeat.to_string(), common.delay.to_string()])
+            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
+            .collect();
         if matches!(&payload, action_draft::Payload::Key { .. }) {
             pane._filter_observer = Some(cx.observe(&fields[0], |_, _, cx| cx.notify()));
         }
         pane.editor = Some(Editor {
             payload,
             fields,
+            text,
             error: None,
         });
         pane
+    }
+
+    #[inline(never)]
+    fn text_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use multi_launcher::mkmacro::MkTextMode;
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let (action_draft::Payload::Text(payload), Some(text)) = (&editor.payload, &editor.text)
+        else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        div()
+            .id("mkmacro-text-fields")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id("mkmacro-text-value")
+                    .w_full()
+                    .child(Textarea::new(text).aria_label("Text").disabled(!enabled)),
+            )
+            .child(
+                div()
+                    .id("mkmacro-text-mode")
+                    .role(Role::Group)
+                    .aria_label("Text mode")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(
+                        [
+                            ("mkmacro-text-type", "Type", MkTextMode::Type),
+                            ("mkmacro-text-paste", "Paste", MkTextMode::Paste),
+                        ]
+                        .map(|(id, label, mode)| {
+                            Button::new(id)
+                                .label(label)
+                                .selected(payload.mode == mode)
+                                .tab_stop(enabled)
+                                .disabled(!enabled)
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    if !pane.interactive(cx) {
+                                        return;
+                                    }
+                                    if let Some(editor) = pane.editor.as_mut()
+                                        && let action_draft::Payload::Text(payload) =
+                                            &mut editor.payload
+                                    {
+                                        payload.mode = mode.clone();
+                                        editor.error = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn title(&self) -> &'static str {
@@ -282,14 +356,23 @@ impl Pane {
         let Some(delay) = self.editor.as_mut() else {
             return;
         };
-        let values = delay.fields.each_ref().map(|field| field.read(cx).value());
-        let result = delay
-            .payload
-            .compose([values[0].as_str(), values[1].as_str(), values[2].as_str()])
-            .and_then(|payload| {
-                step_fields::Common::parse(values[3].as_str(), values[4].as_str())
-                    .map(|common| (payload, common))
-            });
+        let values = delay
+            .fields
+            .iter()
+            .map(|field| field.read(cx).value())
+            .collect::<Vec<_>>();
+        let common = values.len() - 2;
+        let action = if let Some(text) = &delay.text {
+            delay.payload.compose_text(text.read(cx).value().as_str())
+        } else {
+            delay
+                .payload
+                .compose([values[0].as_str(), values[1].as_str(), values[2].as_str()])
+        };
+        let result = action.and_then(|payload| {
+            step_fields::Common::parse(values[common].as_str(), values[common + 1].as_str())
+                .map(|common| (payload, common))
+        });
         match result {
             Ok((payload, common)) => self.deliver(Action::Apply(payload, common), window, cx),
             Err(error) => {
@@ -380,6 +463,7 @@ impl Pane {
             .id("mkmacro-key-fields")
             .flex()
             .flex_col()
+            .items_start()
             .gap_2()
             .child(Label::new(kind.name()).id("mkmacro-current-key-action"))
             .child(Label::new(display_name(key)).id("mkmacro-current-key"))
@@ -430,6 +514,7 @@ impl Pane {
                             let selected = *key == choice;
                             Button::new(("mkmacro-key-choice", index as u64))
                                 .label(label)
+                                .xsmall()
                                 .selected(selected)
                                 .disabled(!enabled)
                                 .tab_stop(enabled)
@@ -610,8 +695,13 @@ impl Pane {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .child(self.key_fields(cx))
+                .child(if delay.text.is_some() {
+                    self.text_fields(cx)
+                } else {
+                    self.key_fields(cx)
+                })
         };
+        let common = delay.fields.len() - 2;
         fields
             .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
             .child(
@@ -620,8 +710,8 @@ impl Pane {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(field(3, "Repeat"))
-                    .child(field(4, "Delay after (ms)")),
+                    .child(field(common, "Repeat"))
+                    .child(field(common + 1, "Delay after (ms)")),
             )
             .children(
                 delay
@@ -794,6 +884,8 @@ impl Pane {
             } else {
                 filter.focus_handle(cx).focus(window, cx);
             }
+        } else if let Some(text) = self.editor.as_ref().and_then(|editor| editor.text.as_ref()) {
+            text.focus_handle(cx).focus(window, cx);
         } else if let Some(editor) = &self.editor
             && matches!(
                 editor.payload,

@@ -1221,6 +1221,17 @@ impl Manager {
                     "Key Up",
                     multi_launcher::mkmacro::keyboard::display_name(key),
                 ),
+                MkAction::Text(payload) => {
+                    use multi_launcher::mkmacro::MkTextMode;
+                    let mode = match payload.mode {
+                        MkTextMode::Type => "Type",
+                        MkTextMode::Paste => "Paste",
+                    };
+                    (
+                        "Text",
+                        format!("{mode} {}", payload.text.lines().next().unwrap_or_default()),
+                    )
+                }
                 _ => ("Other action", String::new()),
             };
             let status = match snapshot

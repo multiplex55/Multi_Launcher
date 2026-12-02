@@ -1,6 +1,6 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkKey,
+    MkKey, MkTextMode, MkTextPayload,
     keyboard::{display_name, key_inventory, key_validation_error},
 };
 
@@ -10,16 +10,18 @@ pub(super) enum Kind {
     Press,
     Down,
     Up,
+    Text,
 }
 
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Delay, Self::Press, Self::Down, Self::Up];
+    pub const ALL: [Self; 5] = [Self::Delay, Self::Press, Self::Down, Self::Up, Self::Text];
     pub fn index(self) -> usize {
         match self {
             Self::Delay => 0,
             Self::Press => 1,
             Self::Down => 2,
             Self::Up => 3,
+            Self::Text => 4,
         }
     }
     pub fn name(self) -> &'static str {
@@ -28,6 +30,7 @@ impl Kind {
             Self::Press => "Key Press",
             Self::Down => "Key Down",
             Self::Up => "Key Up",
+            Self::Text => "Text",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -36,6 +39,7 @@ impl Kind {
             MkAction::KeyPress(_) => Some(Self::Press),
             MkAction::KeyDown(_) => Some(Self::Down),
             MkAction::KeyUp(_) => Some(Self::Up),
+            MkAction::Text(_) => Some(Self::Text),
             _ => None,
         }
     }
@@ -45,6 +49,10 @@ impl Kind {
             Self::Press => MkAction::KeyPress(MkKey::Enter),
             Self::Down => MkAction::KeyDown(MkKey::Enter),
             Self::Up => MkAction::KeyUp(MkKey::Enter),
+            Self::Text => MkAction::Text(MkTextPayload {
+                text: String::new(),
+                mode: MkTextMode::Type,
+            }),
         }
     }
     pub fn matches_query(self, query: &str) -> bool {
@@ -69,6 +77,7 @@ pub(super) enum Payload {
         picker: bool,
         extended: bool,
     },
+    Text(MkTextPayload),
 }
 
 impl Payload {
@@ -88,13 +97,14 @@ impl Payload {
                     extended,
                 }
             }
+            MkAction::Text(payload) => Self::Text(payload),
             _ => return None,
         })
     }
 
-    pub fn values(&self) -> [String; 3] {
+    pub fn values(&self) -> Vec<String> {
         match self {
-            Self::Delay { original, .. } => [
+            Self::Delay { original, .. } => vec![
                 original.fixed_ms.to_string(),
                 original.minimum_ms.to_string(),
                 original.maximum_ms.to_string(),
@@ -102,8 +112,9 @@ impl Payload {
             Self::Key {
                 key: MkKey::RawVirtualKey { vk, scan_code, .. },
                 ..
-            } => [String::new(), format!("{vk:X}"), format!("{scan_code:X}")],
-            Self::Key { .. } => std::array::from_fn(|_| String::new()),
+            } => vec![String::new(), format!("{vk:X}"), format!("{scan_code:X}")],
+            Self::Key { .. } => vec![String::new(); 3],
+            Self::Text(_) => Vec::new(),
         }
     }
 
@@ -120,10 +131,21 @@ impl Payload {
                     Kind::Press => MkAction::KeyPress(key.clone()),
                     Kind::Down => MkAction::KeyDown(key.clone()),
                     Kind::Up => MkAction::KeyUp(key.clone()),
-                    Kind::Delay => return Err("The action type changed."),
+                    Kind::Delay | Kind::Text => return Err("The action type changed."),
                 })
             }
+            Self::Text(_) => Err("The Text editor is unavailable."),
         }
+    }
+
+    pub fn compose_text(&self, value: &str) -> Result<MkAction, &'static str> {
+        let Self::Text(original) = self else {
+            return Err("The action type changed.");
+        };
+        Ok(MkAction::Text(MkTextPayload {
+            text: value.to_owned(),
+            mode: original.mode.clone(),
+        }))
     }
 }
 
@@ -167,7 +189,33 @@ pub(super) fn matching_keys(query: &str) -> Vec<(usize, MkKey, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, MkAction, MkKey, Payload, matching_keys, raw_key};
+    use super::{
+        Kind, MkAction, MkKey, MkTextMode, MkTextPayload, Payload, matching_keys, raw_key,
+    };
+
+    #[test]
+    fn mkmacro_text_draft_keeps_exact_unicode_newlines_and_mode() {
+        let default = Payload::from_action(Kind::Text.default_action()).unwrap();
+        let text = "Málaga λ\r\nSecond line\nÉlan — paste draft \r\n";
+        assert_eq!(
+            default.compose_text(text).unwrap(),
+            MkAction::Text(MkTextPayload {
+                text: text.into(),
+                mode: MkTextMode::Type
+            })
+        );
+        let paste = Payload::Text(MkTextPayload {
+            text: text.into(),
+            mode: MkTextMode::Paste,
+        });
+        assert_eq!(
+            paste.compose_text(text).unwrap(),
+            MkAction::Text(MkTextPayload {
+                text: text.into(),
+                mode: MkTextMode::Paste
+            })
+        );
+    }
 
     #[test]
     fn mkmacro_single_key_drafts_preserve_variants_and_exact_raw_identity() {
@@ -185,7 +233,7 @@ mod tests {
                 Kind::Press => MkAction::KeyPress(raw),
                 Kind::Down => MkAction::KeyDown(raw),
                 Kind::Up => MkAction::KeyUp(raw),
-                Kind::Delay => unreachable!(),
+                Kind::Delay | Kind::Text => unreachable!(),
             };
             let editor = Payload::from_action(action.clone()).unwrap();
             assert_eq!(editor.compose(["", "0", "0"]).unwrap(), action);

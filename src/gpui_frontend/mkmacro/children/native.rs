@@ -105,10 +105,18 @@ pub(super) struct Transfer {
     prepared: Option<(
         utility_mount::MountReceipt,
         Vec<(Entity<InputState>, Entity<InputState>, InputTransferReceipt)>,
+        Option<(
+            Entity<TextareaState>,
+            Entity<TextareaState>,
+            TextareaTransferReceipt,
+        )>,
     )>,
 }
 
 impl Pane {
+    fn text(&self) -> Option<&Entity<TextareaState>> {
+        self.editor.as_ref()?.text.as_ref()
+    }
     pub(in crate::gpui_frontend) fn receipt(&self) -> utility_mount::MountReceipt {
         self.mount.clone()
     }
@@ -220,10 +228,25 @@ impl Pane {
                 .map_err(|_| "Could not prepare macro companion input.".to_owned())?;
             fields.push((field, target, receipt));
         }
+        let text = if let Some(field) = self.text().cloned() {
+            let value = field.read(cx).value();
+            let target = cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(8, 10)
+                    .default_value(value)
+            });
+            let receipt = field
+                .read(cx)
+                .preflight_transfer_to(target.read(cx))
+                .map_err(|_| "Could not prepare the macro text for transfer.".to_owned())?;
+            Some((field, target, receipt))
+        } else {
+            None
+        };
         let Some(transfer) = self.transfer.as_mut() else {
             return Err("The macro companion move was retired.".into());
         };
-        transfer.prepared = Some((destination.clone(), fields));
+        transfer.prepared = Some((destination.clone(), fields, text));
         Ok(())
     }
 
@@ -238,11 +261,11 @@ impl Pane {
         if !self.replaces_current(ticket, source, destination, window) {
             return Err("The macro companion destination changed.".into());
         }
-        let (prepared_for, fields) = self
+        let (prepared_for, fields, text) = self
             .transfer
             .as_mut()
             .and_then(|t| t.prepared.take())
-            .filter(|(prepared_for, _)| prepared_for.matches(destination))
+            .filter(|(prepared_for, _, _)| prepared_for.matches(destination))
             .ok_or_else(|| "The macro companion move was not prepared.".to_owned())?;
         if !prepared_for.is_current() {
             return Err("The macro companion move expired.".into());
@@ -264,6 +287,19 @@ impl Pane {
                 .map_err(|_| "The macro companion input changed.".to_owned())?;
             checked.push((field, target, receipt));
         }
+        let checked_text = match (self.text(), text) {
+            (None, None) => None,
+            (Some(active), Some((source, target, receipt)))
+                if active.entity_id() == source.entity_id() =>
+            {
+                let receipt = source
+                    .read(cx)
+                    .validate_transfer_to(target.read(cx), receipt)
+                    .map_err(|_| "The macro text changed before the move.".to_owned())?;
+                Some((source, target, receipt))
+            }
+            _ => return Err("The macro text field changed before the move.".into()),
+        };
         let mut adopted = Vec::new();
         for (field, target, receipt) in checked {
             field
@@ -275,10 +311,21 @@ impl Pane {
                 .map_err(|_| "Could not transfer macro companion input.".to_owned())?;
             adopted.push(target);
         }
+        let adopted_text = if let Some((source, target, receipt)) = checked_text {
+            source
+                .update(cx, |source, cx| {
+                    target.update(cx, |target, cx| {
+                        target.apply_prevalidated_transfer_from(source, receipt, cx)
+                    })
+                })
+                .map_err(|_| "Could not transfer the macro text.".to_owned())?;
+            Some(target)
+        } else {
+            None
+        };
         if let Some(delay) = self.editor.as_mut() {
-            delay.fields = adopted
-                .try_into()
-                .map_err(|_| "The action fields changed during transfer.".to_owned())?;
+            delay.fields = adopted;
+            delay.text = adopted_text;
             if matches!(&delay.payload, action_draft::Payload::Key { .. }) {
                 self._filter_observer = Some(cx.observe(&delay.fields[0], |_, _, cx| cx.notify()));
             }
@@ -352,12 +399,16 @@ impl Pane {
             self.focus.focus(window, cx);
             return;
         }
-        if let Some(field) = self
-            .focus_field
-            .take()
-            .and_then(|index| self.inputs().get(index).cloned())
-        {
-            field.focus_handle(cx).focus(window, cx);
+        let focus = match self.focus_field.take() {
+            Some(FieldFocus::Text) => self.text().map(|field| field.focus_handle(cx).clone()),
+            Some(FieldFocus::Input(index)) => self
+                .inputs()
+                .get(index)
+                .map(|field| field.focus_handle(cx).clone()),
+            None => None,
+        };
+        if let Some(focus) = focus {
+            focus.focus(window, cx);
         } else {
             self.focus_trigger(window, cx);
         }
@@ -395,12 +446,19 @@ impl Pane {
     }
 
     pub(super) fn remember_field_focus(&mut self, window: &Window, cx: &App) {
+        if self
+            .text()
+            .is_some_and(|field| field.focus_handle(cx).is_focused(window))
+        {
+            self.focus_field = Some(FieldFocus::Text);
+            return;
+        }
         if let Some(index) = self
             .inputs()
             .iter()
             .position(|field| field.focus_handle(cx).is_focused(window))
         {
-            self.focus_field = Some(index);
+            self.focus_field = Some(FieldFocus::Input(index));
         }
     }
 
