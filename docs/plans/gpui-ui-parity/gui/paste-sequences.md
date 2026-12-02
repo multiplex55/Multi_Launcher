@@ -17,8 +17,12 @@ The existing SequenceStore supplies the ordered revision, stable IDs, names and 
 
 ## Checked GPUI authoring
 
-GPUI Open uses the shared saved catalog and keeps protected invocation context in the existing domain type. The checked editor supports literal authoring with canonical revision-checked saves, preserves existing bindings, and transfers the live draft, text selection and Undo history between attached and native hosts. The compact body scrolls independently of Save and Cancel. Source pickers, shortcut authoring, Playback Settings and the active run controls remain open. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay)
+GPUI Open uses the shared saved catalog and keeps protected invocation context in the existing domain type. The checked editor supports literal authoring with canonical revision-checked saves, preserves existing bindings, and transfers the live draft, text selection and Undo history between attached and native hosts. The compact body scrolls independently of Save and Cancel. Shortcut authoring, Playback Settings and the active run controls remain open. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay)
 
 ## Literal Preview
 
 Explicit Preview sends the current literal draft through the shared preflight, displays its frozen ordered texts and keeps Ready and Preview scroll through rehosting. The captured template origin and future paste-target policy are shown separately. Editing invalidates Ready. Undo restores the text and requires explicit Preview again. Source-backed drafts require checked source preflight before Ready. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-literal-preview-replay) · [Stock source and prompt reference](../evidence/visual/paste-sequences/README.md#stock-source-picker-and-parameter-prompt-reference)
+
+## Checked source pickers and mixed Preview
+
+The attached and native editor uses inline Snippet and Clipboard Item pickers with separate selection and checked Insert. Fresh source checks preserve exact aliases and persisted history identity. Native host changes retain the live picker, filter and selection. Mixed Preview uses the shared parameter preflight and rechecks sources at the final Prepare. Hidden bodies stay masked in the picker, parameter prompt and frozen view. An explicit history Preview shows the selected persisted value within this editor. Prepare never starts playback. [Windows replay](../evidence/visual/paste-sequences/README.md#gpui-source-pickers-and-mixed-preview-replay)

@@ -7,7 +7,10 @@ use multi_launcher::paste_sequence::{
 };
 
 mod floating;
+mod picker_view;
 mod preview;
+mod prompt_view;
+mod source_picker;
 mod transfer;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
@@ -236,6 +239,8 @@ pub(super) struct PasteSequencesView {
     snapshot: Option<SequenceSnapshot>,
     draft: DraftEditor,
     preview: preview::DraftPreview,
+    picker: Option<picker_view::PickerView>,
+    prompt: Option<prompt_view::PromptView>,
     draft_subscriptions: Vec<Subscription>,
     pending_write: Option<Arc<()>>,
     reset_after_removal: bool,
@@ -288,6 +293,8 @@ impl PasteSequencesView {
             status,
             draft: DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx),
             preview: preview::DraftPreview::default(),
+            picker: None,
+            prompt: None,
             draft_subscriptions: Vec::new(),
             presentation_error: None,
             geometry_error: None,
@@ -342,6 +349,8 @@ impl PasteSequencesView {
         self.open = false;
         self.invocation.take();
         self.preview.clear();
+        self.picker.take();
+        self.prompt.take();
         self.draft_subscriptions.clear();
         self.owner.retire();
         cx.notify();
@@ -375,6 +384,7 @@ impl PasteSequencesView {
 
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
         if self.busy()
+            || self.rehost_blocked()
             || self.rehosting
             || self.popout == popout
             || self.fenced()
@@ -411,6 +421,9 @@ impl PasteSequencesView {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live(&self.mount, window) {
+            return;
+        }
+        if self.prompt.is_some() {
             return;
         }
         if self.popout {
@@ -738,6 +751,7 @@ enum EditorIntent {
     Select(SequenceId, u64),
     Mode(PlaybackMode),
     Add,
+    Pick(source_picker::SourceKind),
     ChooseStep(u64),
     Move(isize),
     RemoveStep(u64),
@@ -751,7 +765,59 @@ enum EditorIntent {
 }
 
 impl PasteSequencesView {
+    fn rehost_blocked(&self) -> bool {
+        self.prompt.is_some() || self.preview.preparing()
+            || self.picker.as_ref().is_some_and(picker_view::PickerView::pending)
+    }
+
+    fn draft_blocked(&self) -> bool {
+        self.picker.is_some() || self.prompt.is_some() || self.preview.preparing()
+    }
+
+    fn intent_blocked(&self, intent: EditorIntent) -> bool {
+        match intent {
+            EditorIntent::Rehost => self.rehost_blocked(),
+            EditorIntent::Pick(_) => self.prompt.is_some() || self.preview.preparing(),
+            EditorIntent::Cancel => self.prompt.is_some(),
+            _ => self.draft_blocked(),
+        }
+    }
+
+    fn cancel_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_picker(window, cx) {
+            return;
+        }
+        if self.preview.preparing() {
+            self.preview.clear();
+        } else if self.remove_confirmation.take().is_none() {
+            self.close(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn handle_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        if !self.live(&self.mount, window)
+            || !self.owns_focus(window, cx)
+            || window.has_active_dialog(cx)
+        {
+            return false;
+        }
+        window.prevent_default();
+        if !held {
+            self.cancel_scope(window, cx);
+        }
+        true
+    }
+
     fn apply_intent(&mut self, intent: EditorIntent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.intent_blocked(intent) {
+            return;
+        }
         match intent {
             EditorIntent::New => {
                 self.draft =
@@ -784,6 +850,7 @@ impl PasteSequencesView {
                 self.watch_draft_inputs(cx);
             }
             EditorIntent::Add => {}
+            EditorIntent::Pick(kind) => self.open_picker(kind, window, cx),
             EditorIntent::ChooseStep(id) if self.draft.index(id).is_some() => {
                 self.draft.selected = Some(id)
             }
@@ -808,13 +875,14 @@ impl PasteSequencesView {
                 self.commit(Some(id), cx)
             }
             EditorIntent::ConfirmRemove(_) => {}
-            EditorIntent::Preview => self.preview_current(cx),
+            EditorIntent::Preview => self.preview_current(window, cx),
             EditorIntent::Save => self.commit(None, cx),
             EditorIntent::Cancel => self.close(window, cx),
             EditorIntent::Rehost => {
                 self.restore_focus = window.focused(cx).filter(|focus| {
                     self.draft.name.focus_handle(cx) == *focus
                         || self.draft.delay.focus_handle(cx) == *focus
+                        || self.picker.as_ref().is_some_and(|picker| picker.query.focus_handle(cx) == *focus)
                         || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == *focus))
                 }).or_else(|| self.last_editor_focus.clone());
                 self.request_rehost(!self.popout, cx);
@@ -837,7 +905,7 @@ impl PasteSequencesView {
         Button::new(id)
             .label(label)
             .tab_stop(true)
-            .disabled(disabled || self.busy() || self.rehosting)
+            .disabled(disabled || self.busy() || self.rehosting || self.intent_blocked(intent))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.live(&receipt, window) && view.draft.name.entity_id() == draft {
                     view.apply_intent(intent, window, cx);
@@ -942,7 +1010,7 @@ impl PasteSequencesView {
 
     #[inline(never)]
     fn fields(&self, cx: &mut Context<Self>) -> AnyElement {
-        let locked = self.busy() || self.rehosting || self.snapshot.is_none();
+        let locked = self.busy() || self.rehosting || self.snapshot.is_none() || self.draft_blocked();
         let shortcut = self
             .draft
             .source
@@ -1035,6 +1103,15 @@ impl PasteSequencesView {
     fn step_tools(&self, cx: &mut Context<Self>) -> AnyElement {
         let index = self.draft.selected.and_then(|key| self.draft.index(key));
         let unavailable = self.snapshot.is_none();
+        let cannot_add = unavailable || self.draft.steps.len() >= MAX_STEPS_PER_SEQUENCE;
+        let snippet = self.button(
+            "paste-add-snippet", "Add Snippet", cannot_add,
+            EditorIntent::Pick(source_picker::SourceKind::Snippet), cx,
+        );
+        let history = self.button(
+            "paste-add-history", "Add Clipboard Item", cannot_add,
+            EditorIntent::Pick(source_picker::SourceKind::History), cx,
+        );
         let add = self.button(
             "paste-add-text",
             "Add Temporary Text",
@@ -1060,6 +1137,8 @@ impl PasteSequencesView {
             .flex()
             .flex_wrap()
             .gap_1()
+            .child(snippet)
+            .child(history)
             .child(add)
             .child(up)
             .child(down);
@@ -1085,16 +1164,16 @@ impl PasteSequencesView {
     ) -> AnyElement {
         let (kind, field) = match editor {
             StepEditor::Literal(field) => (
-                "Temporary text · saved sequences store this text in plaintext",
+                "Temporary text · saved sequences store this text in plaintext".to_owned(),
                 Some(
                     Textarea::new(field)
                         .aria_label(format!("Step {} temporary text", index + 1))
-                        .readonly(self.busy() || self.rehosting)
+                        .readonly(self.busy() || self.rehosting || self.draft_blocked())
                         .into_any_element(),
                 ),
             ),
-            StepEditor::Reference(Step::SnippetRef { .. }) => ("Snippet reference", None),
-            StepEditor::Reference(_) => ("Clipboard history reference", None),
+            StepEditor::Reference(Step::SnippetRef { alias }) => (format!("Snippet · {alias}"), None),
+            StepEditor::Reference(_) => ("Clipboard history item · payload is not stored; the history reference can expire".to_owned(), None),
         };
         let choice = self.button(
             ("paste-step-select", id as usize),
@@ -1186,7 +1265,11 @@ impl PasteSequencesView {
                     .into_any_element(),
             )
             .child(div().flex().child(cancel).into_any_element())
-            .child(Label::new(self.preview.run_status()))
+            .child(Label::new(if self.prompt.is_some() {
+                "Run status: Preparing steps and prompts"
+            } else {
+                self.preview.run_status()
+            }))
             .children(self.preview.error().map(|message| Label::new(message.to_owned())))
             .children(
                 self.status
@@ -1222,6 +1305,7 @@ impl Render for PasteSequencesView {
         }
         if let Some(focus) = window.focused(cx) {
             if self.draft.name.focus_handle(cx) == focus || self.draft.delay.focus_handle(cx) == focus
+                || self.picker.as_ref().is_some_and(|picker| picker.query.focus_handle(cx) == focus)
                 || self.draft.steps.iter().any(|(_, step)| matches!(step, StepEditor::Literal(field) if field.focus_handle(cx) == focus))
             {
                 self.last_editor_focus = Some(focus);
@@ -1235,6 +1319,20 @@ impl Render for PasteSequencesView {
             EditorIntent::Rehost,
             cx,
         );
+        // The picker follows the header as the outer scroller's second child.
+        if !self.rehosting
+            && let Some(picker) = self.picker.as_mut()
+            && std::mem::take(&mut picker.needs_reveal)
+        {
+            self.outer_scroll.scroll_to_item(1);
+        }
+        let header = div()
+            .flex().flex_col().gap_2()
+            .child(self.catalog(cx))
+            .children(self.preview_context_label())
+            .child(self.fields(cx))
+            .child(self.step_tools(cx))
+            .into_any_element();
         let scroll = div()
             .id("paste-editor-scroll")
             .flex()
@@ -1244,16 +1342,15 @@ impl Render for PasteSequencesView {
             .overflow_y_scroll()
             .track_scroll(&self.outer_scroll)
             .gap_2()
-            .child(self.catalog(cx))
-            .children(self.preview_context_label())
-            .child(self.fields(cx))
-            .child(self.step_tools(cx))
+            .child(header)
+            .children(self.picker_body(cx))
             .child(self.steps(cx))
             .children(self.preview_body(cx))
             .into_any_element();
         let footer = self.footer(cx);
         div()
             .id("paste-sequences-editor")
+            .key_context("PasteSequencesPane")
             .track_focus(&self.focus)
             .size_full()
             .min_h(px(0.0))
@@ -1263,17 +1360,14 @@ impl Render for PasteSequencesView {
             .gap_2()
             .p_2()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if !event.is_held
-                    && event.keystroke.key == "escape"
+                if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
-                    && view.owns_focus(window, cx)
-                    && view.live(&receipt, window)
+                    && receipt.is_current()
+                    && view.mount.matches(&receipt)
+                    && view.handle_escape(window, cx, event.is_held)
                 {
-                    if view.remove_confirmation.take().is_none() {
-                        view.close(window, cx);
-                    }
+                    window.prevent_default();
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(

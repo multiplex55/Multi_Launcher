@@ -3633,15 +3633,27 @@ fn intercept_root_pane_escape(
     let calculation_pad = context_stack_has_primary(&event.context_stack, "CalculationPad");
     let multi_manager = context_stack_has_primary(&event.context_stack, "MultiManagerPane");
     let multi_manager_paths = context_stack_has_primary(&event.context_stack, "MultiManagerPathsPane");
+    let paste_sequences = context_stack_has_primary(&event.context_stack, "PasteSequencesPane");
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
     let Some(root) = root.upgrade() else { return false; };
     let state = root.read(cx);
+    if paste_sequences && state.paste_sequences_popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        let view = state.paste_sequences.clone();
+        return view.is_some_and(|view| view.update(cx, |view, cx| {
+            view.mounted(window.window_handle().window_id(), true)
+                && view.handle_escape(window, cx, receipt.held)
+        }));
+    }
     if file_lock && state.file_lock_popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
             && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
@@ -3682,6 +3694,17 @@ fn intercept_root_pane_escape(
         || !state.root_window.is_some_and(|handle| handle.window_id() == window.window_handle().window_id())
         || !state.native_window.is_some_and(|native| receipt.hwnd == native.identity.hwnd
             && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity)) { return false; }
+    if paste_sequences {
+        let mount = state.floating_workspace.mounted_identity(paste_sequences::FLOATING_KEY);
+        let view = state.paste_sequences.clone();
+        let handled = view.zip(mount).is_some_and(|(view, mount)| view.update(cx, |view, cx| {
+            view.floating_mount_is_current(mount) && view.handle_escape(window, cx, receipt.held)
+        }));
+        if handled && !receipt.held {
+            root.update(cx, |root, _| root.pane_escape_latched = true);
+        }
+        return handled;
+    }
     if calculation_pad {
         let view = state.calculation_pad_view.clone();
         let mount = view

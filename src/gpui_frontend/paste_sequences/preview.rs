@@ -1,5 +1,8 @@
 use super::*;
-use multi_launcher::paste_sequence::{LiteralSequencePreview, preview_literal_sequence_draft};
+use multi_launcher::paste_sequence::preview_literal_sequence_draft;
+use multi_launcher::paste_sequence::reference_preview::{
+    ReferencePreview, ReferencePreviewReady, ReferencePreviewStep, begin_reference_sequence_preview,
+};
 
 #[derive(Default)]
 pub(super) enum DraftPreview {
@@ -7,8 +10,12 @@ pub(super) enum DraftPreview {
     Idle,
     Ready {
         basis: SequenceDraft,
-        content: LiteralSequencePreview,
+        content: ReferencePreviewReady,
         scroll: ScrollHandle,
+    },
+    Preparing {
+        token: Arc<()>,
+        basis: SequenceDraft,
     },
     Error(String),
 }
@@ -18,15 +25,36 @@ impl DraftPreview {
         *self = Self::Idle;
     }
 
+    pub(super) fn ready(basis: SequenceDraft, content: ReferencePreviewReady) -> Self {
+        Self::Ready {
+            basis,
+            content,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn preparing(&self) -> bool {
+        matches!(self, Self::Preparing { .. })
+    }
+
+    fn pending_basis(&self, issued: &Arc<()>) -> Option<&SequenceDraft> {
+        match self {
+            Self::Preparing { token, basis } if Arc::ptr_eq(token, issued) => Some(basis),
+            _ => None,
+        }
+    }
+
     fn reconcile(&mut self, current: Result<SequenceDraft, String>) -> bool {
         let changed = match self {
             Self::Idle => false,
             Self::Error(_) => true,
-            Self::Ready { basis, .. } => !current.is_ok_and(|mut draft| {
-                // Saving a new draft can assign its ID without changing its contents.
-                draft.id = basis.id;
-                &draft == basis
-            }),
+            Self::Ready { basis, .. } | Self::Preparing { basis, .. } => {
+                !current.is_ok_and(|mut draft| {
+                    // Saving a new draft can assign its ID without changing its contents.
+                    draft.id = basis.id;
+                    &draft == basis
+                })
+            }
         };
         if changed {
             self.clear();
@@ -38,6 +66,7 @@ impl DraftPreview {
         match self {
             Self::Ready { .. } => "Run status: Ready; no text has been pasted",
             Self::Idle | Self::Error(_) => "Run status: Idle",
+            Self::Preparing { .. } => "Run status: Preparing steps and prompts",
         }
     }
 
@@ -68,20 +97,82 @@ impl PasteSequencesView {
         }
     }
 
-    pub(super) fn preview_current(&mut self, cx: &App) {
-        let preview = self.draft.compose(cx).and_then(|draft| {
-            let context = self.invocation.as_ref().ok_or_else(|| {
-                "Invocation context is unavailable. Close and reopen this editor.".to_owned()
-            })?;
-            let content =
-                preview_literal_sequence_draft(draft.clone(), context).map_err(str::to_owned)?;
-            Ok(DraftPreview::Ready {
-                basis: draft,
-                content,
-                scroll: ScrollHandle::new(),
-            })
-        });
-        self.preview = preview.unwrap_or_else(DraftPreview::Error);
+    pub(super) fn preview_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = match self.draft.compose(cx) {
+            Ok(draft) => draft,
+            Err(error) => {
+                self.preview = DraftPreview::Error(error);
+                return;
+            }
+        };
+        let Some(context) = self.invocation.as_ref() else {
+            self.preview = DraftPreview::Error(
+                "Invocation context is unavailable. Close and reopen this editor.".into(),
+            );
+            return;
+        };
+        if draft
+            .steps
+            .iter()
+            .all(|step| matches!(step, Step::LiteralText { .. }))
+        {
+            self.preview = match preview_literal_sequence_draft(draft.clone(), context) {
+                Ok(content) => DraftPreview::ready(
+                    draft,
+                    ReferencePreviewReady {
+                        mode: content.mode,
+                        delay_ms: content.delay_ms,
+                        target_label: content.target_label,
+                        steps: content
+                            .steps
+                            .into_iter()
+                            .map(ReferencePreviewStep::Literal)
+                            .collect(),
+                    },
+                ),
+                Err(error) => DraftPreview::Error(error.into()),
+            };
+            return;
+        }
+
+        let context = context.clone();
+        let mount = self.receipt();
+        let draft_input = self.draft.name.entity_id();
+        let token = Arc::new(());
+        self.preview = DraftPreview::Preparing {
+            token: token.clone(),
+            basis: draft.clone(),
+        };
+        cx.spawn_in(window, async move |owner, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { begin_reference_sequence_preview(draft, context) })
+                .await;
+            let _ = owner.update_in(cx, |view, window, cx| {
+                if !view.live(&mount, window) || view.draft.name.entity_id() != draft_input {
+                    return;
+                }
+                let Some(basis) = view.preview.pending_basis(&token).cloned() else {
+                    return;
+                };
+                view.preview.clear();
+                if view.draft.compose(cx).ok().as_ref() != Some(&basis) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(ReferencePreview::Ready(content)) => {
+                        view.preview = DraftPreview::ready(basis, content)
+                    }
+                    Ok(ReferencePreview::Prompt(flow)) => {
+                        view.open_reference_prompt(token, basis, flow, window, cx)
+                    }
+                    Err(error) => view.preview = DraftPreview::Error(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn preview_context_label(&self) -> Option<Label> {
@@ -113,7 +204,13 @@ impl PasteSequencesView {
             .flex_col()
             .gap_1();
         let mono_family = cx.theme().mono_font_family.clone();
-        for (index, text) in content.steps.iter().enumerate() {
+        for (index, step) in content.steps.iter().enumerate() {
+            let text = match step {
+                ReferencePreviewStep::Literal(text)
+                | ReferencePreviewStep::Snippet(text)
+                | ReferencePreviewStep::ClipboardHistory(text) => text.as_str(),
+                ReferencePreviewStep::HiddenSnippet => "Hidden snippet contents",
+            };
             rows = rows.child(
                 div()
                     .id(("paste-preview-step", index))
@@ -125,7 +222,7 @@ impl PasteSequencesView {
                         div()
                             .min_w(px(0.))
                             .font_family(mono_family.clone())
-                            .child(Label::new(text.clone())),
+                            .child(Label::new(text.to_owned())),
                     )
                     .into_any_element(),
             );
@@ -181,9 +278,34 @@ fn watch_input<T: EventEmitter<InputEvent> + 'static>(
 mod tests {
     use super::DraftPreview;
     use gpui_kit::ScrollHandle;
-    use multi_launcher::paste_sequence::{
-        LiteralSequencePreview, PlaybackMode, SequenceDraft, Step,
+    use multi_launcher::paste_sequence::reference_preview::{
+        ReferencePreviewReady, ReferencePreviewStep,
     };
+    use multi_launcher::paste_sequence::{PlaybackMode, SequenceDraft, Step};
+    use std::sync::Arc;
+
+    #[test]
+    fn paste_reference_preparing_rejects_retired_or_replaced_completion() {
+        let draft = SequenceDraft::new("Draft", vec![Step::clipboard_history_reference("Record")]);
+        let original = Arc::new(());
+        let next = Arc::new(());
+        let mut preview = DraftPreview::Preparing {
+            token: original.clone(),
+            basis: draft.clone(),
+        };
+        assert!(preview.pending_basis(&original).is_some());
+        assert!(preview.pending_basis(&next).is_none());
+        let mut changed = draft.clone();
+        changed.name.push('!');
+        assert!(preview.reconcile(Ok(changed)));
+        assert!(preview.pending_basis(&original).is_none());
+        preview = DraftPreview::Preparing {
+            token: next.clone(),
+            basis: draft,
+        };
+        assert!(preview.pending_basis(&original).is_none());
+        assert!(preview.pending_basis(&next).is_some());
+    }
 
     #[test]
     fn paste_preview_retains_equal_transfer_and_never_resurrects_after_edit() {
@@ -195,11 +317,11 @@ mod tests {
         );
         let mut preview = DraftPreview::Ready {
             basis: draft.clone(),
-            content: LiteralSequencePreview {
+            content: ReferencePreviewReady {
                 mode: PlaybackMode::Automatic,
                 delay_ms: 0,
                 target_label: String::new(),
-                steps: vec!["Before".into()],
+                steps: vec![ReferencePreviewStep::Literal("Before".into())],
             },
             scroll: ScrollHandle::new(),
         };

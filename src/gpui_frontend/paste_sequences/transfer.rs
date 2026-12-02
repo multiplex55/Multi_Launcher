@@ -17,6 +17,7 @@ struct Prepared {
     host: WindowId,
     name: InputPair,
     delay: InputPair,
+    picker: Option<InputPair>,
     steps: Vec<(u64, TextPair)>,
 }
 
@@ -67,6 +68,7 @@ impl PasteSequencesView {
             || !self.mount.matches(source)
             || !source.is_current()
             || self.busy()
+            || self.rehost_blocked()
         {
             return Err("The Paste Sequences editor changed before it could move.".into());
         }
@@ -124,6 +126,17 @@ impl PasteSequencesView {
             cx
         );
         let mut steps = Vec::new();
+        let picker = if let Some(picker) = self.picker.as_ref() {
+            Some(prepare_pair!(
+                InputState,
+                picker.query,
+                |input: InputState| input.placeholder(picker.placeholder()),
+                window,
+                cx
+            ))
+        } else {
+            None
+        };
         for (id, step) in &self.draft.steps {
             if let StepEditor::Literal(field) = step {
                 steps.push((
@@ -141,6 +154,7 @@ impl PasteSequencesView {
         Ok(Prepared {
             name,
             delay,
+            picker,
             steps,
             destination: destination.clone(),
             host: window.window_handle().window_id(),
@@ -175,6 +189,13 @@ impl PasteSequencesView {
         // Validate every endpoint before moving any window-local history.
         let name = validate_pair!(prepared.name, cx);
         let delay = validate_pair!(prepared.delay, cx);
+        let picker = match (prepared.picker, &self.picker) {
+            (Some(pair), Some(picker)) if pair.0.entity_id() == picker.query.entity_id() => {
+                Some(validate_pair!(pair, cx))
+            }
+            (None, None) => None,
+            _ => return Err("The source picker changed during the move.".into()),
+        };
         let mut steps = Vec::new();
         for (id, pair) in prepared.steps {
             let pair = validate_pair!(pair, cx);
@@ -188,7 +209,7 @@ impl PasteSequencesView {
             .as_ref()
             .or(self.last_editor_focus.as_ref());
         let mut next_focus = None;
-        for pair in [&name, &delay] {
+        for pair in [&name, &delay].into_iter().chain(picker.as_ref()) {
             if prior_focus == Some(&pair.0.focus_handle(cx)) {
                 next_focus = Some(pair.1.focus_handle(cx).clone());
             }
@@ -200,6 +221,10 @@ impl PasteSequencesView {
         }
         self.draft.name = move_pair!(name, cx);
         self.draft.delay = move_pair!(delay, cx);
+        if let (Some(pair), Some(picker)) = (picker, &mut self.picker) {
+            let query = move_pair!(pair, cx);
+            picker.replace_query(query, cx);
+        }
         for (id, pair) in steps {
             let field = move_pair!(pair, cx);
             if let Some(index) = self.draft.index(id) {

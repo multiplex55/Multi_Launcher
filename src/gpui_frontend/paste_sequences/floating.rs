@@ -389,19 +389,15 @@ impl AttachedFrame {
                     .update(cx, |view, cx| {
                         let frame_owns_focus = view.title_focus.contains_focused(window, cx)
                             || view.resize_focus.is_focused(window);
-                        if frame_owns_focus
-                            && view.floating_mount_is_current(mount)
-                            && !event.is_held
-                            && view.live(&view.mount, window)
-                        {
-                            view.close(window, cx);
-                            true
+                        if frame_owns_focus && view.floating_mount_is_current(mount) {
+                            view.handle_escape(window, cx, event.is_held)
                         } else {
                             false
                         }
                     })
                     .unwrap_or(false);
                 if handled {
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
             }

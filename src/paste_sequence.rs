@@ -24,6 +24,7 @@ use std::sync::Mutex;
 
 pub mod admission;
 mod playback;
+pub mod reference_preview;
 
 #[cfg(test)]
 pub(crate) use playback::TargetObservation;
