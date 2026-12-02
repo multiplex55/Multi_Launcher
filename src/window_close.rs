@@ -15,8 +15,6 @@ pub struct CheckedWindowClose {
 pub enum WindowCloseError {
     Superseded,
     TargetChanged,
-    WrongDesktop,
-    DesktopUnavailable(String),
     PostFailed(String),
     Unsupported,
 }
@@ -29,10 +27,6 @@ impl fmt::Display for WindowCloseError {
             }
             Self::TargetChanged => {
                 f.write_str("The selected window is no longer the published target")
-            }
-            Self::WrongDesktop => f.write_str("The selected window is on another virtual desktop"),
-            Self::DesktopUnavailable(error) => {
-                write!(f, "Could not check the target desktop: {error}")
             }
             Self::PostFailed(error) => {
                 write!(f, "Could not post the window close request: {error}")
@@ -61,11 +55,10 @@ trait CloseBackend {
     fn target(&mut self, hwnd: usize) -> Option<(WindowDescriptor, WindowSwitchIdentity)>;
     fn title(&mut self, hwnd: usize) -> Option<String>;
     fn foreground(&mut self) -> Option<WindowNativeIdentity>;
-    fn on_current_desktop(&mut self, hwnd: usize) -> Result<bool, String>;
     fn post_close(&mut self, hwnd: usize) -> Result<(), String>;
 }
 
-fn validate_current(
+fn validate_published_target(
     backend: &mut impl CloseBackend,
     request: &CheckedWindowClose,
 ) -> Result<(), WindowCloseError> {
@@ -95,12 +88,6 @@ fn validate_current(
     {
         return Err(WindowCloseError::TargetChanged);
     }
-    if backend.identity(request.initiating.hwnd) != Some(request.initiating)
-        || backend.foreground() != Some(request.initiating)
-        || !(request.is_current)()
-    {
-        return Err(WindowCloseError::Superseded);
-    }
     Ok(())
 }
 
@@ -108,15 +95,10 @@ fn checked_close_with(
     backend: &mut impl CloseBackend,
     request: &CheckedWindowClose,
 ) -> Result<(), WindowCloseError> {
-    validate_current(backend, request)?;
-    if !backend
-        .on_current_desktop(request.selected.native.hwnd)
-        .map_err(WindowCloseError::DesktopUnavailable)?
-    {
-        return Err(WindowCloseError::WrongDesktop);
-    }
-    // Enrichment precedes the desktop check; re-read only the cheap caption
-    // and native identities before the single post.
+    validate_published_target(backend, request)?;
+    // The stock Close action posts directly to the exact target, including on
+    // another desktop. Recheck the cheap caption and native authority after
+    // enrichment and immediately before the single post.
     if backend.title(request.selected.native.hwnd).as_deref()
         != Some(request.published_title.as_str())
     {
@@ -153,12 +135,6 @@ impl CloseBackend for NativeBackend {
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         crate::window_catalog::native_window_identity(unsafe { GetForegroundWindow() }.0 as usize)
     }
-    fn on_current_desktop(&mut self, hwnd: usize) -> Result<bool, String> {
-        use windows::Win32::Foundation::HWND;
-        crate::virtual_desktop::VirtualDesktopService
-            .is_window_on_current_desktop(HWND(hwnd as *mut _))
-            .map_err(|error| error.to_string())
-    }
     fn post_close(&mut self, hwnd: usize) -> Result<(), String> {
         use windows::Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
@@ -185,11 +161,10 @@ mod tests {
         root: WindowNativeIdentity,
         foreground: Option<WindowNativeIdentity>,
         target: Option<(WindowDescriptor, WindowSwitchIdentity)>,
-        desktop: Result<bool, String>,
-        invalidate_at_desktop: Option<Arc<AtomicBool>>,
-        change_at_desktop: bool,
-        leave_desktop_at_enrichment: bool,
-        change_title_at_desktop: bool,
+        invalidate_during_enrichment: Option<Arc<AtomicBool>>,
+        lose_foreground_during_enrichment: bool,
+        change_title_during_enrichment: bool,
+        reuse_target_during_enrichment: bool,
         calls: Vec<&'static str>,
         posts: Vec<usize>,
         fail_post: bool,
@@ -207,10 +182,22 @@ mod tests {
         }
         fn target(&mut self, _: usize) -> Option<(WindowDescriptor, WindowSwitchIdentity)> {
             self.calls.push("target");
-            if self.leave_desktop_at_enrichment {
-                self.desktop = Ok(false);
+            let snapshot = self.target.clone();
+            if let Some(current) = &self.invalidate_during_enrichment {
+                current.store(false, Ordering::Release);
             }
-            self.target.clone()
+            if self.lose_foreground_during_enrichment {
+                self.foreground = None;
+            }
+            if let Some((descriptor, identity)) = &mut self.target {
+                if self.change_title_during_enrichment {
+                    descriptor.title = "Changed".into();
+                }
+                if self.reuse_target_during_enrichment {
+                    identity.native.tid += 1;
+                }
+            }
+            snapshot
         }
         fn title(&mut self, _: usize) -> Option<String> {
             self.calls.push("title");
@@ -220,21 +207,6 @@ mod tests {
         }
         fn foreground(&mut self) -> Option<WindowNativeIdentity> {
             self.foreground
-        }
-        fn on_current_desktop(&mut self, _: usize) -> Result<bool, String> {
-            self.calls.push("desktop");
-            if let Some(current) = &self.invalidate_at_desktop {
-                current.store(false, Ordering::Release);
-            }
-            if self.change_at_desktop {
-                self.foreground = None;
-            }
-            if self.change_title_at_desktop {
-                if let Some((descriptor, _)) = &mut self.target {
-                    descriptor.title = "Changed".into();
-                }
-            }
-            self.desktop.clone()
         }
         fn post_close(&mut self, hwnd: usize) -> Result<(), String> {
             self.posts.push(hwnd);
@@ -279,11 +251,10 @@ mod tests {
             root,
             foreground: Some(root),
             target: Some((descriptor, selected)),
-            desktop: Ok(true),
-            invalidate_at_desktop: None,
-            change_at_desktop: false,
-            leave_desktop_at_enrichment: false,
-            change_title_at_desktop: false,
+            invalidate_during_enrichment: None,
+            lose_foreground_during_enrichment: false,
+            change_title_during_enrichment: false,
+            reuse_target_during_enrichment: false,
             calls: Vec::new(),
             posts: Vec::new(),
             fail_post: false,
@@ -296,7 +267,7 @@ mod tests {
         let (mut fake, request, _) = fixture();
         assert_eq!(checked_close_with(&mut fake, &request), Ok(()));
         assert_eq!(fake.posts, vec![2]);
-        assert_eq!(fake.calls, vec!["target", "desktop", "title"]);
+        assert_eq!(fake.calls, vec!["target", "title"]);
         let (mut fake, request, _) = fixture();
         fake.fail_post = true;
         assert_eq!(
@@ -307,16 +278,16 @@ mod tests {
     }
 
     #[test]
-    fn checked_close_rejects_stale_foreground_target_and_desktop_without_posting() {
+    fn checked_close_rejects_stale_foreground_or_target_without_posting() {
         let (mut fake, request, current) = fixture();
-        fake.invalidate_at_desktop = Some(current);
+        fake.invalidate_during_enrichment = Some(current);
         assert_eq!(
             checked_close_with(&mut fake, &request),
             Err(WindowCloseError::Superseded)
         );
         assert!(fake.posts.is_empty());
         let (mut fake, request, _) = fixture();
-        fake.change_at_desktop = true;
+        fake.lose_foreground_during_enrichment = true;
         assert_eq!(
             checked_close_with(&mut fake, &request),
             Err(WindowCloseError::Superseded)
@@ -354,20 +325,6 @@ mod tests {
             Err(WindowCloseError::TargetChanged)
         );
         assert!(fake.posts.is_empty());
-        let (mut fake, request, _) = fixture();
-        fake.desktop = Ok(false);
-        assert_eq!(
-            checked_close_with(&mut fake, &request),
-            Err(WindowCloseError::WrongDesktop)
-        );
-        assert!(fake.posts.is_empty());
-        let (mut fake, request, _) = fixture();
-        fake.desktop = Err("unavailable".into());
-        assert_eq!(
-            checked_close_with(&mut fake, &request),
-            Err(WindowCloseError::DesktopUnavailable("unavailable".into()))
-        );
-        assert!(fake.posts.is_empty());
         let (mut fake, mut request, _) = fixture();
         request.selected.native.pid = request.initiating.pid;
         assert_eq!(
@@ -378,26 +335,26 @@ mod tests {
     }
 
     #[test]
-    fn desktop_change_during_enrichment_prevents_post() {
+    fn checked_close_rechecks_native_identity_after_enrichment() {
         let (mut fake, request, _) = fixture();
-        fake.leave_desktop_at_enrichment = true;
-        assert_eq!(
-            checked_close_with(&mut fake, &request),
-            Err(WindowCloseError::WrongDesktop)
-        );
-        assert!(fake.posts.is_empty());
-        assert_eq!(fake.calls, vec!["target", "desktop"]);
-    }
-
-    #[test]
-    fn caption_change_during_desktop_check_prevents_post() {
-        let (mut fake, request, _) = fixture();
-        fake.change_title_at_desktop = true;
+        fake.reuse_target_during_enrichment = true;
         assert_eq!(
             checked_close_with(&mut fake, &request),
             Err(WindowCloseError::TargetChanged)
         );
-        assert_eq!(fake.calls, vec!["target", "desktop", "title"]);
+        assert!(fake.posts.is_empty());
+        assert_eq!(fake.calls, vec!["target", "title"]);
+    }
+
+    #[test]
+    fn checked_close_rechecks_caption_after_enrichment() {
+        let (mut fake, request, _) = fixture();
+        fake.change_title_during_enrichment = true;
+        assert_eq!(
+            checked_close_with(&mut fake, &request),
+            Err(WindowCloseError::TargetChanged)
+        );
+        assert_eq!(fake.calls, vec!["target", "title"]);
         assert!(fake.posts.is_empty());
     }
 }

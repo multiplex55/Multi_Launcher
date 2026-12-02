@@ -117,7 +117,7 @@ fn activate_window_with_fence(
 ) -> Result<(), WindowActivationError> {
     #[cfg(windows)]
     {
-        activate_with_fence(&mut WindowsActivationBackend { checked: None, root: None, predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None }, request, fence.as_ref())
+        activate_with_fence(&mut WindowsActivationBackend { checked: None, follow: None, root: None, predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None }, request, fence.as_ref())
     }
     #[cfg(not(windows))]
     {
@@ -182,12 +182,21 @@ fn checked_switch_identity_fields_match(
             })
 }
 
-/// Activate a captured Switch target on the current virtual desktop only.
+/// Follow a captured Window Search target to its existing desktop, then activate it.
 pub fn activate_checked_window_switch(checked: CheckedWindowSwitch) -> Result<(), WindowActivationError> {
     #[cfg(windows)]
     {
-        let request = WindowActivationRequest::current_desktop_only(checked.selected.native.hwnd);
-        activate_with_fence(&mut WindowsActivationBackend { checked: Some(checked), root: None, predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None }, request, None)
+        let mut backend = WindowsActivationBackend { checked: Some(checked.clone()), follow: None, root: None, predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None };
+        let hwnd = checked.selected.native.hwnd;
+        let request = WindowActivationRequest::follow_window(hwnd);
+        if !backend.is_window_on_current(hwnd).map_err(|error| desktop_error(error, request))? {
+            backend.follow = Some(follow_checked_window_desktop(
+                &mut backend, &checked, switch_checked_window_desktop,
+            )?);
+        }
+        // Any desktop transition is already complete. From here, the checked
+        // backend also fences the exact destination before each native effect.
+        activate_with_fence(&mut backend, WindowActivationRequest::current_desktop_only(hwnd), None)
     }
     #[cfg(not(windows))]
     {
@@ -231,7 +240,7 @@ pub fn activate_checked_window_switch_after(checked: CheckedWindowSwitch, predec
             return Err(WindowActivationError::new(WindowActivationErrorKind::Superseded, "Placement foreground changed before activation"));
         }
         let request = WindowActivationRequest::current_desktop_only(checked.selected.native.hwnd);
-        activate_with_fence(&mut WindowsActivationBackend { checked: Some(checked), root: None, predecessor, placement: true, required_desktop, placement_issued: false, placement_started: Some(effect_started) }, request, None)
+        activate_with_fence(&mut WindowsActivationBackend { checked: Some(checked), follow: None, root: None, predecessor, placement: true, required_desktop, placement_issued: false, placement_started: Some(effect_started) }, request, None)
     }
     #[cfg(not(windows))]
     {
@@ -273,7 +282,7 @@ pub fn prepare_checked_root_desktop(root: CheckedRootDesktop) -> Result<(), Wind
                 && crate::window_catalog::native_window_identity(original.identity.hwnd) == Some(original.identity)
                 && (original.is_current)()
         })) };
-        let mut backend = WindowsActivationBackend { checked: None, root: Some(guarded), predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None };
+        let mut backend = WindowsActivationBackend { checked: None, follow: None, root: Some(guarded), predecessor: None, placement: false, required_desktop: None, placement_issued: false, placement_started: None };
         prepare_checked_root_with(&mut backend, hwnd)
     }
     #[cfg(not(windows))]
@@ -308,6 +317,12 @@ trait ActivationBackend {
     fn check_checked(&mut self, _hwnd: usize) -> Result<(), WindowActivationError> { Ok(()) }
     fn checked_attachment_allowed(&self, _thread: u32) -> bool { true }
     fn checked_success(&mut self, _hwnd: usize) -> Result<(), WindowActivationError> { Ok(()) }
+    #[cfg(any(test, windows))]
+    fn switch_identity(&mut self, hwnd: usize) -> Option<crate::window_catalog::WindowSwitchIdentity>;
+    #[cfg(any(test, windows))]
+    fn is_shell_foreground(&mut self, hwnd: usize) -> bool;
+    #[cfg(any(test, windows))]
+    fn last_input_tick(&mut self) -> Option<u32>;
     fn is_window(&mut self, hwnd: usize) -> bool;
     fn window_desktop(&mut self, hwnd: usize) -> Result<VirtualDesktopId, VirtualDesktopError>;
     fn current_desktop(&mut self) -> Result<VirtualDesktopId, VirtualDesktopError>;
@@ -1863,6 +1878,192 @@ impl<B: ActivationBackend> Drop for InputAttachmentGuard<'_, B> {
     }
 }
 
+#[cfg(any(test, windows))]
+#[derive(Clone)]
+struct CheckedFollowDesktop {
+    source: VirtualDesktopId,
+    destination: VirtualDesktopId,
+    handoff: Option<DesktopForegroundHandoff>,
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy)]
+struct DesktopForegroundHandoff {
+    identity: crate::window_catalog::WindowNativeIdentity,
+    input_tick: u32,
+}
+
+#[cfg(any(test, windows))]
+#[derive(Clone, Copy)]
+enum CheckedFollowPhase {
+    BeforeSwitch,
+    Settling { input_tick: Option<u32> },
+    Activating,
+}
+
+#[cfg(any(test, windows))]
+struct FollowObservation {
+    ready: bool,
+    handoff: Option<DesktopForegroundHandoff>,
+}
+
+#[cfg(any(test, windows))]
+fn follow_superseded() -> WindowActivationError {
+    WindowActivationError::new(
+        WindowActivationErrorKind::Superseded,
+        "Window Search selection, desktop, or foreground changed during the switch",
+    )
+}
+
+#[cfg(any(test, windows))]
+impl CheckedFollowDesktop {
+    fn check(
+        &self,
+        backend: &mut impl ActivationBackend,
+        checked: &CheckedWindowSwitch,
+        phase: CheckedFollowPhase,
+    ) -> Result<FollowObservation, WindowActivationError> {
+        let target = checked.selected.native;
+        let launcher = checked.initiating;
+        if !(checked.is_current)() || target.hwnd == launcher.hwnd || target.pid == launcher.pid {
+            return Err(follow_superseded());
+        }
+
+        let request = WindowActivationRequest::follow_window(target.hwnd);
+        if backend.window_desktop(launcher.hwnd).map_err(|error| desktop_error(error, request))? != self.source
+            || backend.window_desktop(target.hwnd).map_err(|error| desktop_error(error, request))? != self.destination
+            || backend.switch_identity(target.hwnd).as_ref() != Some(&checked.selected)
+        {
+            return Err(follow_superseded());
+        }
+        let foreground = backend.foreground_window();
+        let identity = foreground.and_then(|hwnd| backend.root_native_identity(hwnd));
+        let expected_foreground = match phase {
+            CheckedFollowPhase::BeforeSwitch => identity == Some(launcher),
+            CheckedFollowPhase::Settling { .. } | CheckedFollowPhase::Activating => {
+                identity == Some(launcher) || identity == Some(target)
+                    || foreground.is_some_and(|hwnd| backend.is_shell_foreground(hwnd))
+                    || (matches!(phase, CheckedFollowPhase::Settling { .. }) && foreground.is_none())
+            }
+        };
+        let mut captured_handoff = None;
+        if !expected_foreground {
+            let candidate = identity.ok_or_else(follow_superseded)?;
+            let handoff = match (self.handoff, phase) {
+                (Some(handoff), _) if handoff.identity == candidate => handoff,
+                (None, CheckedFollowPhase::Settling { input_tick: Some(input_tick) }) => {
+                    let handoff = DesktopForegroundHandoff { identity: candidate, input_tick };
+                    captured_handoff = Some(handoff);
+                    handoff
+                }
+                _ => return Err(follow_superseded()),
+            };
+            // Windows may pick the destination's previous foreground when the
+            // selected target is minimized. Bind one exact destination window.
+            if backend.last_input_tick() != Some(handoff.input_tick)
+                || backend.window_desktop(candidate.hwnd).map_err(|error| desktop_error(error, request))? != self.destination
+                || !backend.is_window_on_current(candidate.hwnd).map_err(|error| desktop_error(error, request))?
+            {
+                return Err(follow_superseded());
+            }
+        }
+        let target_on_current = !matches!(phase, CheckedFollowPhase::BeforeSwitch)
+            && backend.is_window_on_current(target.hwnd).map_err(|error| desktop_error(error, request))?;
+
+        // Read current desktop after the membership/enrichment calls. These can
+        // run while the shell or user switches desktops independently.
+        let current = backend.current_desktop().map_err(|error| desktop_error(error, request))?;
+        let at_destination = current == self.destination;
+        let desktop_allowed = match phase {
+            CheckedFollowPhase::BeforeSwitch => current == self.source,
+            CheckedFollowPhase::Settling { .. } => at_destination || (expected_foreground && current == self.source),
+            CheckedFollowPhase::Activating => at_destination,
+        };
+        if !desktop_allowed
+            || backend.root_native_identity(target.hwnd) != Some(target)
+            || backend.root_native_identity(launcher.hwnd) != Some(launcher)
+            || backend.foreground_window() != foreground
+            || foreground.and_then(|hwnd| backend.root_native_identity(hwnd)) != identity
+            || self.handoff.or(captured_handoff).is_some_and(|handoff| backend.last_input_tick() != Some(handoff.input_tick))
+            || !(checked.is_current)()
+        {
+            return Err(follow_superseded());
+        }
+        let ready = at_destination && target_on_current && foreground.is_some();
+        if matches!(phase, CheckedFollowPhase::Activating) && !ready {
+            return Err(follow_superseded());
+        }
+        Ok(FollowObservation { ready, handoff: captured_handoff })
+    }
+}
+
+#[cfg(any(test, windows))]
+fn follow_checked_window_desktop<B: ActivationBackend>(
+    backend: &mut B,
+    checked: &CheckedWindowSwitch,
+    switch_guarded: impl FnOnce(&mut B, &CheckedWindowSwitch, &CheckedFollowDesktop) -> Result<Option<u32>, WindowActivationError>,
+) -> Result<CheckedFollowDesktop, WindowActivationError> {
+    let request = WindowActivationRequest::follow_window(checked.selected.native.hwnd);
+    let mut binding = CheckedFollowDesktop {
+        source: backend.window_desktop(checked.initiating.hwnd).map_err(|error| desktop_error(error, request))?,
+        destination: backend.window_desktop(request.hwnd).map_err(|error| desktop_error(error, request))?,
+        handoff: None,
+    };
+    if binding.source == binding.destination {
+        return Err(follow_superseded());
+    }
+    binding.check(backend, checked, CheckedFollowPhase::BeforeSwitch)?;
+    let input_tick = switch_guarded(backend, checked, &binding)?;
+    for delay in DESKTOP_TRANSITION_DELAYS {
+        if !delay.is_zero() {
+            backend.pause(delay);
+        }
+        let observation = binding.check(backend, checked, CheckedFollowPhase::Settling { input_tick })?;
+        if let Some(handoff) = observation.handoff {
+            binding.handoff = Some(handoff);
+        }
+        if observation.ready {
+            return Ok(binding);
+        }
+    }
+    Err(WindowActivationError::new(
+        WindowActivationErrorKind::Desktop,
+        "Target desktop did not become current before activation",
+    ))
+}
+
+#[cfg(windows)]
+fn switch_checked_window_desktop(
+    backend: &mut WindowsActivationBackend,
+    checked: &CheckedWindowSwitch,
+    binding: &CheckedFollowDesktop,
+) -> Result<Option<u32>, WindowActivationError> {
+    use std::cell::{Cell, RefCell};
+
+    let before_lookup = backend.last_input_tick();
+    let backend = RefCell::new(backend);
+    let revoked = Cell::new(None);
+    let input_tick = Cell::new(None);
+    let result = VirtualDesktopService.switch_to_id_guarded(&binding.destination, &|| {
+        let mut backend = backend.borrow_mut();
+        match binding.check(&mut **backend, checked, CheckedFollowPhase::BeforeSwitch) {
+            Ok(_) => {
+                let latest = backend.last_input_tick();
+                input_tick.set(latest.filter(|_| latest == before_lookup));
+                (checked.is_current)()
+            }
+            Err(error) => {
+                revoked.set(Some(error));
+                false
+            }
+        }
+    });
+    if let Some(error) = revoked.into_inner() {
+        return Err(error);
+    }
+    result.map(|()| input_tick.into_inner()).map_err(|error| desktop_error(error, WindowActivationRequest::follow_window(checked.selected.native.hwnd)))
+}
+
 fn prepare_desktop(
     backend: &mut impl ActivationBackend,
     request: WindowActivationRequest,
@@ -1980,6 +2181,7 @@ fn desktop_error(
 #[cfg(windows)]
 struct WindowsActivationBackend {
     checked: Option<CheckedWindowSwitch>,
+    follow: Option<CheckedFollowDesktop>,
     root: Option<CheckedRootDesktop>,
     predecessor: Option<crate::window_catalog::WindowSwitchIdentity>,
     placement: bool,
@@ -2068,6 +2270,23 @@ impl ActivationBackend for WindowsActivationBackend {
     fn root_native_identity(&mut self, hwnd: usize) -> Option<crate::window_catalog::WindowNativeIdentity> {
         crate::window_catalog::native_window_identity(hwnd)
     }
+    fn switch_identity(&mut self, hwnd: usize) -> Option<crate::window_catalog::WindowSwitchIdentity> {
+        crate::window_catalog::current_switch_identity(hwnd)
+    }
+    fn is_shell_foreground(&mut self, hwnd: usize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetDesktopWindow, GetShellWindow};
+        // Accept the Shell's desktop surfaces during a checked handoff. Their
+        // input threads are still excluded by checked_attachment_allowed.
+        hwnd != 0 && unsafe { GetShellWindow().0 as usize == hwnd || GetDesktopWindow().0 as usize == hwnd }
+    }
+    fn last_input_tick(&mut self) -> Option<u32> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // This tick is session-local and only compared for equality across the
+        // bounded Shell handoff. An unavailable sample cannot admit a fallback.
+        unsafe { GetLastInputInfo(&mut info) }.as_bool().then_some(info.dwTime)
+    }
     fn checked_attachment_allowed(&self, thread: u32) -> bool {
         self.checked.as_ref().is_none_or(|checked| {
             thread == checked.initiating.tid || thread == checked.selected.native.tid
@@ -2089,6 +2308,13 @@ impl ActivationBackend for WindowsActivationBackend {
             check_root_identity(self, &root, hwnd)?;
         }
         let Some(checked) = self.checked.clone() else { return Ok(()); };
+        if let Some(binding) = self.follow.clone() {
+            if hwnd != checked.selected.native.hwnd {
+                return Err(follow_superseded());
+            }
+            binding.check(self, &checked, CheckedFollowPhase::Activating)?;
+            return Ok(());
+        }
         if !(checked.is_current)() {
             return Err(WindowActivationError::new(WindowActivationErrorKind::Superseded, "Window switch is no longer current"));
         }
@@ -2345,6 +2571,11 @@ mod tests {
         failed_foreground_attempts: BTreeMap<usize, usize>,
         recreate_lifetime_after_external: Option<usize>,
         identity_overrides: BTreeMap<usize, (u32, u32)>,
+        desktop_overrides: BTreeMap<usize, VirtualDesktopId>,
+        follow_target: Option<crate::window_catalog::WindowSwitchIdentity>,
+        follow_guard: Option<(CheckedWindowSwitch, CheckedFollowDesktop)>,
+        current_during_follow_enrichment: Option<VirtualDesktopId>,
+        input_tick: Option<u32>,
         reuse_identity_after_external: Option<(usize, u32, u32)>,
     }
 
@@ -2389,6 +2620,11 @@ mod tests {
                 failed_foreground_attempts: BTreeMap::new(),
                 recreate_lifetime_after_external: None,
                 identity_overrides: BTreeMap::new(),
+                desktop_overrides: BTreeMap::new(),
+                follow_target: None,
+                follow_guard: None,
+                current_during_follow_enrichment: None,
+                input_tick: Some(100),
                 reuse_identity_after_external: None,
             }
         }
@@ -2454,6 +2690,18 @@ mod tests {
     }
 
     impl ActivationBackend for FakeBackend {
+        fn switch_identity(&mut self, hwnd: usize) -> Option<crate::window_catalog::WindowSwitchIdentity> {
+            if let Some(current) = self.current_during_follow_enrichment.take() {
+                self.current = current;
+            }
+            self.follow_target.clone().filter(|target| target.native.hwnd == hwnd)
+        }
+        fn is_shell_foreground(&mut self, hwnd: usize) -> bool {
+            hwnd == 5
+        }
+        fn last_input_tick(&mut self) -> Option<u32> {
+            self.input_tick
+        }
         fn checked_attachment_allowed(&self, thread: u32) -> bool {
             self.checked_allowed_threads.as_ref().is_none_or(|threads| threads.contains(&thread))
         }
@@ -2466,6 +2714,10 @@ mod tests {
         }
         fn check_checked(&mut self, hwnd: usize) -> Result<(), WindowActivationError> {
             if let Some(root) = self.root_guard.clone() { check_root_identity(self, &root, hwnd)?; }
+            if let Some((checked, binding)) = self.follow_guard.clone() {
+                assert_eq!(hwnd, checked.selected.native.hwnd);
+                binding.check(self, &checked, CheckedFollowPhase::Activating)?;
+            }
             if let Some((launcher, target, current)) = &self.checked_guard {
                 if !current.load(Ordering::Acquire) || hwnd != *target
                     || !matches!(self.foreground, Some(value) if value == *launcher || value == *target)
@@ -2479,16 +2731,19 @@ mod tests {
             self.events.push("validate".into());
             self.valid
         }
-        fn window_desktop(&mut self, _: usize) -> Result<VirtualDesktopId, VirtualDesktopError> {
+        fn window_desktop(&mut self, hwnd: usize) -> Result<VirtualDesktopId, VirtualDesktopError> {
             self.events.push("target_desktop".into());
-            Ok(self.target.clone())
+            Ok(self.desktop_overrides.get(&hwnd).unwrap_or(&self.target).clone())
         }
         fn current_desktop(&mut self) -> Result<VirtualDesktopId, VirtualDesktopError> {
             self.events.push("current_desktop".into());
             Ok(self.current.clone())
         }
-        fn is_window_on_current(&mut self, _: usize) -> Result<bool, VirtualDesktopError> {
+        fn is_window_on_current(&mut self, hwnd: usize) -> Result<bool, VirtualDesktopError> {
             self.events.push("is_current".into());
+            if let Some(desktop) = self.desktop_overrides.get(&hwnd) {
+                return Ok(*desktop == self.current);
+            }
             if self.transition_checks_remaining > 0 {
                 self.transition_checks_remaining -= 1;
                 return Ok(false);
@@ -4052,6 +4307,202 @@ mod tests {
                 "pause:200"
             ]
         );
+    }
+
+    fn checked_window_search_fixture() -> (FakeBackend, CheckedWindowSwitch, Arc<AtomicBool>) {
+        use crate::window_catalog::{WindowNativeIdentity, WindowSwitchIdentity, WindowTargetIdentity};
+
+        let mut backend = FakeBackend::new();
+        let initiating = WindowNativeIdentity { hwnd: 7, pid: 15, tid: 2 };
+        let native = WindowNativeIdentity { hwnd: 42, pid: 99, tid: 3 };
+        let selected = WindowSwitchIdentity {
+            native,
+            descriptor: WindowTargetIdentity {
+                hwnd: native.hwnd,
+                pid: native.pid,
+                executable: Some("editor.exe".into()),
+                process_path: None,
+                class_name: Some("Editor".into()),
+            },
+        };
+        let current = Arc::new(AtomicBool::new(true));
+        let authority = current.clone();
+        let checked = CheckedWindowSwitch {
+            initiating,
+            selected: selected.clone(),
+            is_current: Arc::new(move || authority.load(Ordering::Acquire)),
+        };
+        backend.identity_overrides.insert(initiating.hwnd, (initiating.pid, initiating.tid));
+        backend.desktop_overrides.insert(initiating.hwnd, id(1));
+        backend.desktop_overrides.insert(8, id(1));
+        backend.follow_target = Some(selected);
+        (backend, checked, current)
+    }
+
+    fn issue_test_desktop_switch(
+        backend: &mut FakeBackend,
+        checked: &CheckedWindowSwitch,
+        binding: &CheckedFollowDesktop,
+    ) -> Result<Option<u32>, WindowActivationError> {
+        let before_lookup = backend.last_input_tick();
+        binding.check(backend, checked, CheckedFollowPhase::BeforeSwitch)?;
+        let input_tick = backend.last_input_tick().filter(|tick| Some(*tick) == before_lookup);
+        backend.switch_desktop(&binding.destination).map_err(|error| {
+            desktop_error(error, WindowActivationRequest::follow_window(checked.selected.native.hwnd))
+        })?;
+        Ok(input_tick)
+    }
+
+    #[test]
+    fn checked_window_search_follow_waits_then_restores_and_activates_exact_target() {
+        let (mut backend, checked, _) = checked_window_search_fixture();
+        backend.minimized = true;
+        backend.transition_delay_after_action = 2;
+        let binding = follow_checked_window_desktop(&mut backend, &checked, |backend, checked, binding| {
+            let input_tick = issue_test_desktop_switch(backend, checked, binding)?;
+            backend.foreground = Some(5); // Shell desktop window during the animation.
+            Ok(input_tick)
+        }).unwrap();
+        backend.follow_guard = Some((checked, binding));
+        activate_with(&mut backend, WindowActivationRequest::current_desktop_only(42)).unwrap();
+
+        let effects: Vec<_> = backend.events.iter().map(String::as_str).filter(|event| {
+            event.starts_with("switch:") || event.starts_with("move:") || event.starts_with("public_move:")
+                || event.starts_with("pause:") || event.starts_with("set:") || *event == "restore"
+        }).collect();
+        assert_eq!(effects, [format!("switch:{}", id(2)).as_str(), "pause:25", "pause:50", "restore", "set:42"]);
+        assert_eq!(backend.foreground, Some(42));
+        assert_eq!(backend.desktop_overrides.get(&7), Some(&id(1)));
+        assert_eq!(backend.target, id(2));
+    }
+
+    fn checked_window_search_destination_foreground(
+        backend: &mut FakeBackend,
+        checked: &CheckedWindowSwitch,
+        binding: &CheckedFollowDesktop,
+    ) -> Result<Option<u32>, WindowActivationError> {
+        let input_tick = issue_test_desktop_switch(backend, checked, binding)?;
+        backend.identity_overrides.insert(8, (80, 81));
+        backend.desktop_overrides.insert(8, id(2));
+        backend.foreground = Some(8);
+        Ok(input_tick)
+    }
+
+    #[test]
+    fn checked_window_search_restores_minimized_target_after_exact_destination_handoff() {
+        let (mut backend, checked, _) = checked_window_search_fixture();
+        backend.minimized = true;
+        backend.transition_delay_after_action = 1;
+        backend.checked_allowed_threads = Some(vec![checked.initiating.tid, checked.selected.native.tid]);
+        backend.activate_on_attempt = 3;
+        let binding = follow_checked_window_desktop(
+            &mut backend, &checked, checked_window_search_destination_foreground,
+        ).unwrap();
+        assert_eq!(binding.handoff.map(|handoff| handoff.identity.hwnd), Some(8));
+        backend.follow_guard = Some((checked, binding));
+        activate_with(&mut backend, WindowActivationRequest::current_desktop_only(42)).unwrap();
+
+        assert!(backend.events.iter().any(|event| event == "restore"));
+        assert!(backend.events.iter().any(|event| event == "attach:3:1:true"));
+        assert!(!backend.events.iter().any(|event| event.starts_with("attach:81:")));
+        assert_eq!(backend.foreground, Some(42));
+        assert_eq!(backend.target, id(2));
+    }
+
+    #[test]
+    fn checked_window_search_handoff_rejects_new_input_and_a_second_destination_foreground() {
+        for change in ["new input", "new window", "reused identity"] {
+            let (mut backend, checked, _) = checked_window_search_fixture();
+            backend.minimized = true;
+            let binding = follow_checked_window_desktop(
+                &mut backend, &checked, checked_window_search_destination_foreground,
+            ).unwrap();
+            backend.follow_guard = Some((checked, binding));
+            match change {
+                "new input" => backend.input_tick = Some(101),
+                "new window" => {
+                    backend.identity_overrides.insert(9, (90, 91));
+                    backend.desktop_overrides.insert(9, id(2));
+                    backend.foreground = Some(9);
+                }
+                "reused identity" => { backend.identity_overrides.insert(8, (80, 82)); }
+                _ => unreachable!(),
+            }
+            let result = activate_with(&mut backend, WindowActivationRequest::current_desktop_only(42));
+            assert_eq!(result.unwrap_err().kind, WindowActivationErrorKind::Superseded, "{change}");
+            assert!(!backend.events.iter().any(|event| event.starts_with("set:") || event == "restore"), "{change}");
+        }
+
+        let (mut backend, checked, _) = checked_window_search_fixture();
+        let result = follow_checked_window_desktop(&mut backend, &checked, |backend, checked, binding| {
+            let input_tick = checked_window_search_destination_foreground(backend, checked, binding)?;
+            backend.input_tick = Some(101);
+            Ok(input_tick)
+        });
+        assert_eq!(result.err().unwrap().kind, WindowActivationErrorKind::Superseded);
+        assert!(!backend.events.iter().any(|event| event.starts_with("set:") || event == "restore"));
+    }
+
+    #[test]
+    fn checked_window_search_rechecks_epoch_foreground_and_membership_at_com_guard() {
+        for change in ["epoch", "foreground", "source", "target", "identity", "during enrichment"] {
+            let (mut backend, checked, current) = checked_window_search_fixture();
+            let result = follow_checked_window_desktop(&mut backend, &checked, |backend, checked, binding| {
+                match change {
+                    "epoch" => current.store(false, Ordering::Release),
+                    "foreground" => backend.foreground = Some(8),
+                    "source" => backend.current = id(3),
+                    "target" => backend.target = id(3),
+                    "identity" => { backend.identity_overrides.insert(42, (99, 72)); }
+                    "during enrichment" => backend.current_during_follow_enrichment = Some(id(3)),
+                    _ => unreachable!(),
+                }
+                issue_test_desktop_switch(backend, checked, binding)
+            });
+            assert_eq!(result.err().unwrap().kind, WindowActivationErrorKind::Superseded, "{change}");
+            assert!(!backend.events.iter().any(|event| event.starts_with("switch:") || event.starts_with("set:") || event == "restore"), "{change}");
+        }
+    }
+
+    #[test]
+    fn checked_window_search_does_not_follow_up_or_roll_back_an_interrupted_switch() {
+        for change in ["epoch", "foreground", "desktop", "target"] {
+            let (mut backend, checked, current) = checked_window_search_fixture();
+            let result = follow_checked_window_desktop(&mut backend, &checked, |backend, checked, binding| {
+                let input_tick = issue_test_desktop_switch(backend, checked, binding)?;
+                match change {
+                    "epoch" => current.store(false, Ordering::Release),
+                    "foreground" => backend.foreground = Some(8),
+                    "desktop" => backend.current = id(3),
+                    "target" => backend.target = id(3),
+                    _ => unreachable!(),
+                }
+                Ok(input_tick)
+            });
+            assert_eq!(result.err().unwrap().kind, WindowActivationErrorKind::Superseded, "{change}");
+            assert_eq!(backend.events.iter().filter(|event| event.starts_with("switch:")).count(), 1, "{change}");
+            assert!(!backend.events.iter().any(|event| event.starts_with("set:") || event == "restore"), "{change}");
+        }
+    }
+
+    #[test]
+    fn checked_window_search_does_not_activate_until_desktop_and_foreground_settle() {
+        let (mut backend, checked, _) = checked_window_search_fixture();
+        let result = follow_checked_window_desktop(&mut backend, &checked, |backend, checked, binding| {
+            let input_tick = issue_test_desktop_switch(backend, checked, binding)?;
+            backend.foreground = None;
+            Ok(input_tick)
+        });
+        assert_eq!(result.err().unwrap().kind, WindowActivationErrorKind::Desktop);
+        assert_eq!(backend.events.iter().filter(|event| event.starts_with("pause:")).count(), DESKTOP_TRANSITION_DELAYS.len() - 1);
+
+        let (mut backend, checked, _) = checked_window_search_fixture();
+        let binding = follow_checked_window_desktop(&mut backend, &checked, issue_test_desktop_switch).unwrap();
+        backend.follow_guard = Some((checked, binding));
+        backend.current = id(3);
+        let result = activate_with(&mut backend, WindowActivationRequest::current_desktop_only(42));
+        assert_eq!(result.unwrap_err().kind, WindowActivationErrorKind::Superseded);
+        assert!(!backend.events.iter().any(|event| event.starts_with("set:") || event == "restore"));
     }
 
     #[test]
