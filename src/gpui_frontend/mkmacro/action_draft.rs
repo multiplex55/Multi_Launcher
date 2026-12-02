@@ -1,7 +1,9 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkKey, MkMouseScrollAxis, MkTextMode, MkTextPayload,
+    MkCoordinateTarget, MkKey, MkMouseButton, MkMousePayload, MkMouseScrollAxis, MkPoint,
+    MkTextMode, MkTextPayload, MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
+    validate_window_matcher,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,16 +15,18 @@ pub(super) enum Kind {
     Hotkey,
     Text,
     MouseScroll,
+    MouseClick,
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Delay,
         Self::Press,
         Self::Down,
         Self::Up,
         Self::Hotkey,
         Self::Text,
+        Self::MouseClick,
         Self::MouseScroll,
     ];
     pub fn index(self) -> usize {
@@ -34,6 +38,7 @@ impl Kind {
             Self::Hotkey => 4,
             Self::Text => 5,
             Self::MouseScroll => 6,
+            Self::MouseClick => 7,
         }
     }
     pub fn name(self) -> &'static str {
@@ -45,6 +50,7 @@ impl Kind {
             Self::Hotkey => "Hotkey",
             Self::Text => "Text",
             Self::MouseScroll => "Mouse Scroll",
+            Self::MouseClick => "Mouse Click",
         }
     }
     pub fn of(action: &MkAction) -> Option<Self> {
@@ -56,6 +62,7 @@ impl Kind {
             MkAction::Hotkey(_) => Some(Self::Hotkey),
             MkAction::Text(_) => Some(Self::Text),
             MkAction::MouseScroll { .. } => Some(Self::MouseScroll),
+            MkAction::MouseClick(_) => Some(Self::MouseClick),
             _ => None,
         }
     }
@@ -70,6 +77,13 @@ impl Kind {
                 text: String::new(),
                 mode: MkTextMode::Type,
             }),
+            Self::MouseClick => MkAction::MouseClick(MkMousePayload {
+                target: MkCoordinateTarget::Screen {
+                    point: MkPoint::default(),
+                },
+                button: MkMouseButton::Left,
+                clicks: 1,
+            }),
             Self::MouseScroll => MkAction::MouseScroll {
                 axis: MkMouseScrollAxis::Vertical,
                 i32_delta: -120,
@@ -79,13 +93,175 @@ impl Kind {
     pub fn category(self) -> &'static str {
         match self {
             Self::Delay => "Timing",
-            Self::MouseScroll => "Mouse",
+            Self::MouseClick | Self::MouseScroll => "Mouse",
             Self::Press | Self::Down | Self::Up | Self::Hotkey | Self::Text => "Keyboard & Text",
         }
     }
     pub fn matches_query(self, query: &str) -> bool {
         self.name().to_ascii_lowercase().contains(query)
             || self.category().to_ascii_lowercase().contains(query)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClickTarget {
+    CurrentPosition,
+    Screen,
+    ActiveWindow,
+    MatchedWindow,
+    Retained,
+}
+
+impl ClickTarget {
+    pub const ALL: [Self; 4] = [
+        Self::CurrentPosition,
+        Self::Screen,
+        Self::ActiveWindow,
+        Self::MatchedWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentPosition => "Current Position",
+            Self::Screen => "Screen",
+            Self::ActiveWindow => "Active Window",
+            Self::MatchedWindow => "Matched Window",
+            Self::Retained => "Existing target",
+        }
+    }
+}
+
+pub(super) const CLICK_X: usize = 0;
+pub(super) const CLICK_Y: usize = 1;
+pub(super) const CLICK_COUNT: usize = 2;
+pub(super) const CLICK_PROCESS: usize = 3;
+pub(super) const CLICK_TITLE: usize = 4;
+pub(super) const CLICK_REGEX: usize = 5;
+pub(super) const CLICK_CLASS: usize = 6;
+
+pub(super) struct MouseClickDraft {
+    original_target: MkCoordinateTarget,
+    target: ClickTarget,
+    pub button: MkMouseButton,
+}
+
+impl MouseClickDraft {
+    fn new(payload: &MkMousePayload) -> Self {
+        let target = match &payload.target {
+            MkCoordinateTarget::CurrentPosition => ClickTarget::CurrentPosition,
+            MkCoordinateTarget::Screen { .. } => ClickTarget::Screen,
+            MkCoordinateTarget::ActiveWindow { .. } => ClickTarget::ActiveWindow,
+            MkCoordinateTarget::WindowClient { .. } => ClickTarget::MatchedWindow,
+            MkCoordinateTarget::Variable { .. }
+            | MkCoordinateTarget::Image { .. }
+            | MkCoordinateTarget::Pixel { .. } => ClickTarget::Retained,
+        };
+        Self {
+            original_target: payload.target.clone(),
+            target,
+            button: payload.button.clone(),
+        }
+    }
+
+    pub fn target(&self) -> ClickTarget {
+        self.target
+    }
+
+    pub fn select_target(&mut self, target: ClickTarget) {
+        if self.target != ClickTarget::Retained && target != ClickTarget::Retained {
+            self.target = target;
+        }
+    }
+
+    pub fn retained_target_label(&self) -> Option<&'static str> {
+        match &self.original_target {
+            MkCoordinateTarget::Variable { .. } => Some("Variable"),
+            MkCoordinateTarget::Image { .. } => Some("Image"),
+            MkCoordinateTarget::Pixel { .. } => Some("Pixel result"),
+            _ => None,
+        }
+    }
+
+    fn original_fields(&self) -> (MkPoint, MkWindowMatcher) {
+        match &self.original_target {
+            MkCoordinateTarget::WindowClient { point, matcher } => (*point, matcher.clone()),
+            MkCoordinateTarget::ActiveWindow { point } | MkCoordinateTarget::Screen { point } => {
+                (*point, MkWindowMatcher::default())
+            }
+            _ => (MkPoint::default(), MkWindowMatcher::default()),
+        }
+    }
+
+    fn values(&self, clicks: u32) -> Vec<String> {
+        let (point, matcher) = self.original_fields();
+        vec![
+            point.x.to_string(),
+            point.y.to_string(),
+            clicks.to_string(),
+            matcher.process.unwrap_or_default(),
+            matcher.title.unwrap_or_default(),
+            matcher.title_regex.unwrap_or_default(),
+            matcher.class.unwrap_or_default(),
+        ]
+    }
+
+    fn compose(&self, fields: &[&str]) -> Result<MkAction, &'static str> {
+        if fields.len() != CLICK_CLASS + 1 {
+            return Err("Mouse Click fields changed.");
+        }
+        let clicks = fields[CLICK_COUNT]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|count| (1..=1_000_000).contains(count))
+            .ok_or("Enter a click count from 1 to 1,000,000.")?;
+        let point = || -> Result<MkPoint, &'static str> {
+            let coordinate = |index: usize| {
+                fields[index]
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| "Enter signed whole numbers for X and Y.")
+            };
+            Ok(MkPoint {
+                x: coordinate(CLICK_X)?,
+                y: coordinate(CLICK_Y)?,
+            })
+        };
+        let target = match self.target {
+            ClickTarget::CurrentPosition => MkCoordinateTarget::CurrentPosition,
+            ClickTarget::Screen => MkCoordinateTarget::Screen { point: point()? },
+            ClickTarget::ActiveWindow => MkCoordinateTarget::ActiveWindow { point: point()? },
+            ClickTarget::MatchedWindow => {
+                let (_, original) = self.original_fields();
+                let optional = |index: usize, old: Option<String>| {
+                    if fields[index] == old.as_deref().unwrap_or_default() {
+                        old
+                    } else {
+                        (!fields[index].is_empty()).then(|| fields[index].to_owned())
+                    }
+                };
+                let matcher = MkWindowMatcher {
+                    process: optional(CLICK_PROCESS, original.process),
+                    title: optional(CLICK_TITLE, original.title),
+                    title_regex: optional(CLICK_REGEX, original.title_regex),
+                    class: optional(CLICK_CLASS, original.class),
+                };
+                validate_window_matcher(&matcher).map_err(|error| match error.code {
+                    "invalid_regex" => "Enter a valid window title regex.",
+                    _ => "Enter at least one nonblank window criterion.",
+                })?;
+                MkCoordinateTarget::WindowClient {
+                    matcher,
+                    point: point()?,
+                }
+            }
+            ClickTarget::Retained => self.original_target.clone(),
+        };
+        Ok(MkAction::MouseClick(MkMousePayload {
+            target,
+            button: self.button.clone(),
+            clicks,
+        }))
     }
 }
 
@@ -110,6 +286,10 @@ pub(super) enum Payload {
         i32_delta: i32,
     },
     Text(MkTextPayload),
+    MouseClick {
+        draft: MouseClickDraft,
+        clicks: u32,
+    },
 }
 
 impl Payload {
@@ -136,6 +316,10 @@ impl Payload {
             },
             MkAction::MouseScroll { axis, i32_delta } => Self::MouseScroll { axis, i32_delta },
             MkAction::Text(payload) => Self::Text(payload),
+            MkAction::MouseClick(payload) => Self::MouseClick {
+                clicks: payload.clicks,
+                draft: MouseClickDraft::new(&payload),
+            },
             _ => return None,
         })
     }
@@ -160,12 +344,15 @@ impl Payload {
                 String::new(),
             ],
             Self::Text(_) => Vec::new(),
+            Self::MouseClick { draft, clicks } => draft.values(*clicks),
         }
     }
 
-    pub fn compose(&self, fields: [&str; 3]) -> Result<MkAction, &'static str> {
+    pub fn compose<'a>(&self, fields: impl AsRef<[&'a str]>) -> Result<MkAction, &'static str> {
+        let fields = fields.as_ref();
         match self {
             Self::Delay { original, mode } => {
+                let fields = fields.try_into().map_err(|_| "Delay fields changed.")?;
                 update_delay(original.clone(), *mode, fields).map(MkAction::Delay)
             }
             Self::Key { kind, key, .. } => {
@@ -176,7 +363,11 @@ impl Payload {
                     Kind::Press => MkAction::KeyPress(key.clone()),
                     Kind::Down => MkAction::KeyDown(key.clone()),
                     Kind::Up => MkAction::KeyUp(key.clone()),
-                    Kind::Delay | Kind::Hotkey | Kind::Text | Kind::MouseScroll => {
+                    Kind::Delay
+                    | Kind::Hotkey
+                    | Kind::Text
+                    | Kind::MouseScroll
+                    | Kind::MouseClick => {
                         return Err("The action type changed.");
                     }
                 })
@@ -185,7 +376,9 @@ impl Payload {
             Self::MouseScroll { axis, i32_delta } => {
                 let mut delta = *i32_delta;
                 if multi_launcher::mkmacro::editor_mutation::mouse_scroll_notches(delta).is_some() {
-                    let notches = fields[0]
+                    let notches = fields
+                        .first()
+                        .ok_or("Mouse Scroll fields changed.")?
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| "Enter a whole notch count within the supported range.")?;
@@ -199,6 +392,7 @@ impl Payload {
                 })
             }
             Self::Text(_) => Err("The Text editor is unavailable."),
+            Self::MouseClick { draft, .. } => draft.compose(fields),
         }
     }
 
@@ -275,6 +469,147 @@ mod tests {
     };
 
     #[test]
+    fn mkmacro_mouse_click_round_trips_ordinary_targets_and_all_mouse_buttons() {
+        use super::{
+            ClickTarget, MkCoordinateTarget as Target, MkMouseButton, MkMousePayload, MkPoint,
+            MkWindowMatcher,
+        };
+        let default = MkAction::MouseClick(MkMousePayload {
+            target: Target::Screen {
+                point: MkPoint::default(),
+            },
+            button: MkMouseButton::Left,
+            clicks: 1,
+        });
+        assert_eq!(Kind::MouseClick.default_action(), default);
+        assert_eq!(Kind::of(&default), Some(Kind::MouseClick));
+        let point = MkPoint {
+            x: i32::MIN,
+            y: i32::MAX,
+        };
+        let matcher = MkWindowMatcher {
+            process: Some("example.exe".into()),
+            title_regex: Some("^Title".into()),
+            title: Some("retained compatibility field".into()),
+            class: Some("ExampleClass".into()),
+        };
+        for (choice, target) in [
+            (ClickTarget::CurrentPosition, Target::CurrentPosition),
+            (ClickTarget::Screen, Target::Screen { point }),
+            (ClickTarget::ActiveWindow, Target::ActiveWindow { point }),
+            (
+                ClickTarget::MatchedWindow,
+                Target::WindowClient { matcher, point },
+            ),
+        ] {
+            for button in [
+                MkMouseButton::Left,
+                MkMouseButton::Right,
+                MkMouseButton::Middle,
+                MkMouseButton::X1,
+                MkMouseButton::X2,
+            ] {
+                let original = MkAction::MouseClick(MkMousePayload {
+                    target: target.clone(),
+                    button,
+                    clicks: 1_000_000,
+                });
+                let editor = Payload::from_action(original.clone()).unwrap();
+                assert!(
+                    matches!(&editor, Payload::MouseClick { draft, .. } if draft.target() == choice)
+                );
+                let values = editor.values();
+                assert_eq!(
+                    editor
+                        .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                        .unwrap(),
+                    original
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mkmacro_mouse_click_rejects_invalid_coordinates_count_and_matcher() {
+        use super::{CLICK_CLASS, CLICK_COUNT, CLICK_REGEX, CLICK_TITLE, CLICK_X, ClickTarget};
+        let mut editor = Payload::from_action(Kind::MouseClick.default_action()).unwrap();
+        let mut values = editor.values();
+        let compose = |editor: &Payload, values: &[String]| {
+            editor.compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        for count in ["0", "1000001", "-2", "1.5"] {
+            values[CLICK_COUNT] = count.into();
+            assert!(compose(&editor, &values).is_err());
+        }
+        values[CLICK_COUNT] = "2".into();
+        values[CLICK_X] = "2147483648".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_X] = "-12".into();
+        let Payload::MouseClick { draft, .. } = &mut editor else {
+            panic!("click draft")
+        };
+        draft.select_target(ClickTarget::MatchedWindow);
+        values[CLICK_TITLE] = "  ".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_TITLE].clear();
+        values[CLICK_REGEX] = "[".into();
+        assert!(compose(&editor, &values).is_err());
+        values[CLICK_REGEX].clear();
+        values[CLICK_CLASS] = "Class".into();
+        assert!(compose(&editor, &values).is_ok());
+        assert!(editor.compose(["0", "0", "1"]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_mouse_click_advanced_targets_stay_exact_when_editing_button_and_count() {
+        use super::{
+            CLICK_COUNT, CLICK_X, ClickTarget, MkCoordinateTarget as Target, MkMouseButton,
+            MkMousePayload, MkPoint,
+        };
+        use multi_launcher::mkmacro::MkImageRef;
+        for target in [
+            Target::Variable {
+                name: "destination".into(),
+            },
+            Target::Image {
+                image: MkImageRef::from_filename("target.png"),
+                offset: MkPoint { x: -5, y: 62 },
+            },
+            Target::Pixel {
+                search_id: 123,
+                offset: MkPoint { x: 7, y: -8 },
+            },
+        ] {
+            let original = MkAction::MouseClick(MkMousePayload {
+                target: target.clone(),
+                button: MkMouseButton::Left,
+                clicks: 1,
+            });
+            let mut editor = Payload::from_action(original).unwrap();
+            let mut values = editor.values();
+            let Payload::MouseClick { draft, .. } = &mut editor else {
+                panic!("click draft")
+            };
+            draft.select_target(ClickTarget::Screen);
+            assert_eq!(draft.target(), ClickTarget::Retained);
+            assert!(draft.retained_target_label().is_some());
+            draft.button = MkMouseButton::X2;
+            values[CLICK_COUNT] = "12".into();
+            values[CLICK_X] = "ignored".into();
+            assert_eq!(
+                editor
+                    .compose(values.iter().map(String::as_str).collect::<Vec<_>>())
+                    .unwrap(),
+                MkAction::MouseClick(MkMousePayload {
+                    target,
+                    button: MkMouseButton::X2,
+                    clicks: 12
+                }),
+            );
+        }
+    }
+
+    #[test]
     fn mkmacro_text_draft_keeps_exact_unicode_newlines_and_mode() {
         let default = Payload::from_action(Kind::Text.default_action()).unwrap();
         let text = "Málaga λ\r\nSecond line\nÉlan — paste draft \r\n";
@@ -314,7 +649,9 @@ mod tests {
                 Kind::Press => MkAction::KeyPress(raw),
                 Kind::Down => MkAction::KeyDown(raw),
                 Kind::Up => MkAction::KeyUp(raw),
-                Kind::Delay | Kind::Hotkey | Kind::Text | Kind::MouseScroll => unreachable!(),
+                Kind::Delay | Kind::Hotkey | Kind::Text | Kind::MouseScroll | Kind::MouseClick => {
+                    unreachable!()
+                }
             };
             let editor = Payload::from_action(action.clone()).unwrap();
             assert_eq!(editor.compose(["", "0", "0"]).unwrap(), action);

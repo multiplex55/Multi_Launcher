@@ -2419,7 +2419,7 @@ mod optional_wait_validation_tests {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MatcherValidationError {
+pub struct MatcherValidationError {
     pub code: &'static str,
     pub message: String,
 }
@@ -2427,7 +2427,7 @@ pub(crate) struct MatcherValidationError {
 /// Checks matcher configuration without a window snapshot or GUI dependency.
 /// Whitespace-only fields count as absent; nonempty criteria are left unchanged
 /// so process paths, title substrings, regexes, and class names keep their semantics.
-pub(crate) fn validate_window_matcher(x: &MkWindowMatcher) -> Result<(), MatcherValidationError> {
+pub fn validate_window_matcher(x: &MkWindowMatcher) -> Result<(), MatcherValidationError> {
     let usable = |value: &Option<String>| value.as_ref().is_some_and(|v| !v.trim().is_empty());
     if !usable(&x.title) && !usable(&x.title_regex) && !usable(&x.process) && !usable(&x.class) {
         return Err(MatcherValidationError {

@@ -124,3 +124,9 @@ At 1516 × 937 and 100% scale, artifact `EB9C0BB9FABC411AF7A5CB0012190F6B67738E1
 Artifact `A5D7FD59B156DDDA50552EF6B41807FCC61FCD8882B61D856D11E23B1445EC6E` opened Mouse Scroll under the retained Mouse catalog at 1516 × 937 and 100% scale. The editor started at Vertical Down and one notch. Changing the count to three before selecting Horizontal Left retained the edited count. Pop Out and Dock carried the same draft, and Apply returned to Add Action with the row summarized as Horizontal Left × 3. [Draft](gpui/mouse-scroll-draft.jpg) · [Native editor](gpui/mouse-scroll-native.jpg) · [Applied row](gpui/mouse-scroll-applied.jpg)
 
 Save matched stock SHA-256 `B05201455519C6D96DD5CC45456C23CD1CC99F8BBEACB55AAB648C8DA16E7993`. A reopened step was changed to Vertical Up and four notches and then canceled. The original row and file were preserved. Both replay processes exited 0, and the Scroll step was never executed.
+
+## GPUI Mouse Click authoring
+
+Artifact `1DB612AD8B4BE4FF42D2925B9F61FEF7FFE4A39301FCA3DBAE6C7F3DF4502FC7` opened Mouse Click with the stock Screen, X/Y 0, Left, and count 1 defaults. The paired 1516 × 937 replay entered X −120, Y 150, Right and count 2. Apply returned to the retained catalog, and manager Save produced the stock SHA-256 `657599B1055F916E4BB8210C0316D8E38D0FA7760DD5330B8CE72497F553FD6B`. [Screen draft](gpui/mouse-click-screen-draft.jpg)
+
+A separate Matched Window draft refused empty criteria and then refused an invalid regex. A full title selection transferred from attached to native and from native to attached. In both hosts, a keyboard key replaced the selected text without another click in the field. Cancel left only the saved Screen step, and the stock and GPUI processes exited 0. The replay used no capture or macro execution. [Matched Window](gpui/mouse-click-matched-window.jpg) · [Native selection](gpui/mouse-click-matched-native.jpg) · [Docked edit](gpui/mouse-click-matched-docked.jpg)

@@ -87,6 +87,7 @@ pub(in crate::gpui_frontend) struct Pane {
     catalog_trigger: action_draft::Kind,
     filter: Option<Entity<InputState>>,
     _filter_observer: Option<Subscription>,
+    click_matcher_observers: Vec<Subscription>,
     editor: Option<Editor>,
 }
 
@@ -133,6 +134,7 @@ impl Pane {
             catalog_trigger: action_draft::Kind::Delay,
             filter: None,
             _filter_observer: None,
+            click_matcher_observers: Vec::new(),
             editor: None,
         }
     }
@@ -200,7 +202,42 @@ impl Pane {
             text,
             error: None,
         });
+        pane.observe_click_matcher(window, cx);
         pane
+    }
+
+    fn observe_click_matcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use action_draft::{CLICK_REGEX, CLICK_TITLE, ClickTarget, Payload};
+
+        let Some(editor) = self
+            .editor
+            .as_ref()
+            .filter(|editor| matches!(editor.payload, Payload::MouseClick { .. }))
+        else {
+            return;
+        };
+        self.click_matcher_observers = [(CLICK_TITLE, CLICK_REGEX), (CLICK_REGEX, CLICK_TITLE)]
+            .into_iter()
+            .map(|(index, other)| {
+                cx.subscribe_in(&editor.fields[index], window, move |pane, source, event: &InputEvent, window, cx| {
+                    if !matches!(event, InputEvent::Change) || !pane.interactive(cx) || source.read(cx).value().is_empty() {
+                        return;
+                    }
+                    let Some(editor) = pane.editor.as_mut() else { return; };
+                    if source.entity_id() != editor.fields[index].entity_id()
+                        || !matches!(&editor.payload, Payload::MouseClick { draft, .. } if draft.target() == ClickTarget::MatchedWindow)
+                    {
+                        return;
+                    }
+                    editor.fields[other].update(cx, |input, cx| {
+                        if !input.value().is_empty() {
+                            input.set_value("", window, cx);
+                        }
+                    });
+                    cx.notify();
+                })
+            })
+            .collect();
     }
 
     #[inline(never)]
@@ -368,9 +405,11 @@ impl Pane {
         let action = if let Some(text) = &delay.text {
             delay.payload.compose_text(text.read(cx).value().as_str())
         } else {
-            delay
-                .payload
-                .compose([values[0].as_str(), values[1].as_str(), values[2].as_str()])
+            let payload_values = values[..common]
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>();
+            delay.payload.compose(payload_values)
         };
         let result = action.and_then(|payload| {
             step_fields::Common::parse(values[common].as_str(), values[common + 1].as_str())
@@ -768,6 +807,207 @@ impl Pane {
     }
 
     #[inline(never)]
+    fn mouse_click_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use action_draft::{CLICK_COUNT, ClickTarget, Payload};
+
+        let Some(Editor {
+            payload: Payload::MouseClick { draft, .. },
+            fields,
+            ..
+        }) = &self.editor
+        else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let target = draft.target();
+        let selector = if let Some(label) = draft.retained_target_label() {
+            Label::new(label)
+                .id("mkmacro-click-retained-target")
+                .into_any_element()
+        } else {
+            self.click_target_choices(target, enabled, cx)
+        };
+        let matcher = (target == ClickTarget::MatchedWindow)
+            .then(|| Self::click_matcher_fields(fields, enabled));
+        let point = matches!(
+            target,
+            ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
+        )
+        .then(|| Self::click_point_fields(fields, enabled));
+        let buttons = self.click_button_choices(&draft.button, enabled, cx);
+        div()
+            .id("mkmacro-click-fields")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(Label::new("Mouse Click").id("mkmacro-click-title"))
+            .child(Label::new("Target").id("mkmacro-click-target-label"))
+            .child(selector)
+            .children(matcher)
+            .children(point)
+            .child(Label::new("Button").id("mkmacro-click-button-label"))
+            .child(buttons)
+            .child(Self::click_input(
+                fields,
+                CLICK_COUNT,
+                "Click count",
+                105.,
+                enabled,
+            ))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn click_target_choices(
+        &self,
+        target: action_draft::ClickTarget,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use action_draft::{ClickTarget, Payload};
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(
+                ClickTarget::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        Button::new(("mkmacro-click-target", index))
+                            .label(choice.label())
+                            .xsmall()
+                            .selected(target == choice)
+                            .disabled(!enabled)
+                            .tab_stop(enabled)
+                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                if pane.interactive(cx)
+                                    && let Some(editor) = pane.editor.as_mut()
+                                    && let Payload::MouseClick { draft, .. } = &mut editor.payload
+                                {
+                                    draft.select_target(choice);
+                                    editor.error = None;
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn click_button_choices(
+        &self,
+        button: &multi_launcher::mkmacro::MkMouseButton,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use action_draft::Payload;
+        use multi_launcher::mkmacro::MkMouseButton::{Left, Middle, Right, X1, X2};
+        let choices = [
+            ("Left", Left),
+            ("Right", Right),
+            ("Middle", Middle),
+            ("X1", X1),
+            ("X2", X2),
+        ];
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, choice))| {
+                        Button::new(("mkmacro-click-button", index))
+                            .label(label)
+                            .xsmall()
+                            .selected(*button == choice)
+                            .disabled(!enabled)
+                            .tab_stop(enabled)
+                            .on_click(cx.listener(move |pane, _, _, cx| {
+                                if pane.interactive(cx)
+                                    && let Some(editor) = pane.editor.as_mut()
+                                    && let Payload::MouseClick { draft, .. } = &mut editor.payload
+                                {
+                                    draft.button = choice.clone();
+                                    editor.error = None;
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn click_input(
+        fields: &[Entity<InputState>],
+        index: usize,
+        label: &'static str,
+        width: f32,
+        enabled: bool,
+    ) -> AnyElement {
+        div()
+            .id(("mkmacro-click-field", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new(label).id("mkmacro-click-field-label"))
+            .child(
+                div().w(px(width)).child(
+                    Input::new(&fields[index])
+                        .aria_label(label)
+                        .disabled(!enabled),
+                ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn click_point_fields(fields: &[Entity<InputState>], enabled: bool) -> AnyElement {
+        use action_draft::{CLICK_X, CLICK_Y};
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Position").id("mkmacro-click-position"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::click_input(fields, CLICK_X, "X", 100., enabled))
+                    .child(Self::click_input(fields, CLICK_Y, "Y", 100., enabled)),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn click_matcher_fields(fields: &[Entity<InputState>], enabled: bool) -> AnyElement {
+        use action_draft::{CLICK_CLASS, CLICK_PROCESS, CLICK_REGEX, CLICK_TITLE};
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Window").id("mkmacro-click-window"))
+            .children(
+                [
+                    (CLICK_PROCESS, "Executable"),
+                    (CLICK_TITLE, "Title contains"),
+                    (CLICK_REGEX, "Title regex"),
+                    (CLICK_CLASS, "Class"),
+                ]
+                .into_iter()
+                .map(|(index, label)| Self::click_input(fields, index, label, 165., enabled)),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
     fn action_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(delay) = &self.editor else {
             return Empty.into_any_element();
@@ -843,6 +1083,8 @@ impl Pane {
                     self.text_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseScroll { .. }) {
                     self.mouse_scroll_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::MouseClick { .. }) {
+                    self.mouse_click_fields(cx)
                 } else {
                     self.key_fields(cx)
                 })

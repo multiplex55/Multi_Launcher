@@ -1230,6 +1230,10 @@ impl Manager {
                         .collect::<Vec<_>>()
                         .join(" + "),
                 ),
+                MkAction::MouseClick(payload) => (
+                    "Mouse Click",
+                    format!("{:?} × {}", payload.button, payload.clicks),
+                ),
                 MkAction::MouseScroll { axis, i32_delta } => {
                     use multi_launcher::mkmacro::editor_mutation::{
                         MouseScrollDirection, mouse_scroll_direction, mouse_scroll_notches,
