@@ -1,10 +1,34 @@
 //! Atomic editor operations. Step identity is local to the destination macro.
 use super::{
-    MkAction, MkCondition, MkCoordinateTarget, MkStep, StructureAnalysis, analyze_structure,
+    MkAction, MkCondition, MkCoordinateTarget, MkMacroDocument, MkStep, StructureAnalysis, analyze_structure,
     model::next_unused_id,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
+
+/// Append a same-folder draft copy with fresh local step identities and no shortcut.
+pub fn duplicate_macro(document: &mut MkMacroDocument, id: u64) -> Result<Option<u64>, MutationError> {
+    let Some(source) = document.macros.iter().find(|item| item.id == id) else { return Ok(None); };
+    let fragment = clone_fragment(&source.steps, &[])?;
+    let mut copy = source.clone();
+    copy.id = 0;
+    copy.name.push_str(" Copy");
+    copy.hotkey = None;
+    copy.steps = fragment.steps;
+    document.macros.push(copy);
+    super::repair_ids(document);
+    Ok(document.macros.last().map(|item| item.id))
+}
+
+/// Remove the exact draft row and choose its successor, then predecessor.
+/// The outer option distinguishes a missing row from an empty document.
+pub fn delete_macro(document: &mut MkMacroDocument, id: u64) -> Option<Option<u64>> {
+    let index = document.macros.iter().position(|item| item.id == id)?;
+    document.macros.remove(index);
+    Some(document.macros.get(index)
+        .or_else(|| index.checked_sub(1).and_then(|index| document.macros.get(index)))
+        .map(|item| item.id))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutationError {
@@ -526,6 +550,18 @@ pub fn unwrap_block(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delete_macro_selects_successor_predecessor_then_nothing() {
+        let mut document: super::MkMacroDocument = serde_json::from_value(serde_json::json!({
+            "macros": [{"id": 11, "name": "First"}, {"id": 22, "name": "Middle"}, {"id": 33, "name": "Last"}]
+        })).unwrap();
+        assert_eq!(super::delete_macro(&mut document, 22), Some(Some(33)));
+        assert_eq!(super::delete_macro(&mut document, 22), None);
+        assert_eq!(super::delete_macro(&mut document, 33), Some(Some(11)));
+        assert_eq!(super::delete_macro(&mut document, 11), Some(None));
+        assert!(document.macros.is_empty());
+    }
+
     use super::*;
     use crate::mkmacro::{
         DiagnosticSeverity, MkAction, MkCondition, MkCoordinateTarget, MkDelayPayload, MkMacro,

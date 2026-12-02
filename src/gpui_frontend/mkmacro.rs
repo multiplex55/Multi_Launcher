@@ -7,6 +7,7 @@ use multi_launcher::mkmacro::{
     MkMacroDocument, MkMacroStore, MkStep, repair_ids,
 };
 
+mod authoring;
 pub(super) mod children;
 mod floating;
 pub(super) mod playback;
@@ -136,6 +137,11 @@ pub(super) struct Manager {
     show_sections: bool,
     child: Child,
     close_prompt: bool,
+    delete_confirmation: Option<Arc<authoring::DeleteConfirmation>>,
+    delete_trigger_focus: FocusHandle,
+    delete_confirm_focus: FocusHandle,
+    delete_cancel_focus: FocusHandle,
+    stop_focus: FocusHandle,
     next_editor: u64,
     catalog: Option<Entity<children::Pane>>,
     catalog_query: String,
@@ -183,6 +189,11 @@ impl Manager {
             show_sections: false,
             child: Child::None,
             close_prompt: false,
+            delete_confirmation: None,
+            delete_trigger_focus: cx.focus_handle(),
+            delete_confirm_focus: cx.focus_handle(),
+            delete_cancel_focus: cx.focus_handle(),
+            stop_focus: cx.focus_handle(),
             next_editor: 0,
             catalog: None,
             catalog_query: String::new(),
@@ -209,7 +220,7 @@ impl Manager {
             .enumerate()
             .map(|(index, field)| {
                 cx.observe(field, move |view, field, cx| {
-                    if index == NAME && !view.busy() && view.child == Child::None {
+                    if index == NAME && view.authoring_unblocked() {
                         let value = field.read(cx).value().to_string();
                         if let Some(item) = view.selected_mut() {
                             item.name = value;
@@ -243,7 +254,11 @@ impl Manager {
     }
 
     pub(super) fn blocks_root_close(&self) -> bool {
-        self.open && (self.busy() || self.dirty() || matches!(self.child, Child::Delay { .. }))
+        self.open
+            && (self.busy()
+                || self.dirty()
+                || self.delete_confirmation.is_some()
+                || matches!(self.child, Child::Delay { .. }))
     }
 
     pub(super) fn fenced(&self) -> bool {
@@ -308,11 +323,16 @@ impl Manager {
 
     pub(super) fn retire(&mut self) {
         self.open = false;
+        self.delete_confirmation = None;
         self.owner.retire();
     }
 
     pub(super) fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy() || self.fenced() || self.children_moving(cx) {
+        if self.busy()
+            || self.fenced()
+            || self.children_moving(cx)
+            || self.delete_confirmation.is_some()
+        {
             return false;
         }
         if self.dirty() || matches!(self.child, Child::Delay { .. }) {
@@ -486,13 +506,18 @@ impl Manager {
                         Ok(fresh)
                             if !view.dirty()
                                 && view.child == Child::None
+                                && view.delete_confirmation.is_none()
                                 && view.baseline.as_ref().is_some_and(|baseline| {
                                     baseline.document().as_ref() == fresh.document().as_ref()
                                 }) =>
                         {
                             view.baseline = Some(fresh);
                         }
-                        Ok(_) if view.dirty() || view.child != Child::None => {
+                        Ok(_)
+                            if view.dirty()
+                                || view.child != Child::None
+                                || view.delete_confirmation.is_some() =>
+                        {
                             view.status = Some(
                                 "The saved macro document changed. Your draft is still open."
                                     .into(),
@@ -690,6 +715,7 @@ impl Manager {
 
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
+            || self.delete_confirmation.is_some()
             || self.close_prompt
             || self.child != Child::None
             || !self.live(&self.mount, window)
@@ -743,7 +769,9 @@ impl Manager {
         if self.busy() {
             return true;
         }
-        if self.close_prompt {
+        if self.delete_confirmation.is_some() {
+            self.cancel_delete(window, cx);
+        } else if self.close_prompt {
             self.close_prompt = false;
         } else if self.child != Child::None {
             return false;
@@ -810,6 +838,7 @@ impl Manager {
             || self.pending.is_some()
             || self.transfer.is_some()
             || self.close_prompt
+            || self.delete_confirmation.is_some()
         {
             return Err("The macro editor changed before it could move.".into());
         }
@@ -931,13 +960,16 @@ impl Manager {
         Button::new(id)
             .label(label)
             .tab_stop(true)
-            .disabled(disabled || self.busy() || self.fenced())
+            .disabled(
+                disabled || self.busy() || self.fenced() || self.delete_confirmation.is_some(),
+            )
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.live(&mount, window)
                     && !view.busy()
                     && view.selected == selected
                     && view.child == child
                     && view.close_prompt == prompt
+                    && view.delete_confirmation.is_none()
                 {
                     run(view, window, cx);
                 }
@@ -946,6 +978,34 @@ impl Manager {
 
     fn filter_field(&self) -> Input {
         Input::new(&self.fields[FILTER]).aria_label("Names and descriptions")
+    }
+
+    #[inline(never)]
+    fn macro_list_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let blocked = !self.authoring_unblocked() || self.selected.is_none();
+        div()
+            .id("mkmacro-list-actions")
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.button(
+                "mkmacro-duplicate",
+                "Duplicate",
+                blocked,
+                cx,
+                |view, window, cx| view.duplicate_draft(window, cx),
+            ))
+            .child(
+                self.button(
+                    "mkmacro-delete",
+                    "Delete",
+                    blocked,
+                    cx,
+                    |view, window, cx| view.request_delete(window, cx),
+                )
+                .track_focus(&self.delete_trigger_focus),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1015,12 +1075,12 @@ impl Manager {
                     view.fields[NAME].focus_handle(cx).focus(window, cx);
                 },
             )))
+            .child(self.macro_list_actions(cx))
             .child(Label::new("Search").id("mkmacro-filter-label"))
             .child(
-                div().id("mkmacro-filter-field").child(
-                    self.filter_field()
-                        .readonly(self.child != Child::None || self.close_prompt),
-                ),
+                div()
+                    .id("mkmacro-filter-field")
+                    .child(self.filter_field().disabled(!self.authoring_unblocked())),
             )
             .child(list)
             .into_any_element()
@@ -1060,14 +1120,14 @@ impl Manager {
             }
             row
         };
-        let locked = self.child != Child::None || self.close_prompt || self.busy();
+        let locked = !self.authoring_unblocked();
         let snapshot = self
             .root
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
             .filter(|snapshot| snapshot.macro_id == Some(item.id));
         area = area
-            .child(self.identity_properties(item, locked))
+            .child(self.identity_properties(item, locked, cx))
             .child(cells(
                 "mkmacro-step-columns".into(),
                 [
@@ -1155,7 +1215,7 @@ impl Manager {
             .child(
                 Checkbox::new("mkmacro-show-sections")
                     .checked(checked)
-                    .disabled(self.busy() || self.child != Child::None || self.close_prompt)
+                    .disabled(!self.authoring_unblocked())
                     .accessibility_label("Show sections")
                     .rounded(px(3.))
                     .border_1()
@@ -1166,11 +1226,7 @@ impl Manager {
                     })
                     .on_change(move |state, _, window, app| {
                         let _ = owner.update(app, |view, cx| {
-                            if view.live(&mount, window)
-                                && !view.busy()
-                                && view.child == Child::None
-                                && !view.close_prompt
-                            {
+                            if view.live(&mount, window) && view.authoring_unblocked() {
                                 view.show_sections = state == CheckboxState::Checked;
                                 cx.notify();
                             }
@@ -1189,7 +1245,12 @@ impl Manager {
     }
 
     #[inline(never)]
-    fn identity_properties(&self, item: &MkMacro, locked: bool) -> AnyElement {
+    fn identity_properties(
+        &self,
+        item: &MkMacro,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.show_sections {
             div()
                 .id("mkmacro-identity")
@@ -1207,10 +1268,11 @@ impl Manager {
                             div().id("mkmacro-name-field").w(px(280.)).child(
                                 Input::new(&self.fields[NAME])
                                     .aria_label("Name")
-                                    .readonly(locked),
+                                    .disabled(locked),
                             ),
                         ),
                 )
+                .child(self.enabled_control(item.id, item.enabled, locked, cx))
                 .into_any_element()
         } else {
             div()
@@ -1225,6 +1287,66 @@ impl Manager {
                 )
                 .into_any_element()
         }
+    }
+
+    #[inline(never)]
+    fn enabled_control(
+        &self,
+        macro_id: u64,
+        enabled: bool,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let theme = cx.theme();
+        let indicator = CheckboxIndicator::new()
+            .checked(enabled)
+            .size(px(16.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(theme.border)
+            .when(enabled, |indicator| {
+                indicator
+                    .bg(theme.accent)
+                    .text_color(theme.accent_foreground)
+            })
+            .items_center()
+            .justify_center()
+            .child(if enabled { "✓" } else { "" });
+        Checkbox::new("mkmacro-macro-enabled")
+            .checked(enabled)
+            .disabled(locked)
+            .accessibility_label("Enabled")
+            .rounded(px(3.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible({
+                let ring = theme.ring;
+                move |style| style.border_color(ring)
+            })
+            .on_change(move |state, _, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if view.live(&mount, window)
+                        && view.authoring_unblocked()
+                        && view.selected == Some(macro_id)
+                        && let Some(item) = view.selected_mut()
+                    {
+                        item.enabled = state == CheckboxState::Checked;
+                        view.status = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(indicator)
+                    .child(Label::new("Enabled").id("mkmacro-macro-enabled-label")),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1320,10 +1442,7 @@ impl Manager {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child != Child::None || self.close_prompt;
-        let active = self
-            .root
-            .upgrade()
-            .and_then(|root| root.read(cx).mkmacro_playback.active_id());
+        let active = self.active_run(cx);
         div()
             .flex()
             .items_center()
@@ -1353,21 +1472,14 @@ impl Manager {
             .child(self.button(
                 "mkmacro-run",
                 "Run",
-                scoped || self.selected.is_none() || self.baseline.is_none() || active.is_some(),
+                scoped
+                    || self.selected().is_none_or(|item| !item.enabled)
+                    || self.baseline.is_none()
+                    || active.is_some(),
                 cx,
                 |view, _, cx| view.start_run(cx),
             ))
-            .child(self.button(
-                "mkmacro-stop",
-                "Stop",
-                active.is_none(),
-                cx,
-                move |view, _, cx| {
-                    if let Some(id) = active {
-                        view.stop_run(id, cx);
-                    }
-                },
-            ))
+            .child(self.stop_button(active, cx))
             .into_any_element()
     }
 
@@ -1436,6 +1548,15 @@ impl Render for Manager {
             .p_2()
             .gap_2()
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if view.delete_confirmation.is_some()
+                    && event.keystroke.key == "tab"
+                    && view.live(&mount, window)
+                {
+                    view.cycle_delete_focus(event.keystroke.modifiers.shift, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
                     && view.live(&mount, window)
@@ -1452,6 +1573,7 @@ impl Render for Manager {
             .child(self.editor_body(cx))
             .children(self.native_manager_children(window, cx))
             .children(self.child_panel(cx))
+            .children(self.delete_panel(cx))
             .into_any_element()
     }
 }

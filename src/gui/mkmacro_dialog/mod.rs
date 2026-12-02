@@ -3183,12 +3183,14 @@ mod tests {
             }),
         });
         repair_ids(&mut d.draft);
+        let source_step = d.selected_macro().unwrap().steps[0].id;
         d.duplicate_selected_macro();
         let copy = d.selected_macro().unwrap();
         assert_ne!(copy.id, first);
         assert!(copy.hotkey.is_none());
         assert_eq!(copy.name, "New Macro Copy");
         assert!(copy.steps.iter().all(|s| s.id != 0));
+        assert_ne!(copy.steps[0].id, source_step);
         d.delete_selected_macro();
         assert_eq!(d.selected_macro_id, Some(first));
         assert!(d.dirty);
@@ -11796,27 +11798,16 @@ impl MkMacroDialog {
     /// Clone in the same folder and append in global document order, with fresh IDs
     /// and no hotkey on the copy. The source macro remains unchanged.
     pub fn duplicate_selected_macro(&mut self) {
-        let Some(source) = self.selected_macro() else {
-            return;
-        };
-        let mut copy = source.clone();
-        copy.id = 0;
-        copy.name.push_str(" Copy");
-        copy.hotkey = None;
-        match crate::mkmacro::editor_mutation::clone_fragment(&source.steps, &[]) {
-            Ok(fragment) => copy.steps = fragment.steps,
+        let Some(id) = self.selected_macro_id else { return; };
+        let selected = match crate::mkmacro::editor_mutation::duplicate_macro(&mut self.draft, id) {
+            Ok(Some(copy)) => Some(copy),
+            Ok(None) => return,
             Err(error) => {
                 self.command_error = Some(error.to_string());
                 return;
             }
-        }
-        debug_assert_eq!(
-            copy.folder_id, source.folder_id,
-            "cloning preserves folder membership"
-        );
-        self.draft.macros.push(copy);
-        repair_ids(&mut self.draft);
-        self.set_selected_macro(self.draft.macros.last().map(|m| m.id));
+        };
+        self.set_selected_macro(selected);
         self.selection.clear();
         self.mark_dirty();
     }
@@ -11830,22 +11821,16 @@ impl MkMacroDialog {
         let Some(id) = self.selected_macro_id else {
             return;
         };
-        let Some(index) = self.draft.macros.iter().position(|m| m.id == id) else {
+        if self.selected_macro().is_none() {
             return;
-        };
+        }
         // Child editor requests capture the selected macro ID. Discard them
         // before that target disappears so they cannot later apply to a stale
         // draft (especially when the final macro is removed).
         self.action_editor.cancel();
         self.launcher_action_picker.cancel();
         self.package_ui.close();
-        self.draft.macros.remove(index);
-        let selected = self
-            .draft
-            .macros
-            .get(index)
-            .or_else(|| index.checked_sub(1).and_then(|i| self.draft.macros.get(i)))
-            .map(|m| m.id);
+        let Some(selected) = crate::mkmacro::editor_mutation::delete_macro(&mut self.draft, id) else { return; };
         self.set_selected_macro(selected);
         self.selection.clear();
         self.mark_dirty();

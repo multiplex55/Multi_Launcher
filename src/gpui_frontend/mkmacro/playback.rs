@@ -97,6 +97,31 @@ impl Owner {
 }
 
 impl Manager {
+    pub(super) fn active_run(&self, cx: &App) -> Option<u64> {
+        self.root
+            .upgrade()
+            .and_then(|root| root.read(cx).mkmacro_playback.active_id())
+    }
+
+    pub(super) fn stop_button(&self, active: Option<u64>, cx: &mut Context<Self>) -> Button {
+        let mount = self.mount.clone();
+        let enabled = active.is_some() && !self.busy() && !self.fenced();
+        Button::new("mkmacro-stop")
+            .label("Stop")
+            .track_focus(&self.stop_focus)
+            .tab_stop(enabled)
+            .disabled(!enabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if let Some(id) = active
+                    && view.live(&mount, window)
+                    && !view.busy()
+                    && view.active_run(cx) == Some(id)
+                {
+                    view.stop_run(id, cx);
+                }
+            }))
+    }
+
     pub(super) fn stop_run(&mut self, id: u64, cx: &mut Context<Self>) {
         let _ = self.root.update(cx, |root, cx| {
             root.mkmacro_playback.stop(id);
@@ -106,7 +131,7 @@ impl Manager {
     }
 
     pub(super) fn start_run(&mut self, cx: &mut Context<Self>) {
-        if self.busy() || self.fenced() || self.child != Child::None || self.close_prompt {
+        if !self.authoring_unblocked() || self.selected().is_none_or(|item| !item.enabled) {
             return;
         }
         let (Some(id), Some(store), Some(root)) =
@@ -161,7 +186,8 @@ impl Manager {
                 }
                 view.baseline = Some(baseline);
                 let current = view.open && view.mount.matches(&mount) && mount.is_current()
-                    && !view.fenced() && view.selected == Some(id) && view.child == Child::None && !view.close_prompt;
+                    && view.authoring_unblocked() && view.selected == Some(id)
+                    && view.selected().is_some_and(|item| item.enabled);
                 let result = match prepared {
                     Ok(prepared) if current => Some(prepared),
                     Ok(_) => None,
