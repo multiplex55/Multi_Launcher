@@ -66,6 +66,58 @@ fn saved_bindings(root: &std::path::Path, settings: &Settings) -> Result<Vec<Seq
         .map_err(|error| Error::Validation(error.to_string()))
 }
 
+fn read_route_reservations(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+) -> Result<(multi_launcher::hotkey::validation::ValidatedHotkeyRoutes, Vec<crate::PasteSequenceHotkeyRoute>, Vec<crate::PasteSequenceRouteOmission>), Error> {
+    use multi_launcher::radial::store::{CandidateState, RadialStore, StoreError};
+    let store = RadialStore::new(root).map_err(|error| Error::Validation(error.to_string()))?;
+    let radial = if settings.radial.enabled {
+        match store.reload() {
+            Ok(document) => document,
+            Err(StoreError::Candidate(CandidateState::Missing | CandidateState::Empty)) => store.snapshot()
+                .map_err(|error| Error::Validation(error.to_string()))?,
+            Err(error) => return Err(Error::Validation(error.to_string())),
+        }
+    } else {
+        store.snapshot().map_err(|error| Error::Validation(error.to_string()))?
+    };
+    let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(root.path())
+        .map_err(|error| Error::Validation(error.to_string()))?;
+    let bindings = saved_bindings(root.path(), settings)?;
+    crate::resolve_hotkey_route_reservations(settings, &radial, macros.as_ref(), Some(&bindings))
+}
+
+pub(super) fn startup_playback_candidates(
+    root: &multi_launcher::platform::app_data::AppDataRoot, settings: &Settings,
+) -> Result<Vec<invocation::PlaybackShortcutRoute>, Error> {
+    if settings.paste_sequence.next_hotkey.is_none() && settings.paste_sequence.cancel_hotkey.is_none()
+        || settings.enabled_plugins.as_ref().is_some_and(|plugins| !plugins.contains("paste_sequence"))
+    { return Ok(Vec::new()); }
+    let (_, routes, _) = read_route_reservations(root, settings)?;
+    Ok(supported_playback_routes(&routes, settings))
+}
+
+fn supported_playback_routes(routes: &[crate::PasteSequenceHotkeyRoute], settings: &Settings) -> Vec<invocation::PlaybackShortcutRoute> {
+    use crate::PasteSequenceHotkeyAction::{Cancel, Next, Start};
+    let physical_paste = parse_hotkey("Ctrl+V");
+    routes.iter().filter_map(|route| {
+        let shortcut = match route.action {
+            Next => invocation::PlaybackShortcut::Next,
+            Cancel => invocation::PlaybackShortcut::Cancel,
+            Start(_) => return None,
+        };
+        let hotkey = route.hotkey;
+        (multi_launcher::hotkey::launcher_invocation::vk_from_key(hotkey.key).is_some()
+            && physical_paste.is_some_and(|paste| !crate::hotkeys_can_cofire(hotkey, paste))
+            && !(settings.experimental_jump_mode_enabled && jump_chord_conflict(
+                settings.jump_mode_activation_chord, [("Paste Sequence shortcut", hotkey)],
+            ).is_some())
+            && !GPUI_BOUND_KEYS.iter().any(|binding| {
+                parse_gpui_bound_chord(binding.chord).is_some_and(|local| polling_hotkey_can_cofire_with_exact_binding(hotkey, local))
+            })).then_some((shortcut, hotkey))
+    }).collect()
+}
+
 #[derive(PartialEq)]
 struct PassivePolicySources {
     routes: crate::HotkeyRouteDependencies,
@@ -315,33 +367,7 @@ impl Runtime {
     }
 
     fn reservations(&self, settings: &Settings) -> Result<(Hotkey, RouteDependencies), Error> {
-        use multi_launcher::radial::store::{CandidateState, RadialStore, StoreError};
-        let store =
-            RadialStore::new(&self.root).map_err(|error| Error::Validation(error.to_string()))?;
-        let radial = if settings.radial.enabled {
-            match store.reload() {
-                Ok(document) => document,
-                Err(StoreError::Candidate(CandidateState::Missing | CandidateState::Empty)) => {
-                    store
-                        .snapshot()
-                        .map_err(|error| Error::Validation(error.to_string()))?
-                }
-                Err(error) => return Err(Error::Validation(error.to_string())),
-            }
-        } else {
-            store
-                .snapshot()
-                .map_err(|error| Error::Validation(error.to_string()))?
-        };
-        let macros = multi_launcher::mkmacro::read_hotkey_reservation_document(self.root.path())
-            .map_err(|error| Error::Validation(error.to_string()))?;
-        let bindings = saved_bindings(self.root.path(), settings)?;
-        let (routes, sequences, _) = crate::resolve_hotkey_route_reservations(
-            settings,
-            &radial,
-            macros.as_ref(),
-            Some(&bindings),
-        )?;
+        let (routes, sequences, _) = read_route_reservations(&self.root, settings)?;
         if legacy_virtual_key(routes.launcher.key).is_none() {
             return Err(Error::Validation(
                 "launcher key is unsupported by the GPUI polling listener".into(),
@@ -546,6 +572,39 @@ mod tests {
     use super::{PhysicalPasteAvailability, SequenceStore, exact_launcher_leaf, launcher_only_candidate, passive_policy_sources, saved_bindings};
     use multi_launcher::paste_sequence::{HotkeyChord, PlaybackMode, SequenceDraft, Step, PASTE_SEQUENCES_FILE};
     use multi_launcher::settings::Settings;
+
+    #[test]
+    fn startup_playback_candidates_reserve_saved_start_and_exclude_physical_paste_overlap() {
+        use super::invocation::PlaybackShortcut::{Cancel, Next};
+        use multi_launcher::platform::app_data::AppDataRoot;
+        let directory = tempfile::tempdir().unwrap();
+        let root = AppDataRoot::from_settings_path(directory.path().join("settings.json")).unwrap();
+        let mut settings = Settings::default();
+        settings.radial.enabled = false;
+        settings.enabled_plugins = Some(["paste_sequence".to_owned()].into_iter().collect());
+        settings.paste_sequence.next_hotkey = Some("Ctrl+Alt+F10".into());
+        settings.paste_sequence.cancel_hotkey = Some("Ctrl+Alt+F11".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        assert_eq!(routes, [(Next, super::parse_hotkey("Ctrl+Alt+F10").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+
+        let store = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE));
+        let mut snapshot = store.load().unwrap();
+        snapshot.upsert(SequenceDraft {
+            id: None, name: "Saved reservation".into(), hotkey: Some(HotkeyChord::new("Ctrl+Alt+F10").unwrap()),
+            mode: PlaybackMode::ManualAdvance, delay_ms: 0, steps: vec![Step::LiteralText { text: "fixture".into() }],
+        }).unwrap();
+        store.commit(&mut snapshot).unwrap();
+        assert!(super::startup_playback_candidates(&root, &settings).is_err());
+        settings.paste_sequence.next_hotkey = Some("F13".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        assert_eq!(routes, [(Next, super::parse_hotkey("F13").unwrap()), (Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        settings.paste_sequence.next_hotkey = Some("Ctrl+V".into());
+        let routes = super::startup_playback_candidates(&root, &settings).unwrap();
+        assert_eq!(routes, [(Cancel, super::parse_hotkey("Ctrl+Alt+F11").unwrap())]);
+        settings.paste_sequence.next_hotkey = None;
+        settings.paste_sequence.cancel_hotkey = None;
+        assert!(super::startup_playback_candidates(&root, &settings).unwrap().is_empty());
+    }
 
     #[test]
     fn passive_policy_uses_stock_conflicts_and_requires_bounded_sources() {

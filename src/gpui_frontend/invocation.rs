@@ -10,9 +10,15 @@ use multi_launcher::hotkey::launcher_invocation::{
 pub(super) struct Owner {
     revision: AtomicU64,
     installed: Mutex<Option<Installed>>,
+    playback_candidates: Vec<PlaybackShortcutRoute>,
     #[cfg(windows)]
     passive: Mutex<PassiveObserver>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlaybackShortcut { Next, Cancel }
+
+pub(super) type PlaybackShortcutRoute = (PlaybackShortcut, Hotkey);
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -42,6 +48,16 @@ pub(super) struct Turn {
 }
 
 impl Owner {
+    pub(super) fn with_playback_candidates(playback_candidates: Vec<PlaybackShortcutRoute>) -> Self {
+        Self { playback_candidates, ..Self::default() }
+    }
+
+    /// Startup validation is configuration readiness. Only a native observer
+    /// acknowledgement will be able to mark a playback shortcut active.
+    pub(super) fn playback_candidate(&self, shortcut: PlaybackShortcut) -> Option<Hotkey> {
+        self.playback_candidates.iter().find_map(|(candidate, hotkey)| (*candidate == shortcut).then_some(*hotkey))
+    }
+
     #[cfg(windows)]
     pub(super) fn start_passive(&self, config: InvocationConfig, wake: Sender<()>) -> Result<(), String> {
         if config.launcher_enabled || !config.item_inputs.is_empty() {

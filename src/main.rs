@@ -4797,6 +4797,7 @@ fn main() -> anyhow::Result<()> {
             bookmark_aliases_lc,
         };
         let restart_plan = match gpui_frontend::run_foundation_window(
+            &settings,
             #[cfg(windows)]
             inert_invocation_config(&settings, &RadialDocument::starter(), 0),
             launcher_hotkey,

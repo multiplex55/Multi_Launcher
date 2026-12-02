@@ -17536,6 +17536,7 @@ fn activate_for_secondary_window(
 fn activate_for_secondary_window_if(_: &AtomicU64, _: u64, _: NativeWindow, _: Option<ForegroundIdentity>, _: &dyn Fn() -> bool) -> bool { false }
 
 pub(crate) fn run_foundation_window(
+    startup_settings: &multi_launcher::settings::Settings,
     #[cfg(windows)] passive_invocation: multi_launcher::hotkey::launcher_invocation::InvocationConfig,
     hotkey: Hotkey,
     launcher_hotkey_display: String,
@@ -17633,7 +17634,18 @@ pub(crate) fn run_foundation_window(
     let root_for_quit = Rc::new(RefCell::new(None::<WeakEntity<RootWindow>>));
     let root_for_quit_callback = Rc::clone(&root_for_quit);
     let app_data_root_for_hotkey = app_data_root.clone();
-    let invocation = Arc::new(invocation::Owner::default());
+    #[cfg(windows)]
+    let playback_candidates = invocation_reconfigure::startup_playback_candidates(&app_data_root, startup_settings)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "GPUI playback shortcuts could not be validated");
+            Vec::new()
+        });
+    #[cfg(not(windows))]
+    let playback_candidates = {
+        let _ = startup_settings;
+        Vec::new()
+    };
+    let invocation = Arc::new(invocation::Owner::with_playback_candidates(playback_candidates));
     let invocation_for_run = Arc::clone(&invocation);
     let invocation_for_root = Arc::clone(&invocation);
     #[cfg(windows)]

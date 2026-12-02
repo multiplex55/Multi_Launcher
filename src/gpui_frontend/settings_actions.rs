@@ -16,8 +16,8 @@ struct Values {
     clipboard_hide: bool,
     paste_keep_visible: bool,
     paste_escape: bool,
-    paste_next_configured: bool,
-    paste_cancel_configured: bool,
+    paste_next_chord: Option<String>,
+    paste_cancel_chord: Option<String>,
     toasts: bool,
     duration: f32,
     inline: bool,
@@ -33,8 +33,8 @@ impl Values {
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
             paste_keep_visible: settings.paste_sequence.keep_dialog_visible_during_playback,
             paste_escape: settings.paste_sequence.escape_cancel_enabled,
-            paste_next_configured: settings.paste_sequence.next_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
-            paste_cancel_configured: settings.paste_sequence.cancel_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
+            paste_next_chord: settings.paste_sequence.next_hotkey.clone(),
+            paste_cancel_chord: settings.paste_sequence.cancel_hotkey.clone(),
             toasts: settings.enable_toasts,
             duration: settings.toast_duration,
             inline: settings.show_inline_errors,
@@ -1039,8 +1039,10 @@ pub(super) struct PastePlaybackSettings {
     pub owner: Entity<ActionsSettings>,
 }
 
-fn playback_binding_status(configured: bool) -> &'static str {
-    if configured { "Configured, listener unavailable in GPUI" } else { "Disabled" }
+fn playback_binding_status(configured: Option<&str>, candidate: Option<Hotkey>) -> &'static str {
+    let Some(configured) = configured.filter(|chord| !chord.trim().is_empty()) else { return "Disabled"; };
+    if candidate.is_some() && parse_hotkey(configured) == candidate { "Validated at startup, listener unavailable in GPUI" }
+    else { "Configured, listener unavailable in GPUI" }
 }
 
 fn playback_checkbox(
@@ -1092,6 +1094,7 @@ impl RenderOnce for PastePlaybackSettings {
             };
             let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape;
             let busy = view.busy();
+            let candidate = |shortcut| view.root.upgrade().and_then(|root| root.read(cx).invocation.playback_candidate(shortcut));
             let escape = if !baseline.paste_escape { "Disabled" }
                 else if multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch().is_some() {
                     "Enabled for active playback"
@@ -1105,8 +1108,8 @@ impl RenderOnce for PastePlaybackSettings {
                 "Unavailable on this platform.".into()
             };
             panel = panel
-                .child(Label::new(format!("Next shortcut · {}", playback_binding_status(draft.paste_next_configured))))
-                .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(draft.paste_cancel_configured))))
+                .child(Label::new(format!("Next shortcut · {}", playback_binding_status(baseline.paste_next_chord.as_deref(), candidate(invocation::PlaybackShortcut::Next)))))
+                .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(baseline.paste_cancel_chord.as_deref(), candidate(invocation::PlaybackShortcut::Cancel)))))
                 .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
@@ -1365,8 +1368,10 @@ mod tests {
             values: Vec::new(),
             persisted: false,
         }));
-        assert_eq!(playback_binding_status(false), "Disabled");
-        assert_eq!(playback_binding_status(true), "Configured, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(None, None), "Disabled");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), None), "Configured, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), super::parse_hotkey("Ctrl+F9")), "Configured, listener unavailable in GPUI");
+        assert_eq!(playback_binding_status(Some("Ctrl+F10"), super::parse_hotkey("Ctrl+F10")), "Validated at startup, listener unavailable in GPUI");
     }
 
     #[test]
