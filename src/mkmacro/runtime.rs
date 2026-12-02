@@ -373,6 +373,51 @@ pub(crate) struct OwnedMacroRun {
     completion: mpsc::Receiver<OwnedMacroRunCompletion>,
 }
 
+/// Frozen, validated whole Delay macro from the editor's acknowledged save.
+pub struct PreparedDelayRun {
+    expected: super::MkMacro,
+    program: super::MkCompiledProgram,
+    baseline: super::MkMacroAuthoringBaseline,
+}
+
+impl PreparedDelayRun {
+    fn delay_macro(document: &super::MkMacroDocument, id: u64) -> ExecResult<&super::MkMacro> {
+        let mut matches = document.macros.iter().filter(|item| item.id == id);
+        let Some(item) = matches.next().filter(|item| item.enabled) else {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget, "Select an enabled macro."));
+        };
+        if matches.next().is_some() || !item.signature.parameters.is_empty() || !item.signature.outputs.is_empty()
+            || !item.steps.iter().any(|step| step.enabled)
+            || !item.steps.iter().all(|step| matches!(step.action, super::MkAction::Delay(_))) {
+            return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidPlan, "Run currently requires a Delay-only macro with an enabled step and no parameters or outputs."));
+        }
+        Ok(item)
+    }
+
+    pub fn check_draft(document: &super::MkMacroDocument, id: u64) -> ExecResult<()> {
+        Self::delay_macro(document, id)?;
+        super::invocation::compile_invocation_program(document, &MkInvocation::new(id)).map(|_| ())
+    }
+
+    pub fn compile(baseline: &super::MkMacroAuthoringBaseline, id: u64) -> ExecResult<Self> {
+        let document = baseline.document();
+        let expected = Self::delay_macro(document, id)?.clone();
+        let program = super::invocation::compile_invocation_program(document, &MkInvocation::new(id))?;
+        Ok(Self { expected, program, baseline: baseline.clone() })
+    }
+}
+
+/// Completion and Stop authority for one exact explicit Delay run.
+pub struct ExplicitDelayRun(OwnedMacroRun);
+
+impl ExplicitDelayRun {
+    pub fn id(&self) -> u64 { self.0.run_id() }
+    pub fn stop(&self) -> bool { self.0.stop_if_current() }
+    pub fn poll(&self) -> Result<Option<RuntimeState>, mpsc::TryRecvError> {
+        self.0.try_completion().map(|completion| completion.map(|completion| completion.state))
+    }
+}
+
 impl OwnedMacroRun {
     pub(crate) fn run_id(&self) -> u64 {
         self.run_id
@@ -384,6 +429,7 @@ impl OwnedMacroRun {
         match self.completion.try_recv() {
             Ok(completion) if completion.run_id == self.run_id => Ok(Some(completion)),
             Ok(_) => Err(mpsc::TryRecvError::Disconnected),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -502,6 +548,7 @@ struct WorkerMessage {
     run_id: Option<u64>,
     owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
     owned_start_gate: Option<Arc<OwnedRunStartGate>>,
+    expected_authoring: Option<super::MkMacroAuthoringBaseline>,
 }
 static RUNTIME_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 static NEXT_PREVIEW_TICKET: AtomicU64 = AtomicU64::new(1);
@@ -588,6 +635,18 @@ fn wait_on_test_barrier(slot: &Mutex<Option<Arc<TestWorkerBarrierInner>>>) {
 }
 
 impl MacroRuntime {
+    pub fn start_explicit_delay(self: &Arc<Self>, prepared: PreparedDelayRun) -> ExecResult<ExplicitDelayRun> {
+        let (completion_tx, completion) = mpsc::sync_channel(1);
+        let start_gate = OwnedRunStartGate::new();
+        let (result, run_id) = self.submit_command_with_owner(
+            RuntimeCommand::Run(prepared.expected.id), Some(prepared.program), Some(vec![prepared.expected]),
+            Some(completion_tx), Some(start_gate.clone()), Some(prepared.baseline), InvocationSource::MacroDialog,
+        );
+        command_result(result)?;
+        let run_id = run_id.ok_or_else(|| ExecutionDiagnostic::new(DiagnosticKind::RuntimeUnavailable, "Macro worker returned no run identity."))?;
+        start_gate.transition(OWNED_RUN_STARTED);
+        Ok(ExplicitDelayRun(OwnedMacroRun { runtime: self.clone(), run_id, start_gate, completion }))
+    }
     pub(crate) fn attach_inbox_macro(
         &self,
         publisher: crate::notifications::InboxPublisher,
@@ -884,7 +943,7 @@ impl MacroRuntime {
         program: Option<super::MkCompiledProgram>,
         invocation_source: InvocationSource,
     ) -> CommandResult {
-        self.submit_command_with_owner(c, program, None, None, None, invocation_source)
+        self.submit_command_with_owner(c, program, None, None, None, None, invocation_source)
             .0
     }
 
@@ -895,6 +954,7 @@ impl MacroRuntime {
         expected_macros: Option<Vec<super::MkMacro>>,
         owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
         owned_start_gate: Option<Arc<OwnedRunStartGate>>,
+        expected_authoring: Option<super::MkMacroAuthoringBaseline>,
         invocation_source: InvocationSource,
     ) -> (CommandResult, Option<u64>) {
         #[cfg(test)]
@@ -1107,6 +1167,7 @@ impl MacroRuntime {
                 run_id,
                 owned_completion,
                 owned_start_gate,
+                expected_authoring,
             })
             .is_err()
         {
@@ -1265,6 +1326,7 @@ impl MacroRuntime {
             Some(expected_macros),
             Some(completion_tx),
             Some(start_gate.clone()),
+            None,
             InvocationSource::HotFolder,
         );
         let run_id = match result {
@@ -1383,6 +1445,7 @@ impl MacroRuntime {
                             run_id: None,
                             owned_completion: None,
                             owned_start_gate: None,
+                            expected_authoring: None,
                         })
                         .is_err()
                     {
@@ -1759,6 +1822,7 @@ fn worker_loop(
         run_id,
         owned_completion,
         owned_start_gate,
+        expected_authoring,
     }) = rx.recv()
     {
         match command {
@@ -1790,6 +1854,7 @@ fn worker_loop(
                     run_id.expect("admitted run has an ID"),
                     owned_completion,
                     owned_start_gate,
+                    expected_authoring,
                 )
             }
         }
@@ -1889,6 +1954,7 @@ fn run_one(
     run_id: u64,
     owned_completion: Option<mpsc::SyncSender<OwnedMacroRunCompletion>>,
     owned_start_gate: Option<Arc<OwnedRunStartGate>>,
+    expected_authoring: Option<super::MkMacroAuthoringBaseline>,
 ) {
     let RunRequest {
         macro_id: mid,
@@ -1924,6 +1990,15 @@ fn run_one(
         ))
     } else {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(baseline) = expected_authoring.as_ref() {
+                match store.authoring_baseline_is_current(baseline) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget,
+                        "The saved macro document changed before execution.")),
+                    Err(error) => return Err(ExecutionDiagnostic::new(DiagnosticKind::InvalidTarget,
+                        format!("The saved macro document could not be checked before execution: {error}"))),
+                }
+            }
             let program = match prepared_program {
                 Some(program) => program,
                 None => {
@@ -6190,6 +6265,71 @@ mod run_mode_tests {
             )
             .unwrap();
         assert_eq!(recorder.stop().unwrap().target.macro_id, 1);
+    }
+
+    #[test]
+    fn explicit_delay_admission_rejects_effectful_and_same_id_replacements() {
+        let target = test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload::default()))]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![target.clone()]);
+        let runtime = Arc::new(runtime);
+        let prepared = PreparedDelayRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).unwrap();
+        let mut changed = target;
+        changed.steps[0].enabled = false;
+        changed.steps[0].action = MkAction::Text(MkTextPayload { text: "never delivered".into(), mode: MkTextMode::Type });
+        changed.steps.push(step(2, MkAction::Delay(MkDelayPayload::default())));
+        runtime.store.save(MkMacroDocument { macros: vec![changed], ..Default::default() }).unwrap();
+        assert!(PreparedDelayRun::compile(&runtime.store.authoring_baseline().unwrap(), 701).is_err());
+        assert!(runtime.start_explicit_delay(prepared).is_err());
+        assert!(runtime.shared.admission.lock().unwrap().is_none());
+        assert!(backend.events().is_empty());
+    }
+
+    #[test]
+    fn explicit_delay_run_completes_and_old_stop_cannot_cancel_replacement() {
+        let quick = test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload { fixed_ms: 0, ..Default::default() }))]);
+        let long = test_macro(702, true, vec![step(2, MkAction::Delay(MkDelayPayload { fixed_ms: 60_000, ..Default::default() }))]);
+        let (_dir, runtime, _guard, backend) = runtime_with_effects(vec![quick, long]);
+        let runtime = Arc::new(runtime);
+        let document = runtime.store.authoring_baseline().unwrap();
+        let first = runtime.start_explicit_delay(PreparedDelayRun::compile(&document, 701).unwrap()).unwrap();
+        assert_eq!(first.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Completed);
+        let barrier = runtime.install_test_worker_barrier();
+        let second = runtime.start_explicit_delay(PreparedDelayRun::compile(&document, 702).unwrap()).unwrap();
+        barrier.wait_until_blocked();
+        assert_ne!(first.id(), second.id());
+        assert_eq!(second.poll(), Ok(None));
+        assert!(!first.stop());
+        assert!(second.stop());
+        barrier.release();
+        assert_eq!(second.0.wait_completion(Duration::from_secs(2)).unwrap().state, RuntimeState::Stopped);
+        assert!(backend.events().is_empty());
+        assert!(!second.stop());
+    }
+
+    #[test]
+    fn explicit_delay_worker_rejects_new_canonical_bytes_before_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(MkMacroStore::empty_for_test(directory.path()));
+        let target = test_macro(701, true, vec![step(1, MkAction::Delay(MkDelayPayload::default()))]);
+        let saved = store.save(MkMacroDocument { macros: vec![target], ..Default::default() }).unwrap();
+        let baseline = store.authoring_baseline().unwrap();
+        let fake = Arc::new(FakeBackend::default());
+        let runtime = Arc::new(MacroRuntime::new(store.clone(), fake.clone().backends()));
+        let barrier = runtime.install_test_worker_barrier();
+        let run = runtime.start_explicit_delay(PreparedDelayRun::compile(&baseline, 701).unwrap()).unwrap();
+        barrier.wait_until_blocked();
+        let mut changed = saved.as_ref().clone();
+        changed.macros[0].name = "External same-ID Delay update".into();
+        std::fs::write(directory.path().join(super::super::MKMACROS_FILE), serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(Arc::ptr_eq(&saved, &store.snapshot()));
+        barrier.release();
+        let completion = run.0.wait_completion(Duration::from_secs(2)).unwrap();
+        assert_eq!(completion.run_id, run.id());
+        assert_eq!(completion.state, RuntimeState::Failed);
+        assert_eq!(completion.failure_kind, Some(DiagnosticKind::InvalidTarget));
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.completed_steps, 0);
+        assert!(fake.events().is_empty());
     }
 
     #[test]

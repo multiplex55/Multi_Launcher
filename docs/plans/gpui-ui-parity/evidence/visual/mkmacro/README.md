@@ -42,7 +42,7 @@ The filtered Catalog measured 522 × 612 with window chrome and Close sits below
 
 Native manager HWND 63438912 opened a standalone Catalog at HWND 28707812, preserving the same manager-session `Delay` filter after Catalog Close and reopen. Catalog Dock left the manager native. An earlier functional candidate `149401B2B3C5E47FAB7F28F2AB6974251DE673AC98A18540E81ABED5456F835D` verified the filter caret over Catalog Pop Out, exact draft-only Apply from the launcher to its native manager, and independent Windows Close of native Editor and Catalog. Manager Discard preserved both saved macros byte-for-byte. Both candidates exited 0 with saved document SHA-256 `9E9A7F53E7E2D6659E58422AF2B09596BB65405BB64EDCA4D23B52F1D879C2FC`. [Docked Catalog with native manager](gpui/catalog-docked-with-native-manager.jpg)
 
-Compact manager property disclosure, broader Catalog actions, Action Editor annotations and step settings, and shared-engine Run remain open.
+Broader Catalog actions and Action Editor annotations and step settings remain open. The following replay covers compact property disclosure and the first shared-engine Run scope.
 
 ## Stock explicit Delay Run and Stop
 
@@ -51,6 +51,14 @@ On 2026-12-02, stock artifact `BD9C4B3FF0BF34BF7AD787430062FA430CA2343FDC82BB60E
 Run sits in the upper toolbar after Add Action. The short Delay finished and the step acquired a completion indicator. The long Delay showed “Running: Inert stop run — step 1/1” with Stop enabled. Stop retired that run and became disabled. The native log recorded the exact macro and step stopping. Clean Run and Stop left the original file hash unchanged and the fixture exited 0. [Short ready](egui/run-short-ready.jpg) · [Short completed](egui/run-short-completed.jpg) · [Long running](egui/run-long-running.jpg) · [Long stopped](egui/run-long-stopped.jpg)
 
 A fresh stock launch showed the compact Macro Properties summary. Show sections opened the Identity group with Name. Editing it to `Inert short run edited` and clicking Run saved that Name and ran the same 750 ms step. The unrelated long Delay was preserved. The final store SHA-256 was `7C413C4948AA4A5ECCEF7BCC7C998AF21925723BA7C67024A3B7359FBAEB9A11` and the fixture exited 0. Both executed macros contained only Delay. [Expanded properties](egui/run-properties-expanded.jpg) · [Dirty Run saved and completed](egui/run-dirty-save-completed.jpg)
+
+## GPUI explicit Delay Run and Stop
+
+On 2026-12-02, the GPUI candidate `014EF70F2849AF37B3A05E807A090BEC1C5B2526813DB697C29A05E1B73C8739` over `7e30fdb1b` exercised the same two inert macros at 1516 × 937 and 100% scale with accessibility active. The short Delay completed and its step showed success. The long Delay displayed the selected macro and step progress. Stop retired that exact run in both attached and native presentations, followed by the disabled Stop control. Another long run continued through manager Pop Out and completed in the native manager. Dock returned the retained manager and its terminal state to the launcher. The clean replays preserved the starting store SHA-256 and the fixture exited 0. [Ready](gpui/run-short-ready.jpg) · [Short completed](gpui/run-short-completed.jpg) · [Long running](gpui/run-long-running.jpg) · [Long stopped](gpui/run-long-stopped.jpg) · [Native long running](gpui/run-native-long-running.jpg)
+
+Final frontend artifact `435B7FD3B7C00734B7817CFDD2BCBF499741C372B9C25EB32AF904B6BF5573BA` supplied the visible Show sections checkbox with a clickable label. Identity opened to the retained Name. Run from the edited Name saved the current draft and completed its 750 ms Delay. The unrelated 12,000 ms Delay was unchanged. Both frontends exited 0 and wrote byte-identical documents at SHA-256 `7C413C4948AA4A5ECCEF7BCC7C998AF21925723BA7C67024A3B7359FBAEB9A11`. These runs contained only Delay. [Expanded properties](gpui/run-properties-expanded.jpg) · [Dirty Run saved and completed](gpui/run-dirty-save-completed.jpg)
+
+A final launcher-close replay began the long Delay and closed the same disposable launcher while Stop was enabled. The owned runtime logged that macro 42 and step 52 stopped, the process exited 0, and the saved file remained byte-identical.
 
 ## Stock Duplicate, Enabled and Delete
 

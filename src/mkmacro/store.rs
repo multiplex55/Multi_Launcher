@@ -84,9 +84,10 @@ pub struct MkMacroStore {
 
 /// An editor's exact canonical starting point. The bytes distinguish external
 /// changes that happen to decode to the same document, including missing files.
+#[derive(Clone)]
 pub struct MkMacroAuthoringBaseline {
     owner: std::sync::Weak<Inner>,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<[u8]>>,
     document: Arc<MkMacroDocument>,
 }
 
@@ -283,7 +284,7 @@ impl MkMacroStore {
         };
         Ok(MkMacroAuthoringBaseline {
             owner: Arc::downgrade(&self.inner),
-            bytes,
+            bytes: bytes.map(Arc::from),
             document: Arc::new(document),
         })
     }
@@ -300,7 +301,7 @@ impl MkMacroStore {
             return Err(StoreChanged);
         }
         let _transaction = self.inner.transaction.lock().unwrap();
-        if self.package_document_bytes().map_err(Storage)? != baseline.bytes {
+        if self.package_document_bytes().map_err(Storage)?.as_deref() != baseline.bytes.as_deref() {
             return Err(Conflict);
         }
         let (document, bytes) = self
@@ -311,9 +312,16 @@ impl MkMacroStore {
             .map_err(|error| error.downcast().unwrap_or_else(Storage))?;
         Ok(MkMacroAuthoringBaseline {
             owner: baseline.owner.clone(),
-            bytes: Some(bytes),
+            bytes: Some(bytes.into()),
             document,
         })
+    }
+
+    /// Recheck an editor's exact canonical document before a read-only action.
+    pub fn authoring_baseline_is_current(&self, baseline: &MkMacroAuthoringBaseline) -> Result<bool> {
+        if !baseline.owner.ptr_eq(&Arc::downgrade(&self.inner)) { return Ok(false); }
+        let _transaction = self.inner.transaction.lock().unwrap();
+        Ok(self.package_document_bytes()?.as_deref() == baseline.bytes.as_deref())
     }
 
     fn write_authoring(
@@ -1824,7 +1832,10 @@ mod tests {
             let baseline = store.authoring_baseline().unwrap();
             let saved = store.snapshot();
             let _transaction = store.inner.transaction.lock().unwrap();
-            assert_eq!(store.package_document_bytes().unwrap(), baseline.bytes);
+            assert_eq!(
+                store.package_document_bytes().unwrap().as_deref(),
+                baseline.bytes.as_deref()
+            );
             let mut draft = document();
             draft.macros[0].name = "Local draft".into();
             let external = b"externally edited after admission";

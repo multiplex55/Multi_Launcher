@@ -9,6 +9,7 @@ use multi_launcher::mkmacro::{
 
 pub(super) mod children;
 mod floating;
+pub(super) mod playback;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 
@@ -132,6 +133,7 @@ pub(super) struct Manager {
     refresh_epoch: Arc<()>,
     draft: MkMacroDocument,
     selected: Option<u64>,
+    show_sections: bool,
     child: Child,
     close_prompt: bool,
     next_editor: u64,
@@ -178,6 +180,7 @@ impl Manager {
             refresh_epoch: Arc::new(()),
             draft: MkMacroDocument::default(),
             selected: None,
+            show_sections: false,
             child: Child::None,
             close_prompt: false,
             next_editor: 0,
@@ -1008,6 +1011,7 @@ impl Manager {
                 |view, window, cx| {
                     let id = add_macro(&mut view.draft);
                     view.select(id, window, cx);
+                    view.show_sections = true;
                     view.fields[NAME].focus_handle(cx).focus(window, cx);
                 },
             )))
@@ -1034,7 +1038,7 @@ impl Manager {
             .gap_2()
             .overflow_y_scroll()
             .track_scroll(&self.property_scroll)
-            .child(Label::new("Macro Properties").id("mkmacro-properties-title"));
+            .child(self.properties_heading(cx));
         let Some(item) = self.selected() else {
             return area
                 .child(
@@ -1046,7 +1050,7 @@ impl Manager {
         let cells = |id: ElementId, values: [String; 7]| {
             let mut row = div().id(id).flex().items_center().gap_1();
             for (index, value) in values.into_iter().enumerate() {
-                let width = [28., 59., 94., 157., 50., 57., 44.][index];
+                let width = [28., 59., 94., 157., 50., 57., 74.][index];
                 row = row.child(
                     div()
                         .w(px(width))
@@ -1057,21 +1061,13 @@ impl Manager {
             row
         };
         let locked = self.child != Child::None || self.close_prompt || self.busy();
+        let snapshot = self
+            .root
+            .upgrade()
+            .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
+            .filter(|snapshot| snapshot.macro_id == Some(item.id));
         area = area
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new("Name").id("mkmacro-name-label"))
-                    .child(
-                        div().id("mkmacro-name-field").w(px(280.)).child(
-                            Input::new(&self.fields[NAME])
-                                .aria_label("Name")
-                                .readonly(locked),
-                        ),
-                    ),
-            )
+            .child(self.identity_properties(item, locked))
             .child(cells(
                 "mkmacro-step-columns".into(),
                 [
@@ -1080,6 +1076,7 @@ impl Manager {
                 .map(str::to_owned),
             ));
         for (index, step) in item.steps.iter().enumerate() {
+            use multi_launcher::mkmacro::runtime::StepState;
             let (kind, text) = match &step.action {
                 MkAction::Delay(delay) => (
                     "Delay",
@@ -1092,6 +1089,15 @@ impl Manager {
                 ),
                 _ => ("Other action", String::new()),
             };
+            let status = match snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.steps.get(&step.id))
+            {
+                Some(StepState::Running) => "Running",
+                Some(StepState::Success) => "✓",
+                Some(StepState::Failed) => "Failed",
+                _ => "",
+            };
             let row = cells(
                 ("mkmacro-step-row", step.id).into(),
                 [
@@ -1101,7 +1107,7 @@ impl Manager {
                     text,
                     step.repeat.to_string(),
                     step.delay_after_ms.to_string(),
-                    String::new(),
+                    status.into(),
                 ],
             );
             let id = step.id;
@@ -1118,6 +1124,107 @@ impl Manager {
             ));
         }
         area.into_any_element()
+    }
+
+    #[inline(never)]
+    fn properties_heading(&self, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let checked = self.show_sections;
+        let theme = cx.theme();
+        let indicator = CheckboxIndicator::new()
+            .checked(checked)
+            .size(px(16.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(theme.border)
+            .when(checked, |indicator| {
+                indicator
+                    .bg(theme.accent)
+                    .text_color(theme.accent_foreground)
+            })
+            .items_center()
+            .justify_center()
+            .child(if checked { "✓" } else { "" });
+        div()
+            .id("mkmacro-properties-heading")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Macro Properties").id("mkmacro-properties-title"))
+            .child(
+                Checkbox::new("mkmacro-show-sections")
+                    .checked(checked)
+                    .disabled(self.busy() || self.child != Child::None || self.close_prompt)
+                    .accessibility_label("Show sections")
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible({
+                        let ring = theme.ring;
+                        move |style| style.border_color(ring)
+                    })
+                    .on_change(move |state, _, window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if view.live(&mount, window)
+                                && !view.busy()
+                                && view.child == Child::None
+                                && !view.close_prompt
+                            {
+                                view.show_sections = state == CheckboxState::Checked;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(indicator)
+                            .child(Label::new("Show sections").id("mkmacro-show-sections-label")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn identity_properties(&self, item: &MkMacro, locked: bool) -> AnyElement {
+        if self.show_sections {
+            div()
+                .id("mkmacro-identity")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(Label::new("Identity").id("mkmacro-identity-label"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Label::new("Name").id("mkmacro-name-label"))
+                        .child(
+                            div().id("mkmacro-name-field").w(px(280.)).child(
+                                Input::new(&self.fields[NAME])
+                                    .aria_label("Name")
+                                    .readonly(locked),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("mkmacro-compact-identity")
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Label::new(item.name.clone()).id("mkmacro-summary-name"))
+                .child(
+                    Label::new(if item.enabled { "Enabled" } else { "Disabled" })
+                        .id("mkmacro-summary-enabled"),
+                )
+                .into_any_element()
+        }
     }
 
     #[inline(never)]
@@ -1213,6 +1320,10 @@ impl Manager {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child != Child::None || self.close_prompt;
+        let active = self
+            .root
+            .upgrade()
+            .and_then(|root| root.read(cx).mkmacro_playback.active_id());
         div()
             .flex()
             .items_center()
@@ -1238,6 +1349,24 @@ impl Manager {
                 scoped || self.selected.is_none(),
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
+            ))
+            .child(self.button(
+                "mkmacro-run",
+                "Run",
+                scoped || self.selected.is_none() || self.baseline.is_none() || active.is_some(),
+                cx,
+                |view, _, cx| view.start_run(cx),
+            ))
+            .child(self.button(
+                "mkmacro-stop",
+                "Stop",
+                active.is_none(),
+                cx,
+                move |view, _, cx| {
+                    if let Some(id) = active {
+                        view.stop_run(id, cx);
+                    }
+                },
             ))
             .into_any_element()
     }
@@ -1289,6 +1418,10 @@ impl Render for Manager {
             .or((self.baseline.is_none() && self.busy()).then_some("Loading macro document…"))
             .map(str::to_owned);
         let mount = self.mount.clone();
+        let playback = self
+            .root
+            .upgrade()
+            .and_then(|root| root.read(cx).mkmacro_playback.status().map(str::to_owned));
         div()
             .id("mkmacro-manager")
             .role(Role::Group)
@@ -1315,6 +1448,7 @@ impl Render for Manager {
             }))
             .child(self.toolbar(cx))
             .children(notice.map(|notice| Label::new(notice).id("mkmacro-status")))
+            .children(playback.map(|status| Label::new(status).id("mkmacro-runtime-status")))
             .child(self.editor_body(cx))
             .children(self.native_manager_children(window, cx))
             .children(self.child_panel(cx))

@@ -2665,6 +2665,7 @@ struct RootWindow {
     file_search: Option<Entity<file_search::FileSearchView>>,
     mkmacro: Option<Entity<mkmacro::Manager>>,
     mkmacro_store: Option<Arc<multi_launcher::mkmacro::MkMacroStore>>,
+    mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
@@ -5083,6 +5084,7 @@ struct AcceptedRestart {
     restart_failure: Rc<RefCell<Option<String>>>,
     timer_session: Option<Arc<multi_launcher::plugins::timer_session::TimerSession>>,
     gesture_owner: Option<Arc<multi_launcher::plugins::mouse_gestures::GpuiGestureOwner>>,
+    mkmacro_runtime: mkmacro::playback::Lifetime,
 }
 
 async fn wait_for_native_retirement(cx: &mut AsyncApp, windows: &[NativeWindow]) -> bool {
@@ -8670,6 +8672,7 @@ impl RootWindow {
             restart_failure: Rc::clone(&self.restart_failure),
             timer_session,
             gesture_owner: self.gesture_owner.clone(),
+            mkmacro_runtime: self.mkmacro_playback.lifetime.clone(),
         })
     }
 
@@ -8701,10 +8704,12 @@ impl RootWindow {
         let coordinate_controller = Arc::clone(&accepted.coordinate_controller);
         let coordinate_shutdown_complete = Arc::clone(&accepted.coordinate_shutdown_complete);
         let gesture_owner = accepted.gesture_owner.clone();
+        let mkmacro_runtime = accepted.mkmacro_runtime.clone();
         let teardown = cx
             .background_executor()
             .spawn(async move {
                 invocation.stop_checked()?;
+                mkmacro::playback::shutdown(&mkmacro_runtime)?;
                 coordinate_controller
                     .lock()
                     .map_err(|_| "the Coordinate HUD controller lock was poisoned".to_owned())?
@@ -14060,18 +14065,20 @@ impl RootWindow {
         self.timer_wake.close();
         let timer = self.timer_session.clone();
         let gesture = self.gesture_owner.clone();
+        let mkmacro_runtime = self.mkmacro_playback.lifetime.clone();
         let coordinate = self.coordinate_hud_probe_controller.clone();
         let coordinate_done = self.coordinate_shutdown_complete.clone();
         if let Some(view) = &view { view.update(cx, |view, cx| view.shutdown(cx)); }
         cx.spawn(async move |_, cx| {
             if let Some(timer) = timer { let _ = cx.background_executor().spawn(async move { timer.shutdown() }).await; }
             let stopped = cx.background_executor().spawn(async move {
+                let macro_shutdown = mkmacro::playback::shutdown(&mkmacro_runtime);
                 coordinate.lock().map_err(|_| "Coordinate controller unavailable".to_owned())?.shutdown()?;
                 coordinate_done.store(true, Ordering::Release);
                 if let Some(gesture) = gesture { gesture.shutdown_checked()?; }
-                Ok::<(), String>(())
+                macro_shutdown
             }).await;
-            if let Err(error) = stopped { tracing::warn!(%error, "Mouse Gestures teardown will be retried after the GPUI loop"); }
+            if let Err(error) = stopped { tracing::warn!(%error, "GPUI service teardown will be checked again after the event loop"); }
             for retiring in retiring_clipboard { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_timer { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
             for retiring in retiring_search { let _ = remove_and_wait_for_hash_window(cx, retiring).await; }
@@ -17859,6 +17866,8 @@ pub(crate) fn run_foundation_window(
         Ok(owner) => (Some(owner), None), Err(error) => (None, Some(error)),
     };
     let gesture_owner_for_run = gesture_lifetime.clone();
+    let mkmacro_runtime_lifetime: mkmacro::playback::Lifetime = Default::default();
+    let mkmacro_runtime_for_run = mkmacro_runtime_lifetime.clone();
     let gesture_wake_for_run = gesture_wake.clone();
     let timer_wake = Arc::new(HashWakeSignal::default());
     let todo_wake = Arc::new(HashWakeSignal::default());
@@ -18319,6 +18328,7 @@ pub(crate) fn run_foundation_window(
                 file_search_retiring: Vec::new(),
                 mkmacro: None,
                 mkmacro_store: None,
+                mkmacro_playback: mkmacro::playback::Owner::new(mkmacro_runtime_for_run.clone()),
                 mkmacro_popup: None,
                 mkmacro_retiring: Vec::new(),
                 mkmacro_children: Default::default(),
@@ -20448,6 +20458,8 @@ pub(crate) fn run_foundation_window(
             .shutdown()
     };
     let gesture_shutdown_result = gesture_lifetime.as_ref().map_or(Ok(()), |owner| owner.shutdown_checked());
+    let mkmacro_shutdown_result = mkmacro::playback::shutdown(&mkmacro_runtime_lifetime);
+    if let Err(error) = &mkmacro_shutdown_result { tracing::error!(%error, "MkMacro runtime shutdown failed"); }
     if let Err(error) = &gesture_shutdown_result { tracing::error!(%error, "Mouse Gestures shutdown failed"); }
     if let Err(error) = &coordinate_shutdown_result {
         if restart_exit.is_none() {
@@ -20499,6 +20511,7 @@ pub(crate) fn run_foundation_window(
         ));
     }
     if let Err(error) = gesture_shutdown_result { return Err(format!("Mouse Gestures shutdown failed: {error}")); }
+    if let Err(error) = mkmacro_shutdown_result { return Err(format!("MkMacro runtime shutdown failed: {error}")); }
     if let Some(error) = restart_failure_after_run.borrow_mut().take() {
         return Err(error);
     }
