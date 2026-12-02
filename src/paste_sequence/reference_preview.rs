@@ -19,6 +19,7 @@ pub enum ReferencePreview {
 
 /// Frozen output for the editor that requested Preview.
 pub struct ReferencePreviewReady {
+    pub playback: Option<super::explicit_playback::ExplicitPlaybackReady>,
     pub mode: PlaybackMode,
     pub delay_ms: u32,
     pub target_label: String,
@@ -280,6 +281,7 @@ fn project_ready(
         })
         .collect::<Result<_, _>>()?;
     Ok(ReferencePreviewReady {
+        playback: Some(super::explicit_playback::ExplicitPlaybackReady::from_prepared(run)),
         mode: preview.mode,
         delay_ms: preview.delay_ms,
         target_label: preview.target_label,

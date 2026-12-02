@@ -1,0 +1,548 @@
+use super::*;
+use multi_launcher::paste_sequence::explicit_playback::{
+    ExplicitPlayback, ExplicitPlaybackReady, ExplicitPlaybackSnapshot, ExplicitPlaybackStatus,
+    ExplicitRunReceipt, ExplicitStart,
+};
+use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, time::Instant};
+
+pub(in crate::gpui_frontend) struct Playback {
+    engine: Rc<RefCell<ExplicitPlayback>>,
+    snapshot: ExplicitPlaybackSnapshot,
+    receipt: Option<ExplicitRunReceipt>,
+    generation: u64,
+    busy: bool,
+    retired: bool,
+    queued: EffectQueue,
+    pending_cancel: Option<ExplicitRunReceipt>,
+    wake: Option<Task<()>>,
+    error: Option<&'static str>,
+}
+
+impl Default for Playback {
+    fn default() -> Self {
+        let engine = ExplicitPlayback::default();
+        Self {
+            snapshot: engine.snapshot(),
+            engine: Rc::new(RefCell::new(engine)),
+            receipt: None,
+            generation: 0,
+            busy: false,
+            retired: false,
+            queued: EffectQueue::default(),
+            pending_cancel: None,
+            wake: None,
+            error: None,
+        }
+    }
+}
+
+impl Playback {
+    pub(in crate::gpui_frontend) fn retire(&mut self) {
+        self.retired = true;
+        self.queued.revoke();
+        self.wake.take();
+        if let Some(receipt) = self.receipt.take() {
+            if let Ok(mut engine) = self.engine.try_borrow_mut() {
+                engine.cancel(&receipt, Instant::now());
+            }
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn busy(&self) -> bool {
+        self.busy
+    }
+
+    fn can_start(&self) -> bool {
+        !self.retired && !self.busy && !self.snapshot.pending
+    }
+
+    fn can_control(&self, control: Control) -> bool {
+        !self.retired && self.receipt.is_some() && match control {
+            Control::Next => !self.busy && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
+            Control::Cancel => self.pending_cancel.is_none()
+                && matches!(self.snapshot.status, ExplicitPlaybackStatus::Running
+                    | ExplicitPlaybackStatus::AwaitAdvance | ExplicitPlaybackStatus::AwaitTarget),
+            Control::Tick => !self.busy && self.snapshot.pending,
+        }
+    }
+
+    pub(super) fn blocks_editor_cancel(&self) -> bool {
+        self.busy && !self.can_control(Control::Cancel)
+    }
+}
+
+#[derive(Default)]
+struct EffectQueue(Option<Arc<()>>);
+
+impl EffectQueue {
+    fn reserve(&mut self) -> Arc<()> {
+        let lease = Arc::new(());
+        self.0 = Some(lease.clone());
+        lease
+    }
+
+    fn claim(&mut self, lease: &Arc<()>) -> bool {
+        if self.0.as_ref().is_some_and(|current| Arc::ptr_eq(current, lease)) {
+            self.0.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn revoke(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Control {
+    Next,
+    Cancel,
+    Tick,
+}
+
+#[derive(Clone)]
+pub(in crate::gpui_frontend) struct HideRequest {
+    pub(in crate::gpui_frontend) revision: u64,
+    pub(in crate::gpui_frontend) was_visible: bool,
+    pub(in crate::gpui_frontend) root: NativeWindow,
+    pub(in crate::gpui_frontend) source: NativeWindow,
+    pub(in crate::gpui_frontend) popup: Option<NativeWindow>,
+    receipt: ExplicitRunReceipt,
+    mount: utility_mount::MountReceipt,
+    ready: Arc<()>,
+    editor: EntityId,
+    host: WindowId,
+}
+
+impl HideRequest {
+    pub(in crate::gpui_frontend) fn edge_current(
+        &self, revision: u64, visible: bool, newer_pending: bool,
+    ) -> bool {
+        hide_edge_current(self.revision, self.was_visible, revision, visible, newer_pending)
+            && self.mount.is_current()
+    }
+
+    pub(in crate::gpui_frontend) fn foreground_current(&self) -> bool {
+        native_window_is_valid(self.root)
+            && native_window_is_valid(self.source)
+            && current_foreground_identity() == Some(self.source.identity)
+    }
+}
+
+fn hide_edge_current(
+    requested: u64, was_visible: bool, current: u64, visible: bool, superseded: bool,
+) -> bool {
+    requested == current && was_visible == visible && !superseded
+}
+
+fn supported(mode: PlaybackMode) -> bool {
+    matches!(mode, PlaybackMode::Automatic | PlaybackMode::ManualAdvance)
+}
+
+pub(super) fn same_ready(preview: &preview::DraftPreview, expected: &Arc<()>) -> bool {
+    matches!(preview, preview::DraftPreview::Ready { identity, .. } if Arc::ptr_eq(identity, expected))
+}
+
+impl PasteSequencesView {
+    pub(super) fn playback_generation(&self, cx: &App) -> Option<u64> {
+        self.root.upgrade().map(|root| root.read(cx).paste_playback.generation)
+    }
+
+    pub(super) fn playback_controls(&self, cx: &App) -> (bool, bool, bool, String) {
+        let Some(root) = self.root.upgrade() else {
+            return (false, false, false, self.preview.run_status().into());
+        };
+        let state = root.read(cx);
+        let runtime = &state.paste_playback;
+        let ready = match &self.preview {
+            preview::DraftPreview::Ready { content, .. } => content.playback.as_ref(),
+            _ => None,
+        };
+        let can_start = state.native_window.is_some() && runtime.can_start()
+            && ready.is_some_and(|run| supported(run.mode()));
+        let status = match runtime.snapshot.status {
+            ExplicitPlaybackStatus::Idle => self.preview.run_status().into(),
+            ExplicitPlaybackStatus::Completed | ExplicitPlaybackStatus::Cancelled
+                | ExplicitPlaybackStatus::Failed(_) if ready.is_some() && !runtime.snapshot.pending =>
+                self.preview.run_status().into(),
+            ExplicitPlaybackStatus::Running => "Run status: Running".into(),
+            ExplicitPlaybackStatus::AwaitAdvance => "Run status: Waiting for Next".into(),
+            ExplicitPlaybackStatus::AwaitTarget => "Run status: Waiting for an eligible foreground application".into(),
+            ExplicitPlaybackStatus::Cancelled => "Run status: Cancelled".into(),
+            ExplicitPlaybackStatus::Completed => "Run status: Completed".into(),
+            ExplicitPlaybackStatus::Failed(error) => format!("Run status: {error}"),
+        };
+        let mut status: String = status;
+        if let Some((step, count)) = runtime.snapshot.step {
+            status.push_str(&format!(" · Step {step} of {count}"));
+        }
+        if let Some(error) = runtime.error {
+            status.push_str(&format!(" · {error}"));
+        }
+        (can_start, runtime.can_control(Control::Next), runtime.can_control(Control::Cancel), status)
+    }
+
+    pub(super) fn start_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_blocked() {
+            return;
+        }
+        self.reconcile_preview(cx);
+        let mount = self.receipt();
+        let Some(source) = self.native.filter(|source| native_window_is_valid(*source)
+            && current_foreground_identity() == Some(source.identity)) else { return; };
+        let preview::DraftPreview::Ready { content, identity, .. } = &mut self.preview else { return; };
+        if !content.playback.as_ref().is_some_and(|run| supported(run.mode())) {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else { return; };
+        let host = window.window_handle().window_id();
+        let editor = cx.weak_entity();
+        let current = cx.entity().entity_id();
+        let ready = content.playback.take().expect("checked Ready token");
+        if let Some(ready) = root.update(cx, |root, cx| {
+            root.start_explicit_paste(ready, identity.clone(), editor, current, mount, host, source, cx)
+        }) {
+            content.playback = Some(ready);
+        }
+    }
+
+    pub(super) fn control_playback(&self, control: Control, cx: &mut Context<Self>) {
+        let Some(root) = self.root.upgrade() else { return; };
+        let source = if matches!(control, Control::Next) {
+            let Some(source) = self.native.filter(|source| native_window_is_valid(*source)
+                && current_foreground_identity() == Some(source.identity)) else { return; };
+            Some((source, self.receipt(), self.host.window_id()))
+        } else {
+            None
+        };
+        let current = cx.entity().entity_id();
+        root.update(cx, |root, cx| {
+            if root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == current) {
+                root.control_explicit_paste(control, source, cx);
+            }
+        });
+    }
+}
+
+impl RootWindow {
+    pub(in crate::gpui_frontend) fn paste_hide_current(&self, request: &HideRequest, cx: &App) -> bool {
+        if self.native_window != Some(request.root)
+            || self.restart_admission.is_fenced()
+            || self.paste_playback.retired
+            || self.paste_playback.receipt.as_ref() != Some(&request.receipt)
+            || !self.paste_playback.can_control(Control::Cancel)
+            || self.paste_sequences_popup.as_ref().and_then(|popup| popup.native) != request.popup
+        {
+            return false;
+        }
+        self.paste_sequences.as_ref().is_some_and(|editor| {
+            let view = editor.read(cx);
+            editor.entity_id() == request.editor
+                && view.mounted(request.host, request.popup.is_some())
+                && view.mount.matches(&request.mount)
+                && view.native == Some(request.source)
+                && !view.rehosting
+                && !view.draft_blocked()
+                && same_ready(&view.preview, &request.ready)
+        })
+    }
+
+    pub(in crate::gpui_frontend) fn settle_paste_hide(
+        &mut self, request: &HideRequest, cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.paste_hide_current(request, cx) {
+            return false;
+        }
+        let Some(editor) = self.paste_sequences.clone() else { return false; };
+        editor.update(cx, |view, cx| {
+            view.open = false;
+            view.suspended = true;
+            cx.notify();
+        });
+        cx.notify();
+        true
+    }
+
+    fn refresh_explicit_paste(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.paste_sequences {
+            // The caller can already hold the editor entity during admission.
+            let view = view.clone();
+            cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
+        }
+        cx.notify();
+    }
+
+    fn start_explicit_paste(
+        &mut self,
+        ready: ExplicitPlaybackReady,
+        identity: Arc<()>,
+        editor: WeakEntity<PasteSequencesView>,
+        current: EntityId,
+        mount: utility_mount::MountReceipt,
+        host: WindowId,
+        source: NativeWindow,
+        cx: &mut Context<Self>,
+    ) -> Option<ExplicitPlaybackReady> {
+        let Some(native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
+            return Some(ready);
+        };
+        let Some(hwnd) = NonZeroUsize::new(native.identity.hwnd) else { return Some(ready); };
+        if !self.paste_playback.can_start()
+            || !self.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == current)
+        {
+            return Some(ready);
+        }
+        let Some(permit) = self.restart_admission.admit() else { return Some(ready); };
+        self.paste_playback.busy = true;
+        self.paste_playback.error = None;
+        self.paste_playback.wake.take();
+        let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
+        let settings_path = self.settings_path.clone();
+        let engine = self.paste_playback.engine.clone();
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let keep = cx.background_executor().spawn(async move {
+                multi_launcher::settings::Settings::load(&settings_path)
+                    .map(|settings| settings.paste_sequence.keep_dialog_visible_during_playback)
+            }).await;
+            let live = root.update(cx, |root, cx| {
+                root.native_window == Some(native)
+                    && !root.paste_playback.retired
+                    && !root.restart_admission.is_fenced()
+                    && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
+                    && root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == current)
+                    && editor.upgrade().is_some_and(|editor| {
+                        let view = editor.read(cx);
+                        view.mounted(host, view.popout) && view.mount.matches(&mount)
+                            && same_ready(&view.preview, &identity)
+                            && !view.rehosting && !view.draft_blocked()
+                    })
+            }).unwrap_or(false)
+                && native_window_is_valid(native)
+                && native_window_is_valid(source)
+                && current_foreground_identity() == Some(source.identity);
+            let outcome = if live && keep.is_ok() {
+                engine.borrow_mut().start(ready, hwnd)
+            } else {
+                ExplicitStart::Rejected {
+                    ready,
+                    message: if keep.is_err() { "Playback Settings could not be read." }
+                    else { "The Paste Sequences editor changed before Start." },
+                }
+            };
+            let snapshot = engine.borrow().snapshot();
+            let _ = root.update(cx, |root, cx| {
+                let mut hide = None;
+                root.paste_playback.busy = false;
+                if root.paste_playback.retired {
+                    if let ExplicitStart::Accepted { receipt, .. } = outcome {
+                        engine.borrow_mut().cancel(&receipt, Instant::now());
+                    }
+                    return;
+                }
+                root.paste_playback.snapshot = snapshot;
+                match outcome {
+                    ExplicitStart::Accepted { receipt, first_effect } => {
+                        root.paste_playback.receipt = Some(receipt.clone());
+                        root.paste_playback.generation = root.paste_playback.generation.wrapping_add(1);
+                        if first_effect.is_ok() && matches!(keep, Ok(false)) {
+                            hide = Some(HideRequest {
+                                revision,
+                                was_visible: root.root_visibility.visible.load(Ordering::Acquire),
+                                root: native,
+                                source,
+                                popup: root.paste_sequences_popup.as_ref().and_then(|popup| popup.native),
+                                receipt,
+                                mount: mount.clone(),
+                                ready: identity.clone(),
+                                editor: current,
+                                host,
+                            });
+                        }
+                    }
+                    ExplicitStart::Rejected { ready, message } => {
+                        root.paste_playback.error = Some(message);
+                        let _ = editor.update(cx, |view, cx| {
+                            if view.open && same_ready(&view.preview, &identity) {
+                                if let preview::DraftPreview::Ready { content, .. } = &mut view.preview {
+                                    if content.playback.is_none() { content.playback = Some(ready); }
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                    ExplicitStart::Failed(error) => root.paste_playback.error = Some(error),
+                }
+                root.refresh_explicit_paste(cx);
+                root.schedule_explicit_paste(cx);
+                if let Some(hide) = hide.filter(|hide| root.paste_hide_current(hide, cx)
+                    && hide.foreground_current())
+                {
+                    root.root_visibility.queue_visible(RootVisibilityRequest::HideAfterPaste(hide));
+                }
+            });
+        }).detach();
+        None
+    }
+
+    fn control_explicit_paste(
+        &mut self,
+        control: Control,
+        source: Option<(NativeWindow, utility_mount::MountReceipt, WindowId)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.paste_playback.can_control(control) {
+            return;
+        }
+        let Some(receipt) = self.paste_playback.receipt.clone() else { return; };
+        if matches!(control, Control::Cancel) {
+            self.paste_playback.wake.take();
+            if self.paste_playback.queued.revoke() {
+                self.paste_playback.busy = false;
+            }
+            let snapshot = self.paste_playback.engine.try_borrow_mut().ok().map(|mut engine| {
+                engine.cancel(&receipt, Instant::now());
+                engine.snapshot()
+            });
+            let Some(snapshot) = snapshot else {
+                self.paste_playback.pending_cancel = Some(receipt);
+                self.refresh_explicit_paste(cx);
+                return;
+            };
+            self.paste_playback.snapshot = snapshot;
+            self.paste_playback.error = None;
+            self.refresh_explicit_paste(cx);
+            self.schedule_explicit_paste(cx);
+            return;
+        }
+        let Some(native) = self.native_window else { return; };
+        let Some(hwnd) = NonZeroUsize::new(native.identity.hwnd) else { return; };
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        self.paste_playback.busy = true;
+        let lease = self.paste_playback.queued.reserve();
+        self.paste_playback.wake.take();
+        self.paste_playback.error = None;
+        let engine = self.paste_playback.engine.clone();
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            let admission = root.update(cx, |root, cx| {
+                if !root.paste_playback.queued.claim(&lease) {
+                    return None;
+                }
+                let live = root.native_window == Some(native)
+                    && !root.paste_playback.retired
+                    && root.paste_playback.receipt.as_ref() == Some(&receipt)
+                    && !root.restart_admission.is_fenced();
+                let source_current = source.as_ref().is_none_or(|(source, mount, host)| {
+                    root.paste_sequences.as_ref().is_some_and(|view| {
+                        let view = view.read(cx);
+                        view.mounted(*host, view.popout) && view.mount.matches(mount)
+                            && view.native == Some(*source) && !view.rehosting
+                            && !view.draft_blocked()
+                    })
+                });
+                Some((live, source_current))
+            }).ok().flatten();
+            let Some((live, source_current)) = admission else { return; };
+            let live = live && native_window_is_valid(native);
+            let source_current = source_current && source.as_ref().is_none_or(|(source, _, _)| {
+                native_window_is_valid(*source) && current_foreground_identity() == Some(source.identity)
+            });
+            let error = if live && source_current {
+                let mut engine = engine.borrow_mut();
+                match control {
+                    Control::Next => engine.next(&receipt, hwnd).err(),
+                    Control::Tick => { engine.tick(&receipt, hwnd); None }
+                    Control::Cancel => unreachable!(),
+                }
+            } else if live {
+                Some("The editor lost focus before Next.")
+            } else {
+                let mut engine = engine.borrow_mut();
+                engine.cancel(&receipt, Instant::now());
+                // Cancellation and terminal cleanup never use the native platform.
+                engine.tick(&receipt, hwnd);
+                Some("The launcher window is unavailable for playback.")
+            };
+            let _ = root.update(cx, |root, cx| {
+                let mut engine = engine.borrow_mut();
+                if root.paste_playback.pending_cancel.as_ref() == Some(&receipt)
+                    || root.paste_playback.retired
+                {
+                    root.paste_playback.pending_cancel = None;
+                    engine.cancel(&receipt, Instant::now());
+                }
+                root.paste_playback.snapshot = engine.snapshot();
+                drop(engine);
+                root.paste_playback.busy = false;
+                root.paste_playback.error = error;
+                root.refresh_explicit_paste(cx);
+                if !root.paste_playback.retired { root.schedule_explicit_paste(cx); }
+            });
+        }).detach();
+    }
+
+    fn schedule_explicit_paste(&mut self, cx: &mut Context<Self>) {
+        self.paste_playback.wake.take();
+        let Some(receipt) = self.paste_playback.receipt.clone() else { return; };
+        let Some(delay) = self.paste_playback.engine.borrow().next_wake_after(&receipt, Instant::now())
+        else { return; };
+        self.paste_playback.wake = Some(cx.spawn(async move |root, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = root.update(cx, |root, cx| {
+                if root.paste_playback.receipt.as_ref() == Some(&receipt) {
+                    if let Some(wake) = root.paste_playback.wake.take() { wake.detach(); }
+                    root.control_explicit_paste(Control::Tick, None, cx);
+                }
+            });
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hide_edge_current, supported, Control, EffectQueue, Playback};
+    use multi_launcher::paste_sequence::PlaybackMode;
+    use multi_launcher::paste_sequence::explicit_playback::ExplicitPlaybackStatus;
+
+    #[test]
+    fn paste_runtime_controls_distinguish_unsupported_and_retired_states() {
+        assert!(supported(PlaybackMode::Automatic));
+        assert!(supported(PlaybackMode::ManualAdvance));
+        assert!(!supported(PlaybackMode::PasteToAdvance));
+
+        let mut playback = Playback::default();
+        assert!(playback.can_start());
+        playback.snapshot.status = ExplicitPlaybackStatus::Completed;
+        playback.snapshot.pending = true;
+        assert!(!playback.can_start());
+        assert!(!playback.can_control(Control::Next));
+        playback.snapshot.pending = false;
+        assert!(playback.can_start());
+        playback.retire();
+        assert!(!playback.can_start());
+    }
+
+    #[test]
+    fn paste_runtime_cancel_revokes_queued_tick_before_effect() {
+        let mut queue = EffectQueue::default();
+        let queued_tick = queue.reserve();
+        assert!(queue.revoke());
+        assert!(!queue.claim(&queued_tick));
+        let replacement = queue.reserve();
+        assert!(!queue.claim(&queued_tick));
+        assert!(queue.claim(&replacement));
+        assert!(!queue.claim(&replacement));
+    }
+
+    #[test]
+    fn paste_runtime_suspend_requires_current_visibility_edge() {
+        assert!(hide_edge_current(7, true, 7, true, false));
+        assert!(hide_edge_current(7, false, 7, false, false));
+        assert!(!hide_edge_current(7, true, 8, true, false));
+        assert!(!hide_edge_current(7, true, 7, false, false));
+        assert!(!hide_edge_current(7, true, 7, true, true));
+    }
+}

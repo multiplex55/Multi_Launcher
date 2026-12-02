@@ -9,6 +9,7 @@ use multi_launcher::paste_sequence::{
 mod floating;
 mod picker_view;
 mod preview;
+pub(super) mod runtime;
 mod prompt_view;
 mod source_picker;
 mod transfer;
@@ -223,6 +224,7 @@ pub(super) struct PasteSequencesView {
     owner: utility_mount::MountOwner,
     mount: utility_mount::MountReceipt,
     pub(super) open: bool,
+    suspended: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
     focus: FocusHandle,
@@ -274,6 +276,7 @@ impl PasteSequencesView {
             owner,
             mount,
             open: true,
+            suspended: false,
             popout: false,
             rehosting: false,
             focus: cx.focus_handle(),
@@ -347,6 +350,7 @@ impl PasteSequencesView {
     }
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.suspended = false;
         self.invocation.take();
         self.preview.clear();
         self.picker.take();
@@ -578,6 +582,14 @@ impl RootWindow {
             let activated = cx
                 .background_executor()
                 .spawn(async move {
+                    if !worker_mount.is_current()
+                        || admission.is_fenced()
+                        || !json_utility::native_host_current(&visibility, revision, Some(root_native), false)
+                        || current_foreground_identity() != Some(root_native.identity)
+                        || set_native_window_visible(native, true).is_err()
+                    {
+                        return false;
+                    }
                     activate_for_secondary_window_if(
                         &epoch,
                         command_epoch,
@@ -616,6 +628,13 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(view) = self.paste_sequences.clone().filter(|view| view.read(cx).suspended) {
+            view.update(cx, |view, cx| {
+                view.suspended = false;
+                view.open = true;
+                cx.notify();
+            });
+        }
         if self
             .paste_sequences
             .as_ref()
@@ -762,6 +781,9 @@ enum EditorIntent {
     Save,
     Cancel,
     Rehost,
+    Start,
+    Next,
+    CancelRun,
 }
 
 impl PasteSequencesView {
@@ -774,11 +796,12 @@ impl PasteSequencesView {
         self.picker.is_some() || self.prompt.is_some() || self.preview.preparing()
     }
 
-    fn intent_blocked(&self, intent: EditorIntent) -> bool {
+    fn intent_blocked(&self, intent: EditorIntent, cx: &App) -> bool {
         match intent {
             EditorIntent::Rehost => self.rehost_blocked(),
             EditorIntent::Pick(_) => self.prompt.is_some() || self.preview.preparing(),
-            EditorIntent::Cancel => self.prompt.is_some(),
+            EditorIntent::Cancel => self.prompt.is_some() || self.root.upgrade()
+                .is_some_and(|root| root.read(cx).paste_playback.blocks_editor_cancel()),
             _ => self.draft_blocked(),
         }
     }
@@ -815,7 +838,7 @@ impl PasteSequencesView {
     }
 
     fn apply_intent(&mut self, intent: EditorIntent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.intent_blocked(intent) {
+        if self.intent_blocked(intent, cx) {
             return;
         }
         match intent {
@@ -877,7 +900,13 @@ impl PasteSequencesView {
             EditorIntent::ConfirmRemove(_) => {}
             EditorIntent::Preview => self.preview_current(window, cx),
             EditorIntent::Save => self.commit(None, cx),
-            EditorIntent::Cancel => self.close(window, cx),
+            EditorIntent::Cancel => {
+                self.control_playback(runtime::Control::Cancel, cx);
+                self.close(window, cx);
+            }
+            EditorIntent::Start => self.start_playback(window, cx),
+            EditorIntent::Next => self.control_playback(runtime::Control::Next, cx),
+            EditorIntent::CancelRun => self.control_playback(runtime::Control::Cancel, cx),
             EditorIntent::Rehost => {
                 self.restore_focus = window.focused(cx).filter(|focus| {
                     self.draft.name.focus_handle(cx) == *focus
@@ -902,12 +931,22 @@ impl PasteSequencesView {
     ) -> AnyElement {
         let receipt = self.receipt();
         let draft = self.draft.name.entity_id();
+        let run = matches!(intent, EditorIntent::Next | EditorIntent::CancelRun)
+            .then(|| self.playback_generation(cx));
+        let ready = match (&self.preview, intent) {
+            (preview::DraftPreview::Ready { identity, .. }, EditorIntent::Start) =>
+                Some(identity.clone()),
+            _ => None,
+        };
         Button::new(id)
             .label(label)
             .tab_stop(true)
-            .disabled(disabled || self.busy() || self.rehosting || self.intent_blocked(intent))
+            .disabled(disabled || self.busy() || self.rehosting || self.intent_blocked(intent, cx))
             .on_click(cx.listener(move |view, _, window, cx| {
-                if view.live(&receipt, window) && view.draft.name.entity_id() == draft {
+                if view.live(&receipt, window) && view.draft.name.entity_id() == draft
+                    && run.is_none_or(|run| view.playback_generation(cx) == run)
+                    && ready.as_ref().is_none_or(|ready| runtime::same_ready(&view.preview, ready))
+                {
                     view.apply_intent(intent, window, cx);
                 }
             }))
@@ -1244,6 +1283,10 @@ impl PasteSequencesView {
             EditorIntent::Save,
             cx,
         );
+        let (can_start, can_next, can_cancel, run_status) = self.playback_controls(cx);
+        let start = self.button("paste-start", "Start", !can_start, EditorIntent::Start, cx);
+        let next = self.button("paste-next", "Next", !can_next, EditorIntent::Next, cx);
+        let cancel_run = self.button("paste-cancel-run", "Cancel Run", !can_cancel, EditorIntent::CancelRun, cx);
         let cancel = self.button(
             "paste-cancel-editor",
             "Cancel Editor",
@@ -1264,11 +1307,11 @@ impl PasteSequencesView {
                     .child(save)
                     .into_any_element(),
             )
-            .child(div().flex().child(cancel).into_any_element())
+            .child(div().flex().gap_1().child(start).child(next).child(cancel_run).child(cancel).into_any_element())
             .child(Label::new(if self.prompt.is_some() {
-                "Run status: Preparing steps and prompts"
+                "Run status: Preparing steps and prompts".to_owned()
             } else {
-                self.preview.run_status()
+                run_status
             }))
             .children(self.preview.error().map(|message| Label::new(message.to_owned())))
             .children(

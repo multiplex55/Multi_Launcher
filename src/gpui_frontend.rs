@@ -2658,6 +2658,7 @@ struct RootWindow {
     hash_clipboard_operation: Option<HashClipboardOperation>,
     hash_clipboard_operation_counter: u64,
     paste_sequences: Option<Entity<paste_sequences::PasteSequencesView>>,
+    paste_playback: paste_sequences::runtime::Playback,
     file_search: Option<Entity<file_search::FileSearchView>>,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
@@ -8080,7 +8081,7 @@ impl RootWindow {
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The Folder Size window has no checked native handle.".to_owned()); }
         }
-        if self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Err(paste_sequences::WAIT.to_owned()); }
+        if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Err(paste_sequences::WAIT.to_owned()); }
         self.paste_sequences_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.paste_sequences_retiring.is_empty() { return Err("A previous Paste Sequences window has not retired.".to_owned()); }
         if let Some(popup) = &self.paste_sequences_popup {
@@ -13828,6 +13829,7 @@ impl RootWindow {
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
+        self.paste_playback.retire();
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.file_search { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = &self.regex_view { view.update(cx, |view, _| view.shutdown()); }
@@ -13982,7 +13984,7 @@ impl RootWindow {
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
-        if self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
+        if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
         if self.external_launch.auxiliary_effect_pending() || self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).host_effect_pending(cx)) { return Some(RootCloseBlocker::FileSearchEffect); }
         if self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::TempfileAlias); }
         if self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).pending) { return Some(RootCloseBlocker::TempfileSave); }
@@ -16488,6 +16490,7 @@ enum RootVisibilityRequest {
     DockCalculationPad(calculation_pad_host::DockReveal),
     FocusNote(note_editor_host::FocusReveal),
     HideAfterExternalLaunch(u64),
+    HideAfterPaste(paste_sequences::runtime::HideRequest),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
     HideAfterWindowClose(u64, ForegroundIdentity, ForegroundIdentity, Arc<str>),
     HideAfterClipboardUndo(u64, ForegroundIdentity, u64, Arc<str>, Arc<AtomicBool>, Option<FocusHandle>, Option<Arc<dyn Fn() -> bool + Send + Sync>>),
@@ -16987,6 +16990,7 @@ impl RootVisibilityRequest {
                 reveal.visibility_revision,
                 revision,
             ) && !newer_pending,
+            Self::HideAfterPaste(request) => request.edge_current(revision, visible, newer_pending),
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
                 | Self::HideAfterClipboardUndo(expected, _, _, _, _, _, _) => {
@@ -16996,7 +17000,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -17131,9 +17135,10 @@ impl RootVisibility {
             };
             let supersedes_dock = matches!(pending.as_ref(), Some(RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_)))
                 && matches!(&request, RootVisibilityRequest::HideAfterExternalLaunch(_)
+                    | RootVisibilityRequest::HideAfterPaste(_)
                     | RootVisibilityRequest::HideAfterWindowSwitch(_, _, _)
                     | RootVisibilityRequest::HideAfterWindowClose(_, _, _, _));
-            let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _)))
+            let dock_supersedes_undo = matches!(pending.as_ref(), Some(RootVisibilityRequest::HideAfterClipboardUndo(_, _, _, _, _, _, _) | RootVisibilityRequest::HideAfterPaste(_)))
                 && matches!(&request, RootVisibilityRequest::DockHash(_) | RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_));
             let supersedes_gesture = gesture_query::supersedes_pending_gesture(
                 pending.as_ref().and_then(RootVisibilityRequest::gesture).is_some(),
@@ -17278,6 +17283,10 @@ impl RootVisibility {
             RootVisibilityRequest::DockCalculationPad(_) => true,
             RootVisibilityRequest::FocusNote(_) => true,
             RootVisibilityRequest::HideAfterExternalLaunch(_) => false,
+            RootVisibilityRequest::HideAfterPaste(request) => {
+                if !request.foreground_current() { return None; }
+                false
+            }
             RootVisibilityRequest::HideAfterWindowClose(_, _, _, _) => false,
             RootVisibilityRequest::HideAfterClipboardUndo(_, root, _, _, lease, _, _) => {
                 if !lease.load(Ordering::Acquire) || current_foreground_identity() != Some(*root) { return None; }
@@ -17746,6 +17755,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
                     root.drain_file_preview_geometry(cx, true);
+                    root.paste_playback.retire();
                     if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
                     if let Some(view) = root.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -18039,6 +18049,7 @@ pub(crate) fn run_foundation_window(
                 hash_clipboard_operation: None,
                 hash_clipboard_operation_counter: 0,
                 paste_sequences: None,
+                paste_playback: Default::default(),
                 file_search: None,
                 folder_size_view: None,
                 file_lock_view: None,
@@ -19039,6 +19050,18 @@ pub(crate) fn run_foundation_window(
                                 && clipboard_undo_hide_is_current(*expected_root, current_foreground_identity(), *generation, root.launcher_results.generation, expected_query, root.query.read(cx).value().as_str(), lease.load(Ordering::Acquire))
                         }).unwrap_or(false)
                     });
+                    let paste_hide = requested_visible.as_ref().and_then(|request| match request {
+                        RootVisibilityRequest::HideAfterPaste(request) => Some(request.clone()),
+                        _ => None,
+                    });
+                    let paste_current = paste_hide.as_ref().is_none_or(|request| {
+                        request.root == native_window && request.foreground_current()
+                            && update_kit_window_content(root_window, &root_view, &mut *cx,
+                                |root, window, cx| {
+                                    !window.has_active_dialog(cx) && root.paste_hide_current(request, cx)
+                                },
+                            ).unwrap_or(false)
+                    });
                     let dock_reveal = requested_visible.as_ref().and_then(|request| match request {
                         RootVisibilityRequest::DockHash(reveal) => Some((reveal.gesture, Some(reveal.mount_generation), None)),
                         RootVisibilityRequest::DockUtility(kind, reveal) => Some((reveal.gesture, None, Some((reveal.mount.clone(), *kind)))),
@@ -19094,7 +19117,7 @@ pub(crate) fn run_foundation_window(
                                 && root.utility_dock_focus_available(window, app)
                         }).unwrap_or(false)
                     });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current {
+                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current {
                         None
                     } else {
                         requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
@@ -19105,6 +19128,7 @@ pub(crate) fn run_foundation_window(
                     focus_note_reveal = accepted_visible.is_some().then_some(focus_note_reveal).flatten();
                     let gesture_request = accepted_visible.is_some().then_some(gesture_request).flatten();
                     let switch_hide = accepted_visible.is_some().then_some(switch_hide).flatten();
+                    let paste_hide = accepted_visible.is_some().then_some(paste_hide).flatten();
                     let close_hide = if accepted_visible.is_some() {
                         requested_visible.as_ref().and_then(|request| match request {
                             RootVisibilityRequest::HideAfterWindowClose(_, root, target, query) => Some((*root, *target, Arc::clone(query))),
@@ -19246,7 +19270,7 @@ pub(crate) fn run_foundation_window(
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
                     let switch_hide_accepted = switch_hide.is_some();
-                    let guarded_hide = switch_hide_accepted || close_hide.is_some() || undo_hide.is_some();
+                    let guarded_hide = switch_hide_accepted || close_hide.is_some() || undo_hide.is_some() || paste_hide.is_some();
                     let query_window = update_kit_window_content(
                         root_window,
                         &root_view,
@@ -19582,7 +19606,7 @@ pub(crate) fn run_foundation_window(
                         }
                     };
                     if !reveal_current() {
-                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() { rollback_gesture(); } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) { turn.rollback(&visibility, revision); }
                         continue;
                     }
                     if !visibility.is_current(revision, desired_visible) {
@@ -19633,8 +19657,20 @@ pub(crate) fn run_foundation_window(
                             continue;
                         }
                     }
+                    if let Some(request) = &paste_hide {
+                        let current = !turn.pending() && request.foreground_current()
+                            && update_kit_window_content(root_window, &root_view, &mut *cx,
+                                |root, window, cx| {
+                                    !window.has_active_dialog(cx) && root.paste_hide_current(request, cx)
+                                },
+                            ).unwrap_or(false);
+                        if !current {
+                            if request.was_visible { visibility.revert_if_current(revision, false); }
+                            continue;
+                        }
+                    }
                     if !reveal_current() {
-                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() { rollback_gesture(); } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) { turn.rollback(&visibility, revision); }
                         continue;
                     }
                     if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
@@ -19646,11 +19682,33 @@ pub(crate) fn run_foundation_window(
                             settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible);
                         } else if checked_hotkey_reveal {
                             turn.rollback(&visibility, revision);
-                        } else {
+                        } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) {
                             visibility.revert_if_current(revision, desired_visible);
                         }
                         tracing::error!(%error, "could not change GPUI root window visibility");
                         continue;
+                    }
+                    if let Some(request) = &paste_hide {
+                        let current = turn.current() && !turn.pending() && visibility.is_current(revision, false)
+                            && root_view.update(&mut *cx, |root, cx| root.paste_hide_current(request, cx));
+                        let popup_hidden = current && request.popup.is_none_or(|popup| {
+                            set_native_window_visible(popup, false).is_ok()
+                        });
+                        let committed = popup_hidden && turn.current() && !turn.pending()
+                            && visibility.is_current(revision, false)
+                            && root_view.update(&mut *cx, |root, cx| root.settle_paste_hide(request, cx));
+                        if !committed {
+                            if current {
+                                if let Some(popup) = request.popup {
+                                    let _ = set_native_window_visible(popup, true);
+                                }
+                            }
+                            if request.was_visible && visibility.is_current(revision, false) {
+                                let _ = set_native_window_visible(native_window, true);
+                                visibility.revert_if_current(revision, false);
+                            }
+                            continue;
+                        }
                     }
                     if !turn.current() {
                         if checked_gesture_reveal { settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible); }

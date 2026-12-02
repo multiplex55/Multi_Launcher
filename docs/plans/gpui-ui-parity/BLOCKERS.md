@@ -1,6 +1,16 @@
 # Blockers
 
-Preparation has no unresolved blocker preventing delivery of these goals. Execution has not begun; unperformed Windows checks are pending work, not evidence of an inaccessible future environment.
+Independent implementation can continue. The current Windows environment leaves the following acceptance checks open.
+
+| Gate | Observed limitation | Capability needed |
+| --- | --- | --- |
+| P0.05 Explorer drag and drop | The controller rejects the drag when its destination hits the launcher HWND, including when the destination is within the captured Explorer bounds. No OLE drop was delivered. [Replay](VALIDATION_LOG.md#p005-windows-explorer-overlap-replay) | A physical Explorer-to-launcher drag with a disposable file. |
+| P0.12 Numpad | The controller replay established List/Grid navigation with its injected keypad form. Hardware behavior with Num Lock on and off remains unverified. [Replay](VALIDATION_LOG.md#g05-gpui-keypad-native-checkpoint) | A hardware keypad in both Num Lock states. |
+| P0.13 Launcher invocation and mixed DPI | The measured synthetic custom chord and checked cross-desktop invocation passed their scopes. The current host exposed one 2560 × 1440 display. [Readiness](DAILY_DRIVER_READINESS.md#current-readiness) | Physical default F2 and movement across displays with distinct DPI scaling. |
+| P0.18 Ordinary Mouse Gestures | Editor and settings work has Windows evidence. The gesture service excludes injected input from physical release admission. [Readiness](DAILY_DRIVER_READINESS.md#current-readiness) | A physical gesture press, movement and release with an owned target. |
+| P1.07 Paste Sequences | The Windows control replay verified both hosts through Ready. No isolated Windows clipboard session was established on this host. [Replay](evidence/visual/paste-sequences/README.md#gpui-explicit-playback-controls-replay) | An isolated Windows clipboard and owned input target for real publication, delivery and active suspension replay. |
+
+These gates keep their original scope. Continue the next eligible implementation and keep unperformed native checks out of maturity claims.
 
 When a real blocker occurs, record ID, goal/checkpoint/criteria, expected vs observed behavior, proof of cause vs hypotheses, attempts and new information, affected dependencies, safe independent work, smallest recovery action, required external capability/decision, partial-work location and linked AGENTS stall report.
 

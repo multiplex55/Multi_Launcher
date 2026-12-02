@@ -24,6 +24,7 @@ use std::sync::Mutex;
 
 pub mod admission;
 mod playback;
+pub mod explicit_playback;
 pub mod reference_preview;
 
 #[cfg(test)]
@@ -1041,6 +1042,7 @@ pub(crate) enum SequencePreflightError {
 
 /// Frozen presentation for a draft containing only authored literal text.
 pub struct LiteralSequencePreview {
+    pub playback: explicit_playback::ExplicitPlaybackReady,
     pub mode: PlaybackMode,
     pub delay_ms: u32,
     pub target_label: String,
@@ -1070,6 +1072,7 @@ pub fn preview_literal_sequence_draft(
         .collect::<Option<Vec<_>>>()
         .ok_or("A preview step is unavailable.")?;
     Ok(LiteralSequencePreview {
+        playback: explicit_playback::ExplicitPlaybackReady::from_prepared(prepared),
         mode: preview.mode,
         delay_ms: preview.delay_ms,
         target_label: preview.target_label,

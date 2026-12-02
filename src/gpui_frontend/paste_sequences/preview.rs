@@ -12,6 +12,7 @@ pub(super) enum DraftPreview {
         basis: SequenceDraft,
         content: ReferencePreviewReady,
         scroll: ScrollHandle,
+        identity: Arc<()>,
     },
     Preparing {
         token: Arc<()>,
@@ -30,6 +31,7 @@ impl DraftPreview {
             basis,
             content,
             scroll: ScrollHandle::new(),
+            identity: Arc::new(()),
         }
     }
 
@@ -64,7 +66,9 @@ impl DraftPreview {
 
     pub(super) fn run_status(&self) -> &'static str {
         match self {
-            Self::Ready { .. } => "Run status: Ready; no text has been pasted",
+            Self::Ready { content, .. } if content.playback.is_some() =>
+                "Run status: Ready; no text has been pasted",
+            Self::Ready { .. } => "Run status: Idle",
             Self::Idle | Self::Error(_) => "Run status: Idle",
             Self::Preparing { .. } => "Run status: Preparing steps and prompts",
         }
@@ -120,6 +124,7 @@ impl PasteSequencesView {
                 Ok(content) => DraftPreview::ready(
                     draft,
                     ReferencePreviewReady {
+                        playback: Some(content.playback),
                         mode: content.mode,
                         delay_ms: content.delay_ms,
                         target_label: content.target_label,
@@ -318,12 +323,14 @@ mod tests {
         let mut preview = DraftPreview::Ready {
             basis: draft.clone(),
             content: ReferencePreviewReady {
+                playback: None,
                 mode: PlaybackMode::Automatic,
                 delay_ms: 0,
                 target_label: String::new(),
                 steps: vec![ReferencePreviewStep::Literal("Before".into())],
             },
             scroll: ScrollHandle::new(),
+            identity: std::sync::Arc::new(()),
         };
 
         assert!(!preview.reconcile(Ok(draft.clone())));
