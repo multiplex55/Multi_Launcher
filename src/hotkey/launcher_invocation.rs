@@ -1291,6 +1291,7 @@ fn publish_route_handoff_before_wake(
 /// when radial menus are disabled.
 pub struct LauncherInvocationService {
     notices: std::sync::mpsc::Receiver<ServiceNotice>,
+    playback_shortcuts: Option<std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>>,
     #[cfg(all(windows, not(test)))]
     commands: std::sync::mpsc::Sender<(u64, ServiceCommand)>,
     #[cfg(all(windows, not(test)))]
@@ -1307,6 +1308,55 @@ pub struct LauncherInvocationService {
     invalid_commands: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(all(windows, not(test)))]
     lifecycle: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+struct PlaybackShortcutHook {
+    reducer: playback_shortcuts::PlaybackShortcutReducer,
+    bridge: std::sync::Arc<playback_shortcuts::PlaybackShortcutBridge>,
+    generation: playback_shortcuts::PlaybackShortcutGeneration,
+}
+
+#[cfg(any(all(windows, not(test)), test))]
+impl PlaybackShortcutHook {
+    fn retire(&mut self, reason: LifecycleCancellation, held: impl Fn(u32) -> bool) {
+        self.bridge.invalidate();
+        // An orderly stop still lets this observer drain accepted releases.
+        if reason != LifecycleCancellation::Shutdown && !reason.preserves_input_continuity() {
+            self.reducer.rebase_after_discontinuity(held);
+        }
+    }
+}
+
+#[cfg(any(all(windows, not(test)), test))]
+fn process_playback_input(
+    physical: &mut crate::paste_sequence::admission::PhysicalPasteReducer,
+    physical_bridge: &std::sync::Arc<crate::paste_sequence::admission::PasteAdmissionBridge>,
+    shortcut: Option<&mut PlaybackShortcutHook>,
+    event: KeyEvent,
+    foreground: Option<crate::paste_sequence::admission::PasteFocus>,
+    own_process: u32,
+    eligible_owner: bool,
+) -> bool {
+    use playback_shortcuts::ShortcutAdmission;
+
+    let shortcut_owned = shortcut.as_ref().is_some_and(|hook| hook.reducer.has_owned_cycle());
+    let paste_consumed = physical.process(
+        event, foreground, own_process, eligible_owner && !shortcut_owned, physical_bridge,
+    );
+    let admission = if !eligible_owner || paste_consumed {
+        ShortcutAdmission::None
+    } else if physical.has_owned_cycle() {
+        // A distinct Cancel is still meaningful while a paste key drains.
+        ShortcutAdmission::CancelOnly
+    } else {
+        ShortcutAdmission::All
+    };
+    let shortcut_consumed = shortcut.is_some_and(|hook| {
+        hook.reducer.process(
+            event, foreground, own_process, admission, hook.generation, &hook.bridge,
+        )
+    });
+    paste_consumed || shortcut_consumed
 }
 
 #[cfg(all(windows, not(test)))]
@@ -1402,7 +1452,41 @@ impl LauncherInvocationService {
         owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: std::sync::mpsc::Sender<()>,
     ) -> Result<Self, InvocationStartError> {
-        Self::start_inner(config, related, owner, wake, None)
+        Self::start_inner(config, related, owner, wake, None, None)
+    }
+
+    /// Start the existing passive observer with startup-validated playback
+    /// controls. Playback routes are never added to the stock related list.
+    pub fn start_playback_observer_checked(
+        config: InvocationConfig,
+        owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
+        wake: std::sync::mpsc::Sender<()>,
+        routes: Vec<playback_shortcuts::PlaybackShortcutRoute>,
+        route_generation: u64,
+    ) -> Result<Self, InvocationStartError> {
+        if config.launcher_enabled || !config.item_inputs.is_empty() {
+            return Err(InvocationStartError::Unavailable(
+                "Playback shortcuts require a passive invocation observer.".into(),
+            ));
+        }
+        let reducer = playback_shortcuts::PlaybackShortcutReducer::new(routes, |_| false)
+            .map_err(|error| InvocationStartError::Unavailable(error.into()))?;
+        let bridge = std::sync::Arc::new(playback_shortcuts::PlaybackShortcutBridge::new(
+            wake.clone(),
+        ));
+        let hook = PlaybackShortcutHook {
+            reducer,
+            bridge,
+            generation: playback_shortcuts::PlaybackShortcutGeneration {
+                observer: 0,
+                routes: route_generation,
+            },
+        };
+        Self::start_inner(config, Vec::new(), owner, wake, None, Some(hook))
+    }
+
+    pub fn playback_shortcuts(&self) -> Option<&playback_shortcuts::PlaybackShortcutBridge> {
+        self.playback_shortcuts.as_deref()
     }
 
     pub fn start_with_recording_stop_bridge(
@@ -1412,7 +1496,7 @@ impl LauncherInvocationService {
         wake: std::sync::mpsc::Sender<()>,
         bridge: std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>,
     ) -> Result<Self, String> {
-        Self::start_inner(config, related, owner, wake, Some(bridge))
+        Self::start_inner(config, related, owner, wake, Some(bridge), None)
             .map_err(InvocationStartError::into_message)
     }
 
@@ -1422,15 +1506,18 @@ impl LauncherInvocationService {
         owner: std::sync::Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: std::sync::mpsc::Sender<()>,
         recording_stop_bridge: Option<std::sync::Arc<crate::recording::RecordingStopHotkeyBridge>>,
+        playback_shortcuts: Option<PlaybackShortcutHook>,
     ) -> Result<Self, InvocationStartError> {
         crate::paste_sequence::admission::physical_paste_bridge().install_wake(wake.clone());
         #[cfg(all(windows, not(test)))]
         {
-            native_service::start(config, related, owner, wake, recording_stop_bridge)
+            native_service::start(
+                config, related, owner, wake, recording_stop_bridge, playback_shortcuts,
+            )
         }
         #[cfg(any(not(windows), test))]
         {
-            let _ = (config, related, owner, wake, recording_stop_bridge);
+            let _ = (config, related, owner, wake, recording_stop_bridge, playback_shortcuts);
             Err(InvocationStartError::Unavailable(
                 "shared launcher invocation requires the Windows native backend".into(),
             ))
@@ -1457,6 +1544,9 @@ impl LauncherInvocationService {
         reason: LifecycleCancellation,
     ) -> Result<RouteHandoff, String> {
         crate::paste_sequence::admission::physical_paste_bridge().suspend_route_policy();
+        if let Some(bridge) = self.playback_shortcuts() {
+            bridge.invalidate();
+        }
         let (policy_acknowledge, policy_applied) = std::sync::mpsc::sync_channel(1);
         let (acknowledge, completion) = std::sync::mpsc::sync_channel(1);
         #[cfg(all(windows, not(test)))]
@@ -1555,6 +1645,9 @@ impl LauncherInvocationService {
     }
 
     pub fn stop_checked(&mut self) -> Result<(), String> {
+        if let Some(bridge) = self.playback_shortcuts() {
+            bridge.invalidate();
+        }
         crate::paste_sequence::admission::physical_paste_bridge().observer_live(false);
         #[cfg(all(windows, not(test)))]
         {
@@ -1831,6 +1924,7 @@ mod native_service {
     }
     struct State {
         physical_paste: crate::paste_sequence::admission::PhysicalPasteReducer,
+        playback_shortcuts: Option<PlaybackShortcutHook>,
         adapter: LauncherInvocationAdapter,
         owner: Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         recording_stop_bridge: Option<Arc<crate::recording::RecordingStopHotkeyBridge>>,
@@ -1879,13 +1973,28 @@ mod native_service {
     }
     fn has_owned_input(state: &State) -> bool {
         state.physical_paste.has_owned_cycle()
+            || has_owned_playback_shortcut(state)
             || state.adapter.has_owned_cycle()
             || state.escape.owned_provenance.is_some()
             || state.direct_owned.is_some()
             || state.item_owned.is_some()
     }
+    fn has_owned_playback_shortcut(state: &State) -> bool {
+        state
+            .playback_shortcuts
+            .as_ref()
+            .is_some_and(|hook| hook.reducer.has_owned_cycle())
+    }
+    fn key_held(vk: u32) -> bool {
+        // This sample only blocks already-held keys at baseline. Dispatch
+        // comes exclusively from classified low-level hook edges.
+        unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) < 0 }
+    }
     fn cancel_lifecycle(state: &mut State, reason: LifecycleCancellation) -> Vec<InvocationIntent> {
         crate::paste_sequence::admission::physical_paste_bridge().invalidate();
+        if let Some(hook) = &mut state.playback_shortcuts {
+            hook.retire(reason, key_held);
+        }
         state
             .physical_paste
             .invalidate(reason.preserves_input_continuity());
@@ -1966,25 +2075,29 @@ mod native_service {
                     state.primary_down = transition != KeyTransition::Up
                 }
                 let provenance = classify_provenance(injected, data.dwExtraInfo);
-                let paste_consumed = state.physical_paste.process(
-                    KeyEvent {
-                        vk: data.vkCode,
-                        transition,
-                        at: state.epoch.elapsed().as_millis() as u64,
-                        provenance,
-                    },
-                    crate::paste_sequence::admission::foreground_focus(),
-                    std::process::id(),
-                    !state.shutdown_requested
-                        && state.active_frame.is_none()
-                        && !state.adapter.has_owned_cycle()
-                        && state.direct_owned.is_none()
-                        && state.item_owned.is_none()
-                        && state.escape.owned_provenance.is_none()
-                        && matches!((state.owner)(), PriorityOwner::Launcher),
+                let key_event = KeyEvent {
+                    vk: data.vkCode,
+                    transition,
+                    at: state.epoch.elapsed().as_millis() as u64,
+                    provenance,
+                };
+                let foreground = crate::paste_sequence::admission::foreground_focus();
+                let playback_allowed = !state.shutdown_requested
+                    && state.active_frame.is_none()
+                    && !state.adapter.has_owned_cycle()
+                    && state.direct_owned.is_none()
+                    && state.item_owned.is_none()
+                    && state.escape.owned_provenance.is_none()
+                    && matches!((state.owner)(), PriorityOwner::Launcher);
+                if process_playback_input(
+                    &mut state.physical_paste,
                     crate::paste_sequence::admission::physical_paste_bridge(),
-                );
-                if paste_consumed {
+                    state.playback_shortcuts.as_mut(),
+                    key_event,
+                    foreground,
+                    std::process::id(),
+                    playback_allowed,
+                ) {
                     acknowledge_handoffs_if_drained(state);
                     if state.shutdown_requested && !has_owned_input(state) {
                         unsafe { PostQuitMessage(0) };
@@ -2408,7 +2521,11 @@ mod native_service {
         owner: Arc<dyn Fn() -> PriorityOwner + Send + Sync>,
         wake: mpsc::Sender<()>,
         recording_stop_bridge: Option<Arc<crate::recording::RecordingStopHotkeyBridge>>,
+        playback_shortcuts: Option<PlaybackShortcutHook>,
     ) -> Result<LauncherInvocationService, InvocationStartError> {
+        let playback_bridge = playback_shortcuts
+            .as_ref()
+            .map(|hook| Arc::clone(&hook.bridge));
         let (tx, notices) = mpsc::channel();
         let (commands, command_rx) = mpsc::channel();
         let invalid_commands = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2481,6 +2598,7 @@ mod native_service {
                             crate::paste_sequence::admission::physical_baseline(),
                             crate::paste_sequence::admission::escape_baseline(),
                         ),
+                        playback_shortcuts,
                         adapter,
                         owner,
                         recording_stop_bridge,
@@ -2568,7 +2686,18 @@ mod native_service {
                             crate::paste_sequence::admission::escape_baseline(),
                         );
                 }
-                crate::paste_sequence::admission::physical_paste_bridge().observer_live(true);
+                let paste_bridge = crate::paste_sequence::admission::physical_paste_bridge();
+                paste_bridge.observer_live(true);
+                if let Ok(mut slot) = lock.lock()
+                    && let Some(hook) = slot
+                        .as_mut()
+                        .and_then(|state| state.playback_shortcuts.as_mut())
+                    && let Some(epoch) = paste_bridge.live_observer_epoch()
+                {
+                    hook.reducer.rebase_after_discontinuity(key_held);
+                    hook.generation.observer = epoch;
+                    hook.bridge.acknowledge(hook.generation);
+                }
                 acceptance_trace::emit(Event::HookServiceReady {
                     thread_id: id,
                     desktop: hook_thread_desktop(),
@@ -2870,6 +2999,7 @@ mod native_service {
         match setup_rx.recv_timeout(std::time::Duration::from_secs(2)) {
             Ok(Ok(thread_id)) => Ok(LauncherInvocationService {
                 notices,
+                playback_shortcuts: playback_bridge,
                 commands,
                 thread_id,
                 join: Some(join),

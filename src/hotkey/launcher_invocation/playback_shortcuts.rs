@@ -10,6 +10,23 @@ pub enum PlaybackShortcut {
     Cancel,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ShortcutAdmission {
+    None,
+    CancelOnly,
+    All,
+}
+
+impl ShortcutAdmission {
+    fn allows(self, shortcut: PlaybackShortcut) -> bool {
+        match self {
+            Self::None => false,
+            Self::CancelOnly => shortcut == PlaybackShortcut::Cancel,
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackShortcutRoute {
     pub shortcut: PlaybackShortcut,
@@ -35,14 +52,16 @@ pub struct PlaybackShortcutNotice {
     pub scope: PlaybackShortcutScope,
     pub shortcut: PlaybackShortcut,
     pub focus: PasteFocus,
+    edge: u64,
 }
 
 #[derive(Default)]
 struct Admission {
     generation: Option<PlaybackShortcutGeneration>,
     scope: Option<PlaybackShortcutScope>,
-    next_admitted: bool,
-    cancel_admitted: bool,
+    last_edge: u64,
+    next_edge: Option<u64>,
+    cancel_edge: Option<u64>,
     pending: Option<PlaybackShortcutNotice>,
 }
 
@@ -61,20 +80,28 @@ impl PlaybackShortcutBridge {
         }
     }
 
-    pub fn acknowledge(&self, generation: PlaybackShortcutGeneration) {
+    pub(super) fn acknowledge(&self, generation: PlaybackShortcutGeneration) {
         if let Ok(mut state) = self.state.lock()
             && state.generation != Some(generation)
         {
             *state = Admission {
                 generation: Some(generation),
+                last_edge: state.last_edge,
                 ..Admission::default()
             };
         }
     }
 
+    pub fn generation(&self) -> Option<PlaybackShortcutGeneration> {
+        self.state.lock().ok()?.generation
+    }
+
     pub fn invalidate(&self) {
         if let Ok(mut state) = self.state.lock() {
-            *state = Admission::default();
+            *state = Admission {
+                last_edge: state.last_edge,
+                ..Admission::default()
+            };
         }
     }
 
@@ -90,9 +117,9 @@ impl PlaybackShortcutBridge {
             return;
         }
         if state.scope.map(|scope| scope.run) != scope.map(|scope| scope.run) {
-            state.cancel_admitted = false;
+            state.cancel_edge = None;
         }
-        state.next_admitted = false;
+        state.next_edge = None;
         state.scope = scope;
         // A Next edge belongs to the old AwaitAdvance interval. Cancel only
         // needs the exact run and remains valid as that interval changes.
@@ -110,6 +137,25 @@ impl PlaybackShortcutBridge {
         self.state.lock().is_ok_and(|state| state.current(notice))
     }
 
+    /// Refusal leaves the current interval or run eligible for a fresh edge.
+    /// An old receipt cannot release an already replaced admission.
+    pub fn refuse(&self, notice: PlaybackShortcutNotice) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if !state.current(notice) {
+            return false;
+        }
+        match notice.shortcut {
+            PlaybackShortcut::Next => state.next_edge = None,
+            PlaybackShortcut::Cancel => state.cancel_edge = None,
+        }
+        if state.pending == Some(notice) {
+            state.pending = None;
+        }
+        true
+    }
+
     fn admit(
         &self,
         generation: PlaybackShortcutGeneration,
@@ -122,12 +168,17 @@ impl PlaybackShortcutBridge {
         let Some(scope) = state.scope.filter(|_| state.generation == Some(generation)) else {
             return false;
         };
-        if state.cancel_admitted
+        if state.cancel_edge.is_some()
             || (shortcut == PlaybackShortcut::Next
-                && (scope.advance.is_none() || state.next_admitted || state.pending.is_some()))
+                && (scope.advance.is_none()
+                    || state.next_edge.is_some()
+                    || state.pending.is_some()))
         {
             return false;
         }
+        let Some(edge) = state.last_edge.checked_add(1) else {
+            return false;
+        };
         // Wake while holding the slot lock so the consumer cannot observe an
         // empty slot between the wake and publication.
         if self.wake.send(()).is_err() {
@@ -138,11 +189,17 @@ impl PlaybackShortcutBridge {
             scope,
             shortcut,
             focus,
+            edge,
         };
+        state.last_edge = edge;
         state.pending = Some(notice);
         match shortcut {
-            PlaybackShortcut::Next => state.next_admitted = true,
-            PlaybackShortcut::Cancel => state.cancel_admitted = true,
+            PlaybackShortcut::Next => state.next_edge = Some(edge),
+            PlaybackShortcut::Cancel => {
+                // A superseded Next must never resume after a refused Cancel.
+                state.next_edge = None;
+                state.cancel_edge = Some(edge);
+            }
         }
         true
     }
@@ -155,9 +212,9 @@ impl Admission {
                 scope.run == notice.scope.run
                     && match notice.shortcut {
                         PlaybackShortcut::Next => {
-                            self.next_admitted && !self.cancel_admitted && scope == notice.scope
+                            self.next_edge == Some(notice.edge) && scope == notice.scope
                         }
-                        PlaybackShortcut::Cancel => self.cancel_admitted,
+                        PlaybackShortcut::Cancel => self.cancel_edge == Some(notice.edge),
                     }
             })
     }
@@ -222,7 +279,7 @@ mod tests {
             key(vk, transition),
             Some(FOCUS),
             5,
-            true,
+            ShortcutAdmission::All,
             GENERATION,
             bridge,
         )
@@ -259,7 +316,14 @@ mod tests {
             provenance: InputProvenance::SelfInjected,
             ..key(NEXT, Up)
         };
-        assert!(!reducer.process(fake_up, Some(FOCUS), 5, true, GENERATION, &bridge));
+        assert!(!reducer.process(
+            fake_up,
+            Some(FOCUS),
+            5,
+            ShortcutAdmission::All,
+            GENERATION,
+            &bridge
+        ));
         assert!(reducer.has_owned_cycle());
         assert!(physical(&mut reducer, &bridge, NEXT, Up));
         assert!(!reducer.has_owned_cycle());
@@ -282,7 +346,7 @@ mod tests {
             key(CANCEL, Down),
             Some(FOCUS),
             5,
-            false,
+            ShortcutAdmission::None,
             GENERATION,
             &bridge
         ));
@@ -295,7 +359,14 @@ mod tests {
                 provenance,
                 ..key(CANCEL, Down)
             };
-            assert!(!reducer.process(injected, Some(FOCUS), 5, true, GENERATION, &bridge));
+            assert!(!reducer.process(
+                injected,
+                Some(FOCUS),
+                5,
+                ShortcutAdmission::All,
+                GENERATION,
+                &bridge
+            ));
             assert!(!reducer.process(
                 KeyEvent {
                     transition: Up,
@@ -303,12 +374,19 @@ mod tests {
                 },
                 Some(FOCUS),
                 5,
-                true,
+                ShortcutAdmission::All,
                 GENERATION,
                 &bridge
             ));
         }
-        assert!(!reducer.process(key(CANCEL, Down), None, 5, true, GENERATION, &bridge));
+        assert!(!reducer.process(
+            key(CANCEL, Down),
+            None,
+            5,
+            ShortcutAdmission::All,
+            GENERATION,
+            &bridge
+        ));
         assert!(!physical(&mut reducer, &bridge, CANCEL, Up));
         assert!(receiver.try_recv().is_err());
         drop(receiver);
@@ -367,6 +445,139 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn playback_shortcut_refusal_rearms_only_the_exact_released_edge() {
+        use KeyTransition::{Down, Up};
+        let (wake, receiver) = mpsc::channel();
+        let bridge = PlaybackShortcutBridge::new(wake);
+        let mut reducer = reducer(|_| false);
+        bridge.acknowledge(GENERATION);
+        bridge.publish_scope(GENERATION, Some(SCOPE));
+        assert!(!physical(&mut reducer, &bridge, CTRL, Down));
+        assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        let refused_next = bridge.take_current().unwrap();
+        assert!(bridge.refuse(refused_next));
+        assert!(!bridge.is_current(refused_next));
+        assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        assert!(bridge.take_current().is_none());
+        assert!(physical(&mut reducer, &bridge, NEXT, Up));
+        assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        let replacement_next = bridge.take_current().unwrap();
+        assert!(!bridge.refuse(refused_next));
+        assert!(bridge.is_current(replacement_next));
+
+        assert!(physical(&mut reducer, &bridge, CANCEL, Down));
+        let refused_cancel = bridge.take_current().unwrap();
+        assert!(!bridge.is_current(replacement_next));
+        assert!(bridge.refuse(refused_cancel));
+        assert!(!bridge.is_current(replacement_next));
+        assert!(physical(&mut reducer, &bridge, NEXT, Up));
+        assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        assert_eq!(
+            bridge.take_current().unwrap().shortcut,
+            PlaybackShortcut::Next
+        );
+        assert_eq!(receiver.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn playback_shortcut_native_reload_and_orderly_stop_drain_the_accepted_release() {
+        use super::super::{LifecycleCancellation, PlaybackShortcutHook};
+        use KeyTransition::{Down, Up};
+        use std::sync::Arc;
+
+        for reason in [
+            LifecycleCancellation::SettingsReload,
+            LifecycleCancellation::Shutdown,
+        ] {
+            let (wake, receiver) = mpsc::channel();
+            let mut hook = PlaybackShortcutHook {
+                reducer: reducer(|_| false),
+                bridge: Arc::new(PlaybackShortcutBridge::new(wake)),
+                generation: GENERATION,
+            };
+            hook.bridge.acknowledge(hook.generation);
+            hook.bridge.publish_scope(hook.generation, Some(SCOPE));
+            assert!(physical(&mut hook.reducer, &hook.bridge, CANCEL, Down));
+            let notice = hook.bridge.take_current().unwrap();
+            hook.retire(reason, |_| {
+                panic!("continuous lifecycle must not sample a new baseline")
+            });
+            assert!(!hook.bridge.is_current(notice));
+            assert!(hook.reducer.has_owned_cycle());
+            assert!(physical(&mut hook.reducer, &hook.bridge, CANCEL, Down));
+            assert!(physical(&mut hook.reducer, &hook.bridge, CANCEL, Up));
+            assert!(!hook.reducer.has_owned_cycle());
+            assert!(!physical(&mut hook.reducer, &hook.bridge, CANCEL, Down));
+            assert_eq!(receiver.try_iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn playback_shortcut_cancel_can_own_a_distinct_key_while_physical_v_drains() {
+        use super::super::{PlaybackShortcutHook, process_playback_input};
+        use crate::paste_sequence::admission::{PasteAdmissionBridge, PhysicalPasteReducer};
+        use KeyTransition::{Down, Repeat, Up};
+        use std::sync::Arc;
+
+        const V: u32 = 0x56;
+        let (wake, receiver) = mpsc::channel();
+        let paste = Arc::new(PasteAdmissionBridge::default());
+        paste.install_wake(wake.clone());
+        paste.allow_test_routes();
+        paste.observer_live(true);
+        paste.publish(4, Some(7), true);
+        let mut physical = PhysicalPasteReducer::new([false; 9]);
+        let mut shortcut = PlaybackShortcutHook {
+            reducer: reducer(|_| false),
+            bridge: Arc::new(PlaybackShortcutBridge::new(wake)),
+            generation: GENERATION,
+        };
+        shortcut.bridge.acknowledge(GENERATION);
+        shortcut.bridge.publish_scope(GENERATION, Some(SCOPE));
+        let handle = |physical: &mut PhysicalPasteReducer,
+                      shortcut: &mut PlaybackShortcutHook,
+                      vk,
+                      transition,
+                      allowed| {
+            process_playback_input(
+                physical,
+                &paste,
+                Some(shortcut),
+                key(vk, transition),
+                Some(FOCUS),
+                5,
+                allowed,
+            )
+        };
+
+        assert!(!handle(&mut physical, &mut shortcut, CTRL, Down, true));
+        assert!(handle(&mut physical, &mut shortcut, V, Down, true));
+        assert!(physical.has_owned_cycle());
+        assert!(!handle(&mut physical, &mut shortcut, NEXT, Down, true));
+        assert!(shortcut.bridge.take_current().is_none());
+        assert!(handle(&mut physical, &mut shortcut, CANCEL, Down, true));
+        assert_eq!(
+            shortcut.bridge.take_current().unwrap().shortcut,
+            PlaybackShortcut::Cancel
+        );
+        assert!(shortcut.reducer.has_owned_cycle());
+        assert!(physical.has_owned_cycle());
+
+        paste.invalidate();
+        shortcut.bridge.invalidate();
+        assert!(handle(&mut physical, &mut shortcut, V, Repeat, false));
+        assert!(handle(&mut physical, &mut shortcut, CANCEL, Repeat, false));
+        assert!(handle(&mut physical, &mut shortcut, V, Up, false));
+        assert!(!physical.has_owned_cycle());
+        assert!(shortcut.reducer.has_owned_cycle());
+        assert!(handle(&mut physical, &mut shortcut, CANCEL, Up, false));
+        assert!(!shortcut.reducer.has_owned_cycle());
+        assert!(!handle(&mut physical, &mut shortcut, NEXT, Up, true));
+        assert!(!handle(&mut physical, &mut shortcut, CTRL, Up, true));
+        assert_eq!(receiver.try_iter().count(), 2);
     }
 }
 
@@ -438,12 +649,12 @@ impl PlaybackShortcutReducer {
         }
     }
 
-    pub fn process(
+    pub(super) fn process(
         &mut self,
         event: KeyEvent,
         focus: Option<PasteFocus>,
         own_process: u32,
-        allowed: bool,
+        admission: ShortcutAdmission,
         generation: PlaybackShortcutGeneration,
         bridge: &PlaybackShortcutBridge,
     ) -> bool {
@@ -465,7 +676,7 @@ impl PlaybackShortcutReducer {
         if self.owned[index] {
             return true;
         }
-        if !allowed
+        if matches!(admission, ShortcutAdmission::None)
             || event.transition != KeyTransition::Down
             || was_down
             || self.untrusted[index]
@@ -487,6 +698,9 @@ impl PlaybackShortcutReducer {
         }) else {
             return false;
         };
+        if !admission.allows(route.shortcut) {
+            return false;
+        }
         let Some(focus) = focus.filter(|focus| {
             focus.hwnd != 0
                 && focus.process_id != 0
