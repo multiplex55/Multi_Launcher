@@ -12,6 +12,8 @@ use crate::radial::invocation::{
 use crate::radial::model::{InteractionMode, InvocationId, MenuId, SessionId};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+pub mod playback_shortcuts;
+
 pub const MULTI_LAUNCHER_INJECT_TAG: usize = 0x004D_4C49_4E4A; // "MLINJ"
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -811,16 +813,20 @@ pub fn vk_from_key(key: Key) -> Option<u32> {
 }
 
 fn related_binding_eligible(down: &std::collections::HashSet<u32>, hotkey: &Hotkey) -> bool {
+    chord_is_down(|vk| down.contains(&vk), hotkey)
+}
+
+fn chord_is_down(down: impl Fn(u32) -> bool, hotkey: &Hotkey) -> bool {
     let Some(primary) = vk_from_key(hotkey.key) else {
         return false;
     };
-    if !down.contains(&primary) {
+    if !down(primary) {
         return false;
     }
-    let ctrl = down.contains(&0xA2) || down.contains(&0xA3);
-    let shift = down.contains(&0xA0) || down.contains(&0xA1);
-    let alt = down.contains(&0xA4) || down.contains(&0xA5);
-    let win = down.contains(&0x5B) || down.contains(&0x5C);
+    let ctrl = down(0xA2) || down(0xA3);
+    let shift = down(0xA0) || down(0xA1);
+    let alt = down(0xA4) || down(0xA5);
+    let win = down(0x5B) || down(0x5C);
     if hotkey.key == Key::CapsLock
         && !hotkey.ctrl
         && !hotkey.shift
@@ -833,7 +839,7 @@ fn related_binding_eligible(down: &std::collections::HashSet<u32>, hotkey: &Hotk
     (!hotkey.ctrl || ctrl)
         && (!hotkey.shift || shift)
         && (!hotkey.alt || alt)
-        && (!hotkey.alt_gr || down.contains(&0xA5))
+        && (!hotkey.alt_gr || down(0xA5))
         && (!hotkey.win || win)
 }
 
