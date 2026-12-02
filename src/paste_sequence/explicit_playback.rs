@@ -744,6 +744,47 @@ mod tests {
     }
 
     #[test]
+    fn explicit_manual_run_rebinds_cancel_to_the_acknowledged_generation() {
+        use crate::hotkey::launcher_invocation::playback_shortcuts::{
+            PlaybackShortcutBridge, PlaybackShortcutGeneration, PlaybackShortcutScope, RunEditFence,
+        };
+        use crate::paste_sequence::admission::PasteFocus;
+        use std::sync::{Arc, mpsc};
+
+        let (wake, _receiver) = mpsc::channel();
+        let bridge = Arc::new(PlaybackShortcutBridge::new(wake));
+        let prior = PlaybackShortcutGeneration { observer: 1, routes: 1 };
+        let installed = PlaybackShortcutGeneration { observer: 1, routes: 2 };
+        let focus = PasteFocus { hwnd: 10, process_id: 20, thread_id: 30 };
+        let mut platform = FakePlatform::new();
+        let mut playback = ExplicitPlayback::default();
+        let receipt = accepted(playback.start_using(
+            ready(PlaybackMode::ManualAdvance, &["first", "must not publish"]), &mut platform,
+        ));
+        let run = receipt.shortcut_run().unwrap();
+        let advance = playback.snapshot().step.unwrap().0 as u64;
+        let scope = PlaybackShortcutScope::Run { run, advance: Some(advance) };
+        let wake_after = playback.next_wake_after(&receipt, platform.now).unwrap();
+
+        bridge.acknowledge(prior);
+        playback.bind_shortcut_cancel(&receipt, prior, bridge.clone());
+        bridge.publish_scope(prior, Some(scope));
+        assert_eq!(bridge.fence_run_for_edit(prior, run, advance), RunEditFence::Fenced);
+        assert!(!bridge.admit_test_cancel(prior, focus));
+
+        bridge.acknowledge(installed);
+        playback.bind_shortcut_cancel(&receipt, installed, bridge.clone());
+        bridge.publish_scope(installed, Some(scope));
+        assert!(!bridge.admit_test_cancel(prior, focus));
+        assert!(bridge.admit_test_cancel(installed, focus));
+        platform.now += wake_after;
+        assert!(playback.next_using(&receipt, &mut platform).is_err());
+        assert_eq!(playback.snapshot().status, ExplicitPlaybackStatus::Cancelled);
+        assert_eq!(platform.published, ["first"]);
+        assert_eq!(platform.pastes, 1);
+    }
+
+    #[test]
     fn explicit_playback_fences_replaced_run_and_preserves_cancel_cleanup() {
         let mut device = FakePlatform::new();
         let mut playback = ExplicitPlayback::default();

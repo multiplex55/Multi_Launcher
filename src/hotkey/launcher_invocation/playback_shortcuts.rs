@@ -176,6 +176,13 @@ pub enum PreparationTransition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEditFence {
+    Fenced,
+    Cancelled,
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackShortcutNotice {
     pub generation: PlaybackShortcutGeneration,
     pub scope: PlaybackShortcutScope,
@@ -503,6 +510,27 @@ impl PlaybackShortcutBridge {
         PreparationTransition::Advanced
     }
 
+    /// Retire the exact Manual interval for a route edit, or hand its already
+    /// admitted Cancel to the caller. Dequeuing an edge does not release it.
+    pub fn fence_run_for_edit(
+        &self,
+        generation: PlaybackShortcutGeneration,
+        run: u64,
+        advance: u64,
+    ) -> RunEditFence {
+        let Ok(mut state) = self.state.lock() else {
+            return RunEditFence::Stale;
+        };
+        if state.generation() != Some(generation)
+            || state.scope != Some(PlaybackShortcutScope::Run { run, advance: Some(advance) })
+        {
+            return RunEditFence::Stale;
+        }
+        let cancelled = state.cancel_edge.is_some();
+        state.set_scope(None);
+        if cancelled { RunEditFence::Cancelled } else { RunEditFence::Fenced }
+    }
+
     pub fn take_current(&self) -> Option<PlaybackShortcutNotice> {
         let mut state = self.state.lock().ok()?;
         state.pending.take().filter(|notice| state.current(*notice))
@@ -776,6 +804,44 @@ mod tests {
             GENERATION,
             bridge,
         )
+    }
+
+    #[test]
+    fn playback_route_edit_cancel_wins_even_after_notice_is_dequeued() {
+        use KeyTransition::{Down, Up};
+        for dequeued in [false, true] {
+            let (wake, _receiver) = mpsc::channel();
+            let bridge = PlaybackShortcutBridge::new(wake);
+            let mut reducer = reducer(|_| false);
+            bridge.acknowledge(GENERATION);
+            bridge.publish_scope(GENERATION, Some(SCOPE));
+            assert!(physical(&mut reducer, &bridge, CANCEL, Down));
+            let notice = dequeued.then(|| bridge.take_current().unwrap());
+            assert_eq!(bridge.fence_run_for_edit(GENERATION, 3, 5), RunEditFence::Stale);
+            assert_eq!(bridge.fence_run_for_edit(GENERATION, 3, 4), RunEditFence::Cancelled);
+            assert!(notice.is_none_or(|notice| !bridge.is_current(notice)));
+            assert!(bridge.take_current().is_none());
+            assert!(physical(&mut reducer, &bridge, CANCEL, Up));
+            assert!(!physical(&mut reducer, &bridge, CANCEL, Down));
+        }
+    }
+
+    #[test]
+    fn playback_route_edit_fences_pending_next_without_abandoning_release() {
+        use KeyTransition::{Down, Up};
+        let (wake, _receiver) = mpsc::channel();
+        let bridge = PlaybackShortcutBridge::new(wake);
+        let mut reducer = reducer(|_| false);
+        bridge.acknowledge(GENERATION);
+        bridge.publish_scope(GENERATION, Some(SCOPE));
+        assert!(!physical(&mut reducer, &bridge, CTRL, Down));
+        assert!(physical(&mut reducer, &bridge, NEXT, Down));
+        let next = bridge.take_current().unwrap();
+        assert_eq!(bridge.fence_run_for_edit(GENERATION, 3, 4), RunEditFence::Fenced);
+        assert!(!bridge.is_current(next));
+        assert!(physical(&mut reducer, &bridge, NEXT, Up));
+        assert!(!physical(&mut reducer, &bridge, CTRL, Up));
+        assert!(!physical(&mut reducer, &bridge, CANCEL, Down));
     }
 
     #[test]

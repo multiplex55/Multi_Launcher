@@ -743,10 +743,21 @@ impl ActionsSettings {
         if chord_change {
             #[cfg(windows)]
             if let Some(Ok(exact)) = self.playback_chord_baseline.clone()
-                && let Some(lease) = state.reserve_paste_shortcut_edit(cx)
             {
-                self.save_playback_chord_changes(&root, receipt, permit, lease, exact, desired, changes, cx);
-                return;
+                use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::RunEditFence;
+
+                match root.update(cx, |root, cx| root.reserve_paste_settings_edit(cx)) {
+                    Ok(edit) => {
+                        self.save_playback_chord_changes(&root, receipt, permit, edit, exact, desired, changes, cx);
+                        return;
+                    }
+                    Err(RunEditFence::Cancelled) => {
+                        self.status = Some("Playback was cancelled before the shortcuts could be changed.".into());
+                        cx.notify();
+                        return;
+                    }
+                    Err(_) => {}
+                }
             }
             if changes.is_empty() {
                 let reason = self.playback_chord_baseline.as_ref().and_then(|value| value.as_ref().err()).map(String::as_str);
@@ -756,6 +767,7 @@ impl ActionsSettings {
                 return;
             }
         }
+        let state = root.read(cx);
         let workers = state.settings_save_workers.clone();
         let path = state.settings_path.clone();
         let (receiver, token) = match workers.begin_scoped_preferences_save(path, changes.clone()) {
@@ -890,7 +902,7 @@ impl ActionsSettings {
     #[cfg(windows)]
     fn save_playback_chord_changes(
         &mut self, root: &Entity<RootWindow>, receipt: settings_editor::SettingsOperationReceipt,
-        permit: EffectPermit, lease: invocation::PlaybackRouteEdit, baseline: PlaybackChordSnapshot,
+        permit: EffectPermit, edit: paste_sequences::runtime::SettingsPlaybackEdit, baseline: PlaybackChordSnapshot,
         desired: Values, changes: Vec<Change>, cx: &mut Context<Self>,
     ) {
         let state = root.read(cx);
@@ -909,12 +921,23 @@ impl ActionsSettings {
         self.status = None;
         cx.spawn(async move |section, cx| {
             let _permit = permit;
-            let (result, lease) = cx.background_executor().spawn(async move {
-                let mut lease = lease;
-                let result = invocation_reconfigure::save_playback_chords(&owner, &profile, &path, baseline, desired_chords, &admission);
-                if result.as_ref().is_err_and(|error| error.uncertain) { lease.mark_uncertain(); }
-                (result, lease)
+            let (mut result, installation, edit) = cx.background_executor().spawn(async move {
+                let mut edit = edit;
+                let (result, installation) = invocation_reconfigure::save_playback_chords(
+                    &owner, &profile, &path, baseline, desired_chords, &admission,
+                    edit.paused_run.as_ref().map(|(_, installed)| installed),
+                );
+                if result.as_ref().is_err_and(|error| error.uncertain) { edit.lease.mark_uncertain(); }
+                (result, installation, edit)
             }).await;
+            let adopted_routes = root_owner.update(cx, |root, cx| {
+                root.finish_paste_settings_edit(edit, installation.as_ref(), cx)
+            }).unwrap_or(false);
+            if !adopted_routes && !result.as_ref().is_err_and(|error| error.uncertain) {
+                result = Err(invocation_reconfigure::PlaybackChordEditError::uncertain(
+                    "The effective playback shortcut installation changed before it could be adopted.",
+                ));
+            }
             let preferences = if result.is_ok() && !changes.is_empty() {
                 let result = match workers.begin_scoped_preferences_save(preference_path, changes.clone()) {
                     Ok((receiver, token)) => {
@@ -980,8 +1003,6 @@ impl ActionsSettings {
                     }
                 });
             }
-            drop(lease);
-            let _ = root_owner.update(cx, |root, _| root.sync_playback_shortcut_scope());
         }).detach();
         cx.notify();
     }

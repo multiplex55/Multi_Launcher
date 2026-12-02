@@ -9,6 +9,8 @@ use multi_launcher::paste_sequence::explicit_playback::{
     ExplicitRunReceipt, ExplicitStart,
 };
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc, time::Instant};
+#[cfg(windows)]
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::{PlaybackShortcutInstallation, RunEditFence};
 
 pub(in crate::gpui_frontend) struct Playback {
     engine: Rc<RefCell<ExplicitPlayback>>,
@@ -23,6 +25,7 @@ pub(in crate::gpui_frontend) struct Playback {
     preparation_id: u64,
     starting_preparation: Option<StartingPreparation>,
     pending_cancel: Option<ExplicitRunReceipt>,
+    route_edit_run: Option<u64>,
     wake: Option<Task<()>>,
     error: Option<&'static str>,
     acknowledged_escape: bool,
@@ -44,6 +47,7 @@ impl Playback {
             preparation_id: 0,
             starting_preparation: None,
             pending_cancel: None,
+            route_edit_run: None,
             wake: None,
             error: None,
             acknowledged_escape: escape_cancel_enabled,
@@ -65,6 +69,7 @@ impl Playback {
         self.shortcut_next_queued = false;
         self.preparation = None;
         self.starting_preparation = None;
+        self.route_edit_run = None;
         invocation.publish_playback_scope(None);
         self.wake.take();
         if let Some(receipt) = self.receipt.take() {
@@ -89,18 +94,19 @@ impl Playback {
 
     fn can_control(&self, control: Control) -> bool {
         !self.retired && self.receipt.is_some() && match control {
-            Control::Next => !self.busy && !self.snapshot.pinned_next && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
+            Control::Next => self.route_edit_run.is_none() && !self.busy && !self.snapshot.pinned_next
+                && self.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance,
             Control::Cancel => self.pending_cancel.is_none()
                 && matches!(self.snapshot.status, ExplicitPlaybackStatus::Running
                     | ExplicitPlaybackStatus::AwaitAdvance | ExplicitPlaybackStatus::AwaitTarget
                     | ExplicitPlaybackStatus::AwaitPaste),
-            Control::Tick => !self.busy && self.snapshot.pending,
+            Control::Tick => self.route_edit_run.is_none() && !self.busy && self.snapshot.pending,
             Control::Physical => !self.busy && self.snapshot.status == ExplicitPlaybackStatus::AwaitPaste,
         }
     }
 
     fn shortcut_scope(&self) -> Option<PlaybackShortcutScope> {
-        if !self.can_control(Control::Cancel) {
+        if self.route_edit_run.is_some() || !self.can_control(Control::Cancel) {
             return None;
         }
         let run = self.receipt.as_ref()?.shortcut_run()?;
@@ -122,6 +128,26 @@ impl Playback {
     pub(super) fn blocks_editor_cancel(&self) -> bool {
         self.busy && !self.can_control(Control::Cancel)
     }
+
+    #[cfg(windows)]
+    fn manual_rebind_interval(&self) -> Option<u64> {
+        if self.retired || self.busy || !self.snapshot.pending || self.route_edit_run.is_some()
+            || self.queued.0.is_some() || self.shortcut_next_queued
+            || self.preparation.is_some() || self.starting_preparation.is_some()
+            || self.pending_cancel.is_some() || self.snapshot.pinned_next || self.snapshot.pinned_start
+        {
+            return None;
+        }
+        // AwaitAdvance only occurs in Manual mode. At this phase the sole
+        // unpinned wake is the effect-free timing gate for the next step.
+        self.shortcut_advance()
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::gpui_frontend) struct SettingsPlaybackEdit {
+    pub(in crate::gpui_frontend) lease: invocation::PlaybackRouteEdit,
+    pub(in crate::gpui_frontend) paused_run: Option<(ExplicitRunReceipt, PlaybackShortcutInstallation)>,
 }
 
 #[derive(Clone)]
@@ -657,20 +683,84 @@ impl RootWindow {
     }
 
     #[cfg(windows)]
-    pub(in crate::gpui_frontend) fn reserve_paste_shortcut_edit(&self, cx: &App) -> Option<invocation::PlaybackRouteEdit> {
-        self.reserve_paste_shortcut_edit_for(cx, None)
+    pub(in crate::gpui_frontend) fn reserve_paste_settings_edit(
+        &mut self, cx: &mut Context<Self>,
+    ) -> Result<SettingsPlaybackEdit, RunEditFence> {
+        if self.can_start_named_paste() {
+            let lease = self.reserve_paste_shortcut_edit_for(cx, None).ok_or(RunEditFence::Stale)?;
+            return Ok(SettingsPlaybackEdit { lease, paused_run: None });
+        }
+        if !self.paste_shortcut_edit_available(cx, None) {
+            return Err(RunEditFence::Stale);
+        }
+        let advance = self.paste_playback.manual_rebind_interval().ok_or(RunEditFence::Stale)?;
+        let receipt = self.paste_playback.receipt.clone().ok_or(RunEditFence::Stale)?;
+        if !receipt.input_lease_current() {
+            return Err(RunEditFence::Stale);
+        }
+        let run = receipt.shortcut_run().ok_or(RunEditFence::Stale)?;
+        let (lease, prior) = match self.invocation.reserve_running_playback_edit(run, advance) {
+            Ok(fenced) => fenced,
+            Err(RunEditFence::Cancelled) => {
+                self.control_explicit_paste(Control::Cancel, None, cx);
+                return Err(RunEditFence::Cancelled);
+            }
+            Err(stale) => return Err(stale),
+        };
+        self.paste_playback.route_edit_run = Some(run);
+        self.paste_playback.wake.take();
+        self.refresh_explicit_paste(cx);
+        Ok(SettingsPlaybackEdit { lease, paused_run: Some((receipt, prior)) })
+    }
+
+    #[cfg(windows)]
+    pub(in crate::gpui_frontend) fn finish_paste_settings_edit(
+        &mut self, mut edit: SettingsPlaybackEdit,
+        expected: Option<&PlaybackShortcutInstallation>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let expected_active = edit.paused_run.is_some();
+        let acknowledged = expected.and_then(|expected| {
+            self.invocation.playback_installation().filter(|(_, installed)| installed == expected)
+        });
+        if (expected.is_some() || expected_active) && acknowledged.is_none() {
+            edit.lease.mark_uncertain();
+        }
+        if let Some((receipt, _)) = edit.paused_run
+            && self.paste_playback.route_edit_run == receipt.shortcut_run()
+            && self.paste_playback.receipt.as_ref() == Some(&receipt)
+            && !self.paste_playback.retired
+            && self.paste_playback.snapshot.status == ExplicitPlaybackStatus::AwaitAdvance
+            && receipt.input_lease_current()
+            && let Some((bridge, installed)) = &acknowledged
+        {
+            self.paste_playback.engine.borrow_mut()
+                .bind_shortcut_cancel(&receipt, installed.generation, bridge.clone());
+            self.paste_playback.route_edit_run = None;
+            self.schedule_explicit_paste(cx);
+        }
+        drop(edit.lease);
+        self.refresh_explicit_paste(cx);
+        acknowledged.is_some() || (expected.is_none() && !expected_active)
     }
 
     #[cfg(windows)]
     pub(super) fn reserve_paste_shortcut_edit_for(&self, cx: &App, initiating_editor: Option<EntityId>) -> Option<invocation::PlaybackRouteEdit> {
-        if !self.can_start_named_paste() || self.named_preparation_active()
-            || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.paste_sequences.as_ref().filter(|editor| Some(editor.entity_id()) != initiating_editor).is_some_and(|editor| {
+        if !self.can_start_named_paste() || !self.paste_shortcut_edit_available(cx, initiating_editor) {
+            return None;
+        }
+        self.invocation.reserve_playback_edit()
+    }
+
+    #[cfg(windows)]
+    fn paste_shortcut_edit_available(&self, cx: &App, initiating_editor: Option<EntityId>) -> bool {
+        self.playback_shortcut_owner_current()
+            && !self.named_preparation_active()
+            && !self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
+            && !self.paste_sequences.as_ref().filter(|editor| Some(editor.entity_id()) != initiating_editor).is_some_and(|editor| {
                 let editor = editor.read(cx);
                 editor.preview.preparing() || editor.prompt.is_some()
-            }) || !self.playback_shortcut_owner_current()
-        { return None; }
-        self.invocation.reserve_playback_edit()
+            })
     }
 
     pub(super) fn start_named_paste(&mut self, ready: ExplicitPlaybackReady, host: named_run::Host, cx: &mut Context<Self>) -> bool {
@@ -989,6 +1079,7 @@ impl RootWindow {
         }
         let Some(receipt) = self.paste_playback.receipt.clone() else { return false; };
         if matches!(control, Control::Cancel) {
+            self.paste_playback.route_edit_run = None;
             self.paste_playback.wake.take();
             receipt.revoke_input();
             if self.paste_playback.queued.revoke() {
@@ -1128,6 +1219,7 @@ impl RootWindow {
 
     fn schedule_explicit_paste(&mut self, cx: &mut Context<Self>) {
         self.paste_playback.wake.take();
+        if self.paste_playback.route_edit_run.is_some() { return; }
         let Some(receipt) = self.paste_playback.receipt.clone() else { return; };
         let Some(delay) = self.paste_playback.engine.borrow().next_wake_after(&receipt, Instant::now())
         else { return; };
@@ -1232,6 +1324,29 @@ mod tests {
         assert!(playback.can_start());
         playback.retire(&super::invocation::Owner::default());
         assert!(!playback.can_start());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn paste_runtime_settings_rebind_requires_an_unpinned_manual_interval() {
+        let mut playback = Playback::new(false);
+        playback.snapshot.status = ExplicitPlaybackStatus::AwaitAdvance;
+        playback.snapshot.step = Some((2, 4));
+        playback.snapshot.pending = true;
+        assert_eq!(playback.manual_rebind_interval(), Some(2));
+        let effect = playback.queued.reserve();
+        assert_eq!(playback.manual_rebind_interval(), None);
+        assert!(playback.queued.claim(&effect));
+        playback.snapshot.pinned_next = true;
+        assert_eq!(playback.manual_rebind_interval(), None);
+        playback.snapshot.pinned_next = false;
+        playback.route_edit_run = Some(5);
+        assert_eq!(playback.manual_rebind_interval(), None);
+        playback.route_edit_run = None;
+        playback.snapshot.status = ExplicitPlaybackStatus::AwaitPaste;
+        assert_eq!(playback.manual_rebind_interval(), None);
+        playback.snapshot.status = ExplicitPlaybackStatus::Cancelled;
+        assert_eq!(playback.manual_rebind_interval(), None);
     }
 
     #[test]

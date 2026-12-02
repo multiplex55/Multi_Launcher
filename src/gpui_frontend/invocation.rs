@@ -77,9 +77,30 @@ impl Owner {
 
     #[cfg(windows)]
     pub(super) fn reserve_playback_edit(self: &Arc<Self>) -> Option<PlaybackRouteEdit> {
-        self.playback_edit.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let edit = self.claim_playback_edit()?;
         self.publish_playback_scope(None);
+        Some(edit)
+    }
+
+    #[cfg(windows)]
+    fn claim_playback_edit(self: &Arc<Self>) -> Option<PlaybackRouteEdit> {
+        self.playback_edit.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).ok()?;
         Some(PlaybackRouteEdit { owner: self.clone(), uncertain: false })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reserve_running_playback_edit(
+        self: &Arc<Self>,
+        run: u64,
+        advance: u64,
+    ) -> Result<(PlaybackRouteEdit, PlaybackShortcutInstallation), multi_launcher::hotkey::launcher_invocation::playback_shortcuts::RunEditFence> {
+        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::RunEditFence;
+        let edit = self.claim_playback_edit().ok_or(RunEditFence::Stale)?;
+        let (bridge, installed) = self.playback_installation().ok_or(RunEditFence::Stale)?;
+        match bridge.fence_run_for_edit(installed.generation, run, advance) {
+            RunEditFence::Fenced => Ok((edit, installed)),
+            refused => Err(refused),
+        }
     }
 
     #[cfg(windows)]

@@ -139,7 +139,7 @@ pub(super) struct PlaybackChordEditError {
 
 impl PlaybackChordEditError {
     fn refused(message: impl ToString) -> Self { Self { message: message.to_string(), uncertain: false } }
-    fn uncertain(message: impl ToString) -> Self {
+    pub(super) fn uncertain(message: impl ToString) -> Self {
         Self { message: format!("{} Restart to reconcile Playback Settings.", message.to_string()), uncertain: true }
     }
 }
@@ -347,13 +347,21 @@ pub(super) fn edit_saved_start_binding(
     result
 }
 
+pub(super) type PlaybackChordOutcome = (
+    Result<PlaybackChordSnapshot, PlaybackChordEditError>,
+    Option<PlaybackShortcutInstallation>,
+);
+
 fn playback_chord_transaction(
     path: &str, prior: &PlaybackChordSnapshot, desired: PlaybackChords, previous: &PlaybackShortcutInstallation,
     validate: impl Fn(&Settings) -> anyhow::Result<Vec<PlaybackShortcutRoute>>,
     current: impl Fn() -> bool, fence: impl Fn(),
     mut replace: impl FnMut(&PlaybackShortcutInstallation, &[PlaybackShortcutRoute]) -> PlaybackReplacement,
-) -> Result<PlaybackChordSnapshot, PlaybackChordEditError> {
-    let candidate = prior.replacement(desired).map_err(PlaybackChordEditError::refused)?;
+) -> PlaybackChordOutcome {
+    let candidate = match prior.replacement(desired) {
+        Ok(candidate) => candidate,
+        Err(error) => return (Err(PlaybackChordEditError::refused(error)), Some(previous.clone())),
+    };
     let mut routes = Vec::new();
     let write_admitted = std::cell::Cell::new(false);
     let persist = Settings::compare_exchange_playback_chords(path, prior, &candidate, |settings| {
@@ -369,29 +377,29 @@ fn playback_chord_transaction(
         Ok((written, _)) => written,
         Err(error) => {
             if !write_admitted.get() || Settings::playback_chord_snapshot(path).is_ok_and(|observed| observed == *prior) {
-                return Err(PlaybackChordEditError::refused(error));
+                return (Err(PlaybackChordEditError::refused(error)), Some(previous.clone()));
             }
-            return Err(PlaybackChordEditError::uncertain(error));
+            return (Err(PlaybackChordEditError::uncertain(error)), None);
         }
     };
-    let inverse = |reason: String| match Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current) {
-        Ok(_) => Err(PlaybackChordEditError::refused(reason)),
-        Err(error) => Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))),
+    let inverse = |reason: String, confirmed: PlaybackShortcutInstallation| match Settings::compare_exchange_playback_chords(path, &written, prior, |_| Ok(()), &current) {
+        Ok(_) => (Err(PlaybackChordEditError::refused(reason)), Some(confirmed)),
+        Err(error) => (Err(PlaybackChordEditError::uncertain(format!("{reason} Rollback failed: {error}."))), None),
     };
     let canonical_current = || Settings::with_exact_playback_chords(path, &written, |settings| {
         Ok(current() && validate(settings)? == routes)
     }).unwrap_or(false);
     if !canonical_current() {
-        return inverse("Shortcut reservations changed before installation.".into());
+        return inverse("Shortcut reservations changed before installation.".into(), previous.clone());
     }
     match replace(previous, &routes) {
-        PlaybackReplacement::NotApplied(reason) => inverse(reason),
-        PlaybackReplacement::Unknown(reason) => Err(PlaybackChordEditError::uncertain(reason)),
-        PlaybackReplacement::Applied(_) if canonical_current() => Ok(written),
+        PlaybackReplacement::NotApplied(reason) => inverse(reason, previous.clone()),
+        PlaybackReplacement::Unknown(reason) => (Err(PlaybackChordEditError::uncertain(reason)), None),
+        PlaybackReplacement::Applied(installed) if canonical_current() => (Ok(written), Some(installed)),
         PlaybackReplacement::Applied(installed) => match replace(&installed, &previous.routes) {
             PlaybackReplacement::Applied(restored) if restored.routes == previous.routes =>
-                inverse("Shortcut reservations changed during installation. Prior shortcuts restored.".into()),
-            _ => Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")),
+                inverse("Shortcut reservations changed during installation. Prior shortcuts restored.".into(), restored),
+            _ => (Err(PlaybackChordEditError::uncertain("The prior playback shortcut routes could not be restored.")), None),
         },
     }
 }
@@ -399,9 +407,17 @@ fn playback_chord_transaction(
 pub(super) fn save_playback_chords(
     owner: &invocation::Owner, root: &multi_launcher::platform::app_data::AppDataRoot, path: &str,
     baseline: PlaybackChordSnapshot, desired: PlaybackChords, admission: &RestartAdmission,
-) -> Result<PlaybackChordSnapshot, PlaybackChordEditError> {
-    let (_, previous) = owner.playback_installation().ok_or_else(|| PlaybackChordEditError::refused("The playback shortcut observer is unavailable."))?;
-    let active = owner.active_routes().ok_or_else(|| PlaybackChordEditError::refused("The launcher shortcut owner is unavailable."))?;
+    expected: Option<&PlaybackShortcutInstallation>,
+) -> PlaybackChordOutcome {
+    let Some((_, previous)) = owner.playback_installation() else {
+        return (Err(PlaybackChordEditError::refused("The playback shortcut observer is unavailable.")), None);
+    };
+    if expected.is_some_and(|expected| expected != &previous) {
+        return (Err(PlaybackChordEditError::uncertain("The playback shortcut installation changed before Save.")), None);
+    }
+    let Some(active) = owner.active_routes() else {
+        return (Err(PlaybackChordEditError::refused("The launcher shortcut owner is unavailable.")), None);
+    };
     let fenced = std::cell::Cell::new(false);
     let result = playback_chord_transaction(path, &baseline, desired, &previous,
         |settings| validated_playback_edit(root, settings, active, &previous),
@@ -409,7 +425,7 @@ pub(super) fn save_playback_chords(
         || if !fenced.replace(true) { physical_paste_bridge().begin_source_publication(); },
         |expected, routes| replace_playback_installation(owner, expected, routes),
     );
-    if fenced.get() && !result.as_ref().is_err_and(|error| error.uncertain) {
+    if fenced.get() && result.1.is_some() {
         physical_paste_bridge().finish_source_publication();
         let _ = settle_passive_policy(owner, root, path, admission);
     }
@@ -1027,7 +1043,7 @@ mod tests {
         let fenced = std::cell::Cell::new(false);
         let (_, opened) = Settings::read_current_with_playback_chords(&path).unwrap();
         let opened = opened.unwrap();
-        let result = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
+        let (result, installation) = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
             fake_playback_route_validation, || true, || fenced.set(true), |prior, routes| {
                 assert!(fenced.get());
                 assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
@@ -1035,14 +1051,17 @@ mod tests {
                 installed.generation.routes += 1;
                 installed.routes = routes.to_vec();
                 super::PlaybackReplacement::Applied(installed)
-            }).unwrap();
+            });
+        let result = result.unwrap();
+        assert_eq!(installation.unwrap().generation.routes, previous.generation.routes + 1);
         assert_eq!(result.chords, desired);
         let edited = std::fs::read_to_string(&path).unwrap().replace(r#""F13""#, r#""\u004613""#);
         std::fs::write(&path, edited).unwrap();
         assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, result.chords);
         let stale = super::playback_chord_transaction(&path, &result, [None, None], &previous,
             fake_playback_route_validation, || true, || panic!("stale raw edit cannot fence"), |_, _| panic!("stale raw edit cannot install"));
-        assert!(stale.is_err_and(|error| !error.uncertain));
+        assert!(stale.0.is_err_and(|error| !error.uncertain));
+        assert_eq!(stale.1, Some(previous));
     }
 
     #[test]
@@ -1059,14 +1078,56 @@ mod tests {
                 }]).unwrap();
                 super::PlaybackReplacement::NotApplied("Confirmed refusal".into())
             });
-        assert!(refused.is_err_and(|error| !error.uncertain));
+        assert!(refused.0.is_err_and(|error| !error.uncertain));
+        assert_eq!(refused.1.as_ref(), Some(&previous));
         assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, [None, None]);
         assert!(!Settings::read_current(&path).unwrap().paste_sequence.escape_cancel_enabled);
         assert!(std::fs::read_to_string(&path).unwrap().contains("123456789012345678901"));
         let lost = super::playback_chord_transaction(&path, &opened, desired.clone(), &previous,
             fake_playback_route_validation, || true, || {}, |_, _| super::PlaybackReplacement::Unknown("Lost receipt.".into()));
-        assert!(lost.is_err_and(|error| error.uncertain && error.message.contains("Restart")));
+        assert!(lost.0.is_err_and(|error| error.uncertain && error.message.contains("Restart")));
+        assert!(lost.1.is_none());
         assert_eq!(Settings::playback_chord_snapshot(&path).unwrap().chords, desired);
+    }
+
+    #[test]
+    fn playback_shortcut_restore_returns_only_the_confirmed_effective_generation() {
+        for restore_confirmed in [true, false] {
+            let (_directory, path, previous) = shortcut_transaction_fixture();
+            let opened = Settings::playback_chord_snapshot(&path).unwrap();
+            let desired = [Some("F13".into()), None];
+            let replaced = std::cell::Cell::new(false);
+            let (result, installation) = super::playback_chord_transaction(
+                &path, &opened, desired.clone(), &previous,
+                |settings| if replaced.get() { Ok(Vec::new()) } else { fake_playback_route_validation(settings) },
+                || true, || {},
+                |from, routes| {
+                    let restoring = replaced.replace(true);
+                    if restoring {
+                        assert_eq!(from.generation.routes, previous.generation.routes + 1);
+                        assert_eq!(routes, previous.routes.as_slice());
+                        if !restore_confirmed {
+                            return super::PlaybackReplacement::Unknown("Unacknowledged restore".into());
+                        }
+                    }
+                    let mut installed = from.clone();
+                    installed.generation.routes += 1;
+                    installed.routes = routes.to_vec();
+                    super::PlaybackReplacement::Applied(installed)
+                },
+            );
+            assert!(result.is_err_and(|error| error.uncertain != restore_confirmed));
+            let stored = Settings::playback_chord_snapshot(&path).unwrap().chords;
+            if restore_confirmed {
+                let installed = installation.unwrap();
+                assert_eq!(installed.generation.routes, previous.generation.routes + 2);
+                assert_eq!(installed.routes, previous.routes);
+                assert_eq!(stored, opened.chords);
+            } else {
+                assert!(installation.is_none());
+                assert_eq!(stored, desired);
+            }
+        }
     }
 
     #[test]
