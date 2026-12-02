@@ -51,6 +51,9 @@ impl Manager {
     }
 
     pub(super) fn duplicate_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preserves_numeric_text(cx) {
+            return;
+        }
         let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
             return;
         };
@@ -68,6 +71,9 @@ impl Manager {
     }
 
     pub(super) fn request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preserves_numeric_text(cx) {
+            return;
+        }
         let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
             return;
         };
@@ -88,7 +94,10 @@ impl Manager {
     }
 
     fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected != Some(id) || !self.authoring_unblocked() {
+        if self.selected != Some(id)
+            || !self.authoring_unblocked()
+            || self.preserves_numeric_text(cx)
+        {
             return;
         }
         if let Some(next) = delete_macro(&mut self.draft, id) {

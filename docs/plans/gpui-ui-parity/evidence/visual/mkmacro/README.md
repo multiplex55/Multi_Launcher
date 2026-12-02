@@ -74,7 +74,14 @@ In the separate inert runtime fixture, Stop remained enabled during Delete confi
 ## Stock common step fields
 
 On 2026-12-02 the stock 1516 × 937 authoring fixture showed the Enabled checkbox and numeric Repeat and Delay cells on the selected inert Delay step. The unchecked step projected Repeat 3 and Delay 25 while the Fixed action remained 750 ms. The right-side Action Editor showed the same Repeat and Delay after values in Step settings. Cancel and manager Discard preserved the original two-macro file at SHA-256 `9E9A7F53E7E2D6659E58422AF2B09596BB65405BB64EDCA4D23B52F1D879C2FC`. The fixture exited 0. [Step table](egui/step-metadata-table.jpg) · [Action Editor](egui/step-metadata-editor.jpg)
+
 A separate disposable stock profile saved the same three edits. The canonical diff changed only Enabled, Repeat and Delay after on step 51. The stock fixture exited 0 and produced SHA-256 `4E6FB9CF466F3D4D89B95374CA0B385439F8B7686071EB6C7B01B897DBEF3F10`.
+
+## GPUI common step fields
+
+The 1516 × 937 GPUI fixture edited the same step. Invalid Repeat 0 disabled Save and Run, prompted on manager Close and survived cancellation and Pop Out for correction. The manager's Enabled checkbox and both numeric cells fed the child editor without changing the 750 ms action. Selecting Delay after and typing directly after Pop Out replaced 25 with 40. Selecting again and typing directly after Dock restored 25. Cancel preserved the manager value and Apply changed only the retained step. The explicit Save produced the stock bytes. [Editable table](gpui/step-metadata-table.jpg) · [Action Editor](gpui/step-metadata-editor.jpg) · [Native Action Editor](gpui/step-metadata-native-editor.jpg) · [Invalid draft decision](gpui/step-metadata-invalid-close.jpg)
+
+The first candidate reached both row fields by keyboard but native pointer replay exposed incorrect focus on adjacent editable cells. The corrected executable `F0780D1694A1532FB5CA445D3E5FF82FBB794F19C2DEB46E25AF05328E5C5C3E` reopened the saved file and changed each exact field by mouse in attached and native presentations. Dock retained both edits, Discard preserved the saved file, and launcher Close required the same explicit decision for invalid-only text. All owned processes exited 0. The paired saved files remained byte-identical. No macro was run. [Native step table](gpui/step-metadata-native-manager.jpg)
 
 ## Stock single-key and Text action authoring
 

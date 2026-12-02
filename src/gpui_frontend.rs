@@ -6282,7 +6282,9 @@ impl RootWindow {
             }
             mkmacro::FLOATING_KEY => {
                 if let Some(view) = &self.mkmacro {
-                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                    view.update(cx, |view, cx| {
+                        if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
+                    });
                 }
             }
             key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
@@ -8168,7 +8170,7 @@ impl RootWindow {
             else if cfg!(windows) { return Err("Paste Sequences has no checked native handle.".to_owned()); }
         }
         if self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Search is changing presentation. Wait for it to finish before restarting.".to_owned()); }
-        if self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close()) {
+        if self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) {
             self.block_mkmacro_close(cx);
             return Err("Finish closing Mouse/Keyboard Macros before restarting.".into());
         }
@@ -14145,7 +14147,7 @@ impl RootWindow {
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
         if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
-        if self.mkmacro_child_rehosting(cx) || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close()) { return Some(RootCloseBlocker::MkMacro); }
+        if self.mkmacro_child_rehosting(cx) || self.mkmacro.as_ref().is_some_and(|view| view.read(cx).blocks_root_close(cx)) { return Some(RootCloseBlocker::MkMacro); }
         if self.external_launch.auxiliary_effect_pending() || self.file_search.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).host_effect_pending(cx)) { return Some(RootCloseBlocker::FileSearchEffect); }
         if self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Some(RootCloseBlocker::TempfileAlias); }
         if self.tempfile_view.as_ref().is_some_and(|view| view.read(cx).pending) { return Some(RootCloseBlocker::TempfileSave); }

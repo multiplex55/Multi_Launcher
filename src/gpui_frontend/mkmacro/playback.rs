@@ -131,7 +131,10 @@ impl Manager {
     }
 
     pub(super) fn start_run(&mut self, cx: &mut Context<Self>) {
-        if !self.authoring_unblocked() || self.selected().is_none_or(|item| !item.enabled) {
+        if !self.authoring_unblocked()
+            || !self.rows_valid(cx)
+            || self.selected().is_none_or(|item| !item.enabled)
+        {
             return;
         }
         let (Some(id), Some(store), Some(root)) =

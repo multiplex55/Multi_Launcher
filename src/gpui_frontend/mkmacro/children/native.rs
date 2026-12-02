@@ -247,6 +247,15 @@ impl Pane {
         if !prepared_for.is_current() {
             return Err("The macro companion move expired.".into());
         }
+        let current = self.inputs();
+        if fields.len() != current.len()
+            || fields
+                .iter()
+                .zip(&current)
+                .any(|((source, _, _), active)| source.entity_id() != active.entity_id())
+        {
+            return Err("The macro companion fields changed before the move.".into());
+        }
         let mut checked = Vec::new();
         for (field, target, receipt) in fields {
             let receipt = field

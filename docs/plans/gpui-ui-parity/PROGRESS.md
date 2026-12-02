@@ -266,3 +266,5 @@ P1.08 MkMacro now has compact property disclosure and checked shared-runtime Run
 P1.08 MkMacro now has Duplicate, Enabled and checked Delete in the retained draft. Windows verified cancellation and confirmation, dirty rehosting, and exact Stop during Delete confirmation. Stage 2 continues with common step metadata next. [Checkpoint](CHECKPOINTS.md#p108-mkmacro-duplicate-enabled-and-checked-delete)
 
 P1.07 Playback Settings can now replace the exact Next/Cancel generation during quiescent Manual AwaitAdvance. Focused tests verify fencing, cancellation and rollback, and Windows verified the idle Settings path. Paste Sequences remains Stage 2 pending isolated physical and clipboard replay. [Checkpoint](CHECKPOINTS.md#p107-quiescent-manual-playback-settings-shortcut-replacement)
+
+P1.08 MkMacro now has retained common step fields in the table and Delay editor. Windows verified pointer input in both manager hosts, child selection transfer, invalid-only close, and stock-identical Save. MkMacro remains Stage 2. Next reuse the retained Action Editor for the stock single-key family. [Checkpoint](CHECKPOINTS.md#p108-mkmacro-common-step-fields)

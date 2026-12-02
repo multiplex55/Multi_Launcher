@@ -61,7 +61,7 @@ impl Receipt {
 struct Delay {
     original: MkDelayPayload,
     mode: MkDelayMode,
-    fields: [Entity<InputState>; 3],
+    fields: [Entity<InputState>; 5],
     error: Option<String>,
 }
 
@@ -91,7 +91,7 @@ pub(in crate::gpui_frontend) struct Pane {
 enum Action {
     OpenDelay,
     Close,
-    Apply(MkDelayPayload),
+    Apply(MkDelayPayload, step_fields::Common),
 }
 
 impl Pane {
@@ -158,12 +158,19 @@ impl Pane {
         root: WeakEntity<RootWindow>,
         receipt: Receipt,
         original: MkDelayPayload,
+        common: step_fields::Common,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut pane = Self::new(manager, root, receipt, window, cx);
-        let fields = [original.fixed_ms, original.minimum_ms, original.maximum_ms]
-            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.to_string())));
+        let fields = [
+            original.fixed_ms,
+            original.minimum_ms,
+            original.maximum_ms,
+            u64::from(common.repeat),
+            common.delay,
+        ]
+        .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value.to_string())));
         pane.delay = Some(Delay {
             mode: original.mode,
             original,
@@ -230,7 +237,9 @@ impl Pane {
                 }
                 match action {
                     Action::OpenDelay => manager.begin_delay(None, window, cx),
-                    Action::Apply(payload) => manager.apply_delay(receipt, payload, cx),
+                    Action::Apply(payload, common) => {
+                        manager.apply_delay(receipt, payload, common, cx)
+                    }
                     Action::Close => manager.dismiss_child(cx),
                 }
                 let next = manager.action_editor.as_ref().or(manager.catalog.as_ref());
@@ -268,12 +277,17 @@ impl Pane {
             return;
         };
         let values = delay.fields.each_ref().map(|field| field.read(cx).value());
-        match update_delay(
+        let result = update_delay(
             delay.original.clone(),
             delay.mode,
-            values.each_ref().map(|value| value.as_str()),
-        ) {
-            Ok(payload) => self.deliver(Action::Apply(payload), window, cx),
+            [values[0].as_str(), values[1].as_str(), values[2].as_str()],
+        )
+        .and_then(|payload| {
+            step_fields::Common::parse(values[3].as_str(), values[4].as_str())
+                .map(|common| (payload, common))
+        });
+        match result {
+            Ok((payload, common)) => self.deliver(Action::Apply(payload, common), window, cx),
             Err(error) => {
                 delay.error = Some(error.into());
                 cx.notify();
@@ -380,6 +394,16 @@ impl Pane {
                 .child(field(2, "Maximum (ms)")),
         };
         fields
+            .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
+            .child(
+                div()
+                    .id("mkmacro-common-step-settings")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(field(3, "Repeat"))
+                    .child(field(4, "Delay after (ms)")),
+            )
             .children(
                 delay
                     .error

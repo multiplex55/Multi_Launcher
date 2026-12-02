@@ -11,6 +11,7 @@ mod authoring;
 pub(super) mod children;
 mod floating;
 pub(super) mod playback;
+mod step_fields;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
 pub(super) use floating::{DEFAULT_SIZE, FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 
@@ -149,6 +150,7 @@ pub(super) struct Manager {
     status: Option<String>,
     pending: Option<Arc<()>>,
     fields: [Entity<InputState>; 2],
+    step_rows: std::collections::BTreeMap<(u64, u64), step_fields::Row>,
     subscriptions: Vec<Subscription>,
     focus: FocusHandle,
     resize: FocusHandle,
@@ -201,6 +203,7 @@ impl Manager {
             status: None,
             pending: None,
             fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
+            step_rows: Default::default(),
             subscriptions: Vec::new(),
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
@@ -244,19 +247,22 @@ impl Manager {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.baseline
-            .as_ref()
-            .is_some_and(|baseline| baseline.document().as_ref() != &self.draft)
+        self.has_pending_numeric_text()
+            || self
+                .baseline
+                .as_ref()
+                .is_some_and(|baseline| baseline.document().as_ref() != &self.draft)
     }
 
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some() || self.rehosting
     }
 
-    pub(super) fn blocks_root_close(&self) -> bool {
+    pub(super) fn blocks_root_close(&self, cx: &App) -> bool {
         self.open
             && (self.busy()
                 || self.dirty()
+                || self.preserves_numeric_text(cx)
                 || self.delete_confirmation.is_some()
                 || matches!(self.child, Child::Delay { .. }))
     }
@@ -280,7 +286,11 @@ impl Manager {
     }
 
     fn select(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
+        let selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
+        if self.selected != selected {
+            self.prior_focus = None;
+        }
+        self.selected = selected;
         let name = self
             .selected()
             .map(|item| item.name.clone())
@@ -295,7 +305,9 @@ impl Manager {
             return;
         }
         if let Some(index) = self.prior_focus.take() {
-            self.fields[index].focus_handle(cx).focus(window, cx);
+            if let Some(field) = self.manager_inputs().get(index) {
+                field.focus_handle(cx).focus(window, cx);
+            }
         } else if !self.focus_is_exact(window, cx) {
             self.focus.focus(window, cx);
         }
@@ -307,6 +319,7 @@ impl Manager {
             || self
                 .fields
                 .iter()
+                .chain(self.step_rows.values().flat_map(|row| row.fields.iter()))
                 .any(|field| field.focus_handle(cx).is_focused(window))
     }
 
@@ -335,7 +348,10 @@ impl Manager {
         {
             return false;
         }
-        if self.dirty() || matches!(self.child, Child::Delay { .. }) {
+        if self.dirty()
+            || self.preserves_numeric_text(cx)
+            || matches!(self.child, Child::Delay { .. })
+        {
             self.close_prompt = true;
             cx.notify();
             return false;
@@ -505,6 +521,7 @@ impl Manager {
                     match fresh {
                         Ok(fresh)
                             if !view.dirty()
+                                && !view.preserves_numeric_text(cx)
                                 && view.child == Child::None
                                 && view.delete_confirmation.is_none()
                                 && view.baseline.as_ref().is_some_and(|baseline| {
@@ -515,6 +532,7 @@ impl Manager {
                         }
                         Ok(_)
                             if view.dirty()
+                                || view.preserves_numeric_text(cx)
                                 || view.child != Child::None
                                 || view.delete_confirmation.is_some() =>
                         {
@@ -539,6 +557,11 @@ impl Manager {
 
     fn save(&mut self, closing: bool, cx: &mut Context<Self>) {
         if self.busy() || self.fenced() {
+            return;
+        }
+        if !self.rows_valid(cx) {
+            self.status = Some("Correct the invalid step settings before saving.".into());
+            cx.notify();
             return;
         }
         let Some(store) = self.store.clone() else {
@@ -608,6 +631,9 @@ impl Manager {
     }
 
     fn open_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preserves_numeric_text(cx) {
+            return;
+        }
         let Some(macro_id) = self.selected else {
             return;
         };
@@ -633,22 +659,29 @@ impl Manager {
     }
 
     fn begin_delay(&mut self, step: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preserves_numeric_text(cx) {
+            return;
+        }
         let Some(item) = self.selected() else {
             return;
         };
         let macro_id = item.id;
-        let payload = if let Some(id) = step {
-            let Some(MkAction::Delay(delay)) = item
-                .steps
-                .iter()
-                .find(|step| step.id == id)
-                .map(|step| &step.action)
-            else {
+        let (payload, common) = if let Some(id) = step {
+            let Some(step) = item.steps.iter().find(|step| step.id == id) else {
                 return;
             };
-            delay.clone()
+            let MkAction::Delay(delay) = &step.action else {
+                return;
+            };
+            (delay.clone(), step_fields::Common::read(step))
         } else {
-            MkDelayPayload::default()
+            (
+                MkDelayPayload::default(),
+                step_fields::Common {
+                    repeat: 1,
+                    delay: 0,
+                },
+            )
         };
         self.next_editor = self.next_editor.wrapping_add(1);
         let phase = Child::Delay {
@@ -662,7 +695,9 @@ impl Manager {
         let owner = cx.weak_entity();
         let root = self.root.clone();
         self.action_editor =
-            Some(cx.new(|cx| children::Pane::editor(owner, root, receipt, payload, window, cx)));
+            Some(cx.new(|cx| {
+                children::Pane::editor(owner, root, receipt, payload, common, window, cx)
+            }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
             window.defer(cx, move |window, app| {
@@ -679,6 +714,7 @@ impl Manager {
         &mut self,
         preview: children::Receipt,
         payload: MkDelayPayload,
+        common: step_fields::Common,
         cx: &mut Context<Self>,
     ) {
         let Child::Delay { step, .. } = preview.origin else {
@@ -696,13 +732,14 @@ impl Manager {
                 return;
             };
             step.action = MkAction::Delay(payload);
+            common.apply(step);
         } else {
             item.steps.push(MkStep {
                 id: 0,
                 enabled: true,
                 breakpoint: false,
-                repeat: 1,
-                delay_after_ms: 0,
+                repeat: common.repeat,
+                delay_after_ms: common.delay,
                 on_error: Default::default(),
                 metadata: Default::default(),
                 action: MkAction::Delay(payload),
@@ -745,7 +782,7 @@ impl Manager {
             return;
         }
         self.prior_focus = self
-            .fields
+            .manager_inputs()
             .iter()
             .position(|field| field.focus_handle(cx).is_focused(window))
             .or(self.prior_focus);
@@ -861,7 +898,7 @@ impl Manager {
             return Err("The macro editor destination changed.".into());
         }
         let mut prepared = Vec::new();
-        for source in &self.fields {
+        for source in self.manager_inputs() {
             let value = source.read(cx).value();
             let target = cx.new(|cx| InputState::new(window, cx).default_value(value));
             let receipt = source
@@ -910,14 +947,19 @@ impl Manager {
             return Err("The macro editor destination changed.".into());
         }
         let mut checked = Vec::new();
-        for (source, (target, receipt)) in self.fields.iter().zip(prepared) {
+        let sources = self.manager_inputs();
+        if sources.len() != prepared.len() {
+            return Err("The macro editor fields changed before the move.".into());
+        }
+        for (source, (target, receipt)) in sources.into_iter().zip(prepared) {
             let receipt = source
                 .read(cx)
                 .validate_transfer_to(target.read(cx), receipt)
                 .map_err(|_| "The macro editor inputs changed before the move.".to_owned())?;
-            checked.push((target, receipt));
+            checked.push((source, target, receipt));
         }
-        for (source, (target, receipt)) in self.fields.iter_mut().zip(checked) {
+        let mut adopted = Vec::new();
+        for (source, target, receipt) in checked {
             source
                 .update(cx, |source, cx| {
                     target.update(cx, |target, cx| {
@@ -925,8 +967,9 @@ impl Manager {
                     })
                 })
                 .map_err(|_| "Could not transfer the macro editor inputs.".to_owned())?;
-            *source = target;
+            adopted.push(target);
         }
+        self.adopt_row_inputs(adopted.into_iter(), cx);
         self.transfer = None;
         self.field_host = window.window_handle().window_id();
         self.watch(cx);
@@ -982,7 +1025,9 @@ impl Manager {
 
     #[inline(never)]
     fn macro_list_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let blocked = !self.authoring_unblocked() || self.selected.is_none();
+        let blocked = !self.authoring_unblocked()
+            || self.selected.is_none()
+            || self.preserves_numeric_text(cx);
         div()
             .id("mkmacro-list-actions")
             .flex()
@@ -1010,6 +1055,7 @@ impl Manager {
 
     #[inline(never)]
     fn macro_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pending_number = self.preserves_numeric_text(cx);
         let query = self.fields[FILTER].read(cx).value().trim().to_lowercase();
         let mut list = div()
             .id("mkmacro-macro-list")
@@ -1047,9 +1093,13 @@ impl Manager {
                     self.button(
                         ("mkmacro-row", id),
                         item.name.clone(),
-                        self.child != Child::None || self.close_prompt,
+                        self.child != Child::None || self.close_prompt || pending_number,
                         cx,
-                        move |view, window, cx| view.select(Some(id), window, cx),
+                        move |view, window, cx| {
+                            if !view.preserves_numeric_text(cx) {
+                                view.select(Some(id), window, cx);
+                            }
+                        },
                     )
                     .selected(self.selected == Some(id)),
                 );
@@ -1066,9 +1116,15 @@ impl Manager {
             .child(div().child(self.button(
                 "mkmacro-new",
                 "New Macro",
-                self.baseline.is_none() || self.child != Child::None || self.close_prompt,
+                self.baseline.is_none()
+                    || self.child != Child::None
+                    || self.close_prompt
+                    || pending_number,
                 cx,
                 |view, window, cx| {
+                    if view.preserves_numeric_text(cx) {
+                        return;
+                    }
                     let id = add_macro(&mut view.draft);
                     view.select(id, window, cx);
                     view.show_sections = true;
@@ -1158,25 +1214,14 @@ impl Manager {
                 Some(StepState::Failed) => "Failed",
                 _ => "",
             };
-            let row = cells(
-                ("mkmacro-step-row", step.id).into(),
-                [
-                    (index + 1).to_string(),
-                    if step.enabled { "Yes" } else { "No" }.into(),
-                    kind.into(),
-                    text,
-                    step.repeat.to_string(),
-                    step.delay_after_ms.to_string(),
-                    status.into(),
-                ],
-            );
+            let row = self.step_row(item.id, step, index, kind, text, status, locked, cx);
             let id = step.id;
             area = area.child(div().flex().items_center().gap_2().child(row).children(
                 matches!(step.action, MkAction::Delay(_)).then(|| {
                     self.button(
                         ("mkmacro-edit-delay", id),
                         "Edit",
-                        locked,
+                        locked || self.preserves_numeric_text(cx),
                         cx,
                         move |view, window, cx| view.begin_delay(Some(id), window, cx),
                     )
@@ -1399,8 +1444,12 @@ impl Manager {
                 panel
                     .child(Label::new("Unsaved MkMacro changes").id("mkmacro-unsaved-title"))
                     .child(
-                        Label::new("Save changes to this macro document before closing?")
-                            .id("mkmacro-unsaved-instructions"),
+                        Label::new(if self.rows_valid(cx) {
+                            "Save changes to this macro document before closing?"
+                        } else {
+                            "Discard changes, or cancel and correct the invalid step settings."
+                        })
+                        .id("mkmacro-unsaved-instructions"),
                     )
                     .child(
                         div()
@@ -1409,7 +1458,7 @@ impl Manager {
                             .child(self.button(
                                 "mkmacro-close-save",
                                 "Save",
-                                false,
+                                !self.rows_valid(cx),
                                 cx,
                                 |view, _, cx| view.save(true, cx),
                             ))
@@ -1458,14 +1507,14 @@ impl Manager {
             .child(self.button(
                 "mkmacro-save",
                 "Save",
-                scoped || self.baseline.is_none() || !self.dirty(),
+                scoped || self.baseline.is_none() || !self.dirty() || !self.rows_valid(cx),
                 cx,
                 |view, _, cx| view.save(false, cx),
             ))
             .child(self.button(
                 "mkmacro-add-action",
                 "+ Action",
-                scoped || self.selected.is_none(),
+                scoped || self.selected.is_none() || self.preserves_numeric_text(cx),
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
             ))
@@ -1475,7 +1524,8 @@ impl Manager {
                 scoped
                     || self.selected().is_none_or(|item| !item.enabled)
                     || self.baseline.is_none()
-                    || active.is_some(),
+                    || active.is_some()
+                    || !self.rows_valid(cx),
                 cx,
                 |view, _, cx| view.start_run(cx),
             ))
@@ -1515,12 +1565,13 @@ impl Render for Manager {
         }
         if !self.rehosting
             && let Some(index) = self
-                .fields
+                .manager_inputs()
                 .iter()
                 .position(|field| field.focus_handle(cx).is_focused(window))
         {
             self.prior_focus = Some(index);
         }
+        self.sync_step_rows(window, cx);
         let notice = self
             .status
             .as_deref()
