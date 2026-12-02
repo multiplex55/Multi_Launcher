@@ -42,3 +42,9 @@ Start takes the exact Ready only after fresh canonical policy corroboration and 
 ## Run Once and Run from the editor
 
 Both actions freshly preflight the current unsaved draft. They use one memory-only path through the retained parameter prompt and attempt checked Start exactly once after the final preparation. A lost editor focus or a superseded playback generation leaves the exact Ready with an explicit retry message. Canceling the prompt preserves the editor and all canonical files. Named saved Search Run remains a separate activation path. [Windows replay](../evidence/visual/paste-sequences/README.md#editor-run-and-run-once-required-prompt-replay)
+
+## Named saved Search Run
+
+A named Search row carries the stable saved ID. The launcher resolves the current sequence and checks its protected inputs before handing the prepared run to the shared playback owner. The explicit `paste open` and `paste:open` aliases still open the editor. Search uses a catalog loaded at startup and refreshed after editor saves. Changes made by an external process appear after restart or the next local save, while activation always rereads the saved sequence and refuses a missing ID.
+
+With keep-visible off and the editor closed, the launcher hosts the temporary prompt. With keep-visible on, an existing floating editor hosts the prompt and keeps its unsaved draft. A cold remembered popout opens with the saved sequence selected while the launcher hosts the prompt. [Paired Windows replay](../evidence/visual/paste-sequences/README.md#named-saved-search-run-replay)

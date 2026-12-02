@@ -115,10 +115,23 @@ pub(in crate::gpui_frontend) struct HideRequest {
     pub(in crate::gpui_frontend) source: NativeWindow,
     pub(in crate::gpui_frontend) popup: Option<NativeWindow>,
     receipt: ExplicitRunReceipt,
-    mount: utility_mount::MountReceipt,
-    ready: Arc<()>,
-    editor: EntityId,
-    host: WindowId,
+    authority: HideAuthority,
+}
+
+#[derive(Clone)]
+enum HideAuthority {
+    Editor { identity: Arc<()>, current: EntityId, mount: utility_mount::MountReceipt, host: WindowId },
+    Named(Arc<()>),
+}
+
+#[derive(Clone)]
+enum StartAuthority {
+    Editor {
+        identity: Arc<()>, editor: WeakEntity<PasteSequencesView>, current: EntityId,
+        mount: utility_mount::MountReceipt, host: WindowId,
+        autostart: Option<(preview::PrepareIntent, AnyWindowHandle)>,
+    },
+    Named(named_run::Host),
 }
 
 impl HideRequest {
@@ -126,7 +139,10 @@ impl HideRequest {
         &self, revision: u64, visible: bool, newer_pending: bool,
     ) -> bool {
         hide_edge_current(self.revision, self.was_visible, revision, visible, newer_pending)
-            && self.mount.is_current()
+            && match &self.authority {
+                HideAuthority::Editor { mount, .. } => mount.is_current(),
+                HideAuthority::Named(_) => true,
+            }
     }
 
     pub(in crate::gpui_frontend) fn foreground_current(&self) -> bool {
@@ -158,7 +174,7 @@ impl PasteSequencesView {
     pub(super) fn ready_run_generation(&self, cx: &App) -> Option<u64> {
         let root = self.root.upgrade()?;
         let root = root.read(cx);
-        (root.native_window.is_some() && !root.restart_admission.is_fenced()
+        (root.native_window.is_some() && !root.restart_admission.is_fenced() && !root.named_preparation_active()
             && root.paste_playback.can_start()).then_some(root.paste_playback.generation)
     }
 
@@ -230,7 +246,7 @@ impl PasteSequencesView {
         let current = cx.entity().entity_id();
         let ready = content.playback.take().expect("checked Ready token");
         if let Some(ready) = root.update(cx, |root, cx| {
-            root.start_explicit_paste(ready, identity.clone(), editor, current, mount, host.window_id(), source, autostart, cx)
+            root.start_explicit_paste(ready, StartAuthority::Editor { identity: identity.clone(), editor, current, mount, host: host.window_id(), autostart }, source, cx)
         }) {
             content.playback = Some(ready);
             false
@@ -266,19 +282,22 @@ impl RootWindow {
             || self.paste_playback.receipt.as_ref() != Some(&request.receipt)
             || !request.receipt.input_lease_current()
             || !self.paste_playback.can_control(Control::Cancel)
-            || self.paste_sequences_popup.as_ref().and_then(|popup| popup.native) != request.popup
         {
             return false;
         }
+        let HideAuthority::Editor { current, host, mount, identity } = &request.authority else {
+            return matches!(&request.authority, HideAuthority::Named(token) if self.named_hide_current(token, request.source, cx));
+        };
+        if self.paste_sequences_popup.as_ref().and_then(|popup| popup.native) != request.popup { return false; }
         self.paste_sequences.as_ref().is_some_and(|editor| {
             let view = editor.read(cx);
-            editor.entity_id() == request.editor
-                && view.mounted(request.host, request.popup.is_some())
-                && view.mount.matches(&request.mount)
+            editor.entity_id() == *current
+                && view.mounted(*host, request.popup.is_some())
+                && view.mount.matches(mount)
                 && view.native == Some(request.source)
                 && !view.rehosting
                 && !view.draft_blocked()
-                && same_ready(&view.preview, &request.ready)
+                && same_ready(&view.preview, identity)
         })
     }
 
@@ -288,6 +307,7 @@ impl RootWindow {
         if !self.paste_hide_current(request, cx) {
             return false;
         }
+        if matches!(&request.authority, HideAuthority::Named(_)) { return true; }
         let Some(editor) = self.paste_sequences.clone() else { return false; };
         editor.update(cx, |view, cx| {
             view.open = false;
@@ -307,16 +327,18 @@ impl RootWindow {
         cx.notify();
     }
 
+    pub(super) fn can_start_named_paste(&self) -> bool { self.paste_playback.can_start() }
+
+    pub(super) fn start_named_paste(&mut self, ready: ExplicitPlaybackReady, host: named_run::Host, cx: &mut Context<Self>) -> bool {
+        let native = host.native;
+        self.start_explicit_paste(ready, StartAuthority::Named(host), native, cx).is_none()
+    }
+
     fn start_explicit_paste(
         &mut self,
         ready: ExplicitPlaybackReady,
-        identity: Arc<()>,
-        editor: WeakEntity<PasteSequencesView>,
-        current: EntityId,
-        mount: utility_mount::MountReceipt,
-        host: WindowId,
+        authority: StartAuthority,
         source: NativeWindow,
-        autostart: Option<(preview::PrepareIntent, AnyWindowHandle)>,
         cx: &mut Context<Self>,
     ) -> Option<ExplicitPlaybackReady> {
         let Some(native) = self.native_window.filter(|native| native_window_is_valid(*native)) else {
@@ -324,7 +346,11 @@ impl RootWindow {
         };
         let Some(hwnd) = NonZeroUsize::new(native.identity.hwnd) else { return Some(ready); };
         if !self.paste_playback.can_start()
-            || !self.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == current)
+            || match &authority {
+                StartAuthority::Editor { current, .. } => self.named_preparation_active()
+                    || !self.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == *current),
+                StartAuthority::Named(host) => !self.named_host_current(host, cx),
+            }
         {
             return Some(ready);
         }
@@ -352,24 +378,35 @@ impl RootWindow {
                 let policy = None;
                 (keep, policy)
             }).await;
-            let focus_current = autostart.is_none_or(|(_, host)| {
-                host.update(cx, |_, window, app| {
-                    !window.has_active_dialog(app)
-                        && editor.upgrade().is_some_and(|editor| editor.read(app).owns_focus(window, app))
-                }).unwrap_or(false)
-            });
+            let focus_current = match &authority {
+                StartAuthority::Editor { editor, autostart, .. } => autostart.is_none_or(|(_, host)| {
+                    host.update(cx, |_, window, app| {
+                        !window.has_active_dialog(app)
+                            && editor.upgrade().is_some_and(|editor| editor.read(app).owns_focus(window, app))
+                    }).unwrap_or(false)
+                }),
+                StartAuthority::Named(host) => host.window.update(cx, |_, window, app| {
+                    !window.has_active_dialog(app) && host.focus.is_focused(window)
+                }).unwrap_or(false),
+            };
             let live = focus_current && root.update(cx, |root, cx| {
                 root.native_window == Some(native)
                     && !root.paste_playback.retired
                     && !root.restart_admission.is_fenced()
                     && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
-                    && root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == current)
-                    && editor.upgrade().is_some_and(|editor| {
-                        let view = editor.read(cx);
-                        view.mounted(host, view.popout) && view.mount.matches(&mount)
-                            && same_ready(&view.preview, &identity)
-                            && !view.rehosting && !view.draft_blocked()
-                    })
+                    && match &authority {
+                        StartAuthority::Editor { identity, editor, current, mount, host, .. } => {
+                            root.paste_sequences.as_ref().is_some_and(|view| view.entity_id() == *current)
+                                && editor.upgrade().is_some_and(|editor| {
+                                    let view = editor.read(cx);
+                                    view.mounted(*host, view.popout) && view.mount.matches(mount)
+                                        && same_ready(&view.preview, identity)
+                                        && !view.rehosting && !view.draft_blocked()
+                                })
+                        }
+                        StartAuthority::Named(host) => root.named_work_current(host, cx)
+                            && keep.as_ref().is_ok_and(|keep| *keep == host.keep),
+                    }
             }).unwrap_or(false)
                 && native_window_is_valid(native)
                 && native_window_is_valid(source)
@@ -402,6 +439,15 @@ impl RootWindow {
                 root.paste_playback.snapshot = snapshot;
                 match outcome {
                     ExplicitStart::Accepted { receipt, first_effect } => {
+                        match &authority {
+                            StartAuthority::Editor { .. } => { root.named_paste = None; }
+                            StartAuthority::Named(host) => {
+                                root.accept_named_playback(host, &receipt);
+                                if let Err(error) = first_effect {
+                                    root.publish_named_runtime_error(&receipt, error, cx);
+                                }
+                            }
+                        }
                         root.paste_playback.receipt = Some(receipt.clone());
                         root.paste_playback.generation = root.paste_playback.generation.wrapping_add(1);
                         if first_effect.is_ok() && matches!(keep, Ok(false)) {
@@ -410,32 +456,43 @@ impl RootWindow {
                                 was_visible: root.root_visibility.visible.load(Ordering::Acquire),
                                 root: native,
                                 source,
-                                popup: root.paste_sequences_popup.as_ref().and_then(|popup| popup.native),
+                                popup: matches!(&authority, StartAuthority::Editor { .. }).then(|| root.paste_sequences_popup.as_ref().and_then(|popup| popup.native)).flatten(),
                                 receipt,
-                                mount: mount.clone(),
-                                ready: identity.clone(),
-                                editor: current,
-                                host,
+                                authority: match &authority {
+                                    StartAuthority::Editor { identity, current, mount, host, .. } => HideAuthority::Editor {
+                                        identity: identity.clone(), current: *current, mount: mount.clone(), host: *host,
+                                    },
+                                    StartAuthority::Named(host) => HideAuthority::Named(host.token()),
+                                },
                             });
                         }
                     }
                     ExplicitStart::Rejected { ready, message } => {
                         root.paste_playback.error = Some(message);
+                        if let StartAuthority::Editor { editor, identity, autostart, .. } = &authority {
                         let _ = editor.update(cx, |view, cx| {
                             if view.open && same_ready(&view.preview, &identity) {
                                 if let preview::DraftPreview::Ready { content, .. } = &mut view.preview {
                                     if content.playback.is_none() {
                                         content.playback = Some(ready);
                                         if let Some((intent, _)) = autostart {
-                                            view.note_autostart_refused(intent);
+                                            view.note_autostart_refused(*intent);
                                         }
                                     }
                                 }
                                 cx.notify();
                             }
                         });
+                        } else if let StartAuthority::Named(host) = &authority {
+                            root.named_start_refused(host, message, cx);
+                        }
                     }
-                    ExplicitStart::Failed(error) => root.paste_playback.error = Some(error),
+                    ExplicitStart::Failed(error) => {
+                        root.paste_playback.error = Some(error);
+                        if let StartAuthority::Named(host) = &authority {
+                            root.named_start_refused(host, error, cx);
+                        }
+                    }
                 }
                 root.refresh_explicit_paste(cx);
                 root.schedule_explicit_paste(cx);
@@ -480,6 +537,9 @@ impl RootWindow {
             }
             Cancel { .. } => self.queue_explicit_paste(Control::Cancel, None, None, cx),
             Failed { reason, .. } => {
+                if let Some(receipt) = self.paste_playback.receipt.clone() {
+                    self.publish_named_runtime_error(&receipt, reason, cx);
+                }
                 let _ = self.queue_explicit_paste(Control::Cancel, None, None, cx);
                 self.paste_playback.error = Some(reason);
                 self.refresh_explicit_paste(cx);
@@ -588,6 +648,13 @@ impl RootWindow {
                 drop(engine);
                 root.paste_playback.busy = false;
                 root.paste_playback.error = if cancellation_pending { root.paste_playback.error.or(error) } else { error };
+                let runtime_failure = match root.paste_playback.snapshot.status {
+                    ExplicitPlaybackStatus::Failed(error) => Some(error),
+                    _ => root.paste_playback.error,
+                };
+                if let Some(error) = runtime_failure {
+                    root.publish_named_runtime_error(&receipt, error, cx);
+                }
                 root.refresh_explicit_paste(cx);
                 if !root.paste_playback.retired { root.schedule_explicit_paste(cx); }
             });

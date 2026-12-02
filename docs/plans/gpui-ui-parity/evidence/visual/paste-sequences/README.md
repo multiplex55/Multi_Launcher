@@ -117,3 +117,20 @@ The first locked GPUI build took 1 min 30 s. The corrected exact-focus and retry
 Both fixtures exited 0. The sequence, snippet and history files stayed byte-identical (`820D2C55262182FF989DFAE063C2EF7F065AE576A2EFE22744F08FA496C1C9E3`, `73B69E28957613DEF6FA62B3907D057B8120166A99A7999F608C75FCFE3981AC`, `54819E2A4101564A1FC15F9A27705A81FD93C8902B4B80B0866DB1824FD5319F`). The GPUI trace recorded an invalid HWND diagnostic during the native round trip (SHA-256 `F2A400D4D1F79E6BAAF9456E602DF6BB7DC709CFF7B6906BFA6AAC6032CFFA5E`). No auto-run prompt was submitted and no paste was exercised. Exact automatic handoff and stale/refused cases are covered with a fake Start callback.
 
 Locked Nextest `4fd795ae-a387-4e6c-8158-e2d70c46a334` built in 39.76 s after correcting a test-only protected-context constructor call. All ten focused library and launcher tests passed in 10.27 s. They cover current-draft literal projection, a single fake Start handoff, Preview and stale suppression, both stock Run actions, required and revalidated prompts, and unchanged saved bytes.
+
+## Named saved Search Run replay
+
+Both frontends used disposable profiles with the same synthetic saved sequence and a protected snippet requiring Recipient. Both global playback shortcuts were unset. The replay stopped at the prompt and exercised cancellation before playback admission.
+
+| Action | Stock egui | GPUI |
+| --- | --- | --- |
+| Search for the saved name | [Result](egui/named-saved-search-result.jpg) | [Result](gpui/named-saved-search-result.jpg) |
+| Open with keep-visible off and no editor | [Launcher prompt](egui/named-closed-required-prompt.jpg) | [Launcher prompt](gpui/named-closed-required-prompt.jpg) |
+| Open with a dirty floating editor | [Existing prompt host](egui/named-retained-native-required-prompt.jpg) | [Existing prompt host](gpui/named-retained-native-required-prompt.jpg) |
+| Cancel with a dirty floating editor | [Retained draft](egui/named-cancelled-retained-draft.jpg) | [Retained draft](gpui/named-cancelled-retained-draft.jpg) |
+| Open with a cold remembered popout | [Launcher prompt](egui/named-cold-remembered-root-prompt.jpg) | [Launcher prompt](gpui/named-cold-remembered-root-prompt.jpg) |
+| Cancel with a cold remembered popout | [Selected saved sequence](egui/named-cold-remembered-selected-editor.jpg) | [Selected saved sequence](gpui/named-cold-remembered-selected-editor.jpg) |
+
+The locked GPUI presentation artifact had SHA-256 `742AE10AA2F861C94752D19D8D98655C22E67E133B1412A6D5FBB5FD59B81E16`. GPUI accepted the named row by pointer and by Search Down then Enter, and returned to the same query after Cancel and Escape. The existing native host retained its unsaved Name and displayed separate saved-run attribution. The cold native host selected the freshly loaded saved sequence while the prompt appeared on the launcher. The retained-prompt screenshot predates the footer correction from Idle to Preparing steps and prompts. Physical playback remains open.
+
+All four profiles exited with code 0. The sequence, snippets and clipboard-history files matched their common starting SHA-256 values in every profile: `820D2C55262182FF989DFAE063C2EF7F065AE576A2EFE22744F08FA496C1C9E3`, `73B69E28957613DEF6FA62B3907D057B8120166A99A7999F608C75FCFE3981AC` and `54819E2A4101564A1FC15F9A27705A81FD93C8902B4B80B0866DB1824FD5319F`, respectively. The retained GPUI replay logged an accessibility warning for a focused element without a node. Both GPUI fixture logs recorded passive observer retirement.

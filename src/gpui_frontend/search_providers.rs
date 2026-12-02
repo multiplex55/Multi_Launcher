@@ -1,6 +1,6 @@
 use super::{CommandHelpProvider, supported_launcher_search_actions};
 use multi_launcher::actions::Action;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}};
 
 pub(super) fn clipboard_catalog_is_current(
     shared: &multi_launcher::clipboard_modify::runtime::SharedClipboardModifierCatalog,
@@ -480,6 +480,53 @@ pub(super) fn snippets_rows(
 }
 
 /// Providers admitted by GPUI Search, including the owners of watched stores.
+#[derive(Default)]
+struct PasteSequenceCatalogProvider {
+    stock: multi_launcher::plugins::paste_sequence::PasteSequencePlugin,
+    catalog: Mutex<multi_launcher::paste_sequence::SavedSequenceCatalog>,
+}
+
+impl multi_launcher::plugin::Plugin for PasteSequenceCatalogProvider {
+    fn name(&self) -> &str { "paste_sequence" }
+    fn description(&self) -> &str { self.stock.description() }
+    fn capabilities(&self) -> &[&str] { self.stock.capabilities() }
+    fn query_prefixes(&self) -> &[&str] { &["paste", "paste:open"] }
+    fn commands(&self) -> Vec<Action> { self.stock.commands() }
+    fn search(&self, query: &str) -> Vec<Action> {
+        if super::paste_sequences::explicit_open_alias(query) {
+            return super::paste_sequences::opener(query).into_iter().collect();
+        }
+        self.catalog.lock().map_or_else(
+            |_| super::paste_sequences::opener(query).into_iter().collect(),
+            |catalog| self.stock.search_catalog(query, &catalog),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn named_paste_catalog_keeps_explicit_open_aliases_non_executable() {
+    use multi_launcher::paste_sequence::{SavedSequenceCatalog, SavedSequenceSummary, SequenceId};
+    use multi_launcher::plugin::Plugin as _;
+    let providers = InstalledLauncherProviders::test_without_persisted_providers();
+    let id = SequenceId::from_raw(9).unwrap();
+    assert!(providers.publish_paste_sequence_catalog(SavedSequenceCatalog {
+        revision: 1,
+        sequences: vec![SavedSequenceSummary { id, name: "Daily reply".into(), step_count: 1 }],
+    }));
+    let rows = providers.paste_sequences.search("paste daily");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(super::paste_sequences::named_id("paste daily", row), Some(id));
+    assert!(providers.paste_sequence_row_current("paste daily", row, None, None));
+    for alias in ["paste open", "paste:open"] {
+        assert_eq!(providers.paste_sequences.search(alias), [multi_launcher::plugins::paste_sequence::open_action()]);
+        assert!(!providers.paste_sequence_row_current(alias, row, None, None));
+    }
+    assert!(providers.publish_paste_sequence_catalog(SavedSequenceCatalog { revision: 2, sequences: Vec::new() }));
+    assert!(!providers.paste_sequence_row_current("paste daily", row, None, None));
+}
+
 pub(super) struct InstalledLauncherProviders {
     pub(super) history: super::history_search::Provider,
     missing: MissingMetadata,
@@ -499,7 +546,7 @@ pub(super) struct InstalledLauncherProviders {
     snippets: SnippetsBare,
     tempfile: TempfileBare,
     clipboard_modify: ClipboardModifyBare,
-    paste_sequences: super::paste_sequences::OpenPlugin,
+    paste_sequences: PasteSequenceCatalogProvider,
     file_search: FileSearchBarePlugin,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
@@ -530,6 +577,21 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    pub(super) fn publish_paste_sequence_catalog(&self, catalog: multi_launcher::paste_sequence::SavedSequenceCatalog) -> bool {
+        let Ok(mut current) = self.paste_sequences.catalog.lock() else { return false; };
+        if *current == catalog || current.revision > catalog.revision { return false; }
+        *current = catalog;
+        true
+    }
+
+    pub(super) fn paste_sequence_row_current(&self, query: &str, action: &Action,
+        enabled: Option<&HashSet<String>>, capabilities: Option<&HashMap<String, Vec<String>>>,
+    ) -> bool {
+        if !super::paste_sequences::current_provider(query, action, enabled, capabilities) { return false; }
+        super::paste_sequences::named_id(query, action).is_none_or(|id| self.paste_sequences.catalog.lock().is_ok_and(|catalog| {
+            catalog.sequences.iter().any(|sequence| sequence.id == id && sequence.name == action.label)
+        }))
+    }
     #[cfg(test)]
     pub(super) fn install_test_note_remove_row(
         &self,
@@ -644,7 +706,7 @@ impl InstalledLauncherProviders {
                 ready: std::sync::atomic::AtomicBool::new(false),
                 projected: std::sync::Mutex::new(None),
             },
-            paste_sequences: super::paste_sequences::OpenPlugin,
+            paste_sequences: PasteSequenceCatalogProvider::default(),
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
             ),

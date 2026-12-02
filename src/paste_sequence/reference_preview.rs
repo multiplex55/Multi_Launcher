@@ -1,7 +1,7 @@
 //! Explicit, read-only draft Preview with an opaque parameter continuation.
 use super::{
     PASTE_SEQUENCES_FILE, PlaybackMode, PreparedSequenceRun, PreparedStepKind, SequenceDraft,
-    SequenceId, SequenceInvocationContext, SequencePreflight, SequencePreflightError, SequenceStore,
+    SequenceId, SequenceInvocationContext, SequencePreflight, SequencePreflightError, SequenceSnapshot, SequenceStore,
     SequenceStoreError, Step, map_template_error,
 };
 use crate::common::persistence::LoadState;
@@ -126,11 +126,17 @@ pub fn begin_saved_reference_sequence_preview(
     id: SequenceId,
     context: SequenceInvocationContext,
 ) -> Result<SavedRunPreparation, SavedRunPreparationError> {
-    let sequence = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE))
-        .load_sequence(id)
-        .map_err(SavedRunPreparationError::Store)?
-        .ok_or(SavedRunPreparationError::Missing)?;
-    let mut preflight = begin_using(SequenceDraft::from_sequence(&sequence), context, |needs| {
+    let snapshot = SequenceStore::new(root.path().join(PASTE_SEQUENCES_FILE)).load()
+        .map_err(SavedRunPreparationError::Store)?;
+    prepare_saved_sequence_snapshot(root, &snapshot, id, context)
+}
+
+/// Reuse the exact canonical snapshot when also opening a cold editor.
+pub fn prepare_saved_sequence_snapshot(
+    root: &AppDataRoot, snapshot: &SequenceSnapshot, id: SequenceId, context: SequenceInvocationContext,
+) -> Result<SavedRunPreparation, SavedRunPreparationError> {
+    let sequence = snapshot.sequence(id).ok_or(SavedRunPreparationError::Missing)?;
+    let mut preflight = begin_using(SequenceDraft::from_sequence(sequence), context, |needs| {
         PreviewSources::read_from(needs, Some(root))
     })
     .map_err(|error| SavedRunPreparationError::Preflight(error.message()))?;
@@ -138,7 +144,7 @@ pub fn begin_saved_reference_sequence_preview(
         prompt.source_root = Some(root.clone());
     }
     Ok(SavedRunPreparation {
-        presentation: SavedRunPresentation { id: sequence.id, name: sequence.name },
+        presentation: SavedRunPresentation { id: sequence.id, name: sequence.name.clone() },
         preflight,
     })
 }

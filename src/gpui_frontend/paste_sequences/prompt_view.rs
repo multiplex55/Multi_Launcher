@@ -16,7 +16,7 @@ struct PromptField {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PromptAction {
+pub(super) enum PromptAction {
     Submit,
     Cancel,
 }
@@ -47,28 +47,26 @@ impl FieldInput {
 }
 
 pub(super) struct PromptView {
-    token: Arc<()>,
-    stage: Arc<()>,
-    basis: SequenceDraft,
-    intent: preview::PrepareIntent,
-    flow: Option<ReferencePreviewPrompt>,
-    description: ReferencePromptDescription,
+    pub(super) token: Arc<()>,
+    pub(super) stage: Arc<()>,
+    draft: Option<(SequenceDraft, preview::PrepareIntent)>,
+    pub(super) flow: Option<ReferencePreviewPrompt>,
+    pub(super) description: ReferencePromptDescription,
     fields: Vec<PromptField>,
     _watches: Vec<Subscription>,
-    return_focus: Option<FocusHandle>,
+    pub(super) return_focus: Option<FocusHandle>,
     focus: FocusHandle,
-    error: Option<&'static str>,
+    pub(super) error: Option<&'static str>,
 }
 
 impl PromptView {
-    fn new(
+    pub(super) fn new<T: 'static>(
         token: Arc<()>,
-        basis: SequenceDraft,
+        draft: Option<(SequenceDraft, preview::PrepareIntent)>,
         flow: ReferencePreviewPrompt,
-        intent: preview::PrepareIntent,
         return_focus: Option<FocusHandle>,
         window: &mut Window,
-        cx: &mut Context<PasteSequencesView>,
+        cx: &mut Context<T>,
     ) -> Self {
         let description = flow.describe();
         let mut watches = Vec::new();
@@ -100,8 +98,7 @@ impl PromptView {
         Self {
             token,
             stage: Arc::new(()),
-            basis,
-            intent,
+            draft,
             flow: Some(flow),
             description,
             fields,
@@ -112,7 +109,7 @@ impl PromptView {
         }
     }
 
-    fn values(&self, cx: &App) -> HashMap<String, String> {
+    pub(super) fn values(&self, cx: &App) -> HashMap<String, String> {
         self.description
             .fields
             .iter()
@@ -127,7 +124,7 @@ impl PromptView {
             .collect()
     }
 
-    fn initial_focus(&self, cx: &App) -> FocusHandle {
+    pub(super) fn initial_focus(&self, cx: &App) -> FocusHandle {
         let fields = &self.description.fields;
         let first = fields
             .iter()
@@ -141,12 +138,12 @@ impl PromptView {
     }
 }
 
-fn prompt_input_changed<T>(
-    _: &mut PasteSequencesView,
+fn prompt_input_changed<T, V: 'static>(
+    _: &mut V,
     _: &Entity<T>,
     event: &InputEvent,
     window: &mut Window,
-    cx: &mut Context<PasteSequencesView>,
+    cx: &mut Context<V>,
 ) {
     if matches!(event, InputEvent::Change) {
         window.refresh();
@@ -173,9 +170,8 @@ impl PasteSequencesView {
         }
         self.prompt = Some(PromptView::new(
             token.clone(),
-            basis,
+            Some((basis, intent)),
             flow,
-            intent,
             return_focus,
             window,
             cx,
@@ -206,8 +202,21 @@ impl PasteSequencesView {
                 .replace(false)
                 .then(|| prompt.map(|prompt| prompt.initial_focus(app)))
                 .flatten();
-            let surfaces =
-                prompt.map(|prompt| render_prompt(prompt, owner.clone(), mount.clone(), app));
+            let surfaces = prompt.map(|prompt| {
+                let stage = prompt.stage.clone();
+                let owner = owner.clone();
+                let mount = mount.clone();
+                render_prompt(prompt, app, move |action, window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.current_prompt(&stage, &mount, window) {
+                            match action {
+                                PromptAction::Submit => view.submit_prompt(window, cx),
+                                PromptAction::Cancel => view.dismiss_prompt(window, cx),
+                            }
+                        }
+                    });
+                })
+            });
             if let Some(focus) = focus {
                 focus.focus(window, app);
             }
@@ -255,7 +264,8 @@ impl PasteSequencesView {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
-        if self.draft.compose(cx).ok().as_ref() != Some(&prompt.basis) {
+        let Some((basis, _)) = &prompt.draft else { return; };
+        if self.draft.compose(cx).ok().as_ref() != Some(basis) {
             self.dismiss_prompt(window, cx);
             return;
         }
@@ -281,8 +291,7 @@ impl PasteSequencesView {
                 let Some(prompt) = view.prompt.as_ref() else {
                     return;
                 };
-                let basis = prompt.basis.clone();
-                let intent = prompt.intent;
+                let Some((basis, intent)) = prompt.draft.clone() else { return; };
                 if view.draft.compose(cx).ok().as_ref() != Some(&basis) {
                     view.dismiss_prompt(window, cx);
                     return;
@@ -294,7 +303,7 @@ impl PasteSequencesView {
                     }
                     Ok(ReferencePreview::Prompt(flow)) => {
                         let return_focus = prompt.return_focus.clone();
-                        let next = PromptView::new(token, basis, flow, intent, return_focus, window, cx);
+                        let next = PromptView::new(token, Some((basis, intent)), flow, return_focus, window, cx);
                         next.initial_focus(cx).focus(window, cx);
                         view.prompt = Some(next);
                     }
@@ -314,11 +323,10 @@ impl PasteSequencesView {
     }
 }
 
-fn render_prompt(
+pub(super) fn render_prompt(
     prompt: &PromptView,
-    owner: WeakEntity<PasteSequencesView>,
-    mount: utility_mount::MountReceipt,
     cx: &App,
+    invoke: impl Fn(PromptAction, &mut Window, &mut App) + Clone + 'static,
 ) -> (AnyElement, AnyElement) {
     let spec = &prompt.description;
     let mut fields = div().flex().flex_col().gap_2().child(Label::new(format!(
@@ -397,17 +405,6 @@ fn render_prompt(
         Some(Err(error)) => preview_region = preview_region.child(Label::new(error)),
         None => preview_region = preview_region.child(Label::new("Checking the draft…")),
     }
-    let stage = prompt.stage.clone();
-    let invoke = move |action: PromptAction, window: &mut Window, cx: &mut App| {
-        let _ = owner.update(cx, |view, cx| {
-            if view.current_prompt(&stage, &mount, window) {
-                match action {
-                    PromptAction::Submit => view.submit_prompt(window, cx),
-                    PromptAction::Cancel => view.dismiss_prompt(window, cx),
-                }
-            }
-        });
-    };
     let body = prompt_keys(
         div()
             .id("paste-prompt-body")

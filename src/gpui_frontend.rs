@@ -699,7 +699,7 @@ impl LauncherSearchCatalog {
                 let folder_command = provider == "folders" && matches!(parse_action(&action), Ok(Command::Storage(StorageCommand::FolderAdd(_) | StorageCommand::FolderRemove(_))));
                 let folder_size_result = provider == "folder_size" && folder_size::current_provider(raw_query, &action, None, None);
                 let file_lock_result = cfg!(windows) && provider == "file_lock" && file_lock::current_provider(raw_query, &action, None, None);
-                let paste_result = provider == "paste_sequence" && paste_sequences::current_provider(raw_query, &action, None, None);
+                let paste_result = provider == "paste_sequence" && self.providers.paste_sequence_row_current(raw_query, &action, None, None);
                 if provider == "paste_sequence" && !paste_result { return None; }
                 let file_result = provider == "file_search" && file_search::typed_action_matches(raw_query, &action);
                 if provider == "file_search" && !file_result && !is_file_search_opener(raw_query, &action) {
@@ -2660,6 +2660,7 @@ struct RootWindow {
     hash_clipboard_operation_counter: u64,
     paste_sequences: Option<Entity<paste_sequences::PasteSequencesView>>,
     paste_playback: paste_sequences::runtime::Playback,
+    named_paste: Option<paste_sequences::named_run::NamedRun>,
     file_search: Option<Entity<file_search::FileSearchView>>,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
@@ -9897,7 +9898,7 @@ impl RootWindow {
                 } else if provider == "folder_size" {
                     folder_size::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "paste_sequence" {
-                    paste_sequences::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.search_catalog.providers.paste_sequence_row_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "file_search" {
                     is_file_search_opener(&query, action) || file_search::typed_action_matches(&query, action)
                 } else {
@@ -11098,8 +11099,12 @@ impl RootWindow {
             return;
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "paste_sequence") {
-            if paste_sequences::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_paste_sequences(source, query, generation, search_command_epoch, window, cx);
+            if self.search_catalog.providers.paste_sequence_row_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                if let Some(id) = paste_sequences::named_id(&query, &result.action) {
+                    self.activate_named_paste(id, result.action.clone(), source, query, generation, search_command_epoch, window, cx);
+                } else {
+                    self.open_paste_sequences(source, query, generation, search_command_epoch, window, cx);
+                }
             }
             return;
         }
@@ -17576,6 +17581,11 @@ pub(crate) fn run_foundation_window(
     let calendar_slot = Arc::new(Mutex::new(None));
     let launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
+    if let Ok(saved) = multi_launcher::paste_sequence::SequenceStore::new(
+        app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
+    ).load() {
+        launcher_search_catalog.providers.publish_paste_sequence_catalog(saved.saved_sequence_catalog());
+    }
     let notes_worker = launcher_search_catalog.providers.notes_worker.clone();
     let notes_owner = launcher_search_catalog.providers.notes_owner();
     launcher_search_catalog.providers.omni.attach_todos(todo_slot.clone());
@@ -18088,6 +18098,7 @@ pub(crate) fn run_foundation_window(
                 hash_clipboard_operation: None,
                 hash_clipboard_operation_counter: 0,
                 paste_sequences: None,
+                named_paste: None,
                 paste_playback: Default::default(),
                 file_search: None,
                 folder_size_view: None,

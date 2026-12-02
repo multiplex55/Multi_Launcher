@@ -7,6 +7,7 @@ use multi_launcher::paste_sequence::{
 };
 
 mod floating;
+pub(super) mod named_run;
 mod picker_view;
 mod preview;
 pub(super) mod runtime;
@@ -42,16 +43,30 @@ pub(super) fn current_provider(
 ) -> bool {
     enabled.is_none_or(|plugins| plugins.contains(PROVIDER))
         && multi_launcher::settings::provider_search_capability_enabled(capabilities, PROVIDER)
-        && opener(query).as_ref() == Some(action)
+        && (named_id(query, action).is_some() || (opener(query).as_ref() == Some(action)
         && matches!(
             parse_action(action),
             Ok(Command::PasteSequence(
                 multi_launcher::commands::PasteSequenceCommand::Open
             ))
-        )
+        )))
 }
 
+pub(super) fn named_id(query: &str, action: &Action) -> Option<SequenceId> {
+    let query = query.trim();
+    multi_launcher::common::strip_prefix_ci(query, "paste")?;
+    if explicit_open_alias(query) || action.args.is_some() { return None; }
+    let Ok(Command::PasteSequence(multi_launcher::commands::PasteSequenceCommand::Run(id))) = parse_action(action) else { return None; };
+    (action.action == format!("paste:run:{}", id.get())).then_some(id)
+}
+
+pub(super) fn explicit_open_alias(query: &str) -> bool {
+    !query.trim().eq_ignore_ascii_case("paste") && opener(query).is_some()
+}
+
+#[cfg(test)]
 pub(super) struct OpenPlugin;
+#[cfg(test)]
 impl multi_launcher::plugin::Plugin for OpenPlugin {
     fn name(&self) -> &str {
         PROVIDER
@@ -387,6 +402,10 @@ impl PasteSequencesView {
     }
 
     pub(super) fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
+        self.request_rehost_with_activation(popout, true, cx);
+    }
+
+    fn request_rehost_with_activation(&mut self, popout: bool, activate: bool, cx: &mut Context<Self>) {
         if self.busy()
             || self.rehost_blocked()
             || self.rehosting
@@ -406,7 +425,7 @@ impl PasteSequencesView {
             .load(Ordering::Acquire);
         let gesture = self.native.map(|source| hash_dock::Gesture {
             source,
-            foreground_authorized: native_window_is_valid(source)
+            foreground_authorized: activate && native_window_is_valid(source)
                 && current_foreground_identity() == Some(source.identity),
             visibility_revision,
         });
@@ -518,6 +537,16 @@ impl PasteSequencesView {
                 let live = view.open && view.mount.matches(&mount) && mount.is_current();
                 match result {
                     Ok(snapshot) => {
+                        let catalog = snapshot.saved_sequence_catalog();
+                        let root = view.root.clone();
+                        cx.defer(move |app| {
+                            let _ = root.update(app, |root, cx| {
+                                if root.search_catalog.providers.publish_paste_sequence_catalog(catalog) {
+                                    let query = root.query.read(cx).value().to_string();
+                                    root.refresh_launcher_results(query, cx);
+                                }
+                            });
+                        });
                         view.snapshot = Some(snapshot);
                         if live {
                             if let Some(id) = selected {
@@ -765,20 +794,28 @@ impl RootWindow {
 
 impl RootWindow {
     fn reveal_paste_sequences_popup(&mut self, cx: &mut Context<Self>) {
+        self.reveal_paste_sequences_popup_for(None, cx);
+    }
+
+    fn reveal_paste_sequences_popup_for(&mut self, named: Option<Arc<()>>, cx: &mut Context<Self>) {
         let (Some(popup), Some(view), Some(root_native)) = (
             &self.paste_sequences_popup,
             &self.paste_sequences,
             self.native_window,
         ) else {
+            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor is unavailable.", cx); }
             return;
         };
         let Some(native) = popup.native else {
+            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor has no live native window.", cx); }
             return;
         };
         if current_foreground_identity() != Some(root_native.identity) || view.read(cx).rehosting {
+            if let Some(token) = &named { self.refuse_named_token(token, "The saved sequence editor no longer has a current activation request.", cx); }
             return;
         }
         let Some(permit) = self.restart_admission.admit() else {
+            if let Some(token) = &named { self.refuse_named_token(token, "The launcher is closing.", cx); }
             return;
         };
         let handle = popup.window;
@@ -790,7 +827,7 @@ impl RootWindow {
         let command_epoch = self.search_command_epoch;
         let epoch = self.search_command_epoch_signal.clone();
         let admission = self.restart_admission.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |root, cx| {
             let _permit = permit;
             let activated = cx
                 .background_executor()
@@ -827,6 +864,15 @@ impl RootWindow {
                         view.focus_host(window, cx);
                     }
                 });
+                if let Some(token) = named {
+                    if handle.update(cx, |_, window, app| {
+                        let _ = root.update(app, |root, cx| root.present_named_paste(&token, native, Some(mount), window, cx));
+                    }).is_err() {
+                        let _ = root.update(cx, |root, cx| root.refuse_named_token(&token, "The saved sequence prompt host closed.", cx));
+                    }
+                }
+            } else if let Some(token) = named {
+                let _ = root.update(cx, |root, cx| root.refuse_named_token(&token, "The saved sequence editor could not take focus.", cx));
             }
         })
         .detach();
@@ -1516,6 +1562,9 @@ impl PasteSequencesView {
         let run_once = self.button("paste-run-once", "Run Once", run_disabled, EditorIntent::RunOnce, cx);
         let run = self.button("paste-run", "Run", run_disabled, EditorIntent::Run, cx);
         let (can_start, can_next, can_cancel, run_status) = self.playback_controls(cx);
+        let named_preparing = self.root.upgrade().is_some_and(|root| {
+            root.read(cx).named_paste.as_ref().is_some_and(named_run::NamedRun::preparing_in_editor)
+        });
         let start = self.button("paste-start", "Start", !can_start, EditorIntent::Start, cx);
         let next = self.button("paste-next", "Next", !can_next, EditorIntent::Next, cx);
         let cancel_run = self.button("paste-cancel-run", "Cancel Run", !can_cancel, EditorIntent::CancelRun, cx);
@@ -1542,11 +1591,13 @@ impl PasteSequencesView {
                     .into_any_element(),
             )
             .child(div().flex().gap_1().child(start).child(next).child(cancel_run).child(cancel).into_any_element())
-            .child(Label::new(if self.prompt.is_some() {
+            .child(Label::new(if self.prompt.is_some() || named_preparing {
                 "Run status: Preparing steps and prompts".to_owned()
             } else {
                 run_status
             }))
+            .children(self.root.upgrade().and_then(|root| root.read(cx).named_paste.as_ref()
+                .and_then(named_run::NamedRun::attribution)).map(Label::new))
             .children(self.preview.error().map(|message| Label::new(message.to_owned())))
             .children(
                 self.status
