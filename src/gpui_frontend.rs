@@ -19010,9 +19010,20 @@ pub(crate) fn run_foundation_window(
                         });
                     }
                     if let Some((notice, bridge)) = invocation_for_run.take_playback_notice() {
-                        root_view.update(&mut *cx, |root, cx| {
-                            root.dispatch_playback_shortcut(notice, bridge, cx);
-                        });
+                        use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PlaybackShortcutScope;
+                        if let PlaybackShortcutScope::Preparation(preparation) = notice.scope {
+                            let handled = cx.update(|app| {
+                                let host = root_view.read(app).preparation_cancel_window(preparation);
+                                host.and_then(|host| host.update(app, |_, window, app| {
+                                    root_view.update(app, |root, cx| root.dispatch_preparation_cancel(notice, &bridge, window, cx))
+                                }).ok()).unwrap_or(false)
+                            });
+                            if !handled { bridge.refuse(notice); }
+                        } else {
+                            root_view.update(&mut *cx, |root, cx| {
+                                root.dispatch_playback_shortcut(notice, bridge, cx);
+                            });
+                        }
                     }
                     multi_launcher::paste_sequence::admission::physical_paste_bridge()
                         .drain_deliveries(false, |owner, notice| root_view.update(&mut *cx, |root, cx| {

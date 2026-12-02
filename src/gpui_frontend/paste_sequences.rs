@@ -256,6 +256,7 @@ pub(super) struct PasteSequencesView {
     snapshot: Option<SequenceSnapshot>,
     draft: DraftEditor,
     preview: preview::DraftPreview,
+    preparation: Option<Arc<()>>,
     picker: Option<picker_view::PickerView>,
     prompt: Option<prompt_view::PromptView>,
     draft_subscriptions: Vec<Subscription>,
@@ -311,6 +312,7 @@ impl PasteSequencesView {
             status,
             draft: DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx),
             preview: preview::DraftPreview::default(),
+            preparation: None,
             picker: None,
             prompt: None,
             draft_subscriptions: Vec::new(),
@@ -350,6 +352,7 @@ impl PasteSequencesView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.defer_retire_preparation(cx);
         self.mount = self.owner.attach();
         self.host = host;
         self.native = native;
@@ -364,6 +367,7 @@ impl PasteSequencesView {
         self.admission.is_fenced()
     }
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.defer_retire_preparation(cx);
         self.open = false;
         self.suspended = false;
         self.invocation.take();

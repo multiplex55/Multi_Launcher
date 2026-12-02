@@ -132,6 +132,7 @@ impl PasteSequencesView {
         if !matches!(self.preview, DraftPreview::Idle)
             && self.preview.reconcile(self.draft.compose(cx))
         {
+            self.defer_retire_preparation(cx);
             cx.notify();
         }
     }
@@ -153,12 +154,18 @@ impl PasteSequencesView {
             );
             return;
         };
+        let context = context.clone();
+        let token = Arc::new(());
+        if !self.register_editor_preparation(token.clone(), window, cx) {
+            self.status = Some("Finish the current Paste Sequences preparation first.".into());
+            return;
+        }
         if draft
             .steps
             .iter()
             .all(|step| matches!(step, Step::LiteralText { .. }))
         {
-            match preview_literal_sequence_draft(draft.clone(), context) {
+            match preview_literal_sequence_draft(draft.clone(), &context) {
                 Ok(content) => self.finish_preflight(
                     intent,
                     draft,
@@ -174,17 +181,19 @@ impl PasteSequencesView {
                             .collect(),
                     }, window, cx,
                 ),
-                Err(error) => self.preview = DraftPreview::Error(error.into()),
+                Err(error) => {
+                    if !self.finish_editor_preparation(window, cx) {
+                        self.preview = DraftPreview::Error(error.into());
+                    }
+                }
             }
             return;
         }
 
-        let context = context.clone();
         let mount = self.receipt();
         let draft_input = self.draft.name.entity_id();
         let return_focus = self.owns_focus(window, cx).then(|| window.focused(cx)).flatten()
             .or_else(|| self.last_editor_focus.clone());
-        let token = Arc::new(());
         self.preview = DraftPreview::Preparing {
             token: token.clone(),
             basis: draft.clone(),
@@ -196,13 +205,18 @@ impl PasteSequencesView {
                 .await;
             let _ = owner.update_in(cx, |view, window, cx| {
                 if !view.live(&mount, window) || view.draft.name.entity_id() != draft_input {
+                    if view.preparation.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &token)) {
+                        view.defer_retire_preparation(cx);
+                    }
                     return;
                 }
                 let Some(basis) = view.preview.pending_basis(&token).cloned() else {
                     return;
                 };
+                if view.preparation_was_cancelled(&token, window, cx) { return; }
                 view.preview.clear();
                 if view.draft.compose(cx).ok().as_ref() != Some(&basis) {
+                    view.finish_editor_preparation(window, cx);
                     cx.notify();
                     return;
                 }
@@ -213,7 +227,11 @@ impl PasteSequencesView {
                     Ok(ReferencePreview::Prompt(flow)) => {
                         view.open_reference_prompt(token, basis, flow, intent, return_focus, window, cx)
                     }
-                    Err(error) => view.preview = DraftPreview::Error(error.into()),
+                    Err(error) => {
+                        if !view.finish_editor_preparation(window, cx) {
+                            view.preview = DraftPreview::Error(error.into());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -229,13 +247,26 @@ impl PasteSequencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cancelled = match intent {
+            PrepareIntent::Preview => self.finish_editor_preparation(window, cx),
+            _ => self.preparation.clone().is_some_and(|token| {
+                self.preparation_was_cancelled(&token, window, cx)
+            }),
+        };
+        if cancelled {
+            return;
+        }
         self.preview = DraftPreview::ready(basis, content);
         self.status = intent.memory_only_status();
         let generation = self.ready_run_generation(cx);
-        if intent.dispatch_ready(generation, || self.request_playback(Some(intent), window, cx))
-            == ReadyDispatch::NotStarted
-        {
-            self.note_autostart_refused(intent);
+        match intent.dispatch_ready(generation, || self.request_playback(Some(intent), window, cx)) {
+            ReadyDispatch::Submitted => {}
+            ReadyDispatch::Preview => {}
+            ReadyDispatch::NotStarted => {
+                if !self.finish_editor_preparation(window, cx) {
+                    self.note_autostart_refused(intent);
+                }
+            }
         }
     }
 

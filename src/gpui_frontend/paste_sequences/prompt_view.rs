@@ -163,9 +163,11 @@ impl PasteSequencesView {
         cx: &mut Context<Self>,
     ) {
         if window.has_active_dialog(cx) {
-            self.preview = preview::DraftPreview::Error(
-                "Close the active dialog and try again.".into(),
-            );
+            if !self.finish_editor_preparation(window, cx) {
+                self.preview = preview::DraftPreview::Error(
+                    "Close the active dialog and try again.".into(),
+                );
+            }
             return;
         }
         self.prompt = Some(PromptView::new(
@@ -211,7 +213,10 @@ impl PasteSequencesView {
                         if view.current_prompt(&stage, &mount, window) {
                             match action {
                                 PromptAction::Submit => view.submit_prompt(window, cx),
-                                PromptAction::Cancel => view.dismiss_prompt(window, cx),
+                                PromptAction::Cancel => {
+                                    view.dismiss_prompt(window, cx);
+                                    view.defer_retire_preparation(cx);
+                                }
                             }
                         }
                     });
@@ -248,25 +253,34 @@ impl PasteSequencesView {
                 .is_some_and(|prompt| Arc::ptr_eq(&prompt.stage, stage))
     }
 
-    fn dismiss_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else {
             return;
         };
         window.close_dialog(cx);
-        prompt
-            .return_focus
-            .unwrap_or_else(|| self.draft.name.focus_handle(cx).clone())
-            .focus(window, cx);
+        if window.is_window_active() && self.native.is_none_or(|native|
+            current_foreground_identity() == Some(native.identity))
+        {
+            prompt.return_focus
+                .unwrap_or_else(|| self.draft.name.focus_handle(cx).clone())
+                .focus(window, cx);
+        }
         cx.notify();
     }
 
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(token) = self.prompt.as_ref().map(|prompt| prompt.token.clone())
+            && self.preparation_was_cancelled(&token, window, cx)
+        {
+            return;
+        }
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
         let Some((basis, _)) = &prompt.draft else { return; };
         if self.draft.compose(cx).ok().as_ref() != Some(basis) {
             self.dismiss_prompt(window, cx);
+            self.finish_editor_preparation(window, cx);
             return;
         }
         let values = prompt.values(cx);
@@ -288,12 +302,14 @@ impl PasteSequencesView {
                 if !view.current_prompt(&stage, &mount, window) {
                     return;
                 }
+                if view.preparation_was_cancelled(&token, window, cx) { return; }
                 let Some(prompt) = view.prompt.as_ref() else {
                     return;
                 };
                 let Some((basis, intent)) = prompt.draft.clone() else { return; };
                 if view.draft.compose(cx).ok().as_ref() != Some(&basis) {
                     view.dismiss_prompt(window, cx);
+                    view.finish_editor_preparation(window, cx);
                     return;
                 }
                 match result {

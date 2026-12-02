@@ -141,9 +141,35 @@ pub(super) struct PreparedPlaybackShortcutReplacement {
 
 /// Each AwaitAdvance interval needs a fresh identity, even within one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlaybackShortcutScope {
-    pub run: u64,
-    pub advance: Option<u64>,
+pub enum PlaybackShortcutScope {
+    Run { run: u64, advance: Option<u64> },
+    Preparation(PlaybackPreparation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackPreparation {
+    pub id: u64,
+    pub focus: PasteFocus,
+}
+
+impl PlaybackShortcutScope {
+    pub fn run(self) -> Option<u64> {
+        match self {
+            Self::Run { run, .. } => Some(run),
+            Self::Preparation(_) => None,
+        }
+    }
+
+    fn same_subject(self, other: Self) -> bool {
+        self == other || self.run().is_some_and(|run| other.run() == Some(run))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparationTransition {
+    Advanced,
+    Cancelled,
+    Stale,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,7 +392,7 @@ impl PlaybackShortcutBridge {
     pub(crate) fn cancel_admitted(&self, generation: PlaybackShortcutGeneration, run: u64) -> bool {
         self.state.lock().is_ok_and(|state| {
             state.generation() == Some(generation)
-                && state.scope.is_some_and(|scope| scope.run == run)
+                && state.scope.and_then(PlaybackShortcutScope::run) == Some(run)
                 && state.cancel_edge.is_some()
         })
     }
@@ -400,16 +426,32 @@ impl PlaybackShortcutBridge {
         if state.generation() != Some(generation) || state.scope == scope {
             return;
         }
-        if state.scope.map(|scope| scope.run) != scope.map(|scope| scope.run) {
-            state.cancel_edge = None;
+        state.set_scope(scope);
+    }
+
+    /// Move or promote one preparation without racing its exact accepted
+    /// cancellation. Cancelled leaves no scope and transfers the disposition
+    /// to the caller, which must stop the precise pending operation.
+    pub fn transition_preparation(
+        &self,
+        generation: PlaybackShortcutGeneration,
+        current: PlaybackPreparation,
+        next: Option<PlaybackPreparation>,
+    ) -> PreparationTransition {
+        let Ok(mut state) = self.state.lock() else {
+            return PreparationTransition::Stale;
+        };
+        if state.generation() != Some(generation)
+            || state.scope != Some(PlaybackShortcutScope::Preparation(current))
+        {
+            return PreparationTransition::Stale;
         }
-        state.next_edge = None;
-        state.scope = scope;
-        // A Next edge belongs to the old AwaitAdvance interval. Cancel only
-        // needs the exact run and remains valid as that interval changes.
-        if state.pending.is_some_and(|notice| !state.current(notice)) {
-            state.pending = None;
+        if state.cancel_edge.is_some() {
+            state.set_scope(None);
+            return PreparationTransition::Cancelled;
         }
+        state.set_scope(next.map(PlaybackShortcutScope::Preparation));
+        PreparationTransition::Advanced
     }
 
     pub fn take_current(&self) -> Option<PlaybackShortcutNotice> {
@@ -423,7 +465,7 @@ impl PlaybackShortcutBridge {
         let mut state = self.state.lock().ok()?;
         let notice = state.pending?;
         if notice.shortcut != PlaybackShortcut::Cancel
-            || notice.scope.run != run
+            || notice.scope.run() != Some(run)
             || !state.current(notice)
         {
             return None;
@@ -469,10 +511,16 @@ impl PlaybackShortcutBridge {
         else {
             return false;
         };
-        if state.cancel_edge.is_some()
+        if matches!(scope, PlaybackShortcutScope::Preparation(preparation) if preparation.focus != focus)
+            || state.cancel_edge.is_some()
             || (shortcut == PlaybackShortcut::Next
-                && (scope.advance.is_none()
-                    || state.next_edge.is_some()
+                && (!matches!(
+                    scope,
+                    PlaybackShortcutScope::Run {
+                        advance: Some(_),
+                        ..
+                    }
+                ) || state.next_edge.is_some()
                     || state.pending.is_some()))
         {
             return false;
@@ -521,10 +569,28 @@ impl Admission {
         self.pending = None;
     }
 
+    fn set_scope(&mut self, scope: Option<PlaybackShortcutScope>) {
+        if self.scope == scope {
+            return;
+        }
+        if !self
+            .scope
+            .zip(scope)
+            .is_some_and(|(old, new)| old.same_subject(new))
+        {
+            self.cancel_edge = None;
+        }
+        self.next_edge = None;
+        self.scope = scope;
+        if self.pending.is_some_and(|notice| !self.current(notice)) {
+            self.pending = None;
+        }
+    }
+
     fn current(&self, notice: PlaybackShortcutNotice) -> bool {
         self.generation() == Some(notice.generation)
             && self.scope.is_some_and(|scope| {
-                scope.run == notice.scope.run
+                scope.same_subject(notice.scope)
                     && match notice.shortcut {
                         PlaybackShortcut::Next => {
                             self.next_edge == Some(notice.edge) && scope == notice.scope
@@ -548,7 +614,7 @@ mod tests {
         observer: 1,
         routes: 2,
     };
-    const SCOPE: PlaybackShortcutScope = PlaybackShortcutScope {
+    const SCOPE: PlaybackShortcutScope = PlaybackShortcutScope::Run {
         run: 3,
         advance: Some(4),
     };
@@ -720,30 +786,34 @@ mod tests {
         bridge.publish_scope(GENERATION, Some(SCOPE));
         assert!(!physical(&mut reducer, &bridge, CTRL, Down));
         assert!(physical(&mut reducer, &bridge, NEXT, Down));
-        assert!(bridge.take_cancel_for_run(SCOPE.run).is_none());
+        assert!(bridge.take_cancel_for_run(SCOPE.run().unwrap()).is_none());
         let next = bridge.take_current().unwrap();
         bridge.publish_scope(
             GENERATION,
-            Some(PlaybackShortcutScope {
+            Some(PlaybackShortcutScope::Run {
+                run: SCOPE.run().unwrap(),
                 advance: None,
-                ..SCOPE
             }),
         );
         assert!(!bridge.is_current(next));
         assert!(physical(&mut reducer, &bridge, CANCEL, Down));
-        assert!(bridge.take_cancel_for_run(SCOPE.run + 1).is_none());
-        let cancel = bridge.take_cancel_for_run(SCOPE.run).unwrap();
+        assert!(
+            bridge
+                .take_cancel_for_run(SCOPE.run().unwrap() + 1)
+                .is_none()
+        );
+        let cancel = bridge.take_cancel_for_run(SCOPE.run().unwrap()).unwrap();
         bridge.publish_scope(
             GENERATION,
-            Some(PlaybackShortcutScope {
+            Some(PlaybackShortcutScope::Run {
+                run: SCOPE.run().unwrap(),
                 advance: Some(5),
-                ..SCOPE
             }),
         );
         assert!(bridge.is_current(cancel));
         bridge.publish_scope(
             GENERATION,
-            Some(PlaybackShortcutScope {
+            Some(PlaybackShortcutScope::Run {
                 run: 6,
                 advance: Some(7),
             }),
@@ -762,6 +832,134 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn preparation_cancel_requires_its_exact_foreground_and_cannot_alias_a_run() {
+        let (wake, receiver) = mpsc::channel();
+        let bridge = PlaybackShortcutBridge::new(wake);
+        bridge.acknowledge(GENERATION);
+        let preparation = PlaybackPreparation {
+            id: SCOPE.run().unwrap(),
+            focus: FOCUS,
+        };
+        bridge.publish_scope(
+            GENERATION,
+            Some(PlaybackShortcutScope::Preparation(preparation)),
+        );
+        for focus in [
+            PasteFocus { hwnd: 43, ..FOCUS },
+            PasteFocus {
+                process_id: 9,
+                ..FOCUS
+            },
+            PasteFocus {
+                thread_id: 10,
+                ..FOCUS
+            },
+        ] {
+            assert!(!bridge.admit(GENERATION, PlaybackShortcut::Cancel, focus));
+        }
+        assert!(!bridge.admit(GENERATION, PlaybackShortcut::Next, FOCUS));
+        assert!(bridge.admit(GENERATION, PlaybackShortcut::Cancel, FOCUS));
+        assert!(!bridge.cancel_admitted(GENERATION, preparation.id));
+        let notice = bridge.take_current().unwrap();
+        assert!(bridge.is_current(notice));
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, preparation, None),
+            PreparationTransition::Cancelled
+        );
+        assert!(!bridge.is_current(notice));
+        bridge.publish_scope(GENERATION, Some(SCOPE));
+        assert!(!bridge.cancel_admitted(GENERATION, preparation.id));
+        assert_eq!(receiver.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn preparation_promotion_consumes_an_admitted_cancel_or_atomically_retires_scope() {
+        let (wake, _receiver) = mpsc::channel();
+        let bridge = PlaybackShortcutBridge::new(wake);
+        bridge.acknowledge(GENERATION);
+        let original = PlaybackPreparation {
+            id: 31,
+            focus: FOCUS,
+        };
+        let moved = PlaybackPreparation {
+            focus: PasteFocus { hwnd: 43, ..FOCUS },
+            ..original
+        };
+        bridge.publish_scope(
+            GENERATION,
+            Some(PlaybackShortcutScope::Preparation(original)),
+        );
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, original, Some(moved)),
+            PreparationTransition::Advanced
+        );
+        assert!(!bridge.admit(GENERATION, PlaybackShortcut::Cancel, FOCUS));
+        let stale_observer = PlaybackShortcutGeneration {
+            observer: GENERATION.observer + 1,
+            ..GENERATION
+        };
+        assert_eq!(
+            bridge.transition_preparation(stale_observer, moved, None),
+            PreparationTransition::Stale
+        );
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, original, None),
+            PreparationTransition::Stale
+        );
+        assert!(bridge.admit(GENERATION, PlaybackShortcut::Cancel, moved.focus));
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, moved, None),
+            PreparationTransition::Cancelled
+        );
+        assert!(bridge.take_current().is_none());
+        assert!(!bridge.admit(GENERATION, PlaybackShortcut::Cancel, moved.focus));
+
+        bridge.publish_scope(
+            GENERATION,
+            Some(PlaybackShortcutScope::Preparation(original)),
+        );
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, original, None),
+            PreparationTransition::Advanced
+        );
+        assert!(!bridge.admit(GENERATION, PlaybackShortcut::Cancel, original.focus));
+    }
+
+    #[test]
+    fn preparation_terminal_completion_resolves_cancel_after_nonterminal_check() {
+        let (wake, _receiver) = mpsc::channel();
+        let bridge = PlaybackShortcutBridge::new(wake);
+        bridge.acknowledge(GENERATION);
+        let preparation = PlaybackPreparation {
+            id: 32,
+            focus: FOCUS,
+        };
+        bridge.publish_scope(
+            GENERATION,
+            Some(PlaybackShortcutScope::Preparation(preparation)),
+        );
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, preparation, Some(preparation)),
+            PreparationTransition::Advanced
+        );
+        assert!(bridge.admit(GENERATION, PlaybackShortcut::Cancel, preparation.focus));
+
+        // Terminal Preview and a refused Start both close the exact scope,
+        // even if they no longer have authority to use its foreground.
+        let different_foreground = PasteFocus { hwnd: 43, ..FOCUS };
+        assert!(!bridge.admit(GENERATION, PlaybackShortcut::Cancel, different_foreground));
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, preparation, None),
+            PreparationTransition::Cancelled
+        );
+        assert!(bridge.take_current().is_none());
+        assert_eq!(
+            bridge.transition_preparation(GENERATION, preparation, None),
+            PreparationTransition::Stale
+        );
     }
 
     #[test]

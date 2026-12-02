@@ -1,9 +1,9 @@
 use super::*;
 use multi_launcher::hotkey::launcher_invocation::{
     exclusive_owners,
-    playback_shortcuts::{PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice, PlaybackShortcutScope},
+    playback_shortcuts::{PlaybackPreparation, PlaybackShortcut, PlaybackShortcutBridge, PlaybackShortcutNotice, PlaybackShortcutScope, PreparationTransition},
 };
-use multi_launcher::paste_sequence::admission::{PhysicalPasteAdmission, PhysicalPasteNotice, physical_paste_bridge};
+use multi_launcher::paste_sequence::admission::{PasteFocus, PhysicalPasteAdmission, PhysicalPasteNotice, physical_paste_bridge};
 use multi_launcher::paste_sequence::explicit_playback::{
     ExplicitPlayback, ExplicitPlaybackReady, ExplicitPlaybackSnapshot, ExplicitPlaybackStatus,
     ExplicitRunReceipt, ExplicitStart,
@@ -19,6 +19,9 @@ pub(in crate::gpui_frontend) struct Playback {
     retired: bool,
     queued: EffectQueue,
     shortcut_next_queued: bool,
+    preparation: Option<PendingPreparation>,
+    preparation_id: u64,
+    starting_preparation: Option<StartingPreparation>,
     pending_cancel: Option<ExplicitRunReceipt>,
     wake: Option<Task<()>>,
     error: Option<&'static str>,
@@ -37,6 +40,9 @@ impl Playback {
             retired: false,
             queued: EffectQueue::default(),
             shortcut_next_queued: false,
+            preparation: None,
+            preparation_id: 0,
+            starting_preparation: None,
             pending_cancel: None,
             wake: None,
             error: None,
@@ -57,6 +63,8 @@ impl Playback {
         self.retired = true;
         self.queued.revoke();
         self.shortcut_next_queued = false;
+        self.preparation = None;
+        self.starting_preparation = None;
         invocation.publish_playback_scope(None);
         self.wake.take();
         if let Some(receipt) = self.receipt.take() {
@@ -96,7 +104,7 @@ impl Playback {
             return None;
         }
         let run = self.receipt.as_ref()?.shortcut_run()?;
-        Some(PlaybackShortcutScope { run, advance: self.shortcut_advance() })
+        Some(PlaybackShortcutScope::Run { run, advance: self.shortcut_advance() })
     }
 
     fn shortcut_advance(&self) -> Option<u64> {
@@ -113,6 +121,32 @@ impl Playback {
 
     pub(super) fn blocks_editor_cancel(&self) -> bool {
         self.busy && !self.can_control(Control::Cancel)
+    }
+}
+
+#[derive(Clone)]
+struct PendingPreparation {
+    token: Arc<()>,
+    scope: PlaybackPreparation,
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    owner: PreparationOwner,
+}
+
+struct StartingPreparation {
+    token: Arc<()>,
+    cancelled: bool,
+}
+
+#[derive(Clone)]
+enum PreparationOwner {
+    Named,
+    Editor { entity: EntityId, mount: utility_mount::MountReceipt },
+}
+
+impl PendingPreparation {
+    fn matches_host(&self, window: &Window) -> bool {
+        window.window_handle() == self.host && native_window_is_valid(self.native)
     }
 }
 
@@ -171,8 +205,18 @@ enum StartAuthority {
         identity: Arc<()>, editor: WeakEntity<PasteSequencesView>, current: EntityId,
         mount: utility_mount::MountReceipt, host: WindowId,
         autostart: Option<(preview::PrepareIntent, AnyWindowHandle)>,
+        preparation: Option<Arc<()>>,
     },
     Named(named_run::Host),
+}
+
+impl StartAuthority {
+    fn preparation_token(&self) -> Option<Arc<()>> {
+        match self {
+            Self::Editor { preparation, .. } => preparation.clone(),
+            Self::Named(host) => Some(host.token()),
+        }
+    }
 }
 
 impl HideRequest {
@@ -208,6 +252,63 @@ pub(super) fn same_ready(preview: &preview::DraftPreview, expected: &Arc<()>) ->
 }
 
 impl PasteSequencesView {
+    pub(super) fn register_editor_preparation(&mut self, token: Arc<()>, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(native) = self.native.filter(|native| native_window_is_valid(*native)) else { return true; };
+        let entity = cx.entity_id();
+        let mount = self.receipt();
+        let host = window.window_handle();
+        if self.root.update(cx, |root, _| {
+            root.register_preparation(token.clone(), host, native, PreparationOwner::Editor { entity, mount })
+        }).unwrap_or(false) {
+            self.preparation = Some(token);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn defer_retire_preparation(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = self.preparation.take() {
+            let root = self.root.clone();
+            cx.defer(move |app| { let _ = root.update(app, |root, _| root.retire_preparation(&token)); });
+        }
+    }
+
+    pub(super) fn finish_editor_preparation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(token) = self.preparation.clone() else { return false; };
+        let cancelled = self.root.update(cx, |root, _| root.finish_preparation(&token))
+            .is_ok_and(|outcome| outcome == PreparationTransition::Cancelled);
+        if cancelled {
+            self.cancel_editor_preparation(&token, window, cx);
+        } else {
+            self.preparation = None;
+        }
+        cancelled
+    }
+
+    pub(super) fn preparation_was_cancelled(&mut self, token: &Arc<()>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.root.update(cx, |root, _| root.preparation_cancelled(token)).unwrap_or(false) {
+            self.cancel_editor_preparation(token, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_editor_preparation(&mut self, token: &Arc<()>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.preparation.as_ref().is_some_and(|current| Arc::ptr_eq(current, token)) {
+            return false;
+        }
+        self.preparation = None;
+        if self.prompt.as_ref().is_some_and(|prompt| Arc::ptr_eq(&prompt.token, token)) {
+            self.dismiss_prompt(window, cx);
+        }
+        self.preview.clear();
+        self.status = Some("Preparation cancelled.".into());
+        cx.notify();
+        true
+    }
+
     pub(super) fn playback_generation(&self, cx: &App) -> Option<u64> {
         self.root.upgrade().map(|root| root.read(cx).paste_playback.generation)
     }
@@ -285,9 +386,10 @@ impl PasteSequencesView {
         let autostart = intent.map(|intent| (intent, host));
         let editor = cx.weak_entity();
         let current = cx.entity().entity_id();
+        let preparation = intent.and(self.preparation.clone());
         let ready = content.playback.take().expect("checked Ready token");
         if let Some(ready) = root.update(cx, |root, cx| {
-            root.start_explicit_paste(ready, StartAuthority::Editor { identity: identity.clone(), editor, current, mount, host: host.window_id(), autostart }, source, cx)
+            root.start_explicit_paste(ready, StartAuthority::Editor { identity: identity.clone(), editor, current, mount, host: host.window_id(), autostart, preparation }, source, cx)
         }) {
             content.playback = Some(ready);
             false
@@ -316,6 +418,130 @@ impl PasteSequencesView {
 }
 
 impl RootWindow {
+    fn register_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow, owner: PreparationOwner) -> bool {
+        if self.paste_playback.preparation.is_some() {
+            return false;
+        }
+        let Some(id) = self.paste_playback.preparation_id.checked_add(1) else { return false; };
+        self.paste_playback.preparation_id = id;
+        let scope = PlaybackPreparation {
+            id,
+            focus: PasteFocus {
+                hwnd: native.identity.hwnd as isize,
+                process_id: native.identity.process_id,
+                thread_id: native.identity.thread_id,
+            },
+        };
+        self.paste_playback.preparation = Some(PendingPreparation { token, scope, host, native, owner });
+        self.sync_playback_shortcut_scope();
+        true
+    }
+
+    pub(super) fn register_named_preparation(&mut self, token: Arc<()>, host: AnyWindowHandle, native: NativeWindow) -> bool {
+        self.register_preparation(token, host, native, PreparationOwner::Named)
+    }
+
+    pub(super) fn move_named_preparation(&mut self, token: &Arc<()>, host: AnyWindowHandle, native: NativeWindow) -> bool {
+        let Some(current) = self.paste_playback.preparation.as_ref().filter(|p| Arc::ptr_eq(&p.token, token)) else { return true; };
+        let next = PlaybackPreparation {
+            id: current.scope.id,
+            focus: PasteFocus { hwnd: native.identity.hwnd as isize, process_id: native.identity.process_id, thread_id: native.identity.thread_id },
+        };
+        let result = self.invocation.playback_observer().map(|(bridge, generation)|
+            bridge.transition_preparation(generation, current.scope, Some(next)));
+        if result == Some(PreparationTransition::Cancelled) {
+            self.retire_preparation(token);
+            return false;
+        }
+        if let Some(current) = &mut self.paste_playback.preparation {
+            current.scope = next;
+            current.host = host;
+            current.native = native;
+        }
+        self.sync_playback_shortcut_scope();
+        true
+    }
+
+    pub(super) fn retire_preparation(&mut self, token: &Arc<()>) {
+        self.finish_preparation(token);
+    }
+
+    fn clear_preparation(&mut self, token: &Arc<()>) {
+        if self.paste_playback.preparation.as_ref().is_some_and(|p| Arc::ptr_eq(&p.token, token)) {
+            self.paste_playback.preparation = None;
+            self.sync_playback_shortcut_scope();
+        }
+    }
+
+    fn record_cancelled_preparation(&mut self, token: &Arc<()>) {
+        if let Some(starting) = self.paste_playback.starting_preparation.as_mut()
+            .filter(|starting| Arc::ptr_eq(&starting.token, token))
+        {
+            starting.cancelled = true;
+        }
+    }
+
+    pub(super) fn preparation_cancelled(&mut self, token: &Arc<()>) -> bool {
+        let Some(current) = self.paste_playback.preparation.as_ref().filter(|p| Arc::ptr_eq(&p.token, token)) else { return false; };
+        let cancelled = self.invocation.playback_observer().is_some_and(|(bridge, generation)|
+            bridge.transition_preparation(generation, current.scope, Some(current.scope)) == PreparationTransition::Cancelled);
+        if cancelled {
+            self.record_cancelled_preparation(token);
+            self.clear_preparation(token);
+        }
+        cancelled
+    }
+
+    pub(super) fn finish_preparation(&mut self, token: &Arc<()>) -> PreparationTransition {
+        let Some(current) = self.paste_playback.preparation.as_ref().filter(|p| Arc::ptr_eq(&p.token, token)) else {
+            if self.paste_playback.starting_preparation.as_ref().is_some_and(|starting|
+                starting.cancelled && Arc::ptr_eq(&starting.token, token))
+            {
+                return PreparationTransition::Cancelled;
+            }
+            return PreparationTransition::Stale;
+        };
+        let cancelled = self.invocation.playback_observer().is_some_and(|(bridge, generation)|
+            bridge.transition_preparation(generation, current.scope, None) == PreparationTransition::Cancelled);
+        self.clear_preparation(token);
+        if cancelled {
+            self.record_cancelled_preparation(token);
+            PreparationTransition::Cancelled
+        } else {
+            PreparationTransition::Advanced
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn preparation_cancel_window(&self, scope: PlaybackPreparation) -> Option<AnyWindowHandle> {
+        self.paste_playback.preparation.as_ref().filter(|p| p.scope == scope).map(|p| p.host)
+    }
+
+    pub(in crate::gpui_frontend) fn dispatch_preparation_cancel(
+        &mut self, notice: PlaybackShortcutNotice, bridge: &PlaybackShortcutBridge, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let PlaybackShortcutScope::Preparation(scope) = notice.scope else { return false; };
+        if !self.playback_shortcut_owner_current() || notice.shortcut != PlaybackShortcut::Cancel
+            || !bridge.is_current(notice) || notice.focus != scope.focus
+        {
+            return false;
+        }
+        let Some(preparation) = self.paste_playback.preparation.clone().filter(|p| p.scope == scope && p.matches_host(window)) else { return false; };
+        let cancelled = match &preparation.owner {
+            PreparationOwner::Named => self.cancel_named_preparation(&preparation.token, window, cx),
+            PreparationOwner::Editor { entity, mount } => self.paste_sequences.as_ref().filter(|view| view.entity_id() == *entity).is_some_and(|view| {
+                view.update(cx, |view, cx| {
+                    view.live(mount, window) && view.native == Some(preparation.native)
+                        && view.cancel_editor_preparation(&preparation.token, window, cx)
+                })
+            }),
+        };
+        if cancelled {
+            self.record_cancelled_preparation(&preparation.token);
+            self.retire_preparation(&preparation.token);
+        }
+        cancelled
+    }
+
     pub(in crate::gpui_frontend) fn paste_escape_preference(&self) -> bool {
         self.paste_playback.escape_preference()
     }
@@ -379,7 +605,9 @@ impl RootWindow {
 
     pub(in crate::gpui_frontend) fn sync_playback_shortcut_scope(&self) {
         let scope = if self.playback_shortcut_owner_current() {
-            self.paste_playback.shortcut_scope()
+            self.paste_playback.shortcut_scope().or_else(|| {
+                self.paste_playback.preparation.as_ref().map(|p| PlaybackShortcutScope::Preparation(p.scope))
+            })
         } else {
             None
         };
@@ -439,6 +667,9 @@ impl RootWindow {
         }
         let Some(permit) = self.restart_admission.admit() else { return Some(ready); };
         self.paste_playback.busy = true;
+        let preparation = authority.preparation_token();
+        self.paste_playback.starting_preparation = preparation.clone().map(|token|
+            StartingPreparation { token, cancelled: false });
         self.paste_playback.error = None;
         self.paste_playback.wake.take();
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
@@ -472,8 +703,19 @@ impl RootWindow {
                     !window.has_active_dialog(app) && host.focus.is_focused(window)
                 }).unwrap_or(false),
             };
-            let escape = focus_current.then(|| root.update(cx, |root, cx| {
-                let live = root.native_window == Some(native)
+            let mut cancelled_preparation = false;
+            let escape = root.update(cx, |root, cx| {
+                if let Some(token) = &preparation {
+                    match root.finish_preparation(token) {
+                        PreparationTransition::Advanced => {}
+                        PreparationTransition::Cancelled => {
+                            cancelled_preparation = true;
+                            return None;
+                        }
+                        PreparationTransition::Stale => return None,
+                    }
+                }
+                let live = focus_current && root.native_window == Some(native)
                     && !root.paste_playback.retired
                     && !root.invocation.playback_edit_blocked()
                     && !root.restart_admission.is_fenced()
@@ -492,7 +734,7 @@ impl RootWindow {
                             && keep.as_ref().is_ok_and(|keep| *keep == host.keep),
                     };
                 live.then(|| root.paste_playback.escape_preference())
-            }).ok().flatten()).flatten()
+            }).ok().flatten()
                 .filter(|_| native_window_is_valid(native) && native_window_is_valid(source)
                     && current_foreground_identity() == Some(source.identity));
             let outcome = if let Some(escape) = escape.filter(|_| keep.is_ok()) {
@@ -512,6 +754,25 @@ impl RootWindow {
             };
             let snapshot = engine.borrow().snapshot();
             let _ = root.update(cx, |root, cx| {
+                if let Some(token) = &preparation {
+                    if root.paste_playback.starting_preparation.as_ref().is_some_and(|starting| Arc::ptr_eq(&starting.token, token)) {
+                        root.paste_playback.starting_preparation = None;
+                    }
+                    if let StartAuthority::Editor { editor, .. } = &authority {
+                        let _ = editor.update(cx, |view, cx| {
+                            if view.preparation.as_ref().is_some_and(|current| Arc::ptr_eq(current, token)) {
+                                view.preparation = None;
+                                if cancelled_preparation {
+                                    view.preview.clear();
+                                    view.status = Some("Preparation cancelled.".into());
+                                }
+                                cx.notify();
+                            }
+                        });
+                    } else if cancelled_preparation && let StartAuthority::Named(host) = &authority {
+                        root.named_start_refused(host, "Cancelled", cx);
+                    }
+                }
                 let mut hide = None;
                 root.paste_playback.busy = false;
                 if root.paste_playback.retired {
@@ -555,8 +816,10 @@ impl RootWindow {
                         }
                     }
                     ExplicitStart::Rejected { ready, message } => {
-                        root.paste_playback.error = Some(message);
-                        if let StartAuthority::Editor { editor, identity, autostart, .. } = &authority {
+                        if !cancelled_preparation {
+                            root.paste_playback.error = Some(message);
+                        }
+                        if !cancelled_preparation && let StartAuthority::Editor { editor, identity, autostart, .. } = &authority {
                         let _ = editor.update(cx, |view, cx| {
                             if view.open && same_ready(&view.preview, &identity) {
                                 if let preview::DraftPreview::Ready { content, .. } = &mut view.preview {
@@ -570,7 +833,7 @@ impl RootWindow {
                                 cx.notify();
                             }
                         });
-                        } else if let StartAuthority::Named(host) = &authority {
+                        } else if !cancelled_preparation && let StartAuthority::Named(host) = &authority {
                             root.named_start_refused(host, message, cx);
                         }
                     }
@@ -607,7 +870,7 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         let scope = self.paste_playback.shortcut_scope();
-        let same_run = scope.is_some_and(|current| current.run == notice.scope.run);
+        let same_run = scope.is_some_and(|current| current.run() == notice.scope.run());
         let accepted = self.playback_shortcut_owner_current()
             && bridge.is_current(notice) && same_run
             && match notice.shortcut {

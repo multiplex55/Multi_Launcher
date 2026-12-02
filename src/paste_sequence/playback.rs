@@ -1051,7 +1051,7 @@ mod tests {
         for after_publication in [false, true] {
             let (mut controller, mut platform, focus) = pinned_fixture();
             let (bridge, receiver, run) = explicit_cancel_guard(&mut controller, generation);
-            bridge.publish_scope(generation, Some(PlaybackShortcutScope { run, advance: Some(2) }));
+            bridge.publish_scope(generation, Some(PlaybackShortcutScope::Run { run, advance: Some(2) }));
             let cancellation = Arc::clone(&bridge);
             let accept_cancel = Box::new(move || {
                 assert!(cancellation.admit_test_cancel(generation, focus));
@@ -1085,7 +1085,7 @@ mod tests {
                 (generation, run.checked_sub(1).unwrap())
             };
             bridge.acknowledge(other_generation);
-            bridge.publish_scope(other_generation, Some(PlaybackShortcutScope { run: other_run, advance: Some(2) }));
+            bridge.publish_scope(other_generation, Some(PlaybackShortcutScope::Run { run: other_run, advance: Some(2) }));
             assert!(bridge.admit_test_cancel(other_generation, focus));
             platform.advance_by(Duration::from_millis(250));
             let now = platform.clock;

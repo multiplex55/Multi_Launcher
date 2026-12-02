@@ -308,7 +308,7 @@ impl ExplicitPlayback {
         if notice.shortcut != PlaybackShortcut::Next {
             return Err("This shortcut does not advance playback.");
         }
-        if !self.owns(receipt) || receipt.shortcut_run() != Some(notice.scope.run) {
+        if !self.owns(receipt) || !notice.scope.run().is_some_and(|run| receipt.shortcut_run() == Some(run)) {
             bridge.refuse(notice);
             return Err("This playback session is no longer current.");
         }

@@ -1,4 +1,5 @@
 use super::*;
+use multi_launcher::hotkey::launcher_invocation::playback_shortcuts::PreparationTransition;
 use multi_launcher::paste_sequence::explicit_playback::ExplicitRunReceipt;
 use multi_launcher::paste_sequence::reference_preview::{
     ReferencePreview, SavedRunPresentation, prepare_saved_sequence_snapshot,
@@ -59,6 +60,11 @@ impl RootWindow {
         let Some(native) = self.native_window else { return; };
         let Some(permit) = self.restart_admission.admit() else { return; };
         let token = Arc::new(());
+        if !self.register_named_preparation(token.clone(), window.window_handle(), native) {
+            self.launcher_search_error = Some("Finish the current Paste Sequences preparation first.".into());
+            cx.notify();
+            return;
+        }
         self.named_paste = Some(NamedRun {
             token: token.clone(), presentation: None, preflight: None, prompt: None, host: None,
             keep: false, running: false, receipt: None, status: None,
@@ -73,7 +79,7 @@ impl RootWindow {
             let _permit = permit;
             let current = |root: &RootWindow, window: &mut Window, cx: &mut App| {
                 !window.has_active_dialog(cx)
-                    && root.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, &token))
+                    && root.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, &token) && run.status.is_none())
                     && !root.restart_admission.is_fenced()
                     && root.search_command_epoch == epoch && root.launcher_results.generation == generation
                     && root.query.read(cx).value().as_str() == query && root.native_window == Some(native)
@@ -93,7 +99,8 @@ impl RootWindow {
                 Ok(invocation) => invocation,
                 Err(error) => {
                     let _ = root.update_in(cx, |root, window, cx| {
-                        if current(root, window, cx) { root.refuse_named_token(&token, &error, cx); }
+                        if root.preparation_cancelled(&token) { root.cancel_named_preparation(&token, window, cx); }
+                        else if current(root, window, cx) { root.refuse_named_token(&token, &error, cx); }
                         else { root.discard_named_token(&token, cx); }
                     });
                     return;
@@ -111,6 +118,7 @@ impl RootWindow {
                 Ok::<_, String>((keep, snapshot, prepared))
             }).await;
             let _ = root.update_in(cx, |root, window, cx| {
+                if root.preparation_cancelled(&token) { root.cancel_named_preparation(&token, window, cx); return; }
                 if !current(root, window, cx) { root.discard_named_token(&token, cx); return; }
                 let (keep, snapshot, prepared) = match prepared {
                     Ok(prepared) => prepared,
@@ -183,6 +191,7 @@ impl RootWindow {
 
     pub(super) fn named_work_current(&self, host: &Host, cx: &App) -> bool {
         self.named_host_current(host, cx)
+            && self.named_paste.as_ref().is_some_and(|run| run.status.is_none())
             && self.root_visibility.request_revision.load(Ordering::Acquire) == host.revision
             && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains(PROVIDER))
             && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), PROVIDER)
@@ -209,23 +218,34 @@ impl RootWindow {
         })
     }
 
-    fn discard_named_token(&mut self, token: &Arc<()>, cx: &mut Context<Self>) {
-        if self.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, token)) {
+    fn discard_named_token(&mut self, token: &Arc<()>, cx: &mut Context<Self>) -> bool {
+        if self.finish_preparation(token) == PreparationTransition::Cancelled {
+            self.mark_named_preparation_cancelled(token, cx);
+            return false;
+        }
+        if self.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, token) && run.status != Some("Cancelled")) {
             self.named_paste = None;
             cx.notify();
+            return true;
         }
+        false
     }
 
     pub(super) fn refuse_named_token(&mut self, token: &Arc<()>, error: &str, cx: &mut Context<Self>) {
-        if self.named_paste.as_ref().is_some_and(|run| Arc::ptr_eq(&run.token, token)) {
-            self.discard_named_token(token, cx);
+        if self.discard_named_token(token, cx) {
             self.launcher_search_error = Some(error.to_owned());
             cx.notify();
         }
     }
 
     pub(super) fn named_start_refused(&mut self, host: &Host, error: &'static str, cx: &mut Context<Self>) {
+        let outcome = self.finish_preparation(&host.token);
+        if error == "Cancelled" || outcome == PreparationTransition::Cancelled {
+            self.mark_named_preparation_cancelled(&host.token, cx);
+            return;
+        }
         let Some(run) = self.named_paste.as_mut().filter(|run| Arc::ptr_eq(&run.token, &host.token)) else { return; };
+        if run.status == Some("Cancelled") { return; }
         run.status = Some(error);
         if !run.keep { self.launcher_search_error = Some(error.into()); }
         cx.notify();
@@ -254,7 +274,11 @@ impl RootWindow {
             self.refuse_named_token(token, "The saved sequence prompt host changed.", cx);
             return;
         }
-        let Some(run) = self.named_paste.as_mut().filter(|run| Arc::ptr_eq(token, &run.token)) else { return; };
+        if !self.move_named_preparation(token, window.window_handle(), native) {
+            self.cancel_named_preparation(token, window, cx);
+            return;
+        }
+        let Some(run) = self.named_paste.as_mut().filter(|run| Arc::ptr_eq(token, &run.token) && run.status.is_none()) else { return; };
         let focus = window.focused(cx).unwrap_or_else(|| self.query.read(cx).focus_handle(cx).clone());
         let revision = self.root_visibility.request_revision.load(Ordering::Acquire);
         let host = Host { token: token.clone(), window: window.window_handle(), native, keep: run.keep, focus, revision, mount };
@@ -298,6 +322,10 @@ impl RootWindow {
 
     fn named_prompt_action(&mut self, host: &Host, stage: &Arc<()>, action: PromptAction, window: &mut Window, cx: &mut Context<Self>) {
         if window.window_handle() != host.window || !self.named_host_current(host, cx) { return; }
+        if matches!(action, PromptAction::Submit) && self.preparation_cancelled(&host.token) {
+            self.cancel_named_preparation(&host.token, window, cx);
+            return;
+        }
         if matches!(action, PromptAction::Submit) && !self.named_work_current(host, cx) { return; }
         let Some(run) = &mut self.named_paste else { return; };
         let Some(prompt) = run.prompt.as_mut().filter(|prompt| Arc::ptr_eq(&prompt.stage, stage)) else { return; };
@@ -305,7 +333,10 @@ impl RootWindow {
             run.prompt = None;
             run.status = Some("Cancelled");
             window.close_dialog(cx);
-            host.focus.focus(window, cx);
+            if window.is_window_active() && current_foreground_identity() == Some(host.native.identity) {
+                host.focus.focus(window, cx);
+            }
+            self.retire_preparation(&host.token);
             cx.notify();
             return;
         }
@@ -321,6 +352,7 @@ impl RootWindow {
             let _ = host.window.update(cx, |_, window, app| {
                 let _ = root.update(app, |root, cx| {
                     if !root.named_host_current(&host, cx) { return; }
+                    if root.preparation_cancelled(&host.token) { root.cancel_named_preparation(&host.token, window, cx); return; }
                     let may_start = root.named_work_current(&host, cx)
                         && window.is_window_active() && current_foreground_identity() == Some(host.native.identity);
                     let Some(run) = &mut root.named_paste else { return; };
@@ -329,7 +361,9 @@ impl RootWindow {
                         Ok(ReferencePreview::Ready(content)) => {
                             run.prompt = None;
                             window.close_dialog(cx);
-                            host.focus.focus(window, cx);
+                            if window.is_window_active() && current_foreground_identity() == Some(host.native.identity) {
+                                host.focus.focus(window, cx);
+                            }
                             if may_start {
                                 root.submit_named_ready(content, host.clone(), cx);
                             } else {
@@ -352,6 +386,30 @@ impl RootWindow {
                 });
             });
         }).detach();
+    }
+
+    pub(super) fn cancel_named_preparation(&mut self, token: &Arc<()>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(run) = self.named_paste.as_ref().filter(|run| Arc::ptr_eq(&run.token, token)
+            && run.receipt.is_none() && run.status.is_none()) else { return false; };
+        if let Some(prompt) = &run.prompt {
+            let Some(host) = run.host.clone().filter(|host| host.window == window.window_handle()
+                && self.named_host_current(host, cx)) else { return false; };
+            let stage = prompt.stage.clone();
+            self.named_prompt_action(&host, &stage, PromptAction::Cancel, window, cx);
+            return true;
+        }
+        self.retire_preparation(token);
+        self.mark_named_preparation_cancelled(token, cx);
+        true
+    }
+
+    fn mark_named_preparation_cancelled(&mut self, token: &Arc<()>, cx: &mut Context<Self>) {
+        if let Some(run) = self.named_paste.as_mut().filter(|run| Arc::ptr_eq(&run.token, token) && run.receipt.is_none()) {
+            run.preflight = None;
+            run.running = false;
+            run.status = Some("Cancelled");
+            cx.notify();
+        }
     }
 
     fn submit_named_ready(&mut self, mut content: multi_launcher::paste_sequence::reference_preview::ReferencePreviewReady, host: Host, cx: &mut Context<Self>) {
