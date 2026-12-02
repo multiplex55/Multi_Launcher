@@ -209,6 +209,8 @@ impl PasteSequencesView {
         self.restore_focus = next_focus.clone();
         self.last_editor_focus = next_focus;
         self.editor_host = prepared.host;
+        self.watch_draft_inputs(cx);
+        self.reconcile_preview(cx);
         Ok(())
     }
 

@@ -7,6 +7,7 @@ use multi_launcher::paste_sequence::{
 };
 
 mod floating;
+mod preview;
 mod transfer;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
@@ -187,16 +188,18 @@ impl DraftEditor {
     fn index(&self, key: u64) -> Option<usize> {
         self.steps.iter().position(|(id, _)| *id == key)
     }
-    fn move_selected(&mut self, delta: isize) {
+    fn move_selected(&mut self, delta: isize) -> bool {
         let Some(index) = self.selected.and_then(|id| self.index(id)) else {
-            return;
+            return false;
         };
         if let Some(next) = index
             .checked_add_signed(delta)
-            .filter(|&next| next < self.steps.len())
+            .filter(|&next| next < self.steps.len() && next != index)
         {
             self.steps.swap(index, next);
+            return true;
         }
+        false
     }
 
     fn remove(&mut self, key: u64) {
@@ -229,9 +232,11 @@ pub(super) struct PasteSequencesView {
     last_editor_focus: Option<FocusHandle>,
     editor_host: WindowId,
     transfer: Option<transfer::Transfer>,
-    _invocation: Option<SequenceInvocationContext>,
+    invocation: Option<SequenceInvocationContext>,
     snapshot: Option<SequenceSnapshot>,
     draft: DraftEditor,
+    preview: preview::DraftPreview,
+    draft_subscriptions: Vec<Subscription>,
     pending_write: Option<Arc<()>>,
     reset_after_removal: bool,
     status: Option<String>,
@@ -256,7 +261,7 @@ impl PasteSequencesView {
             Ok(s) => (Some(s), None),
             Err(e) => (None, Some(e)),
         };
-        Self {
+        let mut view = Self {
             root,
             host: window.window_handle(),
             native,
@@ -276,16 +281,20 @@ impl PasteSequencesView {
             last_editor_focus: None,
             editor_host: window.window_handle().window_id(),
             transfer: None,
-            _invocation: Some(invocation),
+            invocation: Some(invocation),
             snapshot,
             pending_write: None,
             reset_after_removal: false,
             status,
             draft: DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx),
+            preview: preview::DraftPreview::default(),
+            draft_subscriptions: Vec::new(),
             presentation_error: None,
             geometry_error: None,
             remove_confirmation: None,
-        }
+        };
+        view.watch_draft_inputs(cx);
+        view
     }
 
     pub(super) fn receipt(&self) -> utility_mount::MountReceipt {
@@ -331,7 +340,9 @@ impl PasteSequencesView {
     }
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.open = false;
-        self._invocation.take();
+        self.invocation.take();
+        self.preview.clear();
+        self.draft_subscriptions.clear();
         self.owner.retire();
         cx.notify();
     }
@@ -434,6 +445,8 @@ impl PasteSequencesView {
             return;
         };
         self.draft = DraftEditor::new(SequenceDraft::from_sequence(sequence), window, cx);
+        self.preview.clear();
+        self.watch_draft_inputs(cx);
         self.last_editor_focus = None;
         self.restore_focus = None;
         self.remove_confirmation = None;
@@ -495,6 +508,7 @@ impl PasteSequencesView {
                                 view.draft.source.id = Some(id);
                             } else {
                                 view.reset_after_removal = true;
+                                view.preview.clear();
                             }
                             view.status = Some(
                                 if selected.is_some() {
@@ -730,6 +744,7 @@ enum EditorIntent {
     AskRemove(SequenceId),
     Keep,
     ConfirmRemove(SequenceId),
+    Preview,
     Save,
     Cancel,
     Rehost,
@@ -741,13 +756,19 @@ impl PasteSequencesView {
             EditorIntent::New => {
                 self.draft =
                     DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
+                self.preview.clear();
+                self.watch_draft_inputs(cx);
                 self.last_editor_focus = None;
                 self.restore_focus = None;
                 self.remove_confirmation = None;
                 self.draft.name.focus_handle(cx).focus(window, cx);
             }
             EditorIntent::Select(id, revision) => self.select(id, revision, window, cx),
-            EditorIntent::Mode(mode) => self.draft.source.mode = mode,
+            EditorIntent::Mode(mode) if self.draft.source.mode != mode => {
+                self.draft.source.mode = mode;
+                self.preview.clear();
+            }
+            EditorIntent::Mode(_) => {}
             EditorIntent::Add if self.draft.steps.len() < MAX_STEPS_PER_SEQUENCE => {
                 self.draft.add_step(
                     Step::LiteralText {
@@ -759,14 +780,25 @@ impl PasteSequencesView {
                 if let Some((_, StepEditor::Literal(field))) = self.draft.steps.last() {
                     field.focus_handle(cx).focus(window, cx);
                 }
+                self.preview.clear();
+                self.watch_draft_inputs(cx);
             }
             EditorIntent::Add => {}
             EditorIntent::ChooseStep(id) if self.draft.index(id).is_some() => {
                 self.draft.selected = Some(id)
             }
             EditorIntent::ChooseStep(_) => {}
-            EditorIntent::Move(offset) => self.draft.move_selected(offset),
-            EditorIntent::RemoveStep(id) => self.draft.remove(id),
+            EditorIntent::Move(offset) => {
+                if self.draft.move_selected(offset) {
+                    self.preview.clear();
+                }
+            }
+            EditorIntent::RemoveStep(id) if self.draft.index(id).is_some() => {
+                self.draft.remove(id);
+                self.preview.clear();
+                self.watch_draft_inputs(cx);
+            }
+            EditorIntent::RemoveStep(_) => {}
             EditorIntent::AskRemove(id) if self.draft.source.id == Some(id) => {
                 self.remove_confirmation = Some(id)
             }
@@ -776,6 +808,7 @@ impl PasteSequencesView {
                 self.commit(Some(id), cx)
             }
             EditorIntent::ConfirmRemove(_) => {}
+            EditorIntent::Preview => self.preview_current(cx),
             EditorIntent::Save => self.commit(None, cx),
             EditorIntent::Cancel => self.close(window, cx),
             EditorIntent::Rehost => {
@@ -1118,6 +1151,13 @@ impl PasteSequencesView {
 
     #[inline(never)]
     fn footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let preview = self.button(
+            "paste-preview",
+            "Preview",
+            self.draft.steps.is_empty(),
+            EditorIntent::Preview,
+            cx,
+        );
         let save = self.button(
             "paste-save",
             "Save",
@@ -1141,10 +1181,13 @@ impl PasteSequencesView {
                 div()
                     .flex()
                     .gap_1()
+                    .child(preview)
                     .child(save)
-                    .child(cancel)
                     .into_any_element(),
             )
+            .child(div().flex().child(cancel).into_any_element())
+            .child(Label::new(self.preview.run_status()))
+            .children(self.preview.error().map(|message| Label::new(message.to_owned())))
             .children(
                 self.status
                     .as_ref()
@@ -1173,6 +1216,7 @@ impl Render for PasteSequencesView {
         }
         if std::mem::take(&mut self.reset_after_removal) {
             self.draft = DraftEditor::new(SequenceDraft::new("New sequence", vec![]), window, cx);
+            self.watch_draft_inputs(cx);
             self.last_editor_focus = None;
             self.restore_focus = None;
         }
@@ -1201,9 +1245,11 @@ impl Render for PasteSequencesView {
             .track_scroll(&self.outer_scroll)
             .gap_2()
             .child(self.catalog(cx))
+            .children(self.preview_context_label())
             .child(self.fields(cx))
             .child(self.step_tools(cx))
             .child(self.steps(cx))
+            .children(self.preview_body(cx))
             .into_any_element();
         let footer = self.footer(cx);
         div()

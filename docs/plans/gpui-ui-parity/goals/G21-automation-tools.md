@@ -55,7 +55,7 @@ G21-A1 passed the locked build, three focused library cases and a Windows replay
 
 ### G21-B — Complete Paste Sequences
 
-**Status: in progress.** Checked Open, saved draft selection, literal authoring, canonical persistence and retained host transfer passed matched Windows replay. Continue with authentic literal Preview, then source selection, prompts, settings and shared playback. [Authoring evidence](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay)
+**Status: in progress.** Checked Open, saved draft selection, literal authoring, canonical persistence, retained host transfer and shared literal Preview passed matched Windows replay. Continue with checked reference selection and prompts, then settings and shared playback. [Authoring evidence](../evidence/visual/paste-sequences/README.md#gpui-authoring-replay) · [Literal Preview evidence](../evidence/visual/paste-sequences/README.md#gpui-literal-preview-replay)
 
 **Owner:** GPUI sequence editor/pickers; shared playback remains authoritative.
 

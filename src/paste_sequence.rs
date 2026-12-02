@@ -963,6 +963,17 @@ pub(crate) fn select_sequence_origin_window(
 }
 
 impl SequenceInvocationContext {
+    /// Display label for the captured template origin. It is separate from the
+    /// eligible foreground target policy used by playback.
+    pub fn origin_label(&self) -> Option<&str> {
+        self.origin.as_ref().map(|origin| {
+            origin
+                .title()
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or("External window")
+        })
+    }
+
     pub(crate) fn new(
         timestamp: DateTime<FixedOffset>,
         clipboard_text: Option<String>,
@@ -1025,6 +1036,44 @@ pub(crate) enum SequencePreflightError {
     HistoryUnavailable,
     SnippetsUnavailable,
     NotReady,
+}
+
+/// Frozen presentation for a draft containing only authored literal text.
+pub struct LiteralSequencePreview {
+    pub mode: PlaybackMode,
+    pub delay_ms: u32,
+    pub target_label: String,
+    pub steps: Vec<String>,
+}
+
+/// Preflight a literal draft without resolving any references or admitting playback.
+pub fn preview_literal_sequence_draft(
+    draft: SequenceDraft,
+    context: &SequenceInvocationContext,
+) -> Result<LiteralSequencePreview, &'static str> {
+    if draft
+        .steps
+        .iter()
+        .any(|step| !matches!(step, Step::LiteralText { .. }))
+    {
+        return Err("Preview requires checking this draft’s referenced sources.");
+    }
+    let prepared = SequencePreflight::begin_draft(draft, &[], &[], context.clone())
+        .and_then(|preflight| preflight.finish(&[], &[]))
+        .map_err(SequencePreflightError::message)?;
+    let preview = prepared.preview();
+    let steps = preview
+        .steps
+        .into_iter()
+        .map(|step| step.text)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("A preview step is unavailable.")?;
+    Ok(LiteralSequencePreview {
+        mode: preview.mode,
+        delay_ms: preview.delay_ms,
+        target_label: preview.target_label,
+        steps,
+    })
 }
 
 impl SequencePreflightError {
@@ -1608,6 +1657,68 @@ mod tests {
         let timestamp: DateTime<FixedOffset> =
             DateTime::parse_from_rfc3339("2024-01-02T03:04:05+00:00").unwrap();
         SequenceInvocationContext::new(timestamp, Some("captured clipboard".into()), target(42))
+    }
+
+    #[test]
+    fn literal_draft_preview_preserves_authored_order_and_excludes_protected_context() {
+        let context = invocation_context();
+        let mut draft = SequenceDraft::new(
+            "Draft",
+            vec![
+                Step::LiteralText {
+                    text: "{{clipboard}} remains literal".into(),
+                },
+                Step::LiteralText {
+                    text: "Second\nline".into(),
+                },
+            ],
+        );
+        draft.mode = PlaybackMode::ManualAdvance;
+        draft.delay_ms = 250;
+        let preview = super::preview_literal_sequence_draft(draft, &context).unwrap();
+        assert_eq!(preview.mode, PlaybackMode::ManualAdvance);
+        assert_eq!(preview.delay_ms, 250);
+        assert_eq!(
+            preview.steps,
+            ["{{clipboard}} remains literal", "Second\nline"]
+        );
+        assert_eq!(context.origin_label(), Some("origin editor"));
+        assert_eq!(
+            preview.target_label,
+            "Current eligible foreground application at each step"
+        );
+    }
+
+    #[test]
+    fn literal_draft_preview_refuses_invalid_and_mixed_reference_drafts() {
+        let context = invocation_context();
+        let empty = SequenceDraft::new("Empty", vec![]);
+        assert_eq!(
+            super::preview_literal_sequence_draft(empty, &context).err(),
+            Some(SequencePreflightError::InvalidSequence.message())
+        );
+
+        let literal = Step::LiteralText { text: "first".into() };
+        let mut invalid = SequenceDraft::new("Invalid delay", vec![literal.clone()]);
+        invalid.delay_ms = MAX_SEQUENCE_DELAY_MS + 1;
+        assert_eq!(
+            super::preview_literal_sequence_draft(invalid, &context).err(),
+            Some(SequencePreflightError::InvalidSequence.message())
+        );
+
+        let mixed = SequenceDraft::new(
+            "Mixed",
+            vec![
+                literal,
+                Step::SnippetRef {
+                    alias: "private-alias".into(),
+                },
+            ],
+        );
+        assert_eq!(
+            super::preview_literal_sequence_draft(mixed, &context).err(),
+            Some("Preview requires checking this draft’s referenced sources.")
+        );
     }
 
     fn sequence(steps: Vec<Step>) -> Sequence {
