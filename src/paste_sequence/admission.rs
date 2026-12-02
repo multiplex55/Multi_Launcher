@@ -35,6 +35,13 @@ pub struct PhysicalPastePolicy {
     pub availability: PhysicalPasteAvailability,
 }
 
+/// An Available policy acknowledged by the current native observer.
+#[derive(Clone, Copy)]
+pub struct ObservedPastePolicy {
+    revision: u64,
+    observer_epoch: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasteFocus {
     pub hwnd: isize,
@@ -198,7 +205,7 @@ impl PasteAdmissionBridge {
     }
     fn suspend_policy(state: &mut State, armed: &AtomicBool, escape_epoch: &AtomicU64) {
         state.route_policy = PhysicalPasteAvailability::Unknown;
-        state.observer_qualified_policy = false;
+        let qualified = std::mem::take(&mut state.observer_qualified_policy);
         if state.capabilities.paste {
             armed.store(false, Ordering::Release);
             escape_epoch.store(0, Ordering::Release);
@@ -206,6 +213,9 @@ impl PasteAdmissionBridge {
                 state,
                 "Ctrl+V shortcut ownership changed; restart after routes are acknowledged.",
             );
+            if qualified && let Some(wake) = &state.wake {
+                let _ = wake.send(());
+            }
         }
     }
     pub fn acknowledge_route_policy(&self, policy: &PhysicalPastePolicy) -> bool {
@@ -219,6 +229,24 @@ impl PasteAdmissionBridge {
 
     pub fn acknowledge_observed_route_policy(&self, policy: &PhysicalPastePolicy, observer_epoch: u64) -> bool {
         self.acknowledge_policy(policy, Some(observer_epoch))
+    }
+
+    pub fn observed_paste_policy(&self, revision: u64, observer_epoch: u64) -> Option<ObservedPastePolicy> {
+        let proof = ObservedPastePolicy { revision, observer_epoch };
+        let state = self.state.lock().ok()?;
+        self.policy_proof_current(&state, proof).then_some(proof)
+    }
+
+    fn policy_proof_current(&self, state: &State, proof: ObservedPastePolicy) -> bool {
+        state.observer_qualified_policy && state.observer_live && state.wake.is_some()
+            && state.route_policy == PhysicalPasteAvailability::Available
+            && state.observer_epoch == proof.observer_epoch
+            && self.route_revision() == proof.revision
+            && self.source_publications.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) fn check_observed_paste_policy(&self, proof: ObservedPastePolicy) -> bool {
+        self.state.lock().is_ok_and(|state| self.policy_proof_current(&state, proof))
     }
 
     fn acknowledge_policy(&self, policy: &PhysicalPastePolicy, observer_epoch: Option<u64>) -> bool {
@@ -244,10 +272,38 @@ impl PasteAdmissionBridge {
         generation: u64,
         requested: SessionCapabilities,
     ) -> Result<SessionCapabilities, &'static str> {
+        self.configure_session_using(owner, generation, requested, None)
+    }
+
+    pub(crate) fn configure_observed_paste_session(
+        &self, owner: u64, generation: u64, proof: ObservedPastePolicy,
+    ) -> Result<SessionCapabilities, &'static str> {
+        let result = self.configure_session_using(owner, generation, SessionCapabilities { paste: true, escape: false }, Some(proof));
+        if result.is_err() {
+            self.revoke_observed_paste_session(owner, generation);
+        }
+        result
+    }
+
+    pub(crate) fn observed_paste_session_current(&self, owner: u64, generation: u64) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.session == Some(Session { owner, generation })
+                && state.capabilities.paste && state.observer_live && state.observer_qualified_policy
+                && state.route_policy == PhysicalPasteAvailability::Available
+                && self.source_publications.load(Ordering::Acquire) == 0
+                && self.armed.load(Ordering::Acquire)
+                && !self.contended.load(Ordering::Acquire)
+                && self.cancel_epoch.load(Ordering::Acquire) != state.epoch
+        })
+    }
+
+    fn configure_session_using(
+        &self, owner: u64, generation: u64, requested: SessionCapabilities, proof: Option<ObservedPastePolicy>,
+    ) -> Result<SessionCapabilities, &'static str> {
         if requested.paste && self.route_availability() != PhysicalPasteAvailability::Available {
             return Err("Ctrl+V shortcut ownership does not permit Paste-to-Advance.");
         }
-        self.publish_session(owner, Some(generation), requested);
+        self.publish_session_using(owner, Some(generation), requested, proof)?;
         let state = self
             .state
             .lock()
@@ -350,16 +406,23 @@ impl PasteAdmissionBridge {
         generation: Option<u64>,
         requested: SessionCapabilities,
     ) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
+        let _ = self.publish_session_using(owner, generation, requested, None);
+    }
+
+    fn publish_session_using(
+        &self, owner: u64, generation: Option<u64>, requested: SessionCapabilities, proof: Option<ObservedPastePolicy>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state.lock().map_err(|_| "Session input admission is unavailable.")?;
+        if proof.is_some_and(|proof| !self.policy_proof_current(&state, proof)) {
+            return Err("Ctrl+V shortcut ownership changed before playback.");
+        }
         self.apply_pending_cancel(&mut state);
         self.apply_contention(&mut state);
         let candidate = generation
             .map(|generation| Session { owner, generation })
             .filter(|candidate| Some(*candidate) != state.invalidated);
         if state.session.is_some_and(|session| session.owner != owner) {
-            return;
+            return Err("Another event owner holds session input admission.");
         }
         let live = state.observer_live && state.wake.is_some();
         state.capabilities = if candidate.is_some() {
@@ -382,7 +445,7 @@ impl PasteAdmissionBridge {
                 );
                 self.armed.store(false, Ordering::Release);
                 self.escape_epoch.store(0, Ordering::Release);
-                return;
+                return Err("Session input identity was exhausted; restart the launcher.");
             };
             state.epoch = epoch;
             self.published_epoch.store(epoch, Ordering::Release);
@@ -396,7 +459,7 @@ impl PasteAdmissionBridge {
             Ordering::Release,
         );
         if state.session == candidate {
-            return;
+            return Ok(());
         }
         state.session = candidate;
         state.in_flight = None;
@@ -404,6 +467,7 @@ impl PasteAdmissionBridge {
         let retired = std::mem::take(&mut state.notices);
         drop(state);
         drop(retired);
+        Ok(())
     }
 
     pub fn invalidate(&self) {
@@ -424,6 +488,19 @@ impl PasteAdmissionBridge {
             self.armed.store(false, Ordering::Release);
             self.escape_epoch.store(0, Ordering::Release);
             fail(&mut state, "The sequence event owner closed.");
+        }
+    }
+
+    pub(crate) fn revoke_observed_paste_session(&self, owner: u64, generation: u64) {
+        let session = Session { owner, generation };
+        if let Ok(mut state) = self.state.lock() && state.session == Some(session) {
+            self.armed.store(false, Ordering::Release);
+            self.escape_epoch.store(0, Ordering::Release);
+            state.session = None;
+            state.invalidated = Some(session);
+            state.capabilities = SessionCapabilities::default();
+            state.in_flight = None;
+            state.busy_reported = false;
         }
     }
 

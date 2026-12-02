@@ -110,6 +110,14 @@ pub(crate) struct SessionInputLease {
     pub bridge: Arc<PasteAdmissionBridge>,
 }
 
+pub(crate) enum SequenceStartError {
+    Playback(SequencePlaybackError),
+    AdmissionRejected {
+        error: SequencePlaybackError,
+        ready: PreparedSequenceRun,
+    },
+}
+
 struct PendingPhysicalPaste {
     admission: PhysicalPasteAdmission,
     bridge: Arc<PasteAdmissionBridge>,
@@ -292,12 +300,31 @@ impl SequencePlaybackController {
         platform: &mut impl SequencePlaybackPlatform,
         admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
     ) -> Result<(), SequencePlaybackError> {
+        self.start_using_admission(platform, admit, false).map_err(|error| match error {
+            SequenceStartError::Playback(error) | SequenceStartError::AdmissionRejected { error, .. } => error,
+        })
+    }
+
+    pub(crate) fn start_with_recoverable_admission(
+        &mut self,
+        platform: &mut impl SequencePlaybackPlatform,
+        admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
+    ) -> Result<(), SequenceStartError> {
+        self.start_using_admission(platform, admit, true)
+    }
+
+    fn start_using_admission(
+        &mut self,
+        platform: &mut impl SequencePlaybackPlatform,
+        admit: impl FnOnce(StartedSequence) -> Result<Option<SessionInputLease>, SequencePlaybackError>,
+        recover_physical_admission: bool,
+    ) -> Result<(), SequenceStartError> {
         if self.status != SequencePlaybackStatus::Ready {
-            return Err(SequencePlaybackError::InvalidState);
+            return Err(SequenceStartError::Playback(SequencePlaybackError::InvalidState));
         }
         let Some(run) = self.prepared.take() else {
             self.status = SequencePlaybackStatus::Failed(SequencePlaybackError::InvalidState);
-            return Err(SequencePlaybackError::InvalidState);
+            return Err(SequenceStartError::Playback(SequencePlaybackError::InvalidState));
         };
         self.session = Some(PlaybackSession {
             input_lease: None,
@@ -321,12 +348,16 @@ impl SequencePlaybackController {
         };
         let started = self
             .started_run()
-            .ok_or(SequencePlaybackError::InvalidState)?;
+            .ok_or(SequenceStartError::Playback(SequencePlaybackError::InvalidState))?;
         match admit(started) {
             Ok(lease) => self.set_input_lease(lease),
             Err(error) => {
+                if recover_physical_admission && physical && let Some(session) = self.session.take() {
+                    self.status = SequencePlaybackStatus::Idle;
+                    return Err(SequenceStartError::AdmissionRejected { error, ready: session.run });
+                }
                 self.fail(error, platform.now());
-                return Err(error);
+                return Err(SequenceStartError::Playback(error));
             }
         }
         if physical {
@@ -334,7 +365,7 @@ impl SequencePlaybackController {
         }
         if let Err(error) = self.paste_next_step(platform) {
             self.fail(error, platform.now());
-            return Err(error);
+            return Err(SequenceStartError::Playback(error));
         }
         Ok(())
     }

@@ -1035,11 +1035,19 @@ impl RenderOnce for PastePlaybackSettings {
             let busy = view.busy();
             let owner = cx.entity().downgrade();
             let mount = view.mount.clone();
+            let advancement = if cfg!(windows) {
+                multi_launcher::paste_sequence::admission::physical_paste_bridge()
+                    .route_availability()
+                    .reason()
+                    .unwrap_or_else(|| "Available when Start verifies shortcut ownership.".into())
+            } else {
+                "Unavailable on this platform.".into()
+            };
             panel = panel
                 .child(Label::new(format!("Next shortcut · {}", playback_binding_status(draft.paste_next_configured))))
                 .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(draft.paste_cancel_configured))))
                 .child(Label::new("Escape cancellation · Unavailable during GPUI playback"))
-                .child(Label::new("Ctrl+V advancement · Unavailable in GPUI"))
+                .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
                 .child(Checkbox::new("settings-paste-keep-visible")
                     .checked(checked)

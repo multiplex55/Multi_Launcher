@@ -80,8 +80,6 @@ impl Owner {
         while service.try_recv().is_some() {
             // No launcher, radial, recovery, or related-action route is installed here.
         }
-        multi_launcher::paste_sequence::admission::physical_paste_bridge()
-            .drain_deliveries(false, |_, _| false);
     }
 
     pub fn with_generation<T>(&self, generation: u64, claim: impl FnOnce(Hotkey) -> T) -> Option<T> {

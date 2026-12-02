@@ -18948,7 +18948,7 @@ pub(crate) fn run_foundation_window(
                 let policy_owner = invocation_for_run.clone();
                 let policy_admission = restart_admission_for_hotkey.clone();
                 cx.background_executor().spawn(async move {
-                    invocation_reconfigure::settle_passive_policy(&policy_owner, &app_data_root_for_hotkey, &settings_path_for_hotkey, &policy_admission);
+                    let _ = invocation_reconfigure::settle_passive_policy(&policy_owner, &app_data_root_for_hotkey, &settings_path_for_hotkey, &policy_admission);
                 }).detach();
                 let mut event_rx: Receiver<()> = event_rx;
                 let mut return_target = initial_return_target;
@@ -18976,6 +18976,10 @@ pub(crate) fn run_foundation_window(
                         turn.clear_quick_help();
                         break;
                     };
+                    multi_launcher::paste_sequence::admission::physical_paste_bridge()
+                        .drain_deliveries(false, |owner, notice| root_view.update(&mut *cx, |root, cx| {
+                            root.dispatch_physical_paste_notice(owner, notice, cx)
+                        }));
                     let has_message = hotkey_coordinator_for_run.try_lock().ok().is_some_and(|mut slot| slot.as_mut().is_some_and(|owner| owner.stage_next()));
                     if has_message {
                         if turn.pending() || turn.help_pending() || visibility.has_current_visibility_request() {

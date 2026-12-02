@@ -6,7 +6,7 @@ use multi_launcher::hotkey::reconfiguration::{
 };
 use multi_launcher::settings::Settings;
 use multi_launcher::paste_sequence::{SequenceHotkeyBinding, SequenceStore, PASTE_SEQUENCES_FILE};
-use multi_launcher::paste_sequence::admission::{PhysicalPasteAvailability, PhysicalPastePolicy, physical_paste_bridge};
+use multi_launcher::paste_sequence::admission::{ObservedPastePolicy, PhysicalPasteAvailability, PhysicalPastePolicy, physical_paste_bridge};
 
 fn exact_launcher_leaf(
     prepared: &Option<String>,
@@ -71,6 +71,7 @@ struct PassivePolicySources {
     routes: crate::HotkeyRouteDependencies,
     bindings: Vec<SequenceHotkeyBinding>,
     availability: PhysicalPasteAvailability,
+    paste_enabled: bool,
 }
 
 fn passive_policy_sources(settings: &Settings, bindings: Vec<SequenceHotkeyBinding>) -> Result<PassivePolicySources, &'static str> {
@@ -89,6 +90,7 @@ fn passive_policy_sources(settings: &Settings, bindings: Vec<SequenceHotkeyBindi
         routes: crate::HotkeyRouteDependencies::from_routes(settings, &routes, &sequences),
         bindings,
         availability: crate::physical_paste_availability(settings, &radial, None, &sequences),
+        paste_enabled: settings.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("paste_sequence")),
     })
 }
 
@@ -97,29 +99,29 @@ pub(super) fn settle_passive_policy(
     root: &multi_launcher::platform::app_data::AppDataRoot,
     settings_path: &str,
     admission: &RestartAdmission,
-) {
+) -> Option<ObservedPastePolicy> {
     let bridge = physical_paste_bridge();
     let revision = bridge.route_revision();
     let Some(observer_epoch) = bridge.live_observer_epoch() else {
         tracing::info!(availability = "unknown", cause = "observer unavailable", acknowledged = false, "GPUI physical paste policy settlement");
-        return;
+        return None;
     };
-    let Some(active) = owner.active_routes() else { return; };
+    let active = owner.active_routes()?;
     let result = Settings::with_current(settings_path, |settings, recheck| {
         let read_sources = |settings: &Settings| {
             let bindings = saved_bindings(root.path(), settings).map_err(|_| "saved bindings unreadable")?;
             passive_policy_sources(settings, bindings)
         };
-        let (availability, cause) = match read_sources(settings) {
+        let (availability, cause, paste_enabled) = match read_sources(settings) {
             Ok(sources) => {
                 let latest = recheck().map_err(|_| "Settings recheck failed".to_owned())?;
                 match read_sources(&latest) {
                     Ok(check) if check == sources && active.1 == sources.routes.launcher
-                        && active.2 == sources.routes.help => (sources.availability, "canonical sources matched"),
-                    _ => (PhysicalPasteAvailability::Unknown, "canonical sources or polling routes changed"),
+                        && active.2 == sources.routes.help => (sources.availability, "canonical sources matched", sources.paste_enabled),
+                    _ => (PhysicalPasteAvailability::Unknown, "canonical sources or polling routes changed", false),
                 }
             }
-            Err(cause) => (PhysicalPasteAvailability::Unknown, cause),
+            Err(cause) => (PhysicalPasteAvailability::Unknown, cause, false),
         };
         let class = match availability {
             PhysicalPasteAvailability::Unknown => "unknown",
@@ -128,10 +130,12 @@ pub(super) fn settle_passive_policy(
         };
         let policy = PhysicalPastePolicy { revision, availability };
         let acknowledged = owner.acknowledge_physical_paste_policy(active, observer_epoch, &policy, admission);
-        Ok((class, cause, acknowledged))
+        let proof = (acknowledged && paste_enabled).then(|| bridge.observed_paste_policy(revision, observer_epoch)).flatten();
+        Ok((class, cause, acknowledged, proof))
     });
-    let (availability, cause, acknowledged) = result.unwrap_or(("unknown", "Settings unreadable", false));
+    let (availability, cause, acknowledged, proof) = result.unwrap_or(("unknown", "Settings unreadable", false, None));
     tracing::info!(availability, cause, acknowledged, "GPUI physical paste policy settlement");
+    proof
 }
 
 pub(super) struct Runtime {
@@ -498,7 +502,7 @@ impl Runtime {
                             request_id: prepared.id,
                             generation: HotkeyRuntimeGeneration(generation),
                         });
-                        settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
+                        let _ = settle_passive_policy(&self.owner, &self.root, &self.settings_path, &self.admission);
                     }
                     Ok(Some(_)) => {
                         let _ = request.complete_restoration_unavailable(Error::RuntimeTransition(

@@ -1,11 +1,13 @@
-//! Explicit Automatic and Manual playback for a frontend-owned application session.
+//! Explicit playback for a frontend-owned application session.
+use super::admission::{ObservedPastePolicy, PasteAdmissionBridge, PhysicalPasteAdmission, SessionCapabilities, physical_paste_bridge};
 use super::playback::{
-    NativeSequencePlaybackPlatform, SequencePlaybackController, SequencePlaybackPlatform,
-    SequencePlaybackStatus,
+    NativeSequencePlaybackPlatform, SequencePlaybackController, SequencePlaybackError,
+    SequencePlaybackPlatform, SequencePlaybackStatus, SequenceStartError, SessionInputLease,
 };
 use super::{PlaybackMode, PreparedSequenceRun};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The exact output of a completed preflight. Starting playback consumes it.
@@ -22,8 +24,30 @@ impl ExplicitPlaybackReady {
 }
 
 /// Identity of one admitted run. Its cleanup retains the same receipt.
-#[derive(Clone, Debug)]
-pub struct ExplicitRunReceipt(Arc<()>);
+#[derive(Clone)]
+pub struct ExplicitRunReceipt(Arc<()>, Option<SessionInputLease>);
+
+impl std::fmt::Debug for ExplicitRunReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ExplicitRunReceipt").finish_non_exhaustive()
+    }
+}
+
+impl ExplicitRunReceipt {
+    pub fn owns_physical_notice(&self, owner: u64, generation: u64) -> bool {
+        self.1.as_ref().is_some_and(|lease| lease.owner == owner && lease.generation == generation)
+    }
+
+    pub fn revoke_physical(&self) {
+        if let Some(lease) = &self.1 {
+            lease.bridge.revoke_observed_paste_session(lease.owner, lease.generation);
+        }
+    }
+
+    pub fn input_lease_current(&self) -> bool {
+        self.1.as_ref().is_none_or(|lease| lease.bridge.observed_paste_session_current(lease.owner, lease.generation))
+    }
+}
 
 impl PartialEq for ExplicitRunReceipt {
     fn eq(&self, other: &Self) -> bool {
@@ -40,7 +64,7 @@ pub enum ExplicitStart {
         receipt: ExplicitRunReceipt,
         first_effect: Result<(), &'static str>,
     },
-    /// Admission failed before handing the prepared run to the controller.
+    /// Admission failed before effects. The exact prepared run is reusable.
     Rejected {
         ready: ExplicitPlaybackReady,
         message: &'static str,
@@ -54,6 +78,7 @@ pub enum ExplicitPlaybackStatus {
     Idle,
     Running,
     AwaitAdvance,
+    AwaitPaste,
     AwaitTarget,
     Cancelled,
     Completed,
@@ -70,10 +95,19 @@ pub struct ExplicitPlaybackSnapshot {
 
 /// One facade belongs to the application session. The caller serializes
 /// operations and schedules the wake returned by the shared controller.
-#[derive(Default)]
 pub struct ExplicitPlayback {
     controller: SequencePlaybackController,
     receipt: Option<ExplicitRunReceipt>,
+    owner: u64,
+}
+
+impl Default for ExplicitPlayback {
+    fn default() -> Self {
+        // Separate from the stock event-sink ID domain. One facade owns its run
+        // lifetime, independently of the GPUI editor or any window mount.
+        static NEXT_EXPLICIT_OWNER: AtomicU64 = AtomicU64::new(1 << 63);
+        Self { controller: SequencePlaybackController::default(), receipt: None, owner: NEXT_EXPLICIT_OWNER.fetch_add(1, Ordering::Relaxed) }
+    }
 }
 
 impl ExplicitPlayback {
@@ -88,7 +122,7 @@ impl ExplicitPlayback {
             Status::Cancelled => ExplicitPlaybackStatus::Cancelled,
             Status::Completed => ExplicitPlaybackStatus::Completed,
             Status::Failed(error) => ExplicitPlaybackStatus::Failed(error.message()),
-            Status::AwaitPaste => ExplicitPlaybackStatus::Failed("Unsupported playback mode."),
+            Status::AwaitPaste => ExplicitPlaybackStatus::AwaitPaste,
         };
         ExplicitPlaybackSnapshot {
             status,
@@ -115,10 +149,30 @@ impl ExplicitPlayback {
         ready: ExplicitPlaybackReady,
         platform: &mut impl SequencePlaybackPlatform,
     ) -> ExplicitStart {
-        if !matches!(
-            ready.mode(),
-            PlaybackMode::Automatic | PlaybackMode::ManualAdvance
-        ) {
+        self.start_using_policy(ready, platform, None)
+    }
+
+    pub fn start_observed_paste(
+        &mut self, ready: ExplicitPlaybackReady, clipboard_owner: NonZeroUsize,
+        proof: ObservedPastePolicy,
+    ) -> ExplicitStart {
+        self.start_using_policy(ready, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())), Some((proof, physical_paste_bridge())))
+    }
+
+    fn start_using_policy(
+        &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
+        policy: Option<(ObservedPastePolicy, &Arc<PasteAdmissionBridge>)>,
+    ) -> ExplicitStart {
+        self.start_with_policy_admission(ready, platform, policy, PasteAdmissionBridge::configure_observed_paste_session)
+    }
+
+    fn start_with_policy_admission(
+        &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
+        policy: Option<(ObservedPastePolicy, &Arc<PasteAdmissionBridge>)>,
+        configure: impl FnOnce(&PasteAdmissionBridge, u64, u64, ObservedPastePolicy) -> Result<SessionCapabilities, &'static str>,
+    ) -> ExplicitStart {
+        let physical = ready.mode() == PlaybackMode::PasteToAdvance;
+        if physical && !policy.is_some_and(|(proof, bridge)| bridge.check_observed_paste_policy(proof)) {
             return ExplicitStart::Rejected {
                 ready,
                 message: "Paste-to-Advance requires the physical paste input route.",
@@ -135,16 +189,53 @@ impl ExplicitPlayback {
             return ExplicitStart::Failed(error.message());
         }
 
-        let receipt = ExplicitRunReceipt(Arc::new(()));
+        let owner = self.owner;
+        let mut physical_session = None;
+        let started = if physical {
+            self.controller.start_with_recoverable_admission(platform, |run| {
+                let (proof, bridge) = policy.ok_or(SequencePlaybackError::ObserverUnavailable)?;
+                configure(bridge, owner, run.generation, proof)
+                    .map_err(|_| SequencePlaybackError::ObserverUnavailable)?;
+                let lease = SessionInputLease { owner, generation: run.generation, bridge: Arc::clone(bridge) };
+                physical_session = Some(lease.clone());
+                Ok(Some(lease))
+            })
+        } else {
+            self.controller.start_with_admission(platform, |_| Ok(None)).map_err(SequenceStartError::Playback)
+        };
+        let first_effect = match started {
+            Ok(()) => Ok(()),
+            Err(SequenceStartError::Playback(error)) => Err(error.message()),
+            Err(SequenceStartError::AdmissionRejected { error, ready }) => return ExplicitStart::Rejected {
+                ready: ExplicitPlaybackReady(ready),
+                message: error.message(),
+            },
+        };
+        let receipt = ExplicitRunReceipt(Arc::new(()), physical_session);
         self.receipt = Some(receipt.clone());
-        let first_effect = self
-            .controller
-            .start_with_admission(platform, |_| Ok(None))
-            .map_err(|error| error.message());
         ExplicitStart::Accepted {
             receipt,
             first_effect,
         }
+    }
+
+    pub fn physical_paste(
+        &mut self, receipt: &ExplicitRunReceipt, admission: PhysicalPasteAdmission,
+        clipboard_owner: NonZeroUsize,
+    ) -> Result<(), &'static str> {
+        self.physical_paste_using(receipt, admission, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())))
+    }
+
+    fn physical_paste_using(
+        &mut self, receipt: &ExplicitRunReceipt, admission: PhysicalPasteAdmission,
+        platform: &mut impl SequencePlaybackPlatform,
+    ) -> Result<(), &'static str> {
+        if !self.owns(receipt) || !receipt.owns_physical_notice(admission.owner, admission.generation) {
+            return Err("This physical paste session is no longer current.");
+        }
+        let lease = receipt.1.as_ref().ok_or("This physical paste session is no longer current.")?;
+        self.controller.physical_paste(admission, Arc::clone(&lease.bridge), platform)
+            .map_err(|error| error.message())
     }
 
     pub fn next(
@@ -269,7 +360,13 @@ mod tests {
             self.now
         }
 
-        fn observe_target(&mut self, _: &SequenceTarget) -> TargetObservation {
+        fn observe_target(&mut self, expected: &SequenceTarget) -> TargetObservation {
+            if !self.target.as_ref().is_some_and(|target| {
+                (target.hwnd(), target.process_id(), target.thread_id())
+                    == (expected.hwnd(), expected.process_id(), expected.thread_id())
+            }) {
+                return TargetObservation::Other;
+            }
             TargetObservation::Target {
                 password_control: self.password_control,
             }
@@ -328,6 +425,113 @@ mod tests {
             } => receipt,
             _ => panic!("expected accepted playback"),
         }
+    }
+
+    #[test]
+    fn explicit_physical_start_waits_without_io_and_fences_pending_paste_by_policy() {
+        use crate::hotkey::launcher_invocation::{InputProvenance, KeyEvent, KeyTransition};
+        use crate::paste_sequence::admission::{
+            PasteAdmissionBridge, PasteFocus, PhysicalPasteAvailability, PhysicalPasteNotice,
+            PhysicalPastePolicy, PhysicalPasteReducer,
+        };
+        use std::sync::{Arc, mpsc};
+
+        let bridge = Arc::new(PasteAdmissionBridge::default());
+        let (wake, wake_receiver) = mpsc::channel();
+        bridge.install_wake(wake);
+        bridge.observer_live(true);
+        let revision = bridge.route_revision();
+        let observer = bridge.live_observer_epoch().unwrap();
+        let policy = PhysicalPastePolicy { revision, availability: PhysicalPasteAvailability::Available };
+        assert!(bridge.acknowledge_observed_route_policy(&policy, observer));
+        let proof = bridge.observed_paste_policy(revision, observer).unwrap();
+
+        let mut playback = ExplicitPlayback::default();
+        let mut platform = FakePlatform::new();
+        let receipt = accepted(playback.start_using_policy(
+            ready(PlaybackMode::PasteToAdvance, &["first", "second"]),
+            &mut platform,
+            Some((proof, &bridge)),
+        ));
+        assert_eq!(playback.snapshot().status, ExplicitPlaybackStatus::AwaitPaste);
+        assert!(receipt.input_lease_current());
+        assert!(playback.next_using(&receipt, &mut platform).is_err());
+        assert!(platform.published.is_empty());
+        assert_eq!(platform.pastes, 0);
+
+        let mut reducer = PhysicalPasteReducer::new([false; 9]);
+        let focus = PasteFocus { hwnd: 10, process_id: 20, thread_id: 30 };
+        let mut key = |vk, transition| reducer.process(
+            KeyEvent { vk, transition, provenance: InputProvenance::Physical, at: 0 },
+            Some(focus), std::process::id(), true, &bridge,
+        );
+        assert!(!key(0xA2, KeyTransition::Down));
+        assert!(key(0x56, KeyTransition::Down));
+        let PhysicalPasteNotice::Paste(first) = bridge.take_notice().unwrap() else { panic!("expected checked input"); };
+        assert!(receipt.owns_physical_notice(first.owner, first.generation));
+        playback.physical_paste_using(&receipt, first, &mut platform).unwrap();
+        assert_eq!(platform.published, ["first"]);
+        assert_eq!(platform.pastes, 1);
+        platform.now += playback.next_wake_after(&receipt, platform.now).unwrap();
+        playback.tick_using(&receipt, &mut platform);
+        assert_eq!(playback.snapshot().status, ExplicitPlaybackStatus::AwaitPaste);
+
+        assert!(key(0x56, KeyTransition::Up));
+        assert!(key(0x56, KeyTransition::Down));
+        let PhysicalPasteNotice::Paste(second) = bridge.take_notice().unwrap() else { panic!("expected second input"); };
+        while wake_receiver.try_recv().is_ok() {}
+        bridge.invalidate_route_policy();
+        assert!(!receipt.input_lease_current());
+        assert!(wake_receiver.try_recv().is_ok());
+        assert!(playback.physical_paste_using(&receipt, second, &mut platform).is_err());
+        assert_eq!(platform.published, ["first"]);
+        assert_eq!(platform.pastes, 1);
+        assert!(playback.cancel(&receipt, platform.now));
+        assert!(matches!(
+            playback.start_using_policy(ready(PlaybackMode::PasteToAdvance, &["stale"]), &mut platform, Some((proof, &bridge))),
+            ExplicitStart::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_physical_configure_race_preserves_exact_ready_and_never_hides() {
+        use crate::paste_sequence::admission::{PasteAdmissionBridge, PhysicalPasteAvailability, PhysicalPastePolicy};
+        use std::sync::{Arc, mpsc};
+
+        let bridge = Arc::new(PasteAdmissionBridge::default());
+        let (wake, _wake_receiver) = mpsc::channel();
+        bridge.install_wake(wake);
+        bridge.observer_live(true);
+        let policy = || {
+            let observer = bridge.live_observer_epoch().unwrap();
+            let revision = bridge.route_revision();
+            let policy = PhysicalPastePolicy { revision, availability: PhysicalPasteAvailability::Available };
+            assert!(bridge.acknowledge_observed_route_policy(&policy, observer));
+            bridge.observed_paste_policy(revision, observer).unwrap()
+        };
+        let first = policy();
+        let mut playback = ExplicitPlayback::default();
+        let mut platform = FakePlatform::new();
+        let rejected = playback.start_with_policy_admission(
+            ready(PlaybackMode::PasteToAdvance, &["exact frozen step"]),
+            &mut platform,
+            Some((first, &bridge)),
+            |bridge, owner, generation, proof| {
+                bridge.invalidate_route_policy();
+                bridge.configure_observed_paste_session(owner, generation, proof)
+            },
+        );
+        let ExplicitStart::Rejected { ready, .. } = rejected else { panic!("expected reusable Ready"); };
+        assert_eq!(ready.0.step_text(0), Some("exact frozen step"));
+        assert_eq!(playback.snapshot().status, ExplicitPlaybackStatus::Idle);
+        assert!(!playback.snapshot().pending);
+        assert!(platform.published.is_empty());
+        assert_eq!(platform.pastes, 0);
+
+        let receipt = accepted(playback.start_using_policy(ready, &mut platform, Some((policy(), &bridge))));
+        assert!(receipt.input_lease_current());
+        receipt.revoke_physical();
+        assert!(!receipt.input_lease_current());
     }
 
     #[test]
