@@ -15,6 +15,7 @@ struct Values {
     require_confirm_destructive: bool,
     clipboard_hide: bool,
     paste_keep_visible: bool,
+    paste_escape: bool,
     paste_next_configured: bool,
     paste_cancel_configured: bool,
     toasts: bool,
@@ -31,6 +32,7 @@ impl Values {
             require_confirm_destructive: settings.require_confirm_destructive,
             clipboard_hide: matches!(Field::ClipboardModifyHideAfterApply.value(settings), Value::Bool(true)),
             paste_keep_visible: settings.paste_sequence.keep_dialog_visible_during_playback,
+            paste_escape: settings.paste_sequence.escape_cancel_enabled,
             paste_next_configured: settings.paste_sequence.next_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
             paste_cancel_configured: settings.paste_sequence.cancel_hotkey.as_deref().is_some_and(|value| !value.trim().is_empty()),
             toasts: settings.enable_toasts,
@@ -43,6 +45,7 @@ impl Values {
         [
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
+            (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
             (
                 Field::RequireConfirmDestructive,
                 Value::Bool(self.require_confirm_destructive),
@@ -165,6 +168,7 @@ impl ActionsSettings {
             Field::ClipboardModifyHideAfterApply,
             Field::EnableToasts,
             Field::PasteSequencesKeepDialogVisible,
+            Field::PasteSequencesEscapeCancelEnabled,
             Field::ShowInlineErrors,
             Field::ShowErrorToasts,
         ]
@@ -275,7 +279,7 @@ impl ActionsSettings {
                 self.checkbox_focus.get(&Field::ShowInlineErrors).cloned(),
             ),
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
-            PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesKeepDialogVisible).cloned()),
+            PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
@@ -653,7 +657,7 @@ impl ActionsSettings {
             };
         }
         let changes: Vec<_> = baseline.changes(&desired).into_iter()
-            .filter(|change| (change.field == Field::PasteSequencesKeepDialogVisible) == paste_only)
+            .filter(|change| is_playback_field(change.field) == paste_only)
             .collect();
         if changes.is_empty() {
             if !paste_only {
@@ -756,10 +760,12 @@ impl ActionsSettings {
                         if paste_only {
                             if let Some(baseline) = &mut view.baseline {
                                 baseline.paste_keep_visible = desired.paste_keep_visible;
+                                baseline.paste_escape = desired.paste_escape;
                             }
                             view.status = Some("Playback Settings saved.".into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
+                            desired.paste_escape = baseline.paste_escape;
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
                                 draft.duration = desired.duration;
@@ -802,6 +808,9 @@ impl ActionsSettings {
                         if let Some(value) = acknowledged_confirmation_policy(&changes, &ack) {
                             root.require_confirm_destructive = value;
                         }
+                        if let Some(enabled) = acknowledged_escape_preference(&changes, &ack) {
+                            root.apply_paste_escape_preference(enabled, cx);
+                        }
                         apply_if_acknowledged(
                             &mut root.external_launch_preferences,
                             &changes,
@@ -827,6 +836,18 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
                 .iter()
                 .any(|(field, value)| *field == change.field && *value == change.desired)
         })
+}
+
+fn is_playback_field(field: Field) -> bool {
+    matches!(field, Field::PasteSequencesEscapeCancelEnabled | Field::PasteSequencesKeepDialogVisible)
+}
+
+pub(super) fn acknowledged_escape_preference(changes: &[Change], ack: &ScopedSettingsAcknowledgement) -> Option<bool> {
+    if !ack.persisted || !ack_matches(changes, ack) { return None; }
+    ack.values.iter().find_map(|(field, value)| match (field, value) {
+        (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(enabled)) => Some(*enabled),
+        _ => None,
+    })
 }
 fn apply_if_acknowledged(
     settings: &mut external_launch::Settings,
@@ -1020,6 +1041,46 @@ fn playback_binding_status(configured: bool) -> &'static str {
     if configured { "Configured, listener unavailable in GPUI" } else { "Disabled" }
 }
 
+fn playback_checkbox(
+    view: &ActionsSettings, field: Field, id: &'static str, label: &'static str,
+    checked: bool, cx: &mut Context<ActionsSettings>,
+) -> impl IntoElement {
+    let focus = view.checkbox_focus[&field].clone();
+    let palette = appearance::current(cx).palette;
+    let owner = cx.entity().downgrade();
+    let mount = view.mount.clone();
+    Checkbox::new(id)
+        .checked(checked)
+        .track_focus(&focus)
+        .disabled(view.busy())
+        .accessibility_label(label)
+        .on_change(move |state, _, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if view.paste_control_current(&mount, window, cx)
+                    && let Some(draft) = &mut view.draft
+                {
+                    let value = state == CheckboxState::Checked;
+                    match field {
+                        Field::PasteSequencesEscapeCancelEnabled => draft.paste_escape = value,
+                        Field::PasteSequencesKeepDialogVisible => draft.paste_keep_visible = value,
+                        _ => return,
+                    }
+                    view.status = None;
+                    cx.notify();
+                }
+            });
+        })
+        .child(div().flex().items_center().gap_2()
+            .child(CheckboxIndicator::new().checked(checked)
+                .size(px(18.0)).rounded(px(3.0)).border_1()
+                .border_color(appearance::to_hsla(palette.control_border))
+                .bg(appearance::to_hsla(palette.control_fill))
+                .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
+                    .text_color(appearance::to_hsla(palette.primary_text)))
+                .items_center().justify_center().child(if checked { "✓" } else { "" }))
+            .child(Label::new(label)))
+}
+
 impl RenderOnce for PastePlaybackSettings {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
@@ -1027,14 +1088,12 @@ impl RenderOnce for PastePlaybackSettings {
             let (Some(draft), Some(baseline)) = (&view.draft, &view.baseline) else {
                 return panel.child(Label::new(view.status.clone().unwrap_or_else(|| "Reading Playback Settings…".into())));
             };
-            let field = Field::PasteSequencesKeepDialogVisible;
-            let focus = view.checkbox_focus[&field].clone();
-            let palette = appearance::current(cx).palette;
-            let checked = draft.paste_keep_visible;
-            let dirty = draft.paste_keep_visible != baseline.paste_keep_visible;
+            let dirty = draft.paste_keep_visible != baseline.paste_keep_visible || draft.paste_escape != baseline.paste_escape;
             let busy = view.busy();
-            let owner = cx.entity().downgrade();
-            let mount = view.mount.clone();
+            let escape = if !baseline.paste_escape { "Disabled" }
+                else if multi_launcher::paste_sequence::admission::physical_paste_bridge().live_observer_epoch().is_some() {
+                    "Enabled for active playback"
+                } else { "Configured, input observer unavailable" };
             let advancement = if cfg!(windows) {
                 multi_launcher::paste_sequence::admission::physical_paste_bridge()
                     .route_availability()
@@ -1046,34 +1105,13 @@ impl RenderOnce for PastePlaybackSettings {
             panel = panel
                 .child(Label::new(format!("Next shortcut · {}", playback_binding_status(draft.paste_next_configured))))
                 .child(Label::new(format!("Cancel shortcut · {}", playback_binding_status(draft.paste_cancel_configured))))
-                .child(Label::new("Escape cancellation · Unavailable during GPUI playback"))
+                .child(Label::new(format!("Escape cancellation · {escape}")))
                 .child(Label::new(format!("Ctrl+V advancement · {advancement}")))
                 .child(Label::new("Saved sequence Start shortcuts · Unavailable in GPUI"))
-                .child(Checkbox::new("settings-paste-keep-visible")
-                    .checked(checked)
-                    .track_focus(&focus)
-                    .disabled(busy)
-                    .accessibility_label("Keep dialog visible during playback")
-                    .on_change(move |state, _, window, app| {
-                        let _ = owner.update(app, |view, cx| {
-                            if view.paste_control_current(&mount, window, cx)
-                                && let Some(draft) = &mut view.draft
-                            {
-                                draft.paste_keep_visible = state == CheckboxState::Checked;
-                                view.status = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .child(div().flex().items_center().gap_2()
-                        .child(CheckboxIndicator::new().checked(checked)
-                            .size(px(18.0)).rounded(px(3.0)).border_1()
-                            .border_color(appearance::to_hsla(palette.control_border))
-                            .bg(appearance::to_hsla(palette.control_fill))
-                            .when(checked, |indicator| indicator.bg(appearance::to_hsla(palette.accent))
-                                .text_color(appearance::to_hsla(palette.primary_text)))
-                            .items_center().justify_center().child(if checked { "✓" } else { "" }))
-                        .child(Label::new("Keep dialog visible during playback"))))
+                .child(playback_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
+                    "settings-paste-escape", "Escape cancels active playback", draft.paste_escape, cx))
+                .child(playback_checkbox(view, Field::PasteSequencesKeepDialogVisible,
+                    "settings-paste-keep-visible", "Keep dialog visible during playback", draft.paste_keep_visible, cx))
                 .child(Label::new("Leave this editor open when starting playback into another application."));
             panel.children(view.status.clone().map(|message| Label::new(message).id("settings-paste-status")))
                 .child(div().flex().gap_2()
@@ -1084,6 +1122,7 @@ impl RenderOnce for PastePlaybackSettings {
                                 && let (Some(draft), Some(baseline)) = (&mut view.draft, &view.baseline)
                             {
                                 draft.paste_keep_visible = baseline.paste_keep_visible;
+                                draft.paste_escape = baseline.paste_escape;
                                 view.status = None;
                                 cx.notify();
                             }
@@ -1101,10 +1140,10 @@ impl RenderOnce for PastePlaybackSave {
     fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
             let dirty = view.baseline.as_ref().zip(view.draft.as_ref())
-                .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible);
+                .is_some_and(|(base, draft)| base.paste_keep_visible != draft.paste_keep_visible || base.paste_escape != draft.paste_escape);
             Button::new("settings-paste-save")
                 .label(if view.pending.as_ref().is_some_and(|(_, changes)| {
-                    changes.iter().any(|change| change.field == Field::PasteSequencesKeepDialogVisible)
+                    changes.iter().any(|change| is_playback_field(change.field))
                 }) { "Saving…" } else { "Save Playback Settings" })
                 .small()
                 .disabled(view.busy() || !dirty)
@@ -1152,8 +1191,8 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Values, acknowledged_confirmation_policy, ack_matches, apply_if_acknowledged,
-        playback_binding_status, resolve_duration,
+        Values, ack_matches, acknowledged_confirmation_policy, acknowledged_escape_preference,
+        apply_if_acknowledged, playback_binding_status, resolve_duration,
     };
     use multi_launcher::settings::{
         ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
@@ -1280,6 +1319,22 @@ mod tests {
         let right = ScopedSettingsAcknowledgement { values: vec![(Field::ClipboardModifyHideAfterApply, Value::Bool(false))], persisted: true };
         assert!(apply_if_acknowledged(&mut settings, &changes, &right));
         assert!(!settings.clipboard_modify_hide_after_apply);
+    }
+
+    #[test]
+    fn paste_escape_preference_only_updates_from_a_persisted_exact_ack() {
+        let baseline = Values::from_settings(&Settings::default());
+        let mut desired = baseline.clone();
+        desired.paste_escape = !baseline.paste_escape;
+        let field = Field::PasteSequencesEscapeCancelEnabled;
+        let changes = baseline.changes(&desired);
+        assert_eq!(changes, [Change { field, baseline: Value::Bool(baseline.paste_escape), desired: Value::Bool(desired.paste_escape) }]);
+        let mut ack = ScopedSettingsAcknowledgement { values: vec![(field, Value::Bool(desired.paste_escape))], persisted: false };
+        assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
+        ack.persisted = true;
+        assert_eq!(acknowledged_escape_preference(&changes, &ack), Some(desired.paste_escape));
+        ack.values[0].1 = Value::Bool(baseline.paste_escape);
+        assert_eq!(acknowledged_escape_preference(&changes, &ack), None);
     }
 
     #[test]

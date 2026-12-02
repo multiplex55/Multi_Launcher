@@ -77,6 +77,7 @@ struct State {
     observer_qualified_policy: bool,
     route_policy: PhysicalPasteAvailability,
     session: Option<Session>,
+    session_observer_epoch: u64,
     capabilities: SessionCapabilities,
     cancelled: Option<Session>,
     cancel_notice: Option<Session>,
@@ -276,13 +277,28 @@ impl PasteAdmissionBridge {
     }
 
     pub(crate) fn configure_observed_paste_session(
-        &self, owner: u64, generation: u64, proof: ObservedPastePolicy,
+        &self, owner: u64, generation: u64, proof: ObservedPastePolicy, escape: bool,
     ) -> Result<SessionCapabilities, &'static str> {
-        let result = self.configure_session_using(owner, generation, SessionCapabilities { paste: true, escape: false }, Some(proof));
+        let result = self.configure_session_using(owner, generation, SessionCapabilities { paste: true, escape }, Some(proof));
         if result.is_err() {
-            self.revoke_observed_paste_session(owner, generation);
+            self.retire_session_exact(owner, generation);
         }
         result
+    }
+
+    pub(crate) fn update_session_escape(&self, owner: u64, generation: u64, enabled: bool) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false; };
+        self.apply_pending_cancel(&mut state);
+        self.apply_contention(&mut state);
+        if state.session != Some(Session { owner, generation }) || !state.observer_live
+            || state.wake.is_none() || state.session_observer_epoch != state.observer_epoch
+            || self.cancel_epoch.load(Ordering::Acquire) == state.epoch
+        {
+            return false;
+        }
+        state.capabilities.escape = enabled;
+        self.escape_epoch.store(if enabled { state.epoch } else { 0 }, Ordering::Release);
+        true
     }
 
     pub(crate) fn observed_paste_session_current(&self, owner: u64, generation: u64) -> bool {
@@ -376,6 +392,7 @@ impl PasteAdmissionBridge {
                         &mut state,
                         "Physical paste observer stopped; restart the sequence.",
                     );
+                    if let Some(wake) = &state.wake { let _ = wake.send(()); }
                 }
             }
         }
@@ -462,6 +479,7 @@ impl PasteAdmissionBridge {
             return Ok(());
         }
         state.session = candidate;
+        state.session_observer_epoch = state.observer_epoch;
         state.in_flight = None;
         state.busy_reported = false;
         let retired = std::mem::take(&mut state.notices);
@@ -491,7 +509,7 @@ impl PasteAdmissionBridge {
         }
     }
 
-    pub(crate) fn revoke_observed_paste_session(&self, owner: u64, generation: u64) {
+    pub(crate) fn retire_session_exact(&self, owner: u64, generation: u64) {
         let session = Session { owner, generation };
         if let Ok(mut state) = self.state.lock() && state.session == Some(session) {
             self.armed.store(false, Ordering::Release);
@@ -1097,6 +1115,29 @@ mod tests {
                 .contains("Cancel")
         );
         assert!(!bridge.valid(&admission));
+    }
+
+    #[test]
+    fn observed_paste_escape_update_preserves_pending_permit_and_observer_loss_wakes() {
+        let (bridge, mut reducer, wake) = fixture();
+        let revision = bridge.route_revision();
+        let observer = bridge.live_observer_epoch().unwrap();
+        let policy = PhysicalPastePolicy { revision, availability: PhysicalPasteAvailability::Available };
+        assert!(bridge.acknowledge_observed_route_policy(&policy, observer));
+        let proof = bridge.observed_paste_policy(revision, observer).unwrap();
+        bridge.configure_observed_paste_session(4, 7, proof, true).unwrap();
+        physical(&mut reducer, &bridge, 0xA2, KeyTransition::Down);
+        assert!(physical(&mut reducer, &bridge, 0x56, KeyTransition::Down));
+        let permit = take_paste(&bridge);
+        assert!(bridge.update_session_escape(4, 7, false));
+        assert!(bridge.valid(&permit));
+        assert!(!bridge.update_session_escape(4, 8, true));
+        assert!(!bridge.escape_available(4, 7));
+        while wake.try_recv().is_ok() {}
+        bridge.observer_live(false);
+        assert!(wake.try_recv().is_ok());
+        assert!(!bridge.valid(&permit));
+        assert!(!bridge.update_session_escape(4, 7, true));
     }
 
     #[test]

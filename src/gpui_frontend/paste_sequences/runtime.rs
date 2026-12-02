@@ -17,10 +17,11 @@ pub(in crate::gpui_frontend) struct Playback {
     pending_cancel: Option<ExplicitRunReceipt>,
     wake: Option<Task<()>>,
     error: Option<&'static str>,
+    acknowledged_escape: bool,
 }
 
-impl Default for Playback {
-    fn default() -> Self {
+impl Playback {
+    pub(in crate::gpui_frontend) fn new(escape_cancel_enabled: bool) -> Self {
         let engine = ExplicitPlayback::default();
         Self {
             snapshot: engine.snapshot(),
@@ -33,17 +34,25 @@ impl Default for Playback {
             pending_cancel: None,
             wake: None,
             error: None,
+            acknowledged_escape: escape_cancel_enabled,
         }
     }
-}
 
-impl Playback {
+    fn escape_preference(&self) -> bool { self.acknowledged_escape }
+
+    fn adopt_escape_preference(&mut self, enabled: bool) {
+        self.acknowledged_escape = enabled;
+        if !self.retired && let Some(receipt) = &self.receipt {
+            receipt.update_escape(enabled);
+        }
+    }
+
     pub(in crate::gpui_frontend) fn retire(&mut self) {
         self.retired = true;
         self.queued.revoke();
         self.wake.take();
         if let Some(receipt) = self.receipt.take() {
-            receipt.revoke_physical();
+            receipt.revoke_input();
             if let Ok(mut engine) = self.engine.try_borrow_mut() {
                 engine.cancel(&receipt, Instant::now());
             }
@@ -275,6 +284,11 @@ impl PasteSequencesView {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn apply_paste_escape_preference(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.paste_playback.adopt_escape_preference(enabled);
+        self.refresh_explicit_paste(cx);
+    }
+
     pub(in crate::gpui_frontend) fn paste_hide_current(&self, request: &HideRequest, cx: &App) -> bool {
         if self.native_window != Some(request.root)
             || self.restart_admission.is_fenced()
@@ -389,8 +403,8 @@ impl RootWindow {
                     !window.has_active_dialog(app) && host.focus.is_focused(window)
                 }).unwrap_or(false),
             };
-            let live = focus_current && root.update(cx, |root, cx| {
-                root.native_window == Some(native)
+            let escape = focus_current.then(|| root.update(cx, |root, cx| {
+                let live = root.native_window == Some(native)
                     && !root.paste_playback.retired
                     && !root.restart_admission.is_fenced()
                     && root.root_visibility.request_revision.load(Ordering::Acquire) == revision
@@ -406,16 +420,16 @@ impl RootWindow {
                         }
                         StartAuthority::Named(host) => root.named_work_current(host, cx)
                             && keep.as_ref().is_ok_and(|keep| *keep == host.keep),
-                    }
-            }).unwrap_or(false)
-                && native_window_is_valid(native)
-                && native_window_is_valid(source)
-                && current_foreground_identity() == Some(source.identity);
-            let outcome = if live && keep.is_ok() {
+                    };
+                live.then(|| root.paste_playback.escape_preference())
+            }).ok().flatten()).flatten()
+                .filter(|_| native_window_is_valid(native) && native_window_is_valid(source)
+                    && current_foreground_identity() == Some(source.identity));
+            let outcome = if let Some(escape) = escape.filter(|_| keep.is_ok()) {
                 if !physical {
-                    engine.borrow_mut().start(ready, hwnd)
+                    engine.borrow_mut().start(ready, hwnd, escape)
                 } else if let Some(policy) = policy {
-                    engine.borrow_mut().start_observed_paste(ready, hwnd, policy)
+                    engine.borrow_mut().start_observed_paste(ready, hwnd, policy, escape)
                 } else {
                     ExplicitStart::Rejected { ready, message: "Ctrl+V shortcut ownership is unavailable for playback." }
                 }
@@ -523,8 +537,10 @@ impl RootWindow {
             Paste(admission) => (admission.owner, admission.generation),
             Busy { owner, generation } | Cancel { owner, generation } | Failed { owner, generation, .. } => (*owner, *generation),
         };
+        let requires_physical = matches!(&notice, Paste(_) | Busy { .. });
         if owner != identity.0 || self.paste_playback.retired || !self.paste_playback.receipt.as_ref()
-            .is_some_and(|receipt| receipt.owns_physical_notice(identity.0, identity.1))
+            .is_some_and(|receipt| if requires_physical { receipt.owns_physical_notice(identity.0, identity.1) }
+                else { receipt.owns_input_notice(identity.0, identity.1) })
         {
             return false;
         }
@@ -561,7 +577,7 @@ impl RootWindow {
         let Some(receipt) = self.paste_playback.receipt.clone() else { return false; };
         if matches!(control, Control::Cancel) {
             self.paste_playback.wake.take();
-            receipt.revoke_physical();
+            receipt.revoke_input();
             if self.paste_playback.queued.revoke() {
                 self.paste_playback.busy = false;
             }
@@ -621,7 +637,7 @@ impl RootWindow {
                     Control::Physical => {
                         let error = physical.and_then(|admission| engine.physical_paste(&receipt, admission, hwnd).err());
                         if error.is_some() {
-                            receipt.revoke_physical();
+                            receipt.revoke_input();
                             engine.cancel(&receipt, Instant::now());
                         }
                         error
@@ -681,9 +697,29 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{hide_edge_current, supported, Control, EffectQueue, Playback};
+    use super::{hide_edge_current, supported, Control, EffectQueue, Playback, settings_actions};
     use multi_launcher::paste_sequence::PlaybackMode;
     use multi_launcher::paste_sequence::explicit_playback::ExplicitPlaybackStatus;
+
+    #[test]
+    fn paste_runtime_start_uses_acknowledged_escape_even_after_persistence() {
+        use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue, Settings};
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"paste_sequence":{"escape_cancel_enabled":true,"next_hotkey":null,"cancel_hotkey":null}}"#).unwrap();
+        let startup = Settings::read_current(&path).unwrap();
+        let mut playback = Playback::new(startup.paste_sequence.escape_cancel_enabled);
+        let changes = [ScopedSettingChange {
+            field: ScopedSetting::PasteSequencesEscapeCancelEnabled,
+            baseline: ScopedSettingValue::Bool(true),
+            desired: ScopedSettingValue::Bool(false),
+        }];
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(!Settings::read_current(path).unwrap().paste_sequence.escape_cancel_enabled);
+        assert!(playback.escape_preference());
+        playback.adopt_escape_preference(settings_actions::acknowledged_escape_preference(&changes, &ack).unwrap());
+        assert!(!playback.escape_preference());
+    }
 
     #[test]
     fn paste_runtime_controls_distinguish_unsupported_and_retired_states() {
@@ -691,7 +727,7 @@ mod tests {
         assert!(supported(PlaybackMode::ManualAdvance));
         assert_eq!(supported(PlaybackMode::PasteToAdvance), cfg!(windows));
 
-        let mut playback = Playback::default();
+        let mut playback = Playback::new(false);
         assert!(playback.can_start());
         playback.snapshot.status = ExplicitPlaybackStatus::Completed;
         playback.snapshot.pending = true;

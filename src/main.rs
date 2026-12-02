@@ -4829,6 +4829,7 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_default().hide_launcher_after_apply,
             },
             settings.require_confirm_destructive,
+            settings.paste_sequence.escape_cancel_enabled,
             settings.coordinate_tool.clone(),
             settings.theme.clone(),
             "settings.json".to_owned(),

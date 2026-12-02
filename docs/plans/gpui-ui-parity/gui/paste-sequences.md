@@ -48,3 +48,7 @@ Both actions freshly preflight the current unsaved draft. They use one memory-on
 A named Search row carries the stable saved ID. The launcher resolves the current sequence and checks its protected inputs before handing the prepared run to the shared playback owner. The explicit `paste open` and `paste:open` aliases still open the editor. Search uses a catalog loaded at startup and refreshed after editor saves. Changes made by an external process appear after restart or the next local save, while activation always rereads the saved sequence and refuses a missing ID.
 
 With keep-visible off and the editor closed, the launcher hosts the temporary prompt. With keep-visible on, an existing floating editor hosts the prompt and keeps its unsaved draft. A cold remembered popout opens with the saved sequence selected while the launcher hosts the prompt. [Paired Windows replay](../evidence/visual/paste-sequences/README.md#named-saved-search-run-replay)
+
+## Escape during playback
+
+Escape cancellation uses the current run's checked input lease. Automatic and Manual can enable Escape independently of Ctrl+V ownership. Paste-to-Advance continues to require its checked Ctrl+V receipt and preserves an in-flight permit when the Escape preference changes. Startup seeds the preference from validated Settings. A live scoped save changes it after the current owner acknowledges the persisted value. [Windows Settings replay](../evidence/visual/paste-sequences/README.md#session-escape-settings-replay)

@@ -134,3 +134,16 @@ Both frontends used disposable profiles with the same synthetic saved sequence a
 The locked GPUI presentation artifact had SHA-256 `742AE10AA2F861C94752D19D8D98655C22E67E133B1412A6D5FBB5FD59B81E16`. GPUI accepted the named row by pointer and by Search Down then Enter, and returned to the same query after Cancel and Escape. The existing native host retained its unsaved Name and displayed separate saved-run attribution. The cold native host selected the freshly loaded saved sequence while the prompt appeared on the launcher. The retained-prompt screenshot predates the footer correction from Idle to Preparing steps and prompts. Physical playback remains open.
 
 All four profiles exited with code 0. The sequence, snippets and clipboard-history files matched their common starting SHA-256 values in every profile: `820D2C55262182FF989DFAE063C2EF7F065AE576A2EFE22744F08FA496C1C9E3`, `73B69E28957613DEF6FA62B3907D057B8120166A99A7999F608C75FCFE3981AC` and `54819E2A4101564A1FC15F9A27705A81FD93C8902B4B80B0866DB1824FD5319F`, respectively. The retained GPUI replay logged an accessibility warning for a focused element without a node. Both GPUI fixture logs recorded passive observer retirement.
+
+## Session Escape Settings replay
+
+The locked Windows candidate built in 7 min 35 s with SHA-256 `8971B3592FEE89405C8E6AAAFA62408B5828BA91473F14165FEB3A1C38AA5185`. Both frontends used an exact copy of that artifact, the dark 1516 × 937 launcher at 100% scale and a remembered native Paste Sequences editor and Settings window. Both global playback shortcuts were unset and both profiles started with Escape enabled.
+
+| State | Stock egui | GPUI |
+| --- | --- | --- |
+| Escape enabled | [Playback Settings](egui/escape-settings-enabled.jpg) | [Playback Settings](gpui/escape-settings-enabled.jpg) |
+| Escape disabled after GPUI save | [Same-profile readback](egui/escape-settings-saved-disabled.jpg) | [Acknowledged save](gpui/escape-settings-saved-disabled.jpg) |
+
+GPUI opened Settings from the exact native editor. Toggle and Cancel changes restored the enabled draft. Toggle and Save disabled Escape and acknowledged the checked save. The structured Settings comparison before stock readback showed exactly one changed leaf, `paste_sequence.escape_cancel_enabled`. The sequence file remained at SHA-256 `3418F8A89A3BED13BCC49AE1394D4EC1CD547E3A17E17ED21387119C27C1E34B`. An ordinary GPUI exit and explicit stock launch reopened the same profile with Escape Off. No run or native clipboard effect was exercised.
+
+The native Settings Restart in egui action reported a dirty Settings preference immediately after the acknowledged save. The prior artifact `742AE10AA2F861C94752D19D8D98655C22E67E133B1412A6D5FBB5FD59B81E16` also reproduced the refusal after a successful keep-visible save. On the prior artifact, Restart in egui showed the confirmation before any edit. Track the existing checked Settings dirty-state defect as P0.14 follow-up.

@@ -25,7 +25,7 @@ impl ExplicitPlaybackReady {
 
 /// Identity of one admitted run. Its cleanup retains the same receipt.
 #[derive(Clone)]
-pub struct ExplicitRunReceipt(Arc<()>, Option<SessionInputLease>);
+pub struct ExplicitRunReceipt(Arc<()>, Option<SessionInputLease>, bool);
 
 impl std::fmt::Debug for ExplicitRunReceipt {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,17 +35,29 @@ impl std::fmt::Debug for ExplicitRunReceipt {
 
 impl ExplicitRunReceipt {
     pub fn owns_physical_notice(&self, owner: u64, generation: u64) -> bool {
+        self.2 && self.owns_input_notice(owner, generation)
+    }
+
+    pub fn owns_input_notice(&self, owner: u64, generation: u64) -> bool {
         self.1.as_ref().is_some_and(|lease| lease.owner == owner && lease.generation == generation)
     }
 
-    pub fn revoke_physical(&self) {
+    pub fn revoke_input(&self) {
         if let Some(lease) = &self.1 {
-            lease.bridge.revoke_observed_paste_session(lease.owner, lease.generation);
+            lease.bridge.retire_session_exact(lease.owner, lease.generation);
         }
     }
 
     pub fn input_lease_current(&self) -> bool {
-        self.1.as_ref().is_none_or(|lease| lease.bridge.observed_paste_session_current(lease.owner, lease.generation))
+        self.1.as_ref().is_none_or(|lease| if self.2 {
+            lease.bridge.observed_paste_session_current(lease.owner, lease.generation)
+        } else {
+            lease.bridge.session_execution_valid(lease.owner, lease.generation)
+        })
+    }
+
+    pub fn update_escape(&self, enabled: bool) -> bool {
+        self.1.as_ref().is_some_and(|lease| lease.bridge.update_session_escape(lease.owner, lease.generation, enabled))
     }
 }
 
@@ -137,13 +149,16 @@ impl ExplicitPlayback {
         &mut self,
         ready: ExplicitPlaybackReady,
         clipboard_owner: NonZeroUsize,
+        escape: bool,
     ) -> ExplicitStart {
-        self.start_using(
+        self.start_with_policy_admission(
             ready,
             &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())),
+            Some(physical_paste_bridge()), None, escape, PasteAdmissionBridge::configure_observed_paste_session,
         )
     }
 
+    #[cfg(test)]
     fn start_using(
         &mut self,
         ready: ExplicitPlaybackReady,
@@ -154,25 +169,28 @@ impl ExplicitPlayback {
 
     pub fn start_observed_paste(
         &mut self, ready: ExplicitPlaybackReady, clipboard_owner: NonZeroUsize,
-        proof: ObservedPastePolicy,
+        proof: ObservedPastePolicy, escape: bool,
     ) -> ExplicitStart {
-        self.start_using_policy(ready, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())), Some((proof, physical_paste_bridge())))
+        self.start_with_policy_admission(ready, &mut NativeSequencePlaybackPlatform::new(Some(clipboard_owner.get())), Some(physical_paste_bridge()), Some(proof), escape, PasteAdmissionBridge::configure_observed_paste_session)
     }
 
+    #[cfg(test)]
     fn start_using_policy(
         &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
         policy: Option<(ObservedPastePolicy, &Arc<PasteAdmissionBridge>)>,
     ) -> ExplicitStart {
-        self.start_with_policy_admission(ready, platform, policy, PasteAdmissionBridge::configure_observed_paste_session)
+        self.start_with_policy_admission(ready, platform, policy.map(|(_, bridge)| bridge), policy.map(|(proof, _)| proof), false, PasteAdmissionBridge::configure_observed_paste_session)
     }
 
     fn start_with_policy_admission(
         &mut self, ready: ExplicitPlaybackReady, platform: &mut impl SequencePlaybackPlatform,
-        policy: Option<(ObservedPastePolicy, &Arc<PasteAdmissionBridge>)>,
-        configure: impl FnOnce(&PasteAdmissionBridge, u64, u64, ObservedPastePolicy) -> Result<SessionCapabilities, &'static str>,
+        bridge: Option<&Arc<PasteAdmissionBridge>>,
+        policy: Option<ObservedPastePolicy>,
+        escape: bool,
+        configure: impl FnOnce(&PasteAdmissionBridge, u64, u64, ObservedPastePolicy, bool) -> Result<SessionCapabilities, &'static str>,
     ) -> ExplicitStart {
         let physical = ready.mode() == PlaybackMode::PasteToAdvance;
-        if physical && !policy.is_some_and(|(proof, bridge)| bridge.check_observed_paste_policy(proof)) {
+        if physical && !policy.zip(bridge).is_some_and(|(proof, bridge)| bridge.check_observed_paste_policy(proof)) {
             return ExplicitStart::Rejected {
                 ready,
                 message: "Paste-to-Advance requires the physical paste input route.",
@@ -190,18 +208,28 @@ impl ExplicitPlayback {
         }
 
         let owner = self.owner;
-        let mut physical_session = None;
+        let mut input_session = None;
         let started = if physical {
             self.controller.start_with_recoverable_admission(platform, |run| {
-                let (proof, bridge) = policy.ok_or(SequencePlaybackError::ObserverUnavailable)?;
-                configure(bridge, owner, run.generation, proof)
+                let (proof, bridge) = policy.zip(bridge).ok_or(SequencePlaybackError::ObserverUnavailable)?;
+                configure(bridge, owner, run.generation, proof, escape)
                     .map_err(|_| SequencePlaybackError::ObserverUnavailable)?;
                 let lease = SessionInputLease { owner, generation: run.generation, bridge: Arc::clone(bridge) };
-                physical_session = Some(lease.clone());
+                input_session = Some(lease.clone());
                 Ok(Some(lease))
             })
         } else {
-            self.controller.start_with_admission(platform, |_| Ok(None)).map_err(SequenceStartError::Playback)
+            self.controller.start_with_admission(platform, |run| {
+                let Some(bridge) = bridge.filter(|bridge| bridge.live_observer_epoch().is_some()) else { return Ok(None); };
+                let requested = SessionCapabilities { paste: false, escape };
+                if bridge.configure_session(owner, run.generation, requested).is_err() {
+                    bridge.retire_session_exact(owner, run.generation);
+                    return Ok(None);
+                }
+                let lease = SessionInputLease { owner, generation: run.generation, bridge: Arc::clone(bridge) };
+                input_session = Some(lease.clone());
+                Ok(Some(lease))
+            }).map_err(SequenceStartError::Playback)
         };
         let first_effect = match started {
             Ok(()) => Ok(()),
@@ -211,7 +239,7 @@ impl ExplicitPlayback {
                 message: error.message(),
             },
         };
-        let receipt = ExplicitRunReceipt(Arc::new(()), physical_session);
+        let receipt = ExplicitRunReceipt(Arc::new(()), input_session, physical);
         self.receipt = Some(receipt.clone());
         ExplicitStart::Accepted {
             receipt,
@@ -428,6 +456,49 @@ mod tests {
     }
 
     #[test]
+    fn explicit_playback_escape_only_survives_ctrl_v_policy_revocation_and_cannot_resurrect() {
+        use crate::hotkey::launcher_invocation::{InputProvenance, KeyEvent, KeyTransition};
+        use crate::paste_sequence::admission::{PasteAdmissionBridge, PasteFocus, PhysicalPasteNotice, PhysicalPasteReducer};
+        use std::sync::{Arc, mpsc};
+
+        for mode in [PlaybackMode::Automatic, PlaybackMode::ManualAdvance] {
+            let bridge = Arc::new(PasteAdmissionBridge::default());
+            let (wake, _wake_receiver) = mpsc::channel();
+            bridge.install_wake(wake);
+            bridge.observer_live(true);
+            let mut playback = ExplicitPlayback::default();
+            let mut platform = FakePlatform::new();
+            let receipt = accepted(playback.start_with_policy_admission(
+                ready(mode, &["first", "second"]), &mut platform, Some(&bridge), None, false,
+                PasteAdmissionBridge::configure_observed_paste_session,
+            ));
+            let lease = receipt.1.as_ref().unwrap();
+            assert!(receipt.owns_input_notice(lease.owner, lease.generation));
+            assert!(!receipt.owns_physical_notice(lease.owner, lease.generation));
+            assert!(!bridge.escape_available(lease.owner, lease.generation));
+            assert!(receipt.update_escape(true));
+            bridge.invalidate_route_policy();
+            assert!(bridge.escape_available(lease.owner, lease.generation));
+            assert!(receipt.input_lease_current());
+            assert!(bridge.take_failure().is_none());
+
+            let mut reducer = PhysicalPasteReducer::new([false; 9]);
+            let mut escape = |transition| reducer.process(KeyEvent {
+                vk: 0x1B, transition, provenance: InputProvenance::Physical, at: 0,
+            }, Some(PasteFocus { hwnd: 10, process_id: 20, thread_id: 30 }), std::process::id(), true, &bridge);
+            assert!(escape(KeyTransition::Down));
+            assert!(!receipt.update_escape(true));
+            assert!(!receipt.input_lease_current());
+            assert!(matches!(bridge.take_notice(), Some(PhysicalPasteNotice::Cancel { owner, generation }) if receipt.owns_input_notice(owner, generation)));
+            assert!(playback.cancel(&receipt, platform.now));
+            assert!(escape(KeyTransition::Up));
+            assert!(!escape(KeyTransition::Down));
+            assert_eq!(platform.published, ["first"]);
+            assert_eq!(platform.pastes, 1);
+        }
+    }
+
+    #[test]
     fn explicit_physical_start_waits_without_io_and_fences_pending_paste_by_policy() {
         use crate::hotkey::launcher_invocation::{InputProvenance, KeyEvent, KeyTransition};
         use crate::paste_sequence::admission::{
@@ -515,10 +586,10 @@ mod tests {
         let rejected = playback.start_with_policy_admission(
             ready(PlaybackMode::PasteToAdvance, &["exact frozen step"]),
             &mut platform,
-            Some((first, &bridge)),
-            |bridge, owner, generation, proof| {
+            Some(&bridge), Some(first), false,
+            |bridge, owner, generation, proof, escape| {
                 bridge.invalidate_route_policy();
-                bridge.configure_observed_paste_session(owner, generation, proof)
+                bridge.configure_observed_paste_session(owner, generation, proof, escape)
             },
         );
         let ExplicitStart::Rejected { ready, .. } = rejected else { panic!("expected reusable Ready"); };
@@ -530,7 +601,7 @@ mod tests {
 
         let receipt = accepted(playback.start_using_policy(ready, &mut platform, Some((policy(), &bridge))));
         assert!(receipt.input_lease_current());
-        receipt.revoke_physical();
+        receipt.revoke_input();
         assert!(!receipt.input_lease_current());
     }
 

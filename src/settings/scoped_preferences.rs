@@ -46,6 +46,7 @@ pub enum ScopedSetting {
     MouseGesturesIgnoreTitles,
     ClipboardModifyHideAfterApply,
     PasteSequencesKeepDialogVisible,
+    PasteSequencesEscapeCancelEnabled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +174,7 @@ impl ScopedSetting {
             Self::StaticSize => ("static_size", None),
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
+            Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
         }
     }
@@ -207,6 +209,7 @@ impl ScopedSetting {
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
+            Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
         }
     }
@@ -234,6 +237,7 @@ impl ScopedSetting {
                 | Self::MatchExact
                 | Self::GridEnabled
                 | Self::GridRespectCapability
+                | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible,
                 Bool(_),
             ) => true,
@@ -488,16 +492,17 @@ impl Settings {
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
-        let paste_group = seen.contains(&ScopedSetting::PasteSequencesKeepDialogVisible);
-        let strict_group = dedicated_mouse || clipboard_group || paste_group
+        let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
+            .into_iter().find(|field| seen.contains(field));
+        let strict_group = dedicated_mouse || clipboard_group || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
         } else if clipboard_group {
             ScopedSetting::ClipboardModifyHideAfterApply
-        } else if paste_group {
-            ScopedSetting::PasteSequencesKeepDialogVisible
+        } else if let Some(field) = paste_field {
+            field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
             ScopedSetting::PreserveCommand
         } else {
@@ -532,7 +537,7 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (paste_group || seen.contains(&ScopedSetting::PreserveCommand)
+        if (paste_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && positional.is_none()
             && !bytes.iter().all(u8::is_ascii_whitespace)
@@ -1220,6 +1225,32 @@ mod tests {
             assert!(Settings::save_scoped_preferences_checked(&path, &changes).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), invalid);
         }
+    }
+
+    #[test]
+    fn paste_playback_escape_checked_save_preserves_all_other_bindings_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"paste_sequence":{"keep_dialog_visible_during_playback":false,"next_hotkey":null,"cancel_hotkey":null,"escape_cancel_enabled":true,"opaque":123456789012345678901},"opaque_root":[1,2]}"#;
+        std::fs::write(&path, original).unwrap();
+        let field = Field::PasteSequencesEscapeCancelEnabled;
+        let change = Change { field, baseline: Value::Bool(true), desired: Value::Bool(false) };
+        let ack = Settings::save_scoped_preferences_checked(&path, &[change.clone()]).unwrap();
+        assert!(ack.persisted);
+        assert_eq!(ack.values, [(field, Value::Bool(false))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let before: RawSettingsObject = serde_json::from_slice(original).unwrap();
+        let after: RawSettingsObject = serde_json::from_slice(&bytes).unwrap();
+        let original_paste = raw_object(&before["paste_sequence"]).unwrap();
+        let written_paste = raw_object(&after["paste_sequence"]).unwrap();
+        for sibling in ["next_hotkey", "cancel_hotkey", "keep_dialog_visible_during_playback", "opaque"] {
+            assert_eq!(original_paste[sibling].get(), written_paste[sibling].get());
+        }
+        assert_eq!(before["opaque_root"].get(), after["opaque_root"].get());
+        let repeated = Settings::save_scoped_preferences_checked(&path, &[change]).unwrap();
+        assert!(!repeated.persisted);
+        assert_eq!(repeated.values, [(field, Value::Bool(false))]);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
