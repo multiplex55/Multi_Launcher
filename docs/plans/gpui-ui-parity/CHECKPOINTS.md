@@ -3044,3 +3044,7 @@ The [paired Windows replay](evidence/visual/file-search/README.md#stock-row-menu
 ## P1.04 File Search ordinary layout and Stage 3
 
 The [paired Windows replay](evidence/visual/file-search/README.md#stock-filename-table-and-preview-grouping) verified Filename columns in both hosts and at compact attached size, checked row actions and independent Preview action placement, Dock and Return. The locked executable and all five focused tests passed. Ordinary File Search and Preview reached Stage 3. Advanced column and preference controls, secondary commands and the remaining original G07 criteria stay open. Continue with P1.05 Favorites. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)
+
+## P1.05 Favorites attached workspace and Stage 3
+
+The [paired Windows evidence](evidence/visual/favorites/README.md) verifies the attached frame, independent Hash stacking, checked Beta edit, retained collapse selection, compact scrolling and fixed footer, distinct pinned and unpinned title Close, passive mount and checked toolbar unpin. The locked build and all 12 focused tests passed. The renderer stack fix separated the attached frame, and a matched crash dump identified the separate saved-pin toolbar overflow corrected in the final build. Favorites reached ordinary Stage 3. Broader G05/G06 provider and original secondary acceptance stays open. Continue with P1.06 Window Search. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Visual parity](VISUAL_PARITY.md)

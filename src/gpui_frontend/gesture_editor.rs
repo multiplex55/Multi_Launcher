@@ -1706,6 +1706,7 @@ fn floating_owner_has_focus(
         floating_workspace::FloatingWindowKey::TimerFinished => {
             root.timer_finished.owns_focus(window, cx)
         }
+        floating_workspace::FloatingWindowKey::Favorites => root.result_favorites.owns_focus(window, cx),
         floating_workspace::FloatingWindowKey::HashGenerator => false,
     }
 }

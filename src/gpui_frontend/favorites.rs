@@ -9,7 +9,6 @@ use gpui_kit::component::{
     label::Label,
     select::{Select, SelectEvent, SelectState},
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use multi_launcher::actions::Action;
 use multi_launcher::gui::Panel;
@@ -29,6 +28,10 @@ use multi_launcher::plugins::folders::FOLDERS_FILE;
 
 use super::{RootWindow, appearance};
 
+mod floating;
+pub(super) use floating::{KEY, DEFAULT_SIZE, MAX_SIZE, MIN_SIZE, render_current_frame};
+use super::floating_workspace::MountIdentity;
+
 pub(super) const FAVORITES_WRITE_PENDING: &str =
     "Wait for the Favorites write to finish before closing Multi Launcher.";
 const FAVORITES_RESTART_WRITE_PENDING: &str =
@@ -47,7 +50,8 @@ pub(super) struct ResultFavorites {
     browse_scroll: ScrollHandle,
     owner: Option<FocusHandle>,
     return_focus: Option<FocusHandle>,
-    return_offset: Option<Point<Pixels>>,
+    mount_serial: u64,
+    chrome: Option<floating::FrameFocus>,
     draft: Option<FavoriteFields>,
     status: Option<String>,
     pending: Option<Request>,
@@ -90,8 +94,24 @@ impl ResultFavorites {
                     == SavedToolbarAction::Unpin)
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    fn is_open(&self) -> bool {
         self.owner.is_some()
+    }
+
+    fn advance_mount(&mut self) -> MountIdentity {
+        self.mount_serial = self.mount_serial.wrapping_add(1).max(1);
+        self.mount_identity()
+    }
+
+    fn mount_identity(&self) -> MountIdentity {
+        MountIdentity {
+            generation: self.mount_serial,
+            session_epoch: self.mount_serial,
+        }
+    }
+
+    pub(super) fn current_mount(&self) -> Option<MountIdentity> {
+        self.is_open().then(|| self.mount_identity())
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
@@ -122,13 +142,7 @@ impl ResultFavorites {
         match result {
             Ok(()) => {
                 self.pinned = false;
-                self.owner = None;
-                self.return_focus = None;
-                self.return_offset = None;
-                self.draft = None;
-                self.pending_draft = None;
-                self.retire_load();
-                self.status = None;
+                self.retire_mount();
                 self.unpin_error = None;
             }
             Err(error) => self.unpin_error = Some(format!("Could not unpin Favorites: {error}")),
@@ -140,10 +154,10 @@ impl ResultFavorites {
         self.pinned && !self.is_open() && self.pending.is_none()
     }
 
-    fn dismiss(&mut self) -> Dismiss {
-        if self.write_pending() {
+    fn dismiss(&mut self, source: DismissSource) -> Dismiss {
+        if self.write_pending() || (source == DismissSource::Title && self.pinned) {
             Dismiss::Blocked
-        } else if self.cancel_draft() {
+        } else if source == DismissSource::Body && self.cancel_draft() {
             Dismiss::Canceled
         } else if self.pinned {
             Dismiss::Blocked
@@ -259,6 +273,16 @@ impl ResultFavorites {
         true
     }
 
+    fn retire_mount(&mut self) -> Option<FocusHandle> {
+        self.retire_load();
+        self.owner = None;
+        self.chrome = None;
+        self.draft = None;
+        self.pending_draft = None;
+        self.status = None;
+        self.return_focus.take()
+    }
+
     fn retire_load(&mut self) {
         if matches!(self.pending, Some(Request::Load(_))) {
             self.pending = None;
@@ -273,6 +297,12 @@ impl ResultFavorites {
         }
         had_draft || was_prefilling
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DismissSource {
+    Body,
+    Title,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -530,10 +560,6 @@ impl RootWindow {
         }).detach();
     }
 
-    fn favorites_scroll_item(&self) -> usize {
-        self.quick_help_scroll_item() + usize::from(self.quick_help.open)
-    }
-
     pub(super) fn open_result_favorites(
         &mut self,
         action: Action,
@@ -595,57 +621,50 @@ impl RootWindow {
         }
         if passive {
             panel_stack::ensure(&mut self.panel_stack, Panel::FavDialog);
-        } else if !self.result_favorites.is_open() {
+        } else {
             panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
         }
-        let scroll_item = self.favorites_scroll_item();
         let state = &mut self.result_favorites;
-        if action.is_none() && state.is_open() && !state.should_reload_browse() {
-            state.return_focus = previous_focus;
-            state.return_offset = Some(self.root_scroll.offset());
-            self.root_scroll.scroll_to_top_of_item(scroll_item);
-            if let Some(owner) = &state.owner {
-                owner.focus(window, cx);
-            }
+        let was_open = state.is_open();
+        if !was_open {
+            state.advance_mount();
+            state.owner = Some(cx.focus_handle());
+            state.chrome = Some(floating::FrameFocus::new(cx));
+        }
+        if !passive {
+            state.return_focus = previous_focus.filter(|focus| {
+                state.owner.as_ref().is_none_or(|owner| {
+                    owner != focus && !owner.contains(focus, window)
+                })
+            }).or_else(|| state.return_focus.clone());
+            self.fresh_search_enter = None;
+            self.retire_search_jump_mode();
+            self.reveal_favorites_workspace(window, cx);
+        } else {
+            self.sync_favorites_workspace_mount();
+        }
+        let state = &mut self.result_favorites;
+        let restart_blocked = state.restart_blocker().is_some();
+        if action.is_none() && was_open && !state.should_reload_browse() {
             cx.notify();
             return;
         }
-        if state.restart_blocker().is_some() {
+        if restart_blocked {
             if state.loaded && state.pending.is_none() {
                 state.status = Some("Finish the current Favorites draft first.".to_owned());
             }
-            self.root_scroll.scroll_to_top_of_item(scroll_item);
-            if let Some(owner) = &state.owner {
-                owner.focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if matches!(state.pending, Some(Request::Load(_))) {
+            if action.is_some() {
+                state.pending_draft = action;
             }
             cx.notify();
             return;
         }
-        if state.is_open() && matches!(state.pending, Some(Request::Load(_))) {
-            state.pending_draft = action;
-            state.return_focus = previous_focus;
-            state.return_offset = Some(self.root_scroll.offset());
-            self.root_scroll.scroll_to_top_of_item(scroll_item);
-            if let Some(owner) = &state.owner {
-                owner.focus(window, cx);
-            }
-            cx.notify();
-            return;
-        }
-        let owner = state.owner.clone().unwrap_or_else(|| cx.focus_handle());
-        state.owner = Some(owner.clone());
         state.browse_scroll.set_offset(point(px(0.0), px(0.0)));
-        if !passive {
-            state.return_focus = previous_focus;
-            state.return_offset = Some(self.root_scroll.offset());
-        }
         let request = state.begin_load(action);
-        if !passive {
-            self.fresh_search_enter = None;
-            self.retire_search_jump_mode();
-            self.root_scroll.scroll_to_top_of_item(scroll_item);
-            owner.focus(window, cx);
-        }
 
         let task = cx
             .background_executor()
@@ -710,10 +729,6 @@ impl RootWindow {
                     }
                     Err(error) => state.status = Some(format!("Could not load Favorites: {error}")),
                 }
-                if window.is_window_active() && state.owns_focus(window, cx) {
-                    root.root_scroll
-                        .scroll_to_top_of_item(root.favorites_scroll_item());
-                }
                 cx.notify();
             });
         })
@@ -775,8 +790,6 @@ impl RootWindow {
         if let Some(owner) = &state.owner {
             owner.focus(window, cx);
         }
-        self.root_scroll
-            .scroll_to_top_of_item(self.favorites_scroll_item());
         cx.notify();
     }
 
@@ -1010,11 +1023,7 @@ impl RootWindow {
         match panel_stack::saved_toolbar_action(&self.panel_stack, Panel::FavDialog) {
             SavedToolbarAction::Focus => {
                 panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
-                self.root_scroll
-                    .scroll_to_top_of_item(self.favorites_scroll_item());
-                if let Some(owner) = &self.result_favorites.owner {
-                    owner.focus(window, cx);
-                }
+                self.reveal_favorites_workspace(window, cx);
                 cx.notify();
             }
             SavedToolbarAction::Unpin => {
@@ -1044,16 +1053,13 @@ impl RootWindow {
                                 })
                                 && root.focus_handle.contains(focus, window)
                         });
-                        let offset = state.return_offset;
                         if !state.finish_unpin(request, result) {
                             return;
                         }
                         if !state.pinned {
+                            root.floating_workspace.unmount(KEY);
                             panel_stack::retire(&mut root.panel_stack, Panel::FavDialog);
                             if same_visible_root && pane_focused {
-                                if let Some(offset) = offset {
-                                    root.root_scroll.set_offset(offset);
-                                }
                                 focus
                                     .unwrap_or_else(|| root.query.focus_handle(cx))
                                     .focus(window, cx);
@@ -1077,9 +1083,14 @@ impl RootWindow {
         }
     }
 
-    pub(super) fn dismiss_result_favorites(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss_result_favorites(
+        &mut self,
+        source: DismissSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let state = &mut self.result_favorites;
-        let dismissal = state.dismiss();
+        let dismissal = state.dismiss(source);
         if dismissal == Dismiss::Blocked {
             return;
         }
@@ -1089,16 +1100,10 @@ impl RootWindow {
             }
         } else {
             let restore = window.is_window_active() && state.owns_focus(window, cx);
-            let focus = state.return_focus.take();
-            let offset = state.return_offset.take();
-            state.retire_load();
-            state.owner = None;
-            state.status = None;
+            let focus = state.retire_mount();
+            self.floating_workspace.unmount(KEY);
             panel_stack::retire(&mut self.panel_stack, Panel::FavDialog);
             if restore {
-                if let Some(offset) = offset {
-                    self.root_scroll.set_offset(offset);
-                }
                 focus
                     .filter(|focus| self.focus_handle.contains(focus, window))
                     .unwrap_or_else(|| self.query.focus_handle(cx))
@@ -1108,15 +1113,13 @@ impl RootWindow {
         cx.notify();
     }
 
-    pub(super) fn favorites_panel(
+    fn favorites_panel(
         &self,
-        width: f32,
+        mount: MountIdentity,
         metrics: ThemeMetrics,
-        palette: SemanticPalette,
         cx: &Context<Self>,
-    ) -> Option<FavoritesPanel> {
+    ) -> FavoritesPanel {
         let state = &self.result_favorites;
-        let owner = state.owner.clone()?;
         let draft = state.draft.as_ref().map(|draft| {
             let choices = draft
                 .category
@@ -1136,6 +1139,11 @@ impl RootWindow {
                     choices.map(|choices| (category.clone(), filter, choices))
                 });
             FavoritesPanelDraft {
+                title: match &draft.origin {
+                    DraftOrigin::Manual(ManualFavoriteOrigin::Existing(_)) => "Edit favorite",
+                    DraftOrigin::Prefilled(_) => "Save favorite",
+                    _ => "New favorite",
+                },
                 scroll: draft.scroll.clone(),
                 label: draft.label.input.clone(),
                 command: draft.command.input.clone(),
@@ -1152,9 +1160,9 @@ impl RootWindow {
                     }),
             }
         });
-        Some(FavoritesPanel {
+        FavoritesPanel {
             root: cx.entity().downgrade(),
-            owner,
+            mount,
             draft,
             rows: state.rows.clone(),
             browse_scroll: state.browse_scroll.clone(),
@@ -1170,14 +1178,13 @@ impl RootWindow {
             waiting: state.write_pending(),
             loaded: state.loaded,
             sequence: state.sequence,
-            width,
             metrics,
-            palette,
-        })
+        }
     }
 }
 
 struct FavoritesPanelDraft {
+    title: &'static str,
     scroll: ScrollHandle,
     label: Entity<TextareaState>,
     command: Entity<TextareaState>,
@@ -1191,9 +1198,9 @@ struct FavoritesPanelDraft {
 }
 
 #[derive(IntoElement)]
-pub(super) struct FavoritesPanel {
+struct FavoritesPanel {
     root: WeakEntity<RootWindow>,
-    owner: FocusHandle,
+    mount: MountIdentity,
     draft: Option<FavoritesPanelDraft>,
     rows: Arc<[FavEntry]>,
     browse_scroll: ScrollHandle,
@@ -1203,322 +1210,333 @@ pub(super) struct FavoritesPanel {
     waiting: bool,
     loaded: bool,
     sequence: u64,
-    width: f32,
     metrics: ThemeMetrics,
-    palette: SemanticPalette,
-}
-
-fn favorites_viewport_budget(
-    viewport_width: f32,
-    viewport_height: f32,
-    preferred_width: f32,
-    metrics: ThemeMetrics,
-    control_height: f32,
-) -> (f32, f32) {
-    let width = preferred_width.min((viewport_width - 2.0 * metrics.window_padding).max(1.0));
-    let reserved_height = 2.0 * metrics.window_padding
-        + 2.0 * metrics.panel_padding
-        + metrics.heading_text_size.max(metrics.line_height)
-        + control_height
-        + 2.0 * metrics.item_spacing_y;
-    (width, (viewport_height - reserved_height).clamp(0.0, 280.0))
 }
 
 impl RenderOnce for FavoritesPanel {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let state = &self;
-        let owner = &state.owner;
-        let metrics = state.metrics;
-        let (width, body_height) = favorites_viewport_budget(
-            window.viewport_size().width.as_f32(),
-            window.viewport_size().height.as_f32(),
-            state.width,
-            metrics,
-            2.0 * window.rem_size().as_f32(),
-        );
-        let palette = state.palette;
-        let editing = state.draft.is_some();
-        let waiting = state.waiting;
-        let dismiss_label = if editing || state.pending_draft {
-            "Cancel"
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let metrics = self.metrics;
+        let heading = self.heading();
+        let controls = self.controls();
+        let (first, second) = if let Some(draft) = &self.draft {
+            (self.edit_body(draft), controls)
         } else {
-            "Close"
+            (controls, self.browse_body())
         };
-        let controls = div()
-            .flex()
-            .gap_x(px(metrics.item_spacing_y))
-            .when(editing, |this| {
-                this.child(
-                    Button::new("result-favorites-save")
-                        .label("Save")
-                        .tab_stop(true)
-                        .disabled(
-                            waiting || !state.loaded
-                                || state.draft.as_ref().is_some_and(|draft| draft.source_blocked),
-                        )
-                        .on_click({
-                            let root = state.root.clone();
-                            move |_, window, app| {
-                                let _ = root
-                                    .update(app, |root, cx| root.save_result_favorite(window, cx));
-                            }
-                        }),
-                )
-            })
-            .when(!editing, |this| {
-                this.child(
-                    Button::new("result-favorites-add")
-                        .label("Add Fav")
-                        .tab_stop(true)
-                        .disabled(!state.loaded || state.pending)
-                        .on_click({
-                            let root = state.root.clone();
-                            move |_, window, app| {
-                                let _ = root.update(app, |root, cx| {
-                                    root.edit_result_favorite(None, window, cx)
-                                });
-                            }
-                        }),
-                )
-            })
-            .child(
-                Button::new("result-favorites-close")
-                    .label(dismiss_label)
-                    .tab_stop(true)
-                    .disabled(waiting)
-                    .on_click({
-                        let root = state.root.clone();
-                        move |_, window, app| {
-                            let _ = root
-                                .update(app, |root, cx| root.dismiss_result_favorites(window, cx));
-                        }
-                    }),
-            );
-        let mut panel = div()
+        div()
             .id("result-favorites-panel")
-            .track_focus(owner)
-            .key_context("ResultFavorites")
             .flex()
             .flex_col()
-            .w(px(width))
+            .size_full()
+            .min_h(px(0.0))
             .gap_y(px(metrics.item_spacing_y))
             .p(px(metrics.panel_padding))
-            .bg(appearance::to_hsla(palette.panel_surface))
-            .child(
-                Label::new("Favorites")
-                    .id("result-favorites-title")
-                    .text_size(px(metrics.heading_text_size))
-                    .line_height(px(metrics.heading_text_size.max(metrics.line_height))),
-            );
-        if let Some(draft) = &state.draft {
-            let mut body = div()
-                .id("result-favorites-form")
-                .flex()
-                .flex_col()
-                .gap_y(px(metrics.item_spacing_y))
-                .w_full()
-                .max_h(px(body_height))
-                .overflow_y_scroll()
-                .occlude()
-                .track_scroll(&draft.scroll)
-                .children(state.status.as_ref().map(|status| {
-                    Label::new(status.clone())
-                        .id("result-favorites-status")
-                        .flex_shrink_0()
-                        .w_full()
-                }));
-            body = body.children(draft.source_status.as_ref().map(|status| {
-                Label::new(status.clone())
-                    .id("result-favorite-source-status")
-                    .flex_shrink_0()
-                    .w_full()
-            }));
-            for (label, field) in [
-                ("Label", &draft.label),
-                ("Command", &draft.command),
-                ("Args", &draft.args),
-            ] {
-                body = body.child(
-                    div()
-                        .id(label)
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .child(Label::new(label).id("result-favorite-field-label"))
-                        .child(
-                            Textarea::new(field)
-                                .aria_label(label)
-                                .tab_index(0)
-                                .readonly(waiting),
-                        ),
-                );
-            }
-            let disabled = waiting || !state.loaded;
-            body = body
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .child(Label::new("Category").id("result-favorite-category-label"))
-                        .child(
-                            Select::new(&draft.category)
-                                .cleanable(true)
-                                .accessibility_label("Category")
-                                .placeholder("Select")
-                                .disabled(disabled),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .child(Label::new("Filter").id("result-favorite-filter-label"))
-                        .child(
-                            Input::new(&draft.filter)
-                                .aria_label("Filter")
-                                .tab_index(0)
-                                .readonly(disabled),
-                        ),
-                );
-            if let Some((category, filter, choices)) = &draft.choices {
-                let category = category.clone();
-                let filter = filter.clone();
-                let draft_id = draft.category.clone();
-                let picker_revision = draft.picker_revision;
-                body = body.child(
-                    div()
-                        .id("result-favorite-choices")
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .children(choices.iter().cloned().enumerate().map(|(index, choice)| {
-                            let caption = format!("{} - {}", choice.label, choice.desc);
-                            let category = category.clone();
-                            let filter = filter.clone();
-                            let draft_id = draft_id.clone();
-                            let root = state.root.clone();
-                            Button::new(SharedString::from(format!(
-                                "result-favorite-choice-{index}"
-                            )))
-                            .label(caption)
-                            .tab_stop(true)
-                            .disabled(disabled)
-                            .on_click(move |_, window, app| {
-                                let _ = root.update(app, |root, cx| {
-                                    root.pick_result_favorite(
-                                        category.clone(),
-                                        filter.clone(),
-                                        choice.clone(),
-                                        draft_id.clone(),
-                                        picker_revision,
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            })
-                        })),
-                );
-            }
-            panel = panel.child(body);
-        } else {
-            let mut body = div()
-                .id("result-favorites-rows")
-                .flex()
-                .flex_col()
-                .gap_y(px(metrics.item_spacing_y))
-                .w_full()
-                .max_h(px(body_height))
-                .overflow_y_scroll()
-                .occlude()
-                .track_scroll(&state.browse_scroll)
-                .children(state.status.as_ref().map(|status| {
-                    Label::new(status.clone())
-                        .id("result-favorites-status")
-                        .flex_shrink_0()
-                        .w_full()
-                }));
-            if state.rows.is_empty() && state.loaded && !state.pending {
-                body = body.child(Label::new("No Favorites.").id("result-favorites-empty"));
-            } else if !state.rows.is_empty() {
-                body = body.children(state.rows.iter().enumerate().map(|(index, row)| {
-                    let caption = match &row.args {
-                        Some(args) => format!("{} · {} {}", row.label, row.action, args),
-                        None => format!("{} · {}", row.label, row.action),
-                    };
-                    let displayed = row.clone();
-                    let remove_displayed = displayed.clone();
-                    let sequence = state.sequence;
-                    let edit_root = state.root.clone();
-                    let remove_root = state.root.clone();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_shrink_0()
-                        .w_full()
-                        .child(
-                            Label::new(caption)
-                                .id(format!("result-favorite-row-{index}"))
-                                .w_full(),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_x(px(metrics.item_spacing_x))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "result-favorite-edit-{index}"
-                                    )))
-                                    .label("Edit")
-                                    .tab_stop(true)
-                                    .disabled(!state.loaded || state.pending)
-                                    .on_click(
-                                        move |_, window, app| {
-                                            let _ = edit_root.update(app, |root, cx| {
-                                                root.edit_result_favorite(
-                                                    Some((index, displayed.clone(), sequence)),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "result-favorite-remove-{index}"
-                                    )))
-                                    .label("Remove")
-                                    .tab_stop(true)
-                                    .disabled(!state.loaded || state.pending)
-                                    .on_click(
-                                        move |_, window, app| {
-                                            let _ = remove_root.update(app, |root, cx| {
-                                                root.remove_result_favorite(
-                                                    index,
-                                                    remove_displayed.clone(),
-                                                    sequence,
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                ),
-                        )
-                }));
-            }
-            panel = panel.child(body);
-        }
-        panel.child(controls)
+            .child(heading)
+            .child(first)
+            .child(second)
+            .into_any_element()
     }
+}
+
+impl FavoritesPanel {
+    fn heading(&self) -> AnyElement {
+        let metrics = self.metrics;
+        Label::new(
+            self.draft
+                .as_ref()
+                .map_or("Saved favorites", |draft| draft.title),
+        )
+        .id("result-favorites-title")
+        .flex_shrink_0()
+        .text_size(px(metrics.heading_text_size))
+        .line_height(px(metrics.heading_text_size.max(metrics.line_height)))
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn controls(&self) -> AnyElement {
+        let (primary, dismiss) = if let Some(draft) = &self.draft {
+            let button = Button::new("result-favorites-save")
+                .label("Save")
+                .tab_stop(true)
+                .disabled(self.waiting || !self.loaded || draft.source_blocked)
+                .on_click(self.checked_action(RootWindow::save_result_favorite))
+                .into_any_element();
+            (button, "Cancel")
+        } else {
+            let button = Button::new("result-favorites-add")
+                .label("Add Fav")
+                .tab_stop(true)
+                .disabled(!self.loaded || self.pending)
+                .on_click(self.checked_action(|root, window, cx| {
+                    root.edit_result_favorite(None, window, cx);
+                }))
+                .into_any_element();
+            (
+                button,
+                if self.pending_draft {
+                    "Cancel"
+                } else {
+                    "Close"
+                },
+            )
+        };
+        let close = Button::new("result-favorites-close")
+            .label(dismiss)
+            .tab_stop(true)
+            .disabled(self.waiting)
+            .on_click(self.checked_action(|root, window, cx| {
+                root.dismiss_result_favorites(DismissSource::Body, window, cx);
+            }))
+            .into_any_element();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .gap_x(px(self.metrics.item_spacing_x))
+            .child(primary)
+            .child(close)
+            .into_any_element()
+    }
+
+    fn checked_action<F>(&self, action: F) -> impl Fn(&ClickEvent, &mut Window, &mut App) + use<F>
+    where
+        F: Fn(&mut RootWindow, &mut Window, &mut Context<RootWindow>) + 'static,
+    {
+        let mount = self.mount;
+        let root = self.root.clone();
+        move |_, window, app| {
+            let _ = root.update(app, |root, cx| {
+                if root.favorites_frame_is_current(mount, window, cx) {
+                    action(root, window, cx);
+                }
+            });
+        }
+    }
+
+    #[inline(never)]
+    fn edit_body(&self, draft: &FavoritesPanelDraft) -> AnyElement {
+        let metrics = self.metrics;
+        let disabled = self.waiting || !self.loaded;
+        let category = Select::new(&draft.category)
+            .cleanable(true)
+            .accessibility_label("Category")
+            .placeholder("Select")
+            .disabled(disabled)
+            .into_any_element();
+        let filter = Input::new(&draft.filter)
+            .aria_label("Filter")
+            .tab_index(0)
+            .readonly(disabled)
+            .into_any_element();
+
+        div()
+            .id("result-favorites-form")
+            .flex()
+            .flex_col()
+            .gap_y(px(metrics.item_spacing_y))
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .occlude()
+            .track_scroll(&draft.scroll)
+            .children(status_label(
+                "result-favorites-status",
+                self.status.as_ref(),
+            ))
+            .children(status_label(
+                "result-favorite-source-status",
+                draft.source_status.as_ref(),
+            ))
+            .children(
+                [
+                    ("Label", &draft.label),
+                    ("Command", &draft.command),
+                    ("Args", &draft.args),
+                ]
+                .map(|(label, field)| {
+                    favorite_field(
+                        label,
+                        Textarea::new(field)
+                            .aria_label(label)
+                            .tab_index(0)
+                            .readonly(self.waiting)
+                            .into_any_element(),
+                    )
+                }),
+            )
+            .child(
+                Label::new("Plugin picker")
+                    .id("result-favorite-plugin-picker")
+                    .flex_shrink_0()
+                    .into_any_element(),
+            )
+            .child(favorite_category(metrics, category))
+            .child(favorite_field("Filter", filter))
+            .children(self.picker_choices(draft, disabled))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn picker_choices(&self, draft: &FavoritesPanelDraft, disabled: bool) -> Option<AnyElement> {
+        let (category, filter, choices) = draft.choices.as_ref()?;
+        let picker_revision = draft.picker_revision;
+        Some(
+            div()
+                .id("result-favorite-choices")
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .children(choices.iter().cloned().enumerate().map(|(index, choice)| {
+                    let caption = format!("{} - {}", choice.label, choice.desc);
+                    let category = category.clone();
+                    let filter = filter.clone();
+                    let draft_id = draft.category.clone();
+                    Button::new(SharedString::from(format!(
+                        "result-favorite-choice-{index}"
+                    )))
+                    .label(caption)
+                    .tab_stop(true)
+                    .disabled(disabled)
+                    .on_click(self.checked_action(move |root, window, cx| {
+                        root.pick_result_favorite(
+                            category.clone(),
+                            filter.clone(),
+                            choice.clone(),
+                            draft_id.clone(),
+                            picker_revision,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .into_any_element()
+                }))
+                .into_any_element(),
+        )
+    }
+
+    #[inline(never)]
+    fn browse_body(&self) -> AnyElement {
+        let body = div()
+            .id("result-favorites-rows")
+            .flex()
+            .flex_col()
+            .gap_y(px(self.metrics.item_spacing_y))
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .occlude()
+            .track_scroll(&self.browse_scroll)
+            .children(status_label(
+                "result-favorites-status",
+                self.status.as_ref(),
+            ));
+        if self.rows.is_empty() && self.loaded && !self.pending {
+            body.child(
+                Label::new("No Favorites.")
+                    .id("result-favorites-empty")
+                    .into_any_element(),
+            )
+        } else {
+            body.children(
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| self.browse_row(index, row)),
+            )
+        }
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn browse_row(&self, index: usize, row: &FavEntry) -> AnyElement {
+        let disabled = !self.loaded || self.pending;
+        let sequence = self.sequence;
+        let displayed = row.clone();
+        let remove_displayed = displayed.clone();
+        let edit = Button::new(SharedString::from(format!("result-favorite-edit-{index}")))
+            .label("Edit")
+            .tab_stop(true)
+            .disabled(disabled)
+            .on_click(self.checked_action(move |root, window, cx| {
+                root.edit_result_favorite(Some((index, displayed.clone(), sequence)), window, cx);
+            }))
+            .into_any_element();
+        let remove = Button::new(SharedString::from(format!(
+            "result-favorite-remove-{index}"
+        )))
+        .label("Remove")
+        .tab_stop(true)
+        .disabled(disabled)
+        .on_click(self.checked_action(move |root, window, cx| {
+            root.remove_result_favorite(index, remove_displayed.clone(), sequence, window, cx);
+        }))
+        .into_any_element();
+        let caption = Label::new(format!("{} - {}", row.label, row.action))
+            .id(format!("result-favorite-row-{index}"))
+            .min_w(px(0.0))
+            .flex_1()
+            .into_any_element();
+        div()
+            .flex()
+            .items_center()
+            .gap_x(px(self.metrics.item_spacing_x))
+            .flex_shrink_0()
+            .w_full()
+            .child(edit)
+            .child(caption)
+            .child(remove)
+            .into_any_element()
+    }
+}
+
+fn status_label(id: &'static str, status: Option<&String>) -> Option<AnyElement> {
+    status.map(|status| {
+        Label::new(status.clone())
+            .id(id)
+            .flex_shrink_0()
+            .w_full()
+            .into_any_element()
+    })
+}
+
+#[inline(never)]
+fn favorite_field(label: &'static str, control: AnyElement) -> AnyElement {
+    let caption = Label::new(label).flex_shrink_0().into_any_element();
+    div()
+        .id(label)
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .min_w(px(0.0))
+        .child(caption)
+        .child(control)
+        .into_any_element()
+}
+
+#[inline(never)]
+fn favorite_category(metrics: ThemeMetrics, control: AnyElement) -> AnyElement {
+    let caption = Label::new("Category").flex_shrink_0().into_any_element();
+    let selector = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(control)
+        .into_any_element();
+    div()
+        .id("favorite-category-field")
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_x(px(metrics.item_spacing_x))
+        .child(caption)
+        .child(selector)
+        .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Request, ResultFavorites, favorites_viewport_budget};
-    use multi_launcher::gui::theme::ThemeMetrics;
+    use super::{DismissSource, Request, ResultFavorites};
 
     #[test]
     fn canonical_write_blocks_unpin_and_allows_toolbar_reveal() {
@@ -1557,40 +1575,6 @@ mod tests {
         assert!(!state.pinned);
         assert!(!state.consume(load));
         assert_eq!(state.unpin_status(), None);
-    }
-
-    #[test]
-    fn favorites_viewport_budget_fits_logical_viewport() {
-        let metrics = ThemeMetrics {
-            body_text_size: 14.0,
-            heading_text_size: 18.0,
-            small_text_size: 12.0,
-            line_height: 18.0,
-            item_spacing_x: 6.0,
-            item_spacing_y: 4.0,
-            section_spacing: 8.0,
-            window_padding: 8.0,
-            panel_padding: 6.0,
-            button_padding_x: 8.0,
-            button_padding_y: 4.0,
-            corner_radius: 4.0,
-            stroke_width: 1.0,
-            shadow_blur: 8.0,
-            icon_size: 16.0,
-            row_min_height: 28.0,
-        };
-        assert_eq!(
-            favorites_viewport_budget(220.0, 180.0, 400.0, metrics, 32.0),
-            (204.0, 94.0)
-        );
-        assert_eq!(
-            favorites_viewport_budget(600.0, 900.0, 400.0, metrics, 32.0),
-            (400.0, 280.0)
-        );
-        assert_eq!(
-            favorites_viewport_budget(10.0, 50.0, 400.0, metrics, 32.0),
-            (1.0, 0.0)
-        );
     }
 
     #[test]
@@ -1711,6 +1695,37 @@ mod tests {
     }
 
     #[test]
+    fn favorites_remount_rejects_old_pointer_and_keeps_expanded_geometry() {
+        use super::{DEFAULT_SIZE, KEY};
+        use crate::gpui_frontend::{
+            AppliedWindowSize, PreferredWindowSize,
+            floating_workspace::{FloatingWorkspace, PointerKind},
+        };
+
+        let mut state = ResultFavorites::default();
+        let mut workspace = FloatingWorkspace::default();
+        let first = state.advance_mount();
+        workspace.mount(KEY, first);
+        let size = PreferredWindowSize { width: 489.0, height: 514.0 };
+        workspace.set_preferred_size(KEY, size);
+        let frame = workspace
+            .fitted_rect(KEY, DEFAULT_SIZE, AppliedWindowSize { width: 900.0, height: 670.0 })
+            .unwrap();
+        let capture = workspace.reserve_capture(KEY, first, PointerKind::Move).unwrap();
+        assert!(workspace.begin_capture(capture, frame.fitted.x, frame.fitted.y, frame));
+
+        workspace.unmount(KEY);
+        let second = state.advance_mount();
+        workspace.mount_preserving_focus(KEY, second);
+        workspace.seed_preferred_size(KEY, DEFAULT_SIZE);
+
+        assert_ne!(first, second);
+        assert!(!workspace.capture_is_current(capture));
+        assert!(workspace.is_mounted(KEY, second));
+        assert_eq!(workspace.preferred_size(KEY, DEFAULT_SIZE), size);
+    }
+
+    #[test]
     fn result_favorites_close_reopen_rejects_old_browse_receipt() {
         let mut state = ResultFavorites::default();
         let first = Request::Load(state.next());
@@ -1723,20 +1738,43 @@ mod tests {
     }
 
     #[test]
+    fn favorites_title_close_preserves_the_pinned_or_writing_draft() {
+        use super::{Dismiss, OpenDraft};
+
+        let mut state = ResultFavorites::new(true);
+        let load = state.begin_load(Some(OpenDraft::Named("Pinned draft".into())));
+        assert_eq!(state.dismiss(DismissSource::Title), Dismiss::Blocked);
+        assert!(matches!(state.pending_draft, Some(OpenDraft::Named(ref name)) if name == "Pinned draft"));
+        assert_eq!(state.pending, Some(load));
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Canceled);
+
+        state.pinned = false;
+        state.begin_load(Some(OpenDraft::Named("Unpinned draft".into())));
+        assert_eq!(state.dismiss(DismissSource::Title), Dismiss::Close);
+        state.retire_mount();
+        assert!(state.pending_draft.is_none());
+        assert!(state.pending.is_none());
+        state.pending_draft = Some(OpenDraft::Named("Writing draft".into()));
+        state.pending = Some(Request::Write(3));
+        assert_eq!(state.dismiss(DismissSource::Title), Dismiss::Blocked);
+        assert!(state.pending_draft.is_some());
+    }
+
+    #[test]
     fn pinned_mount_dismiss_and_recovery_share_state_transitions() {
         use super::{Dismiss, OpenDraft, PrefilledFavoriteSaveError, WriteKind};
         let mut state = ResultFavorites::new(true);
         assert!(state.should_mount_pinned());
         let first = state.begin_load(None);
         assert!(!state.should_mount_pinned());
-        assert_eq!(state.dismiss(), Dismiss::Blocked);
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Blocked);
         assert!(state.consume(first));
         state.loaded = true;
         state.pending_draft = Some(OpenDraft::Named("draft".into()));
-        assert_eq!(state.dismiss(), Dismiss::Canceled);
-        assert_eq!(state.dismiss(), Dismiss::Blocked);
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Canceled);
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Blocked);
         state.pending = Some(Request::Write(10));
-        assert_eq!(state.dismiss(), Dismiss::Blocked);
+        assert_eq!(state.dismiss(DismissSource::Body), Dismiss::Blocked);
         assert!(state.finish_write(
             Request::Write(10),
             WriteKind::Remove,

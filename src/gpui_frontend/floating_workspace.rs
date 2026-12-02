@@ -35,6 +35,7 @@ pub(super) enum FloatingWindowKey {
     MouseGestures,
     MouseGestureSettings,
     DashboardEditor,
+    Favorites,
     FileSearch,
     FilePreview,
     TimerFinished,

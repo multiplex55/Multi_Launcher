@@ -1068,7 +1068,8 @@ impl RenderOnce for LauncherMenuBar {
             })
             .on_open_change(move |open, window, app| {
                 root_menu_open_change(&file_root, RootMenuKind::File, *open, window, app);
-            });
+            })
+            .into_any_element();
 
         let settings_action_context = self.action_context.clone();
         let settings_root = self.root.clone();
@@ -1098,10 +1099,10 @@ impl RenderOnce for LauncherMenuBar {
             })
             .on_open_change(move |open, window, app| {
                 root_menu_open_change(&settings_root, RootMenuKind::Settings, *open, window, app);
-            });
+            })
+            .into_any_element();
 
-        let favorites_root = self.root.clone();
-        let help_action_context = self.action_context;
+        let help_action_context = self.action_context.clone();
         let help_root = self.root.clone();
         let toast_log_open_pending = self.toast_log_open_pending;
         let help_menu = Button::new("launcher-help-menu")
@@ -1171,43 +1172,35 @@ impl RenderOnce for LauncherMenuBar {
             })
             .on_open_change(move |open, window, app| {
                 root_menu_open_change(&help_root, RootMenuKind::Help, *open, window, app);
-            });
+            })
+            .into_any_element();
 
-        let saved_buttons = self.saved_pin_order.iter().filter_map(|panel| match panel {
-            Panel::FavDialog if self.favorites_pinned => {
-                let root = favorites_root.clone();
-                Some(Button::new("pinned-favorites-toolbar")
-                    .max_w_full().min_w(px(0.0)).label(Panel::FavDialog.display_label())
-                    .track_focus(&self.favorites_pin_focus_handle).tab_stop(true)
-                    .disabled(self.favorites_toolbar_disabled)
-                    .on_click(move |_, window, app| {
-                        let _ = root.update(app, |root, cx| root.pinned_favorites_click(window, cx));
-                    }).into_any_element())
-            }
-            Panel::HashGeneratorDialog if self.hash_pinned => {
-                let root = self.root.clone();
-                Some(Button::new("pinned-hash-toolbar")
-                    .max_w_full().min_w(px(0.0)).label(Panel::HashGeneratorDialog.display_label())
-                    .track_focus(&self.hash_pin_focus_handle).tab_stop(true)
-                    .disabled(self.hash_toolbar_disabled)
-                    .on_click(move |_, window, app| {
-                        let _ = root.update(app, |root, cx| root.pinned_hash_click(window, cx));
-                    }).into_any_element())
-            }
-            Panel::JsonUtilityDialog if self.json_pinned => {
-                let root = self.root.clone();
-                Some(Button::new("pinned-json-toolbar").label(Panel::JsonUtilityDialog.display_label())
-                    .track_focus(&self.json_pin_focus_handle).tab_stop(true).disabled(self.structured_pin_disabled)
-                    .on_click(move |_, window, app| { let _ = root.update(app, |root, cx| root.pinned_structured_click(Panel::JsonUtilityDialog, window, cx)); }).into_any_element())
-            }
-            Panel::XmlToolkitDialog if self.xml_pinned => {
-                let root = self.root.clone();
-                Some(Button::new("pinned-xml-toolbar").label(Panel::XmlToolkitDialog.display_label())
-                    .track_focus(&self.xml_pin_focus_handle).tab_stop(true).disabled(self.structured_pin_disabled)
-                    .on_click(move |_, window, app| { let _ = root.update(app, |root, cx| root.pinned_structured_click(Panel::XmlToolkitDialog, window, cx)); }).into_any_element())
-            }
-            _ => None,
-        }).collect::<Vec<_>>();
+        let saved_buttons = self.saved_pin_order.iter().copied().filter_map(|panel| {
+            let (focus, disabled) = match panel {
+                Panel::FavDialog if self.favorites_pinned => {
+                    (&self.favorites_pin_focus_handle, self.favorites_toolbar_disabled)
+                }
+                Panel::HashGeneratorDialog if self.hash_pinned => {
+                    (&self.hash_pin_focus_handle, self.hash_toolbar_disabled)
+                }
+                Panel::JsonUtilityDialog if self.json_pinned => {
+                    (&self.json_pin_focus_handle, self.structured_pin_disabled)
+                }
+                Panel::XmlToolkitDialog if self.xml_pinned => {
+                    (&self.xml_pin_focus_handle, self.structured_pin_disabled)
+                }
+                _ => return None,
+            };
+            Some(
+                LauncherPinnedButton {
+                    root: self.root.clone(),
+                    panel,
+                    focus: focus.clone(),
+                    disabled,
+                }
+                .into_any_element(),
+            )
+        });
         let menus = div()
             .min_h(px(self.row_height))
             .flex()
@@ -1234,7 +1227,50 @@ impl RenderOnce for LauncherMenuBar {
                     .w_full()
                     .min_w(px(0.0))
                     .overflow_hidden()
+                    .into_any_element()
             }))
+            .into_any_element()
+    }
+}
+
+/// Construct each saved pin after the common menu frame has returned.
+#[derive(IntoElement)]
+struct LauncherPinnedButton {
+    root: WeakEntity<RootWindow>,
+    panel: Panel,
+    focus: FocusHandle,
+    disabled: bool,
+}
+
+impl RenderOnce for LauncherPinnedButton {
+    #[inline(never)]
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let panel = self.panel;
+        let (id, constrain_width) = match panel {
+            Panel::FavDialog => ("pinned-favorites-toolbar", true),
+            Panel::HashGeneratorDialog => ("pinned-hash-toolbar", true),
+            Panel::JsonUtilityDialog => ("pinned-json-toolbar", false),
+            Panel::XmlToolkitDialog => ("pinned-xml-toolbar", false),
+            _ => return Empty.into_any_element(),
+        };
+        let root = self.root;
+        Button::new(id)
+            .when(constrain_width, |button| button.max_w_full().min_w(px(0.0)))
+            .label(panel.display_label())
+            .track_focus(&self.focus)
+            .tab_stop(true)
+            .disabled(self.disabled)
+            .on_click(move |_, window, app| {
+                let _ = root.update(app, |root, cx| match panel {
+                    Panel::FavDialog => root.pinned_favorites_click(window, cx),
+                    Panel::HashGeneratorDialog => root.pinned_hash_click(window, cx),
+                    Panel::JsonUtilityDialog | Panel::XmlToolkitDialog => {
+                        root.pinned_structured_click(panel, window, cx);
+                    }
+                    _ => {}
+                });
+            })
+            .into_any_element()
     }
 }
 
@@ -5699,6 +5735,7 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::DashboardEditor => self
                     .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                favorites::KEY => self.result_favorites.current_mount() == Some(mount),
                 file_search::FLOATING_KEY => self
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search_preview::FLOATING_KEY => self
@@ -6013,6 +6050,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                favorites::KEY => self.focus_favorites_frame(window, cx),
                 file_search::FLOATING_KEY => {
                     if let Some(view) = &self.file_search {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6060,6 +6098,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
+                | favorites::KEY
                 | file_search::FLOATING_KEY
                 | file_search_preview::FLOATING_KEY
         )
@@ -6160,6 +6199,10 @@ impl RootWindow {
                 if let Some(view) = &self.dashboard_editor {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
+            }
+            favorites::KEY => {
+                panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
+                self.focus_favorites_frame(window, cx);
             }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
@@ -6397,6 +6440,10 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            favorites::KEY => {
+                panel_stack::promote(&mut self.panel_stack, Panel::FavDialog);
+                self.focus_favorites_pointer(payload.capture.kind, window, cx);
+            }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -6586,6 +6633,11 @@ impl RootWindow {
                 file_search_preview::FLOATING_MAX_SIZE,
                 self.floating_workspace.preferred_size(key, file_search_preview::FLOATING_DEFAULT_SIZE),
             )),
+            favorites::KEY => Some((
+                favorites::MIN_SIZE,
+                favorites::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, favorites::DEFAULT_SIZE),
+            )),
             file_search::FLOATING_KEY => Some((
                 file_search::FLOATING_MIN_SIZE,
                 file_search::FLOATING_MAX_SIZE,
@@ -6678,6 +6730,7 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).resize_handle_is_focused(window)),
             floating_workspace::FloatingWindowKey::DashboardEditor => self
                 .dashboard_editor.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            favorites::KEY => self.favorites_resize_focused(window),
             file_search::FLOATING_KEY => self
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search_preview::FLOATING_KEY => self
@@ -6714,6 +6767,7 @@ impl RootWindow {
         self.floating_workspace.set_preferred_size(key, preferred);
         if preferred != before {
             match key {
+                favorites::KEY => self.save_favorites_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
                 _ => {}
@@ -6787,6 +6841,7 @@ impl RootWindow {
                 let size = self.floating_workspace.preferred_size(key, capture.starting_size());
                 if size != capture.starting_size() {
                     match key {
+                        favorites::KEY => self.save_favorites_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
                         _ => {}
@@ -6827,6 +6882,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
+            | favorites::KEY
             | file_search::FLOATING_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => {
@@ -6934,6 +6990,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
+            Some(favorites::KEY) => self.focus_favorites_frame(window, cx),
             Some(file_search::FLOATING_KEY) => {
                 if let Some(view) = &self.file_search {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -10627,9 +10684,7 @@ impl RootWindow {
     }
 
     fn file_search_scroll_item(&self) -> usize {
-        self.quick_help_scroll_item()
-            + usize::from(self.quick_help.open)
-            + usize::from(self.result_favorites.is_open())
+        self.quick_help_scroll_item() + usize::from(self.quick_help.open)
     }
 
     fn claim_search_command_epoch(&mut self) -> u64 {
@@ -14618,6 +14673,7 @@ impl Render for RootWindow {
             gesture_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
+        let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
@@ -14820,12 +14876,6 @@ impl Render for RootWindow {
                 }
                 if root.app_editor_escape(window, cx) {
                     cx.stop_propagation();
-                } else if quick_help_escape_capture_should_close(
-                    &window.context_stack(),
-                    root.result_favorites.owns_focus(window, cx),
-                ) && !context_stack_has_primary(&window.context_stack(), "List") {
-                    root.dismiss_result_favorites(window, cx);
-                    cx.stop_propagation();
                 } else if root.toast_log_viewer.open
                     && root
                         .toast_log_owner_focus_handle
@@ -14862,12 +14912,6 @@ impl Render for RootWindow {
                   } else if root.pane_escape_latched && root.app_editor.open && root.app_editor.owns_focus_for_escape(window, cx) {
                       cx.stop_propagation();
                   } else if root.app_editor_escape(window, cx) {
-                      cx.stop_propagation();
-                  } else if quick_help_escape_capture_should_close(
-                      &window.context_stack(),
-                      root.result_favorites.owns_focus(window, cx),
-                  ) && !context_stack_has_primary(&window.context_stack(), "List") {
-                      root.dismiss_result_favorites(window, cx);
                       cx.stop_propagation();
                   } else if root.settings_escape(window, cx) {
                       cx.stop_propagation();
@@ -15024,10 +15068,6 @@ impl Render for RootWindow {
                     .child(quick_help_panel),
             );
         }
-        root_scroll = root_scroll.children(
-            self.favorites_panel(root_controls_width, metrics, palette, cx)
-                .map(|panel| div().flex_shrink_0().child(panel)),
-        );
         #[cfg(windows)]
         if let Some(view) = self.downloads_triage.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
@@ -15084,6 +15124,7 @@ impl Render for RootWindow {
             || floating_gesture_editor_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
+            || floating_favorites_frame.is_some()
             || floating_file_search_frame.is_some()
             || floating_file_preview_frame.is_some()
         {
@@ -15170,6 +15211,7 @@ impl Render for RootWindow {
         let mut floating_folder_bookmark_form_frame = floating_folder_bookmark_form_frame;
         let mut floating_gesture_editor_frame = floating_gesture_editor_frame;
         let mut floating_dashboard_editor_frame = floating_dashboard_editor_frame;
+        let mut floating_favorites_frame = floating_favorites_frame;
         let mut floating_file_search_frame = floating_file_search_frame;
         let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
@@ -15238,6 +15280,10 @@ impl Render for RootWindow {
                 workspace = workspace.child(frame);
             } else if key == dashboard_editor::FLOATING_KEY
                 && let Some(frame) = floating_dashboard_editor_frame.take()
+            {
+                workspace = workspace.child(frame);
+            } else if key == favorites::KEY
+                && let Some(frame) = floating_favorites_frame.take()
             {
                 workspace = workspace.child(frame);
             } else if key == file_search::FLOATING_KEY
