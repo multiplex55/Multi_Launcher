@@ -3508,3 +3508,7 @@ Next, implement the pointer-anchored report menu and replay active-scan Cancel/r
 ## G10 P2.01 Folder Size pointer-anchored actions
 
 Report actions now use the existing GPUI deferred-anchored overlay pattern. Table and tile secondary clicks use the event position. The ellipsis uses the activation position, including the button edge for keyboard activation. Checked selection, mount receipts and focus dismissal continue to own action admission. Parent implemented and verified the change. Weekly allowance measurement unavailable. Active-scan Cancel/rehost and checked native effects remain open. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-pointer-anchored-actions)
+
+## G10 P2.01 Folder Size compact toolbar and active scan
+
+Grouped ordinary scan controls, checked effects and recursive scope on one wrapping row with the path below and a compact host switch above. The owned Windows fixture verified active rehosting and Cancel in both directions. Parent implemented and verified the batch. Weekly allowance measurement unavailable. Remaining P2.01 verification is checked Copy and Explorer in an isolated environment. The active fixture is reproducible as `target/folder-size-active-fixture/ActiveBatch/dir-{00000..07499}/file-{0..2}.bin`, one byte per file. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)

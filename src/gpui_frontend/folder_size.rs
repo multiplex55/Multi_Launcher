@@ -334,22 +334,21 @@ impl Render for FolderSizeView {
                 if event.keystroke.key == "w" { view.menu_close_waiting = false; }
             })).flex().flex_col().gap_2().w_full().p_3()
             .when(self.popout, |panel| panel.child(Label::new("Folder Size")))
-            .child(Label::new(self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())))
             .child(div().id("folder-size-action-anchor").track_focus(&self.action_anchor));
         let weak = cx.entity().downgrade(); let mount = self.mount.clone();
         let recursive = self.recursive; let generation = snapshot.generation(); let draft = ScanDraft::freeze(self.root_choice.as_ref(), recursive);
         let picker_attempt = self.picker_attempt;
-        panel = panel.child(Checkbox::new("folder-size-recursive").accessibility_label("Include subfolders").checked(self.recursive)
+        let recursive_toggle = Checkbox::new("folder-size-recursive").accessibility_label("Include subfolders").checked(self.recursive)
             .disabled(self.picker).on_change(move |state, _, window, app| {
                 let _ = weak.update(app, |view, cx| { if mount.is_current() && mount.matches(&view.mount) && !view.picker && view.recursive == recursive
                     && view.session.view().generation() == generation && view.gesture_current(window, cx) { view.recursive = state == CheckboxState::Checked; cx.notify(); } });
-            }).child(div().flex().gap_2().child(CheckboxIndicator::new().checked(self.recursive)).child(Label::new("Include subfolders"))));
+            }).child(div().flex().gap_2().child(CheckboxIndicator::new().checked(self.recursive)).child(Label::new("Include subfolders")));
         if let Some(error) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) { panel = panel.child(Label::new(error.clone())); }
         let target = !self.popout; let rehost_mount = self.mount.clone();
-        panel = panel.child(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {
+        panel = panel.child(div().flex().child(Button::new("folder-size-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.effect_pending).on_click(cx.listener(move |view, _, window, cx| {
             if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.gesture_current(window, cx) { view.request_rehost(target, cx); }
-        })));
-        panel = panel.child(div().flex().flex_wrap().gap_2()
+        }))));
+        panel = panel.child(div().flex().flex_wrap().items_center().gap_2()
             .child(Button::new("folder-size-choose").label("Choose folder").track_focus(&self.choose_focus).tab_stop(true).disabled(self.picker)
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
@@ -358,10 +357,12 @@ impl Render for FolderSizeView {
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) { if let Some(draft) = draft.clone() { view.scan(draft, generation, window, cx); } } }) }))
             .child(Button::new("folder-size-cancel").label("Cancel scan").disabled(!snapshot.is_busy())
                 .on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| { if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation && view.gesture_current(window, cx) { let _ = view.session.cancel(); cx.notify(); } }) }))
+            .child(actions::toolbar(self, cx))
+            .child(recursive_toggle)
             .child(Button::new("folder-size-close").label("Close").on_click({ let mount = self.mount.clone(); cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) && view.gesture_current(window, cx) { view.close(window, cx); }
             }) })));
-        panel = panel.child(actions::toolbar(self, cx));
+        panel = panel.child(Label::new(self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())));
         if let Some(message) = &self.message { panel = panel.child(Label::new(message.clone())); }
         if show_report {
             panel = panel.child(Label::new(format!("{:?} · {}", snapshot.status(),

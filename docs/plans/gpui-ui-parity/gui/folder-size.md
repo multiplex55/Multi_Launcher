@@ -27,3 +27,5 @@ Pending acceptance includes clean root exit after Dock, active-scan Cancel/rehos
 The fixed-height virtual table passed Windows Tab and Alt+F4 after a completed Both report was docked. [Keyboard validation](../VALIDATION_LOG.md#report-keyboard-dispatch-isolation)
 
 The row and tile actions now open in a pointer-anchored overlay. Escape dismissal was verified in attached and native presentations. Active cancellation and external effects still need isolated native evidence. [Matched captures](../evidence/visual/folder-size/README.md#pointer-anchored-report-menu)
+
+The ordinary toolbar now groups scan controls, checked effects and Include subfolders on one wrapping row. Windows replay verified separate active scans across Pop Out and Dock, then cancellation in both destination hosts. Checked Copy and Explorer remain open. [Validation](../VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)

@@ -400,3 +400,7 @@ The shared floating host, side-by-side Both, native retention and keyboard close
 ### Resume at Folder Size active scan and effects
 
 The report action overlay matches stock pointer anchoring and was verified attached and popped out. Replay active-scan Cancel/rehost with a deterministic disposable fixture, then verify checked Copy and Explorer in an isolated environment. Continue P2.02 File Lock afterward. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-pointer-anchored-actions)
+
+### Resume at Folder Size checked external effects
+
+The compact toolbar and active-scan Pop Out, Dock and Cancel have passed focused tests and native replay. Verify the checked Copy path and Explorer reveal using an isolated clipboard and disposable Explorer fixture. Then proceed to P2.02 File Lock according to the priority register. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-compact-toolbar-and-active-scan)

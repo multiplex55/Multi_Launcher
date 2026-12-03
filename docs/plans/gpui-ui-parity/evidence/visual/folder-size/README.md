@@ -23,3 +23,7 @@ GUI ID Folder Size (P2.01), Windows, December 3, 2026, owned disposable profile,
 ## Pointer-anchored report menu
 
 December 3, 2026, owned dark-theme Windows fixtures at the shared 1516 × 937 physical launcher baseline. Both captures show the synthetic 5-byte `Nested/detail.bin` row with Copy and Reveal actions. Stock entered through `foldersize` and its picker in Table mode, candidate `1E47EADD38474B6D5FDE557A31DCCFF9A815D72C7DBEEC2BA47BE06FF8E684CE` from `1738fc4e0`. GPUI entered through File Search prefill and shows Both after Dock, candidate `675A016304A309D0148A659B3E0FD427C8D37B7AD14D931BD6B31130F2C18E75`. The stock toolbar groups scan actions and the recursive toggle on one line. GPUI still spreads them across rows. [Stock](egui/row-menu.jpg) · [GPUI](gpui/row-menu.jpg) · [Validation](../../../VALIDATION_LOG.md#g10-p201-folder-size-pointer-anchored-actions)
+
+## Compact toolbar and active cancellation
+
+December 3, 2026, Windows GPUI attached after native Dock, dark disposable profile at the 1516 × 937 physical launcher baseline. Candidate `315A5EA015210DE2F8DD36E743B2E36E402245B653959718311FBB757D280535` was built atop `af143ce60`. The File Search prefill pointed to the synthetic `ActiveBatch` tree. The screenshot shows the compact wrapping toolbar and Cancelled status after the second scan was cancelled in its attached host. Stock grouped its ordinary controls on one row in the preceding comparison. [GPUI capture](gpui/compact-toolbar.jpg) · [Validation](../../../VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)
