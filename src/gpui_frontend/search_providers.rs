@@ -15,11 +15,11 @@ pub(super) struct CalculatorMetadata(multi_launcher::plugins_builtin::Calculator
 pub(super) struct MultiManagerBare;
 pub(super) struct TimerBare;
 pub(super) struct CalendarBare;
-struct ScreenshotWindowProvider;
+struct ScreenshotProvider;
 
-impl multi_launcher::plugin::Plugin for ScreenshotWindowProvider {
+impl multi_launcher::plugin::Plugin for ScreenshotProvider {
     fn name(&self) -> &str { "screenshot" }
-    fn description(&self) -> &str { "Capture the active window (prefix: `ss`)" }
+    fn description(&self) -> &str { "Capture the desktop or active window (prefix: `ss`)" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["ss"] }
 
@@ -595,7 +595,7 @@ pub(super) struct InstalledLauncherProviders {
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
-    screenshot: ScreenshotWindowProvider,
+    screenshot: ScreenshotProvider,
     timer: TimerBare,
     calendar: CalendarBare,
     todo_view: TodoViewBare,
@@ -777,7 +777,7 @@ impl InstalledLauncherProviders {
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
-            screenshot: ScreenshotWindowProvider,
+            screenshot: ScreenshotProvider,
             timer: TimerBare,
             calendar: CalendarBare,
             todo_view: TodoViewBare,
@@ -1379,23 +1379,30 @@ mod tests {
     }
 
     #[test]
-    fn installed_screenshot_provider_publishes_window_editor_and_cancel_routes() {
+    fn installed_screenshot_provider_publishes_window_desktop_editor_and_cancel_routes() {
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
         let enabled = HashSet::from(["screenshot".to_owned()]);
         let rows = super::search_routed(providers.plugins(), "ss", Some(&enabled), None);
-        assert_eq!(rows.len(), 5);
+        assert_eq!(rows.len(), 9);
         assert_eq!(rows[0].0, "screenshot");
         assert_eq!(rows[0].1.action, "screenshot:window");
+        assert_eq!(rows[1].1.action, "screenshot:desktop");
+        assert_eq!(rows[2].1.action, "screenshot:delay:3:window");
+        assert_eq!(rows[3].1.action, "screenshot:delay:3:desktop");
+        assert_eq!(rows[8].1.action, "screenshot:cancel");
         for (query, expected) in [
-            ("ss delay 3", "screenshot:delay:3:window"),
-            ("ss delay 5", "screenshot:delay:5:window"),
-            ("ss delay 10", "screenshot:delay:10:window"),
-            ("ss cancel", "screenshot:cancel"),
+            ("ss delay 3", ["screenshot:delay:3:window", "screenshot:delay:3:desktop"]),
+            ("ss delay 5", ["screenshot:delay:5:window", "screenshot:delay:5:desktop"]),
+            ("ss delay 10", ["screenshot:delay:10:window", "screenshot:delay:10:desktop"]),
         ] {
             let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
-            assert_eq!(rows.len(), 1, "{query}");
-            assert_eq!(rows[0].1.action, expected);
+            assert_eq!(rows.len(), 2, "{query}");
+            assert_eq!(rows[0].1.action, expected[0]);
+            assert_eq!(rows[1].1.action, expected[1]);
         }
+        let rows = super::search_routed(providers.plugins(), "ss cancel", Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.action, "screenshot:cancel");
         for query in ["ss delay 4", "ss delay 3 region", "ss cancel extra"] {
             assert!(super::search_routed(providers.plugins(), query, Some(&enabled), None).is_empty());
         }

@@ -59,3 +59,9 @@ The stock `ss delay 10` fixture exposed the typed active-window result. The cont
 ## GPUI delayed-window cancellation
 
 Candidate `8F5178C6C85B3BA956F3B770403BC695B8CE0E6D3D0FB3CDD3322010C1173C16` published the typed delayed-window rows. The owned launcher tree identified the native 10-second countdown and Cancel screenshot control. Native Cancel and typed `ss cancel` on a five-second request both retired the countdown without opening an editor. In a three-second replay with a second disposable launcher selected as foreground, the capture guard reported foreign-window coverage and the GPUI launcher returned. The GPUI fixture exited 0, emitted no PNGs, and did not create a history file.
+
+## Stock Desktop Screenshot routes
+
+The owned stock launcher exposed `Screenshot desktop` and the `in 3 seconds`, `in 5 seconds` and `in 10 seconds` forms through `ss`. The Desktop-to-Clipboard variants have separate labels and destinations. The reference run inspected the Search controls and exited 0 without activating a capture or writing a PNG.
+
+GPUI candidate `7B61D1F1BB099B68E51C0080525A096CAC009C87E893921BA692D16AB1CAD38B` exposed the same Desktop Editor labels for immediate and all three delays. The exact ten-second search returned both Window and Desktop Editor rows. The fixture exited 0 without starting a capture, writing a PNG, or creating history. Desktop pixel delivery was verified using a synthetic worker source.

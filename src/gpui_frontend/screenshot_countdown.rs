@@ -29,8 +29,13 @@ pub(super) fn published_action_supported(action: &Action) -> bool {
             .is_some_and(|command| {
                 matches!(
                     classify_installed_search_command(&command, ActivationSource::Enter),
-                    Ok(InstalledSearchRoute::ScreenshotWindow
-                        | InstalledSearchRoute::ScreenshotSchedule(_)
+                    Ok(InstalledSearchRoute::ScreenshotCapture(
+                        ScreenshotMode::Window | ScreenshotMode::Desktop,
+                    )
+                        | InstalledSearchRoute::ScreenshotSchedule(
+                            _,
+                            ScreenshotMode::Window | ScreenshotMode::Desktop,
+                        )
                         | InstalledSearchRoute::ScreenshotCancel)
                 )
             })
@@ -126,25 +131,38 @@ impl DelayedScreenshot {
         {
             return Err("Launcher capture-safe parking could not be verified".into());
         }
-        let target = capture_foreground_identity()
-            .filter(|identity| identity.process_id != std::process::id())
-            .ok_or_else(|| {
-                "There is no checked external foreground window to capture".to_owned()
-            })?;
         let mut excluded = vec![session.root.identity.hwnd];
         if let Some(hwnd) = self.countdown.hwnd(session.id) {
             excluded.push(hwnd);
         }
-        self.capture.grant_for_window_target(
-            session.id,
-            now,
-            &(),
-            excluded,
-            WindowCaptureTarget {
-                hwnd: target.hwnd,
-                process_id: target.process_id,
-            },
-        )?;
+        match snapshot.mode {
+            ScreenshotMode::Window => {
+                let target = capture_foreground_identity()
+                    .filter(|identity| identity.process_id != std::process::id())
+                    .ok_or_else(|| {
+                        "There is no checked external foreground window to capture".to_owned()
+                    })?;
+                self.capture.grant_for_window_target(
+                    session.id,
+                    now,
+                    &(),
+                    excluded,
+                    WindowCaptureTarget {
+                        hwnd: target.hwnd,
+                        process_id: target.process_id,
+                    },
+                )?;
+            }
+            ScreenshotMode::Desktop => self.capture.grant_presentation_excluding(
+                session.id,
+                now,
+                &(),
+                excluded,
+            )?,
+            ScreenshotMode::Region => {
+                return Err("GPUI does not support delayed region selection".to_owned());
+            }
+        }
         self.countdown.request_close(session.id, &())?;
         Ok(())
     }
@@ -196,14 +214,18 @@ impl CaptureSession {
 }
 
 impl RootWindow {
-    pub(super) fn schedule_screenshot_window_editor(
+    pub(super) fn schedule_screenshot_editor(
         &mut self,
         delay: ScreenshotDelay,
+        mode: ScreenshotMode,
         invocation: CommandInvocation,
         permit: EffectPermit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if !matches!(mode, ScreenshotMode::Window | ScreenshotMode::Desktop) {
+            return Err("GPUI delayed screenshots support Window and Desktop modes only".into());
+        }
         self.ensure_screenshot_editor_enabled()?;
         if self.screenshot_countdown.is_busy() {
             return Err(WAIT.to_owned());
@@ -238,7 +260,7 @@ impl RootWindow {
             .attach_activity_center(self.activity_center.clone());
         let id = delayed.capture.schedule_for_window_target(
             delay,
-            ScreenshotMode::Window,
+            mode,
             ScreenshotDestination::Editor,
             ScreenshotMarkup::Rectangle,
             &invocation,
@@ -280,7 +302,7 @@ impl RootWindow {
         Ok(())
     }
 
-    pub(super) fn cancel_screenshot_window_editor(&mut self) -> Result<(), String> {
+    pub(super) fn cancel_delayed_screenshot_editor(&mut self) -> Result<(), String> {
         if self.screenshot_countdown.cancel() {
             Ok(())
         } else {

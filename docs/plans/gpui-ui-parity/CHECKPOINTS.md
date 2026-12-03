@@ -3446,3 +3446,7 @@ The Screenshot section provides the typed directory, owned Browse, save-on-copy,
 ### G18 P1.13 delayed window screenshot and cancellation
 
 GPUI shares the request, deadline, native countdown and worker with egui. It grants active-window capture only after a current native parking and countdown-hide acknowledgement, binds the exact external foreground target at the grant, and restores the current visibility lease. History records successfully admitted editor delivery. Native and typed cancellation retired the countdown without output. Sol 6.2 Low handled the cross-frontend implementation with no code correction after compilation or escalation. The shared library test link required 24 minutes, and the separate ordinary launcher link took 3m 19s. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-delayed-window-screenshot-and-cancellation)
+
+### G18 P1.13 Desktop Screenshot Editor routes
+
+The typed GPUI routes admit immediate and delayed Desktop Editor alongside existing Window actions. Immediate capture uses the stock screen source. Delayed Desktop grants only after native countdown hide and verified launcher parking and does not bind a Window target. The native Search rows and fake-pixel delivery passed. Luna Max implemented the source and the parent corrected a countdown-label compile error. There was no escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-desktop-screenshot-editor-routes)

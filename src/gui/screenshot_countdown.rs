@@ -1019,12 +1019,17 @@ fn remaining_seconds(deadline: Instant, now: Instant) -> u64 {
 }
 
 fn countdown_label(mode: crate::commands::ScreenshotMode, seconds: u64) -> String {
-    let mode = match mode {
+    let title = match mode {
         crate::commands::ScreenshotMode::Window => "Window",
         crate::commands::ScreenshotMode::Region => "Region",
         crate::commands::ScreenshotMode::Desktop => "Desktop",
     };
-    format!("{mode} capture starts in {seconds} seconds. Prepare the target window.")
+    let preparation = if mode == crate::commands::ScreenshotMode::Desktop {
+        "Prepare the desktop."
+    } else {
+        "Prepare the target window."
+    };
+    format!("{title} capture starts in {seconds} seconds. {preparation}")
 }
 
 fn countdown_repaint_delay(deadline: Instant, now: Instant) -> Duration {
@@ -1834,6 +1839,10 @@ mod tests {
         assert!(delay <= Duration::from_secs(1));
         assert_eq!(remaining_seconds(deadline, now), 3);
         assert_eq!(remaining_seconds(deadline, deadline), 0);
+        assert_eq!(
+            countdown_label(crate::commands::ScreenshotMode::Desktop, 3),
+            "Desktop capture starts in 3 seconds. Prepare the desktop."
+        );
     }
 
     #[test]

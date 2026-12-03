@@ -1350,8 +1350,9 @@ fn bgra_for_render_image(rgba: &image::RgbaImage) -> Option<image_025::RgbaImage
 }
 
 impl RootWindow {
-    pub(super) fn capture_screenshot_window_editor(
+    pub(super) fn capture_screenshot_editor(
         &mut self,
+        mode: multi_launcher::commands::ScreenshotMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1370,25 +1371,38 @@ impl RootWindow {
             || !native_window_is_valid(native)
             || current_foreground_identity() != Some(native.identity)
         {
-            return Err("activate the owned launcher window before capturing it".to_owned());
+            return Err("activate the owned launcher window before capturing a screenshot".to_owned());
         }
 
         #[cfg(not(windows))]
         {
-            return Err("active-window screenshots are available only on Windows".to_owned());
+            return Err("screenshots are available only on Windows".to_owned());
         }
 
         #[cfg(windows)]
         {
-            // The service repeats this identity check at the
-            // GetForegroundWindow boundary and rejects any foreign window
-            // that covers the target.
-            let captured =
-                multi_launcher::actions::screenshot::capture_active_window_for_owned_target(
-                    native.identity.process_id,
-                    native.identity.hwnd,
-                )
-                .map_err(|error| error.to_string())?;
+            let captured = match mode {
+                multi_launcher::commands::ScreenshotMode::Window => {
+                    // The service repeats this identity check at the
+                    // GetForegroundWindow boundary and rejects any foreign
+                    // window that covers the target.
+                    multi_launcher::actions::screenshot::capture_active_window_for_owned_target(
+                        native.identity.process_id,
+                        native.identity.hwnd,
+                    )
+                }
+                multi_launcher::commands::ScreenshotMode::Desktop => {
+                    // Preserve stock immediate Desktop semantics: capture the
+                    // currently composed screen while the launcher is present.
+                    multi_launcher::actions::screenshot::capture_raw(
+                        multi_launcher::actions::screenshot::Mode::Desktop,
+                    )
+                }
+                multi_launcher::commands::ScreenshotMode::Region => {
+                    return Err("GPUI does not support immediate region capture".to_owned());
+                }
+            }
+            .map_err(|error| error.to_string())?;
 
             self.open_captured_screenshot_editor(captured, cx)
         }

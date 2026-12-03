@@ -769,6 +769,71 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_desktop_presentation_grant_needs_no_window_target_and_delivers_fake_pixels() {
+        let (sent, received) = mpsc::sync_channel(1);
+        let expected_pixels = RgbaImage::from_pixel(2, 1, image::Rgba([17, 31, 47, 255]));
+        let capture_pixels = expected_pixels.clone();
+        let mut owner = ScreenshotCaptureOwner::with_capture(Arc::new(
+            move |mode, excluded, target| {
+                sent.send((mode, excluded.to_vec(), target)).unwrap();
+                Ok(Some(capture_pixels.clone()))
+            },
+        ));
+        let now = Instant::now();
+        let mut desktop_invocation = invocation();
+        desktop_invocation.command = Command::Screenshot(ScreenshotCommand::Schedule {
+            delay: ScreenshotDelay::ThreeSeconds,
+            mode: ScreenshotMode::Desktop,
+            destination: ScreenshotDestination::Editor,
+            markup: ScreenshotMarkup::Rectangle,
+        });
+        desktop_invocation.original_action.action = "screenshot:delay:3:desktop".into();
+        let id = owner
+            .schedule_for_window_target(
+                ScreenshotDelay::ThreeSeconds,
+                ScreenshotMode::Desktop,
+                ScreenshotDestination::Editor,
+                ScreenshotMarkup::Rectangle,
+                &desktop_invocation,
+                "desktop query",
+                RootLauncherPolicy::PreserveOrdinaryState,
+                now,
+                &(),
+                None,
+            )
+            .unwrap();
+        let deadline = now + Duration::from_secs(3);
+        assert!(owner.tick(deadline, &()).is_none());
+        assert_eq!(
+            owner.snapshot().unwrap().expected_window_target,
+            None,
+            "Desktop uses presentation authorization instead of an HWND target"
+        );
+        assert_eq!(owner.snapshot().unwrap().phase, ScreenshotCapturePhase::AwaitingPresentation);
+        assert!(received.try_recv().is_err());
+
+        owner
+            .grant_presentation_excluding(id, deadline, &(), vec![101, 202])
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (ScreenshotMode::Desktop, vec![101, 202], None),
+        );
+
+        let timeout = Instant::now() + Duration::from_secs(2);
+        let completion = loop {
+            if let Some(completion) = owner.tick(Instant::now(), &()) {
+                break completion;
+            }
+            assert!(Instant::now() < timeout, "fake screenshot worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(completion.mode, ScreenshotMode::Desktop);
+        assert_eq!(completion.acquired_window_target, None);
+        assert_eq!(completion.image, Some(expected_pixels));
+    }
+
+    #[test]
     fn screenshot_delay_requires_deadline_and_rejects_stale_reentry() {
         let ctx = egui::Context::default();
         let started = Instant::now();
