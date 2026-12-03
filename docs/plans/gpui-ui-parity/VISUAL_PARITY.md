@@ -108,6 +108,8 @@ Do not create a competing implementation ledger.
 
 Commit only useful representative screenshots. Do not commit private application data, sensitive clipboard contents, real personal notes, credentials, excessive duplicate captures, or uncontrolled desktop recordings.
 
+Confirm the saved image shows the intended test window before staging it. Some Windows capture responses include a full-display image even when the request targets one window. Check the actual image dimensions and visible content. Where the controller cannot return an owned window image, retain the verified behavior in the evidence record.
+
 Short recordings may supplement screenshots when an interaction or animation cannot adequately be represented by static captures.
 
 ## 6. Timing and maturity requirements
