@@ -3406,3 +3406,7 @@ Regex remains Stage 2. Passive pin startup, precise visible Regex diagnostics, p
 Regex joins the shared checked Settings unpin lane and restores its saved Dock or Pop Out preference passively. The full Rust diagnostic sits by Pattern in a bounded scroll region with an accessibility alert. Windows verified Search focus on both cold starts, docked title Close protection, toolbar unpin persisted to settings, independent native title Close protection, and native Dock retaining the exact unsupported pattern and diagnostic. Both GPUI fixtures exited 0. Attached toolbar raise from behind a second floating utility remains unverified in Windows.
 
 Luna Max handled the pin integration and the parent integrated the diagnostic. One focused build passed with no escalation or corrective rebuild. Weekly allowance measurement was unavailable. Regex remains Stage 2 pending isolated clipboard and broader secondary evidence. See [validation](VALIDATION_LOG.md#g14-p112-saved-regex-pin-and-parser-diagnostic) and [paired visuals](evidence/visual/regex-tester/README.md).
+
+### G18 P1.13 stock Screenshot Editor reference
+
+The owned egui replay established the immediate window capture and editor layout. The existing pixel compositor and markup history are in the stock editor module, while image capture and delayed ownership have separate production boundaries. Continue G18-A by integrating bounded GPUI image presentation with the shared model. [Visual reference](evidence/visual/screenshot/README.md)

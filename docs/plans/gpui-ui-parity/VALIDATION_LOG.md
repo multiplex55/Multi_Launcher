@@ -1322,3 +1322,7 @@ Final executable SHA-256 `0E3D38D17F4CE63F7CBD91817A8940C37739A31204100D46B4F3FC
 Locked single-job `fast-dev` Nextest on the launcher and domain targets passed 60 tests with 932 skipped. Run `b69fde44-87a9-4e46-bf49-7399b79bbc9a` linked in 2m 07s and ran in 6.547s. Coverage included Regex, floating workspace, structured and Hash pins, and typed bus architecture.
 
 Windows candidate SHA-256 `125FFD6C006D6786A0DBFC6D81D28E18FF2BC9F92F12C3BBEE5A8E8AC6E21246`. At 1516 × 937 for the launcher and 962 × 712 for the native Regex window, disposable settings with both Paste Sequence shortcuts disabled restored each presentation with Search focused. Docked title Close kept the pin and draft, and toolbar unpin removed the frame and persisted an empty pin list. Native title Close kept the exact window, and Dock retired that window and retained the pattern and visible look-around diagnostic in the attached frame. Both GPUI cases exited 0. No shared clipboard operation was exercised. [Captures](evidence/visual/regex-tester/README.md)
+
+## G18 P1.13 stock Screenshot Editor reference
+
+The stock `ss` active-window entry opened Screenshot Editor using the owned launcher as the capture source. Windows exposed Rectangle, the seven markup tools, Undo/Redo and the Solid/Blur/Pixelate redaction controls. Two owned 1516 × 937 captures were inspected. Editor Close retired the surface, the process exited 0, and the fixture contained zero PNG files. [Evidence](evidence/visual/screenshot/README.md)
