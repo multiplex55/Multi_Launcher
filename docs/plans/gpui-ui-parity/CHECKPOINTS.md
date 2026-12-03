@@ -3454,3 +3454,7 @@ The typed GPUI routes admit immediate and delayed Desktop Editor alongside exist
 ### G18 P1.13 Region Screenshot Editor routes
 
 Immediate and delayed Region now reach the retained Editor with the requested Rectangle or Pen preset. The shared owner checks the capture grant and retires canceled receipts. Region polling honors cancellation and retains the stock clipboard comparison, which cannot identify the image source. Luna Max implemented the batch with no compilation rework or escalation. Weekly allowance measurement was unavailable. Clipboard destinations, the editor-disabled file fallback and isolated live Region selection remain open. [Validation](VALIDATION_LOG.md#g18-p113-region-screenshot-editor-routes)
+
+### G18 P1.13 Screenshot clipboard and file destinations
+
+Immediate and delayed Window, Desktop and Region clipboard rows retain their typed destination through capture. Both frontends share raw delivery when the editor is disabled. Clipboard output precedes the optional file and regular output saves then opens the PNG. The enabled editor waits for explicit Copy or Save. The orchestrator implemented this cross-frontend batch with no build rework or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-clipboard-and-file-destinations)

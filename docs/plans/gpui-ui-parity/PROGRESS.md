@@ -346,3 +346,7 @@ Immediate and delayed Desktop → Editor routes now use the shared capture seman
 ### Resume after the Region Editor checkpoint
 
 Immediate and delayed Region → Editor routes now share Windows Snipping Tool acquisition and retain the requested Rectangle or Pen preset. Continue by mapping stock immediate and delayed Window, Desktop, and Region clipboard destinations and the editor-disabled file fallback through the typed Screenshot capture owner. Keep the current request and visibility checks at delivery and cover exact output ordering with a fake clipboard and file sink. Use an isolated session for native Region selection, picker Escape, and real clipboard publication. P1.13 and G18 acceptance remain open. [Checkpoint](CHECKPOINTS.md#g18-p113-region-screenshot-editor-routes)
+
+### Resume after Screenshot destination delivery
+
+Stock Screenshot destinations and editor-disabled delivery are implemented. Next, reuse the delayed/Region successful-delivery history path for immediate Window and Desktop and verify that canceled or failed output skips history. Immediate Window and Desktop currently deliver without appending history. Then advance P1.14 Image Crop with the stocked file picker, exact source-space crop and checked save workflow. Keep the isolated clipboard, protected capture, viewport and native file-open checks open until verified. [Checkpoint](CHECKPOINTS.md#g18-p113-screenshot-clipboard-and-file-destinations) · [Image Crop criteria](gui/image-crop-editor.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)

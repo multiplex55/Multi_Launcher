@@ -47,6 +47,107 @@ pub enum ScreenshotLaunchOutcome {
     Cancelled,
 }
 
+/// Deliver a raw capture when the Screenshot Editor is disabled.
+pub fn deliver_without_editor(
+    image: image::RgbaImage,
+    destination: crate::commands::ScreenshotDestination,
+    save_clipboard_file: bool,
+    directory: impl FnOnce() -> PathBuf,
+) -> anyhow::Result<()> {
+    deliver_without_editor_using(
+        &image,
+        destination,
+        save_clipboard_file,
+        |image| {
+            let mut clipboard = arboard::Clipboard::new()?;
+            clipboard.set_image(arboard::ImageData {
+                width: image.width() as usize,
+                height: image.height() as usize,
+                bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+            })?;
+            Ok(())
+        },
+        |image| {
+            let dir = directory();
+            std::fs::create_dir_all(&dir)?;
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let path = dir.join(format!("multi_launcher_{timestamp}.png"));
+            image.save(&path)?;
+            Ok(path)
+        },
+        |path| open::that(path).map_err(Into::into),
+    )
+}
+
+fn deliver_without_editor_using(
+    image: &image::RgbaImage,
+    destination: crate::commands::ScreenshotDestination,
+    save_clipboard_file: bool,
+    copy: impl FnOnce(&image::RgbaImage) -> anyhow::Result<()>,
+    save: impl FnOnce(&image::RgbaImage) -> anyhow::Result<PathBuf>,
+    open_file: impl FnOnce(&std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use crate::commands::ScreenshotDestination;
+
+    match destination {
+        ScreenshotDestination::Clipboard => {
+            copy(image)?;
+            if save_clipboard_file {
+                save(image)?;
+            }
+        }
+        ScreenshotDestination::Editor => {
+            let path = save(image)?;
+            open_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::deliver_without_editor_using;
+    use crate::commands::ScreenshotDestination::{Clipboard, Editor};
+    use std::{cell::RefCell, path::PathBuf};
+
+    #[test]
+    fn screenshot_raw_delivery_orders_clipboard_and_file_effects() {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 40]));
+        let path = PathBuf::from("captured.png");
+        for (destination, save_clipboard_file, copy_fails, expected) in [
+            (Clipboard, false, false, &["copy"][..]),
+            (Clipboard, true, false, &["copy", "save"][..]),
+            (Clipboard, true, true, &["copy"][..]),
+            (Editor, false, false, &["save", "open"][..]),
+        ] {
+            let effects = RefCell::new(Vec::new());
+            let result = deliver_without_editor_using(
+                &image,
+                destination,
+                save_clipboard_file,
+                |copied| {
+                    assert_eq!(copied, &image);
+                    effects.borrow_mut().push("copy");
+                    anyhow::ensure!(!copy_fails, "fixture clipboard refused the write");
+                    Ok(())
+                },
+                |saved| {
+                    assert_eq!(saved, &image);
+                    effects.borrow_mut().push("save");
+                    Ok(path.clone())
+                },
+                |opened| {
+                    assert_eq!(opened, path.as_path());
+                    effects.borrow_mut().push("open");
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_err(), copy_fails);
+            assert_eq!(effects.into_inner(), expected);
+        }
+    }
+}
+
 pub fn launch_editor(
     app: &mut crate::gui::LauncherApp,
     mode: crate::actions::screenshot::Mode,
@@ -72,38 +173,22 @@ pub(crate) fn deliver_captured_image(
     clip: bool,
     tool: crate::gui::MarkupTool,
 ) -> anyhow::Result<ScreenshotLaunchOutcome> {
-    use chrono::Local;
-    use std::borrow::Cow;
+    use crate::commands::ScreenshotDestination;
+
     if app.get_screenshot_use_editor() {
         app.open_screenshot_editor(img, clip, tool);
-    } else if clip {
-        let (w, h) = img.dimensions();
-        let mut cb = arboard::Clipboard::new()?;
-        cb.set_image(arboard::ImageData {
-            width: w as usize,
-            height: h as usize,
-            bytes: Cow::Owned(img.clone().into_raw()),
-        })?;
-        if app.get_screenshot_save_file() {
-            let dir = screenshot_dir();
-            std::fs::create_dir_all(&dir)?;
-            let filename = format!(
-                "multi_launcher_{}.png",
-                Local::now().format("%Y%m%d_%H%M%S")
-            );
-            let path = dir.join(filename);
-            img.save(&path)?;
-        }
     } else {
-        let dir = screenshot_dir();
-        std::fs::create_dir_all(&dir)?;
-        let filename = format!(
-            "multi_launcher_{}.png",
-            Local::now().format("%Y%m%d_%H%M%S")
-        );
-        let path = dir.join(filename);
-        img.save(&path)?;
-        open::that(&path)?;
+        let destination = if clip {
+            ScreenshotDestination::Clipboard
+        } else {
+            ScreenshotDestination::Editor
+        };
+        deliver_without_editor(
+            img,
+            destination,
+            app.get_screenshot_save_file(),
+            screenshot_dir,
+        )?;
     }
     Ok(ScreenshotLaunchOutcome::Completed)
 }

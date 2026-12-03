@@ -32,9 +32,11 @@ pub(super) fn published_action_supported(action: &Action) -> bool {
                     Ok(InstalledSearchRoute::ScreenshotCapture(
                         ScreenshotMode::Window | ScreenshotMode::Desktop | ScreenshotMode::Region,
                         _,
+                        _,
                     ) | InstalledSearchRoute::ScreenshotSchedule(
                         _,
                         ScreenshotMode::Window | ScreenshotMode::Desktop | ScreenshotMode::Region,
+                        _,
                         _,
                     ) | InstalledSearchRoute::ScreenshotCancel)
                 )
@@ -242,6 +244,7 @@ impl RootWindow {
         &mut self,
         delay: ScreenshotDelay,
         mode: ScreenshotMode,
+        destination: ScreenshotDestination,
         markup: ScreenshotMarkup,
         invocation: CommandInvocation,
         permit: EffectPermit,
@@ -251,6 +254,7 @@ impl RootWindow {
         self.start_screenshot_editor_capture(
             Some(delay),
             mode,
+            destination,
             markup,
             invocation,
             permit,
@@ -262,6 +266,7 @@ impl RootWindow {
     pub(super) fn capture_region_screenshot_editor(
         &mut self,
         mode: ScreenshotMode,
+        destination: ScreenshotDestination,
         markup: ScreenshotMarkup,
         invocation: CommandInvocation,
         permit: EffectPermit,
@@ -273,20 +278,30 @@ impl RootWindow {
                 "The asynchronous immediate screenshot route is reserved for Region".into(),
             );
         }
-        self.start_screenshot_editor_capture(None, mode, markup, invocation, permit, window, cx)
+        self.start_screenshot_editor_capture(
+            None,
+            mode,
+            destination,
+            markup,
+            invocation,
+            permit,
+            window,
+            cx,
+        )
     }
 
     fn start_screenshot_editor_capture(
         &mut self,
         delay: Option<ScreenshotDelay>,
         mode: ScreenshotMode,
+        destination: ScreenshotDestination,
         markup: ScreenshotMarkup,
         invocation: CommandInvocation,
         permit: EffectPermit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.ensure_screenshot_editor_enabled()?;
+        self.ensure_screenshot_settings_reconciled()?;
         if self.screenshot_countdown.is_busy() {
             return Err(WAIT.to_owned());
         }
@@ -322,7 +337,7 @@ impl RootWindow {
             delayed.capture.schedule_for_window_target(
                 delay,
                 mode,
-                ScreenshotDestination::Editor,
+                destination,
                 markup,
                 &invocation,
                 &history_query,
@@ -334,7 +349,7 @@ impl RootWindow {
         } else {
             delayed.capture.schedule_immediate_for_window_target(
                 mode,
-                ScreenshotDestination::Editor,
+                destination,
                 markup,
                 &invocation,
                 &history_query,
@@ -428,8 +443,7 @@ impl RootWindow {
             let Some(image) = completion.image else {
                 return Ok(());
             };
-            self.ensure_screenshot_editor_enabled()?;
-            self.open_captured_screenshot_editor(image, completion.markup, cx)?;
+            self.deliver_screenshot_capture(image, completion.destination, completion.markup, cx)?;
             let query = completion.history_query;
             multi_launcher::history::append_history(
                 multi_launcher::history::HistoryEntry {
@@ -442,7 +456,7 @@ impl RootWindow {
                 self.screenshot_history_limit,
             )
             .map_err(|error| {
-                format!("Screenshot opened, but its history could not be saved: {error}")
+                format!("Screenshot delivered, but its history could not be saved: {error}")
             })
         });
         if let Err(error) = result {

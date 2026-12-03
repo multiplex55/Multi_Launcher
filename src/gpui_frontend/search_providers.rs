@@ -1379,60 +1379,23 @@ mod tests {
     }
 
     #[test]
-    fn installed_screenshot_provider_publishes_region_editor_routes_and_cancel() {
+    fn installed_screenshot_provider_publishes_all_stock_destinations() {
+        use multi_launcher::plugin::Plugin;
+
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
         let enabled = HashSet::from(["screenshot".to_owned()]);
-        let rows = super::search_routed(providers.plugins(), "ss", Some(&enabled), None);
-        assert_eq!(rows.len(), 17);
-        assert_eq!(rows[0].0, "screenshot");
-        assert_eq!(rows[0].1.action, "screenshot:window");
-        assert_eq!(rows[1].1.action, "screenshot:region");
-        assert_eq!(rows[2].1.action, "screenshot:region_markup");
-        assert_eq!(rows[3].1.action, "screenshot:desktop");
-        assert_eq!(rows[4].1.action, "screenshot:delay:3:window");
-        assert_eq!(rows[5].1.action, "screenshot:delay:3:region");
-        assert_eq!(rows[6].1.action, "screenshot:delay:3:region_markup");
-        assert_eq!(rows[7].1.action, "screenshot:delay:3:desktop");
-        assert_eq!(rows[16].1.action, "screenshot:cancel");
-        for (query, expected) in [
-            (
-                "ss delay 3",
-                [
-                    "screenshot:delay:3:window",
-                    "screenshot:delay:3:region",
-                    "screenshot:delay:3:region_markup",
-                    "screenshot:delay:3:desktop",
-                ],
-            ),
-            (
-                "ss delay 5",
-                [
-                    "screenshot:delay:5:window",
-                    "screenshot:delay:5:region",
-                    "screenshot:delay:5:region_markup",
-                    "screenshot:delay:5:desktop",
-                ],
-            ),
-            (
-                "ss delay 10",
-                [
-                    "screenshot:delay:10:window",
-                    "screenshot:delay:10:region",
-                    "screenshot:delay:10:region_markup",
-                    "screenshot:delay:10:desktop",
-                ],
-            ),
-        ] {
+        let stock = multi_launcher::plugins::screenshot::ScreenshotPlugin;
+        for query in ["ss", "ss delay 3", "ss delay 5", "ss delay 10", "ss cancel"] {
             let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
-            assert_eq!(rows.len(), 4, "{query}");
-            assert_eq!(rows[0].1.action, expected[0]);
-            assert_eq!(rows[1].1.action, expected[1]);
-            assert_eq!(rows[2].1.action, expected[2]);
-            assert_eq!(rows[3].1.action, expected[3]);
+            let expected = stock.search(query);
+            assert!(!expected.is_empty());
+            assert_eq!(rows.len(), expected.len(), "{query}");
+            for ((provider, actual), expected) in rows.iter().zip(expected) {
+                assert_eq!(provider, "screenshot");
+                assert_eq!(actual.action, expected.action);
+                assert_eq!(actual.label, expected.label);
+            }
         }
-        let rows = super::search_routed(providers.plugins(), "ss cancel", Some(&enabled), None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1.action, "screenshot:cancel");
         for query in ["ss delay 4", "ss delay 3 region", "ss cancel extra"] {
             assert!(super::search_routed(providers.plugins(), query, Some(&enabled), None).is_empty());
         }

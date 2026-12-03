@@ -1361,11 +1361,12 @@ impl RootWindow {
     pub(super) fn capture_screenshot_editor(
         &mut self,
         mode: multi_launcher::commands::ScreenshotMode,
+        destination: multi_launcher::commands::ScreenshotDestination,
         markup: multi_launcher::commands::ScreenshotMarkup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.ensure_screenshot_editor_enabled()?;
+        self.ensure_screenshot_settings_reconciled()?;
         if self.screenshot_countdown.is_busy() {
             return Err(super::screenshot_countdown::WAIT.to_owned());
         }
@@ -1416,20 +1417,36 @@ impl RootWindow {
             }
             .map_err(|error| error.to_string())?;
 
-            self.open_captured_screenshot_editor(captured, markup, cx)
+            self.deliver_screenshot_capture(captured, destination, markup, cx)
         }
     }
 
-    pub(super) fn ensure_screenshot_editor_enabled(&self) -> Result<(), String> {
+    pub(super) fn ensure_screenshot_settings_reconciled(&self) -> Result<(), String> {
         if self.screenshot_reconciliation {
             return Err("Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before capturing a screenshot.".to_owned());
         }
-        if !self.screenshot_editor_enabled {
-            return Err(
-                "Screenshot Editor is disabled in settings; GPUI does not support this screenshot destination yet".to_owned(),
-            );
-        }
         Ok(())
+    }
+
+    pub(super) fn deliver_screenshot_capture(
+        &mut self,
+        captured: image::RgbaImage,
+        destination: multi_launcher::commands::ScreenshotDestination,
+        markup: multi_launcher::commands::ScreenshotMarkup,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.ensure_screenshot_settings_reconciled()?;
+        if self.screenshot_editor_enabled {
+            self.open_captured_screenshot_editor(captured, markup, cx)
+        } else {
+            multi_launcher::plugins::screenshot::deliver_without_editor(
+                captured,
+                destination,
+                self.screenshot_save_file,
+                || self.screenshot_output_dir.clone(),
+            )
+            .map_err(|error| error.to_string())
+        }
     }
 
     pub(super) fn open_captured_screenshot_editor(

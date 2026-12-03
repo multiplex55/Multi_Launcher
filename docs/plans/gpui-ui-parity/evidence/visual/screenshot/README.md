@@ -71,3 +71,7 @@ GPUI candidate `7B61D1F1BB099B68E51C0080525A096CAC009C87E893921BA692D16AB1CAD38B
 The owned GPUI fixture exposed Screenshot region and Screenshot region (markup pen) at immediate, 3, 5 and 10 second timings. Both five-second rows appeared with the exact `ss delay 5` query. Search rows were inspected without activation, and the fixture exited 0 with no PNG or history. [Validation](../../../VALIDATION_LOG.md#g18-p113-region-screenshot-editor-routes)
 
 The stock `ss delay 5` results separately exposed Screenshot region, Screenshot region (markup pen), and Screenshot region to clipboard. Search inspection left the Windows Snipping Tool and the shared clipboard untouched.
+
+## GPUI Screenshot clipboard destinations
+
+The owned GPUI fixture exposed active window, Region and Desktop clipboard results under `ss`, `ss delay 3`, `ss delay 5` and `ss delay 10`. The fixture exited 0 without activating acquisition or output. Fake sinks verified the raw delivery effects. [Validation](../../../VALIDATION_LOG.md#g18-p113-screenshot-clipboard-and-file-destinations)
