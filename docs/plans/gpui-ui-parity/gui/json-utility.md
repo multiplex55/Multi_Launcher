@@ -13,7 +13,7 @@ Select `json_query_family_maps_to_general_format_alias_and_minify_intents`, `jso
 
 ## GPUI Text workspace
 
-The docked Kit editor opens from the stock typed Search provider and remains below anchored Search. Format, Minify, Paste, Clear and Copy Result use the shared editor and protected clipboard backend. Explicit typed reopen resets source and intent. The view serializes clipboard work, coalesces rapid reopens to the newest request and checks editor generation and native visibility before effects and publication. Clear focuses the editor. True Close drops the source and projection worker, and restart review includes any active text draft.
+The Kit editor opens from the stock typed Search provider in an independently movable and resizable attached window beneath anchored Search. Format, Minify, Paste, Clear and Copy Result use the shared editor and protected clipboard backend. Explicit typed reopen resets source and intent. The view serializes clipboard work, coalesces rapid reopens to the newest request and checks editor generation and native visibility before effects and publication. Clear focuses the editor. True Close drops the source and projection worker, and restart review includes any active text draft.
 
 Verify typing and Unicode, exact Format and Minify, valid versus invalid or protected initial clipboard, explicit Paste and Copy, rapid reopen, hide/minimize, Clear focus, Escape, and close/restart in the paired Windows candidate at 1516 × 937. Add the Tree, saved mode and pin criteria in the current G14 batch.
 
@@ -21,7 +21,7 @@ Verify typing and Unicode, exact Format and Minify, valid versus invalid or prot
 
 The docked Tree uses bounded virtual rows with source-generation and node identity, typed branch and selection actions, literal Keys, Values or Both search, match navigation and reveal, and bounded Details. Copy Value, Copy Subtree and Copy JSON Pointer bind the exact current selection, with a separate Tree revision so Text clipboard actions keep their source authority. The wide paired fixture exercises a long result range and an escaped pointer.
 
-The JSON editor session and clipboard lane live in one retained owner. Window-bound mounts own their local editors, focus and subscriptions. GPUI has native Pop Out, a checked Dock foreground receipt, scoped presentation persistence and event-driven geometry capture and restore. Saved pins mount passively without clipboard initialization. Pinned workspace close is refused. A checked top toolbar unpin preserves unrelated Settings and closes the exact current workspace after acknowledgement. Compare both frontends at 1516 × 937 with the paired pin fixtures.
+The JSON editor session and clipboard lane live in one retained owner. Window-bound mounts own their local editors, focus and subscriptions. GPUI has checked native Pop Out and Dock, independent attached geometry, tracked native geometry and retained Text and Tree editor history, selection and working state. Saved pins mount passively without clipboard initialization. Pinned workspace close is refused. A checked top toolbar unpin preserves unrelated Settings and closes the exact current workspace after acknowledgement. Matched Windows evidence covers the ordinary editor and window controls. Real clipboard effects, IME, and broader native cases remain open. [Paired visual evidence](../evidence/visual/json-utility/README.md)
 
 ## GPUI scoped Jump
 

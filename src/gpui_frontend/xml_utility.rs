@@ -2696,16 +2696,11 @@ impl RootWindow {
         if popout { view.update(cx, |view, cx| view.request_rehost_with_intent(true, true, cx)); }
     }
     pub(super) fn scroll_to_xml(&self, cx: &App) {
-        self.scroll_to_json(cx);
-        if let Some(root) = self.root_window {
-            if self.json_view.as_ref().is_some_and(|v| v.read(cx).is_mounted_in(root.window_id(), false)) {
-                let index = self.file_search_scroll_item()
-                    + usize::from(self.downloads_triage_open(cx))
-                    + usize::from(self.plugin_editor.as_ref().is_some_and(|v| v.read(cx).open))
-                    + usize::from(self.activity_view.as_ref().is_some_and(|v| v.read(cx).open)) + 1;
-                self.root_scroll.scroll_to_top_of_item(index);
-            }
-        }
+        let index = self.file_search_scroll_item()
+            + usize::from(self.downloads_triage_open(cx))
+            + usize::from(self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).open))
+            + usize::from(self.activity_view.as_ref().is_some_and(|view| view.read(cx).open));
+        self.root_scroll.scroll_to_top_of_item(index);
     }
     pub(super) fn retire_xml_workspace(&mut self, cx: &mut Context<Self>) {
         self.drain_xml_native_geometry(cx, true);
@@ -2789,10 +2784,7 @@ impl RootWindow {
                     self.activity_view
                         .as_ref()
                         .is_some_and(|view| view.read(cx).open),
-                )
-                + usize::from(self.json_view.as_ref().is_some_and(|view| {
-                    view.read(cx).is_mounted_in(root_window.window_id(), false)
-                }));
+                );
         self.root_scroll.scroll_to_top_of_item(index);
         cx.notify();
     }

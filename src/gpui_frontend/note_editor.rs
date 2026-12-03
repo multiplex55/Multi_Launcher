@@ -2623,6 +2623,7 @@ impl Render for NoteEditor {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | legacy_macros::KEY
+            | json_utility::KEY
             | mkmacro::FLOATING_KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
@@ -3909,6 +3910,7 @@ impl RootWindow {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | legacy_macros::KEY
+            | json_utility::KEY
             | mkmacro::FLOATING_KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY

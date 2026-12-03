@@ -7,3 +7,17 @@ An explicit egui launch used executable SHA-256 `7B63F2F942B6A992FC55E3E3F22AA33
 Format expanded the synthetic source `{"fixture":["β",2]}`. Tree search for `β` reported one match and selected the exact JSON Pointer `/fixture/0`. Minify and Text restored the exact compact source. [Formatted source](egui/formatted-source.jpg) · [Tree pointer](egui/tree-pointer.jpg) · [Minified source](egui/minified-source.jpg)
 
 Pop Out opened the owned native JSON Utility window with the same source. Dock restored the same source in the attached frame. The disposable process exited 0. The replay did not request clipboard access. [Native](egui/native-retained-source.jpg) · [Docked](egui/docked-retained-source.jpg)
+
+## GPUI inline baseline
+
+Artifact `61A99EC8FCDE92D6750CF939F6CA8EA7B9C0EFE3F9692B7A5C532B02405E89A9` opened the passive saved pin below the Dashboard in the root scroll. Search retained startup focus and the editor was blank. The utility had no attached title or resize grip of its own. [Inline baseline](gpui/inline-baseline.jpg)
+
+Selecting the last four characters of `{"fixture":["β",2]}` and using Pop Out kept the source but lost its selection. Direct typing prepended `,3]}` at the start of the native input. Dock retained that edited source, and the disposable fixture retired without clipboard use.
+
+## GPUI floating window and retained editor
+
+The matched attached fixture used artifact `D6463FE4BF66E3D51BA06FB8A91F337B2CE99AB2C84F73660A500037967D07AC`. The saved pin created a blank 700 × 480 floating frame while Search kept startup focus. Format showed the exact structured source, Tree search for `β` selected `/fixture/0`, and Minify restored the exact compact text. The frame moved and resized independently as Search results replaced the Dashboard and clearing Search brought it back. The source remained intact. [Default](gpui/floating-default.jpg) · [Format](gpui/formatted-source.jpg) · [Tree](gpui/tree-pointer.jpg) · [Minify](gpui/minified-source.jpg) · [Moved frame](gpui/floating-moved-search.jpg) · [Resized over Search](gpui/floating-resized-search.jpg)
+
+The final artifact `97135C6334949FBD990BEF29D1C7A0B616AAF48262656474BBB8EDC70AC9C4A3` opened the native JSON window at the stock 702 × 512 outer bounds at 100% scaling. In Text mode, typing immediately after each native host change replaced the exact selected suffix and Undo restored the original bytes. In Tree mode, replacing selected `β` with `2` moved the active pointer to `/fixture/1`; Undo restored `/fixture/0` in both hosts. The stock and GPUI fixtures exited 0. Clipboard effects were left for isolated replay. [Native Text](gpui/native-retained-source.jpg) · [Native Tree](gpui/native-tree-retained.jpg) · [Docked Text](gpui/docked-retained-source.jpg) · [Docked Tree](gpui/docked-tree-retained.jpg)
+
+The stock native Text editor fills the window. The GPUI native Text editor can remain short at its default window size, and compact Tree details require scrolling. Keep those visual refinements with the remaining G14 acceptance work.

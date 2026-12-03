@@ -83,3 +83,5 @@ Verified inline names include `worker_discards_stale_results_and_coalesces_pendi
 ## Exit and continuation
 
 Every tab, inspector, saved-state editor, help surface, specialized setting, file decision, and assigned window mode is implemented and evidenced. No simplified regex/XML/JSON demo substitutes for the full inventory. Continue G15 and later integration, preserving shared input/editor fixes for affected earlier goals and keeping unavailable native/engine checks explicitly pending.
+
+The P1.10 JSON host checkpoint covers the ordinary floating workspace, source and Tree controls, and retained native editor round trips. The broader JSON acceptance and the original XML and Regex criteria are still open. The next independently verifiable daily-driver checkpoint is P1.11 XML Toolkit, beginning with its attached floating workspace, checked native rehost and matched essential replay. [JSON checkpoint](../CHECKPOINTS.md#g14-p110-floating-json-utility-and-retained-editor) · [Resumption order](../PROGRESS.md#december-2-temporary-execution-pause)

@@ -129,6 +129,7 @@ trait HostedUtility: Render + Sized + 'static {
     fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>);
     fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>);
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>);
+    fn stage_dock(_: &mut RootWindow, _: &utility_mount::MountReceipt, _: &mut Context<RootWindow>) -> bool { true }
     fn rollback_staged_dock(_: &mut RootWindow, _: &mut Context<RootWindow>) {}
     fn recover_to_dock(_: &mut RootWindow, _: &mut Context<RootWindow>) {}
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>);
@@ -215,7 +216,56 @@ impl HostedUtility for JsonWorkspace {
         root.set_json_size_error(message, cx);
     }
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(super::json_utility::KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_json_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(super::json_utility::KEY);
+                }
+            }
+        }
         root.remember_json_presentation(mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.json_view.as_ref().is_some_and(|workspace| workspace.read(cx).mount_receipt().matches(destination))
+            && root.sync_json_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(super::json_utility::KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_json_workspace_mount(cx);
+        cx.notify();
+    }
+    fn transfer_requires_activation(&self) -> bool { self.popout_requires_activation() }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.popout_activation_current()
+            && root.json_popup.as_ref().is_some_and(|popup| {
+                popup.native == self.native && self.mounted(popup.window.window_id(), true)
+            })
+    }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_transfer(source)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_transfer(ticket, source, destination, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if popout && (self.native != native || !self.popout_activation_current()) {
+            return Err("JSON Utility Pop Out no longer owns the native destination.".into());
+        }
+        self.commit_transfer(ticket, source, destination, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.restore_transfer(ticket, source, restored, window, cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.restore_transfer(ticket, source, destination, window, cx)?;
+        Ok(true)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_transfer(ticket, source);
     }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         root.retire_json_workspace(cx);
@@ -223,6 +273,7 @@ impl HostedUtility for JsonWorkspace {
     fn observe(root: &mut RootWindow, id: WindowId, cx: &mut Context<RootWindow>) {
         root.observe_structured_pin_activation(Panel::JsonUtilityDialog, id, cx);
     }
+    fn close_blocked(&self, _: &App) -> bool { self.rehosting }
     fn activation_lost(&mut self, cx: &mut Context<Self>) { self.retire_jump(cx); }
     fn root(&self) -> WeakEntity<RootWindow> {
         self.root.clone()
@@ -273,7 +324,9 @@ impl HostedUtility for JsonWorkspace {
         self.finish_popout_focus(window, cx);
     }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_editor(window, cx);
+        if !self.passive_popout_pending() {
+            self.focus_editor(window, cx);
+        }
     }
     fn shutdown(&mut self, _: &mut Context<Self>) {
         JsonWorkspace::shutdown(self);
@@ -3208,7 +3261,11 @@ impl RootWindow {
                             // The native show path bypasses GPUI's deferred hidden-window placement.
                             let geometry = geometry.or_else(|| {
                                 if !requires_checked_native_host(T::KIND)
-                                    && T::KIND != utility_mount::UtilityKind::FileSearch
+                                    && !matches!(
+                                        T::KIND,
+                                        utility_mount::UtilityKind::FileSearch
+                                            | utility_mount::UtilityKind::Json
+                                    )
                                 {
                                     return None;
                                 }
@@ -3567,7 +3624,7 @@ impl RootWindow {
                     .update(cx, |root, cx| {
                         if !T::popup(root)
                             .is_some_and(|old| old.window.window_id() == popup.window_id())
-                            || !mount.is_current()
+                            || !mount.is_current() || !T::stage_dock(root, &mount, cx)
                         {
                             return false;
                         }

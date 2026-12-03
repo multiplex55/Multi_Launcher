@@ -307,11 +307,8 @@ impl RootWindow {
                     .detach();
                 } else if popup.is_none() {
                     let exact = match panel {
-                        Panel::JsonUtilityDialog => self.json_view.as_ref().is_some_and(|view| {
-                            view.update(cx, |view, cx| {
-                                view.focus_editor(window, cx);
-                                view.contains_focus(window, cx)
-                            })
+                        Panel::JsonUtilityDialog => self.json_view.clone().is_some_and(|view| {
+                            self.raise_attached_json(&view, window, cx)
                         }),
                         Panel::XmlToolkitDialog => self.xml_view.as_ref().is_some_and(|view| {
                             view.update(cx, |view, cx| {
@@ -323,7 +320,6 @@ impl RootWindow {
                     };
                     if exact && mount.is_current() {
                         match panel {
-                            Panel::JsonUtilityDialog => self.scroll_to_json(cx),
                             Panel::XmlToolkitDialog => self.scroll_to_xml(cx),
                             _ => {}
                         }

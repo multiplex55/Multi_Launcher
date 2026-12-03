@@ -1034,11 +1034,6 @@ impl RootWindow {
                     .is_some_and(|view| view.read(cx).open),
             )
             + usize::from(self.root_window.is_some_and(|root| {
-                self.json_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).is_mounted_in(root.window_id(), false))
-            }))
-            + usize::from(self.root_window.is_some_and(|root| {
                 self.xml_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).is_mounted_in(root.window_id(), false))

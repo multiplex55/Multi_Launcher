@@ -1228,11 +1228,6 @@ impl RootWindow {
                 .is_some_and(|view| view.read(cx).open),
         );
         index += usize::from(
-            self.json_view
-                .as_ref()
-                .is_some_and(|view| view.read(cx).is_mounted_in(host, false)),
-        );
-        index += usize::from(
             self.xml_view
                 .as_ref()
                 .is_some_and(|view| view.read(cx).is_mounted_in(host, false)),

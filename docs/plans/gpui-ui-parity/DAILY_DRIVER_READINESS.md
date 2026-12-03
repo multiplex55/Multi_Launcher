@@ -30,6 +30,8 @@ This is the source baseline for the rollout. Confirm each host’s child dialogs
 
 Search-only providers and direct command routes use the launcher rather than separate tool windows.
 
+The P1.10 JSON Utility now uses the shared attached window layer and the checked native host. GPUI Windows replay verified independent movement and resize, anchored Search, and retained source, Tree search, selection and Undo across both directions. Its real clipboard and broader native evidence remain open. This P1 checkpoint leaves the P0 count at 15 of 19. [JSON checkpoint](CHECKPOINTS.md#g14-p110-floating-json-utility-and-retained-editor) · [Blockers](BLOCKERS.md)
+
 ## Current readiness
 
 | P0 order | Workflow and owner | Maturity | Readiness | Working evidence and outstanding work |

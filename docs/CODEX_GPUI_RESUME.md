@@ -1,5 +1,7 @@
 # Resume Existing GPUI Goal — Full Agent Restart and Balanced Execution Strategy
 
+For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#december-2-temporary-execution-pause) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria continue across the intentional pause.
+
 ## Primary instruction
 
 Resume the existing Multi Launcher GPUI migration on `feat/gpui-ui-parity` from its latest coherent implementation checkpoint.

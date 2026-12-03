@@ -1,5 +1,10 @@
 //! Retained JSON Text workspace and checked clipboard receipts.
 use super::*;
+use gpui_kit::base::Selectable;
+mod floating;
+mod transfer;
+pub(super) use floating::{DEFAULT_SIZE, KEY, MAX_SIZE, MIN_SIZE, render_frame};
+const TITLE: &str = "JSON Utility";
 use multi_launcher::commands::{JsonUtilityCommand, JsonUtilityCommandHost, JsonUtilityIntent};
 use multi_launcher::json_utility_session::{JsonEditorState, Transform};
 
@@ -140,10 +145,37 @@ pub(super) struct JsonMount {
     pub(super) tree_search: Entity<InputState>,
     pub(super) tree_scroll: gpui_kit::UniformListScrollHandle,
     pub(super) focus: FocusHandle,
+    resize: FocusHandle,
     return_focus: Option<FocusHandle>,
     return_scroll: Option<Point<Pixels>>,
     escape_waiting: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+enum PopoutIntent {
+    Passive,
+    Explicit { visibility_revision: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct PopoutRequest {
+    activation_revision: u64,
+    intent: PopoutIntent,
+}
+
+impl PopoutRequest {
+    fn requires_activation(self) -> bool {
+        matches!(self.intent, PopoutIntent::Explicit { .. })
+    }
+
+    fn current(self, activation_revision: u64, visibility_revision: u64, foreground: bool) -> bool {
+        self.activation_revision == activation_revision
+            && match self.intent {
+                PopoutIntent::Passive => true,
+                PopoutIntent::Explicit { visibility_revision: issued } => issued == visibility_revision && foreground,
+            }
+    }
 }
 
 pub(super) struct JsonWorkspace {
@@ -154,6 +186,7 @@ pub(super) struct JsonWorkspace {
     pub(super) geometry_error: Option<String>,
     open_popout_after_load: bool,
     activation_revision: Arc<AtomicU64>,
+    popout_request: Option<PopoutRequest>,
     pub(super) root: WeakEntity<RootWindow>,
     pub(super) admission: Arc<RestartAdmission>,
     pub(super) visibility: RootVisibility,
@@ -168,6 +201,7 @@ pub(super) struct JsonWorkspace {
     pub(super) lane: ClipboardLane,
     initial_projection: Option<(u64, u64)>,
     pub(super) checking: Option<u64>,
+    transfer: Option<transfer::JsonTransfer>,
 }
 impl std::ops::Deref for JsonWorkspace {
     type Target = JsonMount;
@@ -222,7 +256,7 @@ impl JsonMount {
         let focus_subscription = cx.on_focus_out(&focus, window, move |this: &mut JsonWorkspace, _, _, cx| { if focus_receipt.is_current() { this.escape_waiting = false; if this.mount.jump.controller.retire() { cx.notify(); } } });
         let jump = super::json_jump::JsonJump::new(jump_controller, cx);
         Self { receipt, root_window, native, input, jump, tree_search, tree_scroll: gpui_kit::UniformListScrollHandle::default(),
-            focus, return_focus, return_scroll: Some(return_scroll), escape_waiting: false,
+            focus, resize: cx.focus_handle(), return_focus, return_scroll: Some(return_scroll), escape_waiting: false,
             _subscriptions: vec![subscription, focus_subscription, search_subscription] }
     }
 }
@@ -236,7 +270,10 @@ impl JsonWorkspace {
     }
     pub(super) fn replace_mount(&mut self, root_window: AnyWindowHandle, native: Option<NativeWindow>, origin: Option<FocusHandle>, offset: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let jump_controller = self.mount.jump.controller.fresh();
-        let mount = JsonMount::new(window, cx, &self.mount_owner, root_window, native, origin, offset, jump_controller);
+        let return_focus = origin.or_else(|| self.mount.return_focus.clone());
+        let return_scroll = self.mount.return_scroll.unwrap_or(offset);
+        let mut mount = JsonMount::new(window, cx, &self.mount_owner, root_window, native, return_focus, return_scroll, jump_controller);
+        mount.tree_scroll = self.mount.tree_scroll.clone();
         let text = self.session.source().to_owned();
         let query = self.session.tree_search_query().to_owned();
         mount.input.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -253,7 +290,28 @@ impl JsonWorkspace {
         if self.focus.is_focused(window) && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_editor(window, cx); }
     }
     pub(super) fn finish_popout_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus.is_focused(window) { self.focus_editor(window, cx); }
+        let authorized = self.popout_requires_activation() && self.popout_activation_current();
+        self.popout_request = None;
+        if authorized && self.focus.is_focused(window) {
+            self.focus_editor(window, cx);
+        }
+    }
+    pub(super) fn popout_requires_activation(&self) -> bool {
+        self.popout_request.is_some_and(PopoutRequest::requires_activation)
+    }
+    pub(super) fn passive_popout_pending(&self) -> bool {
+        self.rehosting && self.popout && self.popout_request.is_some_and(|request| !request.requires_activation())
+    }
+    pub(super) fn popout_activation_current(&self) -> bool {
+        self.open && self.popout && self.mount_receipt().is_current() && !self.admission.is_fenced()
+            && self.native.is_some_and(native_window_is_valid)
+            && self.popout_request.is_some_and(|request| {
+                let revision = self.visibility.request_revision.load(Ordering::Acquire);
+                request.current(
+                    self.activation_revision.load(Ordering::Acquire), revision,
+                    native_host_current(&self.visibility, revision, self.native, true),
+                )
+            })
     }
     pub(super) fn can_rehost(&self) -> bool {
         self.open && !self.rehosting && !self.lane.active && self.checking.is_none() && !self.admission.is_fenced()
@@ -271,7 +329,18 @@ impl JsonWorkspace {
             });
         self.retire_jump(cx);
         self.rehosting = true;
-        self.activation_revision.fetch_add(1, Ordering::AcqRel);
+        let activation_revision = self.activation_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.popout_request = popout.then(|| PopoutRequest {
+            activation_revision,
+            intent: if passive { PopoutIntent::Passive } else {
+                PopoutIntent::Explicit {
+                    visibility_revision: gesture.map_or_else(
+                        || self.visibility.request_revision.load(Ordering::Acquire),
+                        |gesture| gesture.visibility_revision,
+                    ),
+                }
+            },
+        });
         let root = self.root.clone();
         cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_json_rehost(popout, gesture, source, cx)); }).detach();
         cx.notify();
@@ -293,10 +362,10 @@ impl JsonWorkspace {
         let mount = JsonMount::new(window, cx, &mount_owner, root_window, native, return_focus, return_scroll, jump_controller);
         let mut session = JsonEditorState::default();
         session.begin_initialize();
-        Self { open: false, popout: false, rehosting: false, presentation_error: None, geometry_error: None, open_popout_after_load: false, activation_revision: Arc::new(AtomicU64::new(0)), root, admission, visibility, mount_owner, mount, tree_mode: false, session, intent,
+        Self { open: false, popout: false, rehosting: false, presentation_error: None, geometry_error: None, open_popout_after_load: false, activation_revision: Arc::new(AtomicU64::new(0)), popout_request: None, root, admission, visibility, mount_owner, mount, tree_mode: false, session, intent,
             epoch: Arc::new(AtomicU64::new(1)), tree_epoch: Arc::new(AtomicU64::new(1)),
             wake: Arc::new(HashWakeSignal::default()), lane: ClipboardLane::default(),
-            initial_projection: None, checking: None }
+            initial_projection: None, checking: None, transfer: None }
     }
     fn mount_passive(&mut self, cx: &mut Context<Self>) {
         self.session.cancel_initial_clipboard();
@@ -633,7 +702,8 @@ impl JsonWorkspace {
         if !self.open || self.rehosting {
             return;
         }
-        let owned = window.is_window_active() && self.focus.contains_focused(window, cx);
+        let owned = window.is_window_active() && (self.contains_focus(window, cx)
+            || !self.popout && self.root.upgrade().is_some_and(|root| root.read(cx).floating_workspace.focused_window() == Some(KEY)));
         let popout = self.popout;
         let origin = self.return_focus.take();
         let offset = self.return_scroll.take();
@@ -644,6 +714,7 @@ impl JsonWorkspace {
         self.tree_scroll = gpui_kit::UniformListScrollHandle::default();
         let _ = self.root.update(cx, |root, cx| {
             panel_stack::retire(&mut root.panel_stack, Panel::JsonUtilityDialog);
+            root.floating_workspace.unmount(KEY);
             if popout {
                 root.drain_json_native_geometry(cx, true);
                 if let Some(popup) = root.json_popup.take() {
@@ -676,6 +747,8 @@ impl JsonWorkspace {
         self.open = false;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.mount_owner.retire();
+        self.transfer = None;
+        self.popout_request = None;
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.lane.invalidate();
         self.initial_projection = None;
@@ -715,24 +788,25 @@ impl Drop for JsonWorkspace {
         self.wake.close();
     }
 }
-impl Render for JsonWorkspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scope = super::json_jump::Scope::new(self);
-        let jump_draft = self.mount.jump.begin(scope, window);
-        let jump_receipt = self.mount_receipt();
-        let jump_host = self.mount.root_window.window_id();
-        let jump_publisher = jump_draft.clone().map(|draft| self.mount.jump.publish_draft(draft, cx, jump_receipt, jump_host, scope));
+impl JsonWorkspace {
+    #[inline(never)]
+    fn render_source(&self, draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
+        let editor = Textarea::new(&self.input).aria_label("JSON text").tab_index(0).readonly(self.rehosting);
+        if self.popout {
+            return self.mount.jump.wrap(editor, super::json_jump::Role::Source, draft, cx);
+        }
+        div().flex_1().min_h(px(100.)).child(
+            self.mount.jump.wrap(editor.h_full(), super::json_jump::Role::Source, draft, cx)
+        ).into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_toolbar(&self, jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>, cx: &mut Context<Self>) -> AnyElement {
         let mount = self.mount_receipt();
-        let escape_action = mount.clone();
-        let escape_key = mount.clone();
-        let escape_release = mount.clone();
+        let rehost_mount = mount.clone();
+        let copy_mount = mount.clone();
         let paste_mount = mount.clone();
         let clear_mount = mount.clone();
-        let copy_mount = mount.clone();
-        let close_mount = mount.clone();
-        let text_mount = mount.clone();
-        let tree_mount = mount.clone();
-        let rehost_mount = mount.clone();
         let first = self.intent == JsonUtilityIntent::Minify;
         let checking = self.checking.is_some();
         let actions = if first {
@@ -745,15 +819,80 @@ impl Render for JsonWorkspace {
             .map(|(name, action)| {
                 let mount = mount.clone();
                 let button = Button::new(SharedString::from(format!("json-{name}")))
-                    .label(name)
-                    .tab_stop(!checking)
-                    .disabled(checking)
+                    .label(name).small()
+                    .tab_stop(!checking && !self.rehosting)
+                    .disabled(checking || self.rehosting)
                     .on_click(
                         cx.listener(move |view, _, window, cx| { if mount.is_current() { view.transform(action, window, cx); } }),
                     );
                 if name == "Format" { self.mount.jump.wrap(button.track_focus(&self.mount.jump.format), super::json_jump::Role::Format, if checking { None } else { jump_draft.clone() }, cx) } else { button.into_any_element() }
             })
             .collect::<Vec<_>>();
+
+        let busy = self.rehosting;
+        let can_rehost = self.can_rehost();
+        let actions = div().flex().flex_wrap().gap_1()
+            .children(buttons)
+            .child(Button::new("json-copy").label("Copy Result").small()
+                .tab_stop(!busy && !self.lane.active && !checking)
+                .disabled(busy || self.lane.active || checking)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if copy_mount.is_current() { view.copy(cx); }
+                })))
+            .child(Button::new("json-paste").label("Paste from Clipboard").small()
+                .tab_stop(!busy && !self.lane.active).disabled(busy || self.lane.active)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if paste_mount.is_current() { view.read_clipboard(false, cx); }
+                })))
+            .child(Button::new("json-clear").label("Clear").small().tab_stop(!busy).disabled(busy)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if clear_mount.is_current() { view.clear(window, cx); }
+                })));
+        div().flex().flex_col().gap_1()
+            .child(div().flex().child(Button::new("json-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
+                .small().tab_stop(can_rehost).disabled(!can_rehost)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if rehost_mount.is_current() { view.request_rehost(!view.popout, cx); }
+                }))))
+            .child(actions)
+            .child(self.render_view_modes(cx))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_view_modes(&self, cx: &mut Context<Self>) -> AnyElement {
+        div().flex().gap_1()
+            .children([(false, "Text", "json-view-text"), (true, "Tree", "json-view-tree")].into_iter().map(|(tree, label, id)| {
+                let mount = self.mount_receipt();
+                Button::new(id).label(label).small().tab_stop(!self.rehosting).disabled(self.rehosting)
+                    .selected(self.tree_mode == tree)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if mount.is_current() && !view.rehosting && view.tree_mode != tree {
+                            view.tree_epoch.fetch_add(1, Ordering::AcqRel);
+                            view.tree_mode = tree;
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .into_any_element()
+    }
+}
+
+impl Render for JsonWorkspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_mounted_in(window.window_handle().window_id(), self.popout) {
+            return Empty.into_any_element();
+        }
+        let scope = super::json_jump::Scope::new(self);
+        let jump_draft = self.mount.jump.begin(scope, window);
+        let jump_receipt = self.mount_receipt();
+        let jump_host = self.mount.root_window.window_id();
+        let jump_publisher = jump_draft.clone().map(|draft| self.mount.jump.publish_draft(draft, cx, jump_receipt, jump_host, scope));
+        let mount = self.mount_receipt();
+        let escape_action = mount.clone();
+        let escape_key = mount.clone();
+        let escape_release = mount.clone();
+        let toolbar = self.render_toolbar(jump_draft.clone(), cx);
         let error = self
             .session
             .parse_error()
@@ -765,8 +904,11 @@ impl Render for JsonWorkspace {
         let tree_panel = self.tree_mode.then(|| super::json_tree::render(self, jump_draft.clone(), cx));
         div()
             .id("json-utility-pane")
+            .role(Role::Group)
+            .aria_label(TITLE)
             .key_context("JsonUtilityWindow")
             .w_full()
+            .when(!self.popout, |body| body.flex_1().min_h(px(0.0)).overflow_y_scroll())
             .flex()
             .flex_col()
             .gap_2()
@@ -799,47 +941,8 @@ impl Render for JsonWorkspace {
                     view.escape_waiting = false;
                 }
             }))
-            .child(Label::new("JSON Utility"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(buttons)
-                    .child(Button::new("json-rehost").label(if self.popout { "Dock" } else { "Pop Out" })
-                        .tab_stop(self.can_rehost()).disabled(!self.can_rehost())
-                        .on_click(cx.listener(move |view, _, _, cx| { if rehost_mount.is_current() { view.request_rehost(!view.popout, cx); } })))
-                    .child(
-                        Button::new("json-paste")
-                            .label("Paste")
-                            .tab_stop(!self.lane.active)
-                            .disabled(self.lane.active)
-                            .on_click(cx.listener(move |view, _, _, cx| { if paste_mount.is_current() { view.read_clipboard(false, cx); } })),
-                    )
-                    .child(
-                        Button::new("json-clear")
-                            .label("Clear")
-                            .tab_stop(true)
-                            .on_click(cx.listener(move |view, _, window, cx| { if clear_mount.is_current() { view.clear(window, cx); } })),
-                    )
-                    .child(
-                        Button::new("json-copy")
-                            .label("Copy Result")
-                            .tab_stop(!self.lane.active && !checking)
-                            .disabled(self.lane.active || checking)
-                            .on_click(cx.listener(move |view, _, _, cx| { if copy_mount.is_current() { view.copy(cx); } })),
-                    )
-                    .child(
-                        Button::new("json-close")
-                            .label("Close")
-                            .tab_stop(true)
-                            .on_click(cx.listener(move |view, _, window, cx| { if close_mount.is_current() { view.close(window, cx); } })),
-                    ),
-            )
-            .child(div().flex().gap_2()
-                .child(Button::new("json-view-text").label("Text").tab_stop(true).on_click(cx.listener(move |view, _, _, cx| { if !text_mount.is_current() { return; } if view.tree_mode { view.tree_epoch.fetch_add(1, Ordering::AcqRel); view.tree_mode = false; } cx.notify(); })))
-                .child(Button::new("json-view-tree").label("Tree").tab_stop(true).on_click(cx.listener(move |view, _, _, cx| { if !tree_mount.is_current() { return; } if !view.tree_mode { view.tree_epoch.fetch_add(1, Ordering::AcqRel); view.tree_mode = true; } cx.notify(); }))))
-            .when(!self.tree_mode, |this| this.child(self.mount.jump.wrap(Textarea::new(&self.input).aria_label("JSON text").tab_index(0).readonly(self.rehosting), super::json_jump::Role::Source, jump_draft.clone(), cx)))
+            .child(toolbar)
+            .when(!self.tree_mode, |body| body.child(self.render_source(jump_draft.clone(), cx)))
             .children(tree_panel)
             .children(jump_publisher)
             .children(self.checking.is_some().then(|| {
@@ -865,6 +968,7 @@ impl Render for JsonWorkspace {
             }))
             .children(self.presentation_error.as_ref().map(|message| Label::new(message.clone())))
             .children(self.geometry_error.as_ref().map(|message| Label::new(message.clone())))
+            .into_any_element()
     }
 }
 impl RootWindow {
@@ -875,19 +979,14 @@ impl RootWindow {
         let view = cx.new(|cx| JsonWorkspace::new(window, cx, root, root_window, self.restart_admission.clone(), self.root_visibility.clone(), self.native_window, JsonUtilityIntent::General, None, point(px(0.0), px(0.0)), self.search_jump_mode.fresh()));
         view.update(cx, |view, cx| view.mount_passive(cx));
         self.json_view = Some(view.clone());
+        self.sync_json_workspace_mount(cx);
         panel_stack::ensure(&mut self.panel_stack, Panel::JsonUtilityDialog);
         let popout = multi_launcher::settings::UtilityToolKey::parse("json-utility").ok().is_some_and(|key| self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout));
         if popout { view.update(cx, |view, cx| view.request_rehost_with_intent(true, true, cx)); }
     }
-    pub(super) fn scroll_to_json(&self, cx: &App) {
-        let index = self.file_search_scroll_item()
-            + usize::from(self.downloads_triage_open(cx))
-            + usize::from(self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.activity_view.as_ref().is_some_and(|view| view.read(cx).open));
-        self.root_scroll.scroll_to_top_of_item(index);
-    }
     pub(super) fn retire_json_workspace(&mut self, cx: &mut Context<Self>) {
         self.drain_json_native_geometry(cx, true);
+        self.floating_workspace.unmount(KEY);
         if let Some(view) = self.json_view.take() { view.update(cx, |view, _| view.shutdown()); }
     }
     pub(super) fn open_json_utility(
@@ -970,7 +1069,9 @@ impl RootWindow {
         });
         self.json_view = Some(view);
         panel_stack::promote(&mut self.panel_stack, Panel::JsonUtilityDialog);
-        self.scroll_to_json(cx);
+        if let Some(mount) = self.sync_json_workspace_mount(cx) {
+            self.raise_floating_workspace_window(KEY, mount, window, cx);
+        }
         cx.notify();
     }
 }
@@ -984,6 +1085,26 @@ mod tests {
         plugin::Plugin,
         plugins::json_utility::JsonUtilityPlugin,
     };
+    #[test]
+    fn json_explicit_popout_requires_current_activation_visibility_and_foreground() {
+        use super::{PopoutIntent, PopoutRequest};
+
+        let explicit = PopoutRequest {
+            activation_revision: 4,
+            intent: PopoutIntent::Explicit { visibility_revision: 7 },
+        };
+        assert!(explicit.requires_activation());
+        assert!(explicit.current(4, 7, true));
+        assert!(!explicit.current(4, 7, false));
+        assert!(!explicit.current(4, 8, true));
+        assert!(!explicit.current(5, 7, true));
+
+        let passive = PopoutRequest { intent: PopoutIntent::Passive, ..explicit };
+        assert!(!passive.requires_activation());
+        assert!(passive.current(4, 8, false));
+        assert!(!passive.current(5, 8, false));
+    }
+
     #[test]
     fn json_route_and_clipboard_receipts_are_exact() {
         let plugin = JsonUtilityPlugin;
