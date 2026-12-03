@@ -28,3 +28,7 @@ December 3, 2026, dark disposable Windows profile, candidate `4A64ABD72D24BD8755
 ## GPUI folder input and active cancellation
 
 Same Windows candidate and disposable profile as GPUI Create ZIP. [Folder draft](gpui/create-folder-draft.jpg) shows the synthetic tree staged through Add folder. [Native active write](gpui/create-active.jpg) and [cancelled draft](gpui/create-cancelled.jpg) show the active write and its cancellation at 902 × 653 physical pixels. [Retained Extract preview](gpui/extract-retained-after-create.jpg) shows the original preview after Dock and the mode switch at 1516 × 937. [Validation](../../../VALIDATION_LOG.md#zip-native-create-cancellation-and-extract-retention)
+
+## GPUI Downloads handoff
+
+The dark Windows replay shows the [attached catalog](gpui/downloads-attached.jpg), [delivery to the existing native popup](gpui/downloads-existing-popup.jpg), and [retained catalog and keyboard focus after Dock](gpui/downloads-docked.jpg). The captures include the native frame and measure 1518 × 969 attached and 902 × 652 native. [Candidate and verification](../../../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)

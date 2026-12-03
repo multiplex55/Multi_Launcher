@@ -26,7 +26,7 @@ The initial program has 27 goals. All remain on **one migration branch** with a 
 | G15 | [Calculation Pad, editors, reference, and companion windows](goals/G15-calculation-pad.md) | G00–G05 | In implementation for retained Pad editing, evaluation, Copy and checked documents |
 | G16 | [Table Utility, date/time, and conversion interfaces](goals/G16-tables-and-conversion.md) | G00–G05; G15 only for shared chart/data handoffs | Not started |
 | G17 | [Diagram Studio, visual/Mermaid editing, and child tools](goals/G17-diagram-studio.md) | G00–G05 | Not started |
-| G18 | [Screenshot editor, crop, comparison, colors, and QR](goals/G18-images-and-screenshots.md) | G00–G05; G01 native capability findings | Not started |
+| G18 | [Screenshot editor, crop, comparison, colors, and QR](goals/G18-images-and-screenshots.md) | G00–G05; G01 native capability findings | In implementation. Screenshot Editor, Image Crop and Screen Color Picker have scoped evidence. Original acceptance remains open. |
 | G19 | [MkMacro, authoring children, macro tools, and recording](goals/G19-mkmacro-and-recording.md) | G00–G05; reuse relevant G18/G22 capabilities | In implementation for MkMacro authoring and scoped Run, and Legacy Macros authoring |
 | G20 | [Radial runtime, designer, preview, and assets](goals/G20-radial-interfaces.md) | G00–G05; G01 native capability findings | Not started |
 | G21 | [Paste Sequences, gestures, and Hot Folder](goals/G21-automation-tools.md) | G00–G05; G13 clipboard contracts | In implementation for Paste Sequences and Mouse Gestures |

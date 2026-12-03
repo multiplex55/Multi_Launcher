@@ -361,7 +361,7 @@ pub fn entry_support_label(entry: &crate::archive::ArchiveEntry) -> String {
     };
     let mut details = match entry.compression() {
         EntryCompression::Stored => "Stored".to_owned(),
-        EntryCompression::Deflated => "Deflated · preview only".to_owned(),
+        EntryCompression::Deflated => "Deflated".to_owned(),
         EntryCompression::Unsupported(code) => format!("Unsupported method {code}"),
     };
     let problems = entry.problems();

@@ -1,6 +1,6 @@
 # G18 — Screenshots, image editing, comparison, color, and QR
 
-**Status: not started.** All checkpoints are not started. Use the initiative's single branch and native GPUI frontend. egui remains the no-argument default.
+**Status: in implementation.** Screenshot capture and editor, standalone Image Crop, and Screen Color Picker have scoped implementation and verification. Protected capture and clipboard checks, remaining controls and integrations, and full acceptance remain open. [P1.13–P1.15 progress](../PROGRESS.md#resume-at-p114-image-crop)
 
 ## Objective and dependencies
 
@@ -36,7 +36,7 @@ QR includes exact source text, correction-level selection, cached preview, capac
 
 ### G18-A — Establish image and capture boundaries
 
-**Status: not started.** **Owner:** G18 implementer, shared image/capture services.
+**Status: in implementation.** **Owner:** G18 implementer, shared image/capture services.
 
 **Work:** enumerate all image surfaces and callers; record reference cases; define GPUI image admission, replacement, retirement, clipboard, and capture-restoration adapters.
 
@@ -48,7 +48,7 @@ QR includes exact source text, correction-level selection, cached preview, capac
 
 ### G18-B — Recreate screenshot and crop workflows
 
-**Status: not started.** **Owner:** GPUI capture/editor adapters.
+**Status: in implementation.** **Owner:** GPUI capture/editor adapters.
 
 **Work:** implement countdown, region selection integration, markup, redaction, crop, history, destinations, errors, and settings. Connect native dialogs through the common host.
 
@@ -60,7 +60,7 @@ QR includes exact source text, correction-level selection, cached preview, capac
 
 ### G18-C — Recreate comparison, color, and QR
 
-**Status: not started.** **Owner:** GPUI utility adapters, with existing computation services authoritative.
+**Status: in implementation for Screen Color Picker.** **Owner:** GPUI utility adapters, with existing computation services authoritative.
 
 **Work:** implement all controls, failure states, textures, source editing, color results, QR correction, settings, and explicit export actions.
 

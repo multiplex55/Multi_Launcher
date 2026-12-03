@@ -24,3 +24,5 @@ GPUI now requires acknowledgement of the exact current preview before confirming
 GPUI Create uses the canonical creation session in the same retained window. The native replay staged a 14-byte source, kept an unapplied path through Pop Out/Dock, verified the applied layout and published the exact renamed member. Native folder input, active Create cancellation and Downloads Triage handoff remain open. [Validation](../VALIDATION_LOG.md#g10-p204-gpui-create-zip)
 
 Native folder input, active Create cancellation, and Extract preview retention across mode and host transitions passed using the committed Create candidate. The ZIP archive and Extract destination remained unpublished. [Validation](../VALIDATION_LOG.md#zip-native-create-cancellation-and-extract-retention)
+
+The checked Downloads Triage handoff passed native replay for attached and existing popup delivery with retained Dock and scoped keyboard focus. Both Deflated entries are labeled accurately. Preview remained explicit and the destination stayed absent. [Replay](../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)

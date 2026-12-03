@@ -25,4 +25,4 @@ Use scoped locked fast-dev checks, one focused Nextest batch and an owned Window
 
 ### ZIP archive handoff from Downloads Triage
 
-GPUI offers Extract ZIP for one observed regular ZIP and uses the retained extractor's exact-open request. Source selection and destination host ownership are checked, and the catalog opens with the profile destination or the vacant sibling suggestion. Preview and extraction still require separate actions. Native GPUI replay remains pending. [Resumption steps](../PROGRESS.md#resume-at-zip-downloads-triage-native-replay)
+GPUI offers Extract ZIP for one observed regular ZIP and uses the retained extractor's exact-open request. Windows verified the attached catalog, handoff to the same existing popup, and a retained Dock return. Preview required an explicit action and the proposed sibling remained absent. [Replay](../VALIDATION_LOG.md#g10-and-g11-checked-downloads-triage-to-zip)
