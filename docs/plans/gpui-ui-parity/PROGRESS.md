@@ -364,3 +364,7 @@ File Crop has owned Windows evidence for picker delivery, a right-handle resize,
 ### Resume at native Crop Pop Out and Dock
 
 Screenshot and Clip is wired through the shared signed rectangle worker. Owned Windows verified close-triggered cancellation and preserved file selection. Continue by rehosting the same retained Crop state through the established native Pop Out and Dock contract. Keep pending writes and capture ownership checked across transitions. A later isolated replay must confirm native rectangle acquisition, selector-local Escape and pan. [Screenshot Crop checkpoint](CHECKPOINTS.md#g18-p114-gpui-screenshot-to-crop) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+### Resume at P1.15 Screen Color Picker
+
+The current stock Crop source uses a resizable internal window for both input routes and has no separate native mode. The windowing contract requires matching the corresponding stock presentations, so the prior Crop Pop Out and Dock follow-up is removed from the active sequence. Crop remains open for successful native rectangle acquisition, selector Escape and middle-button pan. P1.15 now starts with the stock native color picker, checked launcher parking and restoration, and equivalent typed Hex, RGB and HSL results. [Crop checkpoint](CHECKPOINTS.md#g18-p114-gpui-screenshot-to-crop) · [Windowing contract](DAILY_DRIVER_WINDOWING.md) · [Color Picker criteria](gui/screen-color-picker.md)

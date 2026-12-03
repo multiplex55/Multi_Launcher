@@ -18,3 +18,5 @@ GPUI now admits files through its owned native picker and opens the attached flo
 An explicit overwrite of a disposable duplicate also passed. Confirmation identified the exact path and all 4,968 replacement pixels matched the selected source rectangle. [Overwrite evidence](../evidence/visual/image-crop/README.md#gpui-accepted-overwrite)
 
 Screenshot and Clip now uses the stock native selector and delivers the checked signed capture into the same Crop canvas. Native close-triggered cancellation preserved the loaded file and selection. Successful capture and selector-local Escape still need an owned native replay. [Validation](../VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)
+
+Stock file and screenshot Crop call the same attached, movable and resizable window. The matched reference exposed the attached window and no native presentation controls. The attached presentation is the Crop windowing target under the [windowing contract](../DAILY_DRIVER_WINDOWING.md). Middle-button pan remains open for native verification.
