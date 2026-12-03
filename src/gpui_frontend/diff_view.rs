@@ -1,0 +1,668 @@
+//! Attached Diff workspace backed by the shared text comparison model.
+use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::{
+    diff::{
+        model::{DiffWorkspace, TextViewModel},
+        text_compare::DiffRowKind,
+    },
+    plugin::Plugin,
+};
+use std::ops::Range;
+
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 440.0,
+    height: 350.0,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 2400.0,
+    height: 1600.0,
+};
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 880.0,
+    height: 610.0,
+};
+
+#[derive(Default)]
+pub(super) struct DiffOpener(multi_launcher::plugins::diff::DiffPlugin);
+
+impl Plugin for DiffOpener {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn description(&self) -> &str {
+        "Compare two text inputs"
+    }
+    fn capabilities(&self) -> &[&str] {
+        self.0.capabilities()
+    }
+    fn query_prefixes(&self) -> &[&str] {
+        self.0.query_prefixes()
+    }
+    fn search(&self, query: &str) -> Vec<Action> {
+        if query.trim().eq_ignore_ascii_case("diff") {
+            self.0
+                .search(query)
+                .into_iter()
+                .map(|mut action| {
+                    action.desc = self.description().into();
+                    action
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+pub(super) fn provider_is_current(
+    query: &str,
+    action: &Action,
+    enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>,
+) -> bool {
+    let provider = DiffOpener::default();
+    search_providers::search_routed([&provider as &dyn Plugin], query, enabled, capabilities)
+        .into_iter()
+        .any(|(_, current)| current == *action)
+}
+
+struct Comparison {
+    model: TextViewModel,
+    lines: [Vec<Range<usize>>; 2],
+    scroll: gpui_kit::UniformListScrollHandle,
+}
+
+impl Comparison {
+    fn new(model: TextViewModel) -> Self {
+        Self {
+            lines: [
+                line_ranges(model.left.source()),
+                line_ranges(model.right.source()),
+            ],
+            model,
+            scroll: gpui_kit::UniformListScrollHandle::default(),
+        }
+    }
+}
+
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut offset = 0;
+    text.split_inclusive('\n')
+        .map(|line| {
+            let start = offset;
+            offset += line.len();
+            let visible = line.strip_suffix('\n').unwrap_or(line);
+            let visible = visible.strip_suffix('\r').unwrap_or(visible);
+            start..start + visible.len()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiffOpener, line_ranges, provider_is_current};
+    use multi_launcher::plugin::Plugin;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn diff_memory_search_revalidates_the_published_action() {
+        let provider = DiffOpener::default();
+        let action = provider.search("DIFF").pop().unwrap();
+        let enabled = HashSet::from(["diff".to_owned()]);
+        assert!(provider_is_current(
+            "kind:diff diff",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "diff first.txt",
+            &action,
+            Some(&enabled),
+            None
+        ));
+        assert!(!provider_is_current(
+            "diff",
+            &action,
+            Some(&HashSet::new()),
+            None
+        ));
+        let disabled_search = HashMap::from([("diff".to_owned(), Vec::new())]);
+        assert!(!provider_is_current(
+            "diff",
+            &action,
+            Some(&enabled),
+            Some(&disabled_search)
+        ));
+        let mut stale = action;
+        stale.args = Some("other input".to_owned());
+        assert!(!provider_is_current("diff", &stale, Some(&enabled), None));
+    }
+
+    #[test]
+    fn diff_memory_rows_keep_utf8_and_blank_line_offsets() {
+        let text = "α\r\n\nβ\n";
+        let ranges = line_ranges(text);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| &text[range.clone()])
+                .collect::<Vec<_>>(),
+            ["α", "", "β"]
+        );
+        assert!(line_ranges("").is_empty());
+    }
+}
+
+pub(super) struct DiffView {
+    pub(super) mount: MountIdentity,
+    root: WeakEntity<RootWindow>,
+    running: Rc<std::cell::Cell<bool>>,
+    focus: FocusHandle,
+    pub(super) resize_focus: FocusHandle,
+    inputs: [Entity<TextareaState>; 2],
+    workspace: DiffWorkspace,
+    pending: Option<u64>,
+    comparisons: HashMap<u64, Comparison>,
+    error: Option<String>,
+}
+
+impl DiffView {
+    fn new(
+        mount: MountIdentity,
+        root: WeakEntity<RootWindow>,
+        running: Rc<std::cell::Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            mount,
+            root,
+            running,
+            focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            inputs: std::array::from_fn(|_| {
+                cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5))
+            }),
+            workspace: DiffWorkspace::default(),
+            pending: None,
+            comparisons: HashMap::new(),
+            error: None,
+        }
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_focus(window, cx) {
+            self.inputs[0].focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+
+    fn compare(&mut self, cx: &mut Context<Self>) {
+        if self.running.get() {
+            return;
+        }
+        let [left, right] = self
+            .inputs
+            .each_ref()
+            .map(|input| input.read(cx).value().to_string());
+        let (id, model) = match self.workspace.open_memory_text(left, right) {
+            Ok(comparison) => comparison,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.running.set(true);
+        self.pending = Some(id);
+        self.error = None;
+        let owner = cx.weak_entity();
+        let root = self.root.clone();
+        let running = self.running.clone();
+        cx.spawn(async move |_, cx| {
+            let mut model = model;
+            while model.recalculating {
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+                model.poll();
+            }
+            running.set(false);
+            let _ = owner.update(cx, |view, cx| {
+                if view.pending == Some(id) && view.workspace.current_view.id == id {
+                    view.pending = None;
+                    view.comparisons.insert(id, Comparison::new(model));
+                    cx.notify();
+                }
+            });
+            let _ = root.update(cx, |root, cx| {
+                if let Some(view) = &root.diff_view {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retired = self.workspace.current_view.id;
+        if !self.workspace.back() {
+            return;
+        }
+        if self.pending == Some(retired) {
+            self.pending = None;
+        }
+        self.comparisons.remove(&retired);
+        let texts = self
+            .comparisons
+            .get(&self.workspace.current_view.id)
+            .map_or(["", ""], |item| {
+                [item.model.left.source(), item.model.right.source()]
+            });
+        for (input, text) in self.inputs.iter().zip(texts) {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn render_result(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let id = self.workspace.current_view.id;
+        if self.pending == Some(id) {
+            return Some(Label::new("Comparing submitted text…").into_any_element());
+        }
+        let comparison = self.comparisons.get(&id)?;
+        let model = &comparison.model;
+        if let Some(error) = &model.comparison_error {
+            return Some(Label::new(error.clone()).into_any_element());
+        }
+        let result = model.comparison.as_ref()?;
+        let summary = if result.raw_equal {
+            "Submitted text is identical.".to_owned()
+        } else if result.equal_under_rules {
+            "Submitted text matches under the comparison rules.".to_owned()
+        } else {
+            format!(
+                "{} changed rows in submitted text",
+                result.navigation.all_difference_rows.len()
+            )
+        };
+        let owner = cx.weak_entity();
+        let rows =
+            gpui_kit::uniform_list("diff-text-rows", result.rows.len(), move |range, _, app| {
+                let Some(owner) = owner.upgrade() else {
+                    return Vec::new();
+                };
+                let Some(comparison) = owner.read(app).comparisons.get(&id) else {
+                    return Vec::new();
+                };
+                let Some(result) = &comparison.model.comparison else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|index| {
+                        let row = result.rows.get(index)?;
+                        let left = cell(
+                            "diff-result-left",
+                            comparison.model.left.source(),
+                            &comparison.lines[0],
+                            row.left,
+                        );
+                        let right = cell(
+                            "diff-result-right",
+                            comparison.model.right.source(),
+                            &comparison.lines[1],
+                            row.right,
+                        );
+                        let status = match row.kind {
+                            DiffRowKind::Equal => "",
+                            DiffRowKind::Modified => "Changed",
+                            DiffRowKind::Deleted => "Left only",
+                            DiffRowKind::Inserted => "Right only",
+                            DiffRowKind::Ignored => "Ignored",
+                        };
+                        Some(
+                            div()
+                                .id(("diff-text-row", index))
+                                .flex()
+                                .w_full()
+                                .items_center()
+                                .h(px(25.0))
+                                .gap_2()
+                                .child(div().w(px(80.0)).flex_shrink_0().child(Label::new(status)))
+                                .child(left)
+                                .child(right)
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(&comparison.scroll)
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(Label::new(summary))
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+}
+
+fn cell(
+    side: &'static str,
+    source: &str,
+    lines: &[Range<usize>],
+    index: Option<usize>,
+) -> impl IntoElement {
+    let number = index.map_or_else(String::new, |i| (i + 1).to_string());
+    let text = index
+        .and_then(|i| lines.get(i))
+        .and_then(|range| source.get(range.clone()))
+        .unwrap_or("");
+    let end = text
+        .char_indices()
+        .nth(512)
+        .map_or(text.len(), |(index, _)| index);
+    let preview = if end == text.len() {
+        text.to_owned()
+    } else {
+        format!("{}…", &text[..end])
+    };
+    div()
+        .id(side)
+        .flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap_2()
+        .child(div().w(px(42.0)).flex_shrink_0().child(Label::new(number)))
+        .child(Label::new(preview).truncate())
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let inputs = div().flex().gap_2().children(
+            ["Left text draft", "Right text draft"]
+                .into_iter()
+                .zip(&self.inputs)
+                .map(|(label, input)| {
+                    div()
+                        .id(label)
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Label::new(label).id("diff-input-label"))
+                        .child(Textarea::new(input).aria_label(label).tab_index(0))
+                }),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.0))
+            .gap_2()
+            .p_2()
+            .track_focus(&self.focus)
+            .key_context("DiffPane")
+            .child(inputs)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("diff-compare-text")
+                            .label("Compare text")
+                            .tab_stop(true)
+                            .disabled(self.running.get())
+                            .on_click(cx.listener(|view, _, _, cx| view.compare(cx))),
+                    )
+                    .child(
+                        Button::new("diff-back")
+                            .label("Back")
+                            .tab_stop(true)
+                            .disabled(self.workspace.navigation_stack.is_empty())
+                            .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
+                    ),
+            )
+            .children(self.error.clone().map(Label::new))
+            .children(
+                (self.running.get() && self.pending.is_none())
+                    .then(|| Label::new("Previous comparison is finishing.")),
+            )
+            .children(self.render_result(cx))
+    }
+}
+
+impl RootWindow {
+    #[inline(never)]
+    pub(super) fn open_diff_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || self
+                .root_window
+                .is_none_or(|root| root.window_id() != window.window_handle().window_id())
+        {
+            return;
+        }
+        let mount = if let Some(view) = &self.diff_view {
+            view.read(cx).mount
+        } else {
+            self.diff_sequence = self.diff_sequence.wrapping_add(1).max(1);
+            let mount = MountIdentity {
+                generation: self.diff_sequence,
+                session_epoch: self.diff_sequence,
+            };
+            let root = cx.weak_entity();
+            let running = self.diff_running.clone();
+            self.diff_view = Some(cx.new(|cx| DiffView::new(mount, root, running, window, cx)));
+            self.floating_workspace.mount(KEY, mount);
+            mount
+        };
+        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        cx.notify();
+    }
+
+    fn close_diff_view(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+            return;
+        }
+        self.diff_view = None;
+        self.floating_workspace.retire(KEY);
+        self.focus_focused_floating_window(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_diff_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        let Some(view) = self.diff_view.as_ref().map(|view| view.read(cx)) else {
+            return false;
+        };
+        let mount = view.mount;
+        if !view.owns_focus(window, cx)
+            || !self.floating_workspace_mount_is_current(KEY, mount, cx)
+            || window.has_active_dialog(cx)
+            || context_stack_has_primary(&window.context_stack(), "PopupMenu")
+        {
+            return false;
+        }
+        if !held {
+            self.pane_escape_latched = true;
+            self.close_diff_view(mount, window, cx);
+        }
+        true
+    }
+}
+
+pub(super) fn render_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let mount = root.diff_view.as_ref()?.read(cx).mount;
+    Some(
+        AttachedFrame {
+            root: cx.weak_entity(),
+            mount,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct AttachedFrame {
+    root: WeakEntity<RootWindow>,
+    mount: MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedFrame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                if root.floating_workspace_mount_is_current(KEY, self.mount, cx) {
+                    build_frame(root, self.mount, cx, self.metrics, self.palette)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn build_frame(
+    root: &mut RootWindow,
+    mount: MountIdentity,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let view = root.diff_view.clone()?;
+    let resize_focus = view.read(cx).resize_focus.clone();
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let workspace = &mut root.floating_workspace;
+    let fitted = workspace.fitted_rect(KEY, DEFAULT_SIZE, available)?;
+    let movement = workspace.reserve_capture(KEY, mount, PointerKind::Move)?;
+    let resize = workspace.reserve_capture(KEY, mount, PointerKind::Resize)?;
+    let title_drag = div()
+        .id("diff-title-drag")
+        .flex()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(Label::new("Diff").text_size(px(metrics.heading_text_size)));
+    let title = div()
+        .flex()
+        .flex_shrink_0()
+        .h(px(36.0))
+        .items_center()
+        .px_2()
+        .child(floating_workspace::pointer_region(
+            title_drag, movement, fitted, cx,
+        ))
+        .child(
+            Button::new("diff-close")
+                .label("×")
+                .accessibility_label("Close Diff")
+                .tab_stop(false)
+                .on_click(
+                    cx.listener(move |root, _, window, cx| root.close_diff_view(mount, window, cx)),
+                ),
+        );
+    let grip = div()
+        .id("diff-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize Diff")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .key_context("DiffPane")
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    KEY,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .child(Label::new("↘"));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(view)
+        .child(floating_workspace::pointer_region(grip, resize, fitted, cx));
+    Some(
+        floating_workspace::floating_frame(
+            "diff-floating-frame".into(),
+            "Diff",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}

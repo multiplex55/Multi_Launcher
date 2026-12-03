@@ -24,6 +24,7 @@ mod legacy_macros;
 mod file_search;
 mod folder_size;
 mod file_lock;
+mod diff_view;
 mod duplicate_finder;
 #[cfg(windows)]
 mod zip_extractor;
@@ -2766,6 +2767,9 @@ struct RootWindow {
     mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
+    diff_view: Option<Entity<diff_view::DiffView>>,
+    diff_sequence: u64,
+    diff_running: Rc<std::cell::Cell<bool>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
     #[cfg(windows)]
     zip_extractor_view: Option<Entity<zip_extractor::ZipExtractorView>>,
@@ -3766,6 +3770,7 @@ fn intercept_root_pane_escape(
     let folder_size = context_stack_has_primary(&event.context_stack, "FolderSizePane");
     let file_lock = context_stack_has_primary(&event.context_stack, "FileLockPane");
     let duplicate_finder = context_stack_has_primary(&event.context_stack, "DuplicateFinderPane");
+    let diff = context_stack_has_primary(&event.context_stack, "DiffPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
     let quick_notes = context_stack_has_primary(&event.context_stack, "QuickNotesPane")
         || context_stack_has_primary(&event.context_stack, "QuickNotesWindow");
@@ -3778,7 +3783,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !diff && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -3920,6 +3925,9 @@ fn intercept_root_pane_escape(
         if handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
         return handled;
     }
+    if diff {
+        return root.update(cx, |root, cx| root.handle_diff_escape(window, cx, receipt.held));
+    }
     if duplicate_finder {
         let view = state.duplicate_finder_view.clone();
         let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held)));
@@ -3981,6 +3989,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "FolderSizePane")
         && !context_stack_has_primary(context_stack, "FileLockPane")
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
+        && !context_stack_has_primary(context_stack, "DiffPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
         && !context_stack_has_primary(context_stack, "QuickNotesPane")
         && !context_stack_has_primary(context_stack, "QuickNotesWindow")
@@ -5984,6 +5993,7 @@ impl RootWindow {
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
+                diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
@@ -6361,6 +6371,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6402,6 +6413,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::TempfileAlias
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
+                | diff_view::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | favorites::KEY
@@ -6599,6 +6611,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
+            diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6897,6 +6910,14 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            diff_view::KEY => {
+                if let Some(view) = &self.diff_view {
+                    view.update(cx, |view, cx| match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => view.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => view.resize_focus.focus(window, cx),
+                    });
+                }
+            }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -7156,6 +7177,11 @@ impl RootWindow {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
             },
+            diff_view::KEY => Some((
+                diff_view::MIN_SIZE,
+                diff_view::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, diff_view::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => Some((
                 gesture_settings::FLOATING_MIN_SIZE,
                 gesture_settings::FLOATING_MAX_SIZE,
@@ -7280,6 +7306,7 @@ impl RootWindow {
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child(child, cx).is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
+            diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
@@ -7452,6 +7479,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::TempfileAlias
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
+            | diff_view::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | favorites::KEY
@@ -7636,6 +7664,11 @@ impl RootWindow {
             }
             Some(key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY)) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(diff_view::KEY) => {
+                if let Some(view) = &self.diff_view {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -10593,6 +10626,8 @@ impl RootWindow {
                     dashboard_editor::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "zip_extractor" {
                     zip_provider_is_current(provider, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                } else if provider == "diff" {
+                    diff_view::provider_is_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "duplicate_finder" {
                     duplicate_finder::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "MultiManager" {
@@ -11736,6 +11771,12 @@ impl RootWindow {
                 && self.enabled_capabilities.as_ref().is_none_or(|caps| caps.get("downloads_triage").is_none_or(|caps| caps.iter().any(|cap| cap == "search")))
             {
                 self.open_downloads_triage(window, cx);
+            }
+            return;
+        }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "diff") {
+            if diff_view::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
+                self.open_diff_view(window, cx);
             }
             return;
         }
@@ -15693,6 +15734,7 @@ impl Render for RootWindow {
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
+        let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
@@ -15887,6 +15929,11 @@ impl Render for RootWindow {
                     return;
                 }
                 if event.is_held && root.pane_escape_latched { window.prevent_default(); cx.stop_propagation(); return; }
+                if root.handle_diff_escape(window, cx, event.is_held) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(ticket) = root.folder_bookmark_forms.current_ticket()
                     && root.folder_bookmark_forms.owns_focus(ticket, window, cx)
                     && root.cancel_folder_bookmark_form(ticket, true, window, cx)
@@ -16132,6 +16179,7 @@ impl Render for RootWindow {
             || self.tempfile_alias.as_ref().is_some_and(|view| view.read(cx).open)
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
+            || floating_diff_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_favorites_frame.is_some()
@@ -16359,6 +16407,8 @@ impl Render for RootWindow {
             } else if key == mkmacro::CATALOG_KEY && let Some(frame) = floating_mkmacro_catalog.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::EDITOR_KEY && let Some(frame) = floating_mkmacro_action.take() {
+                workspace = workspace.child(frame);
+            } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == gesture_settings::FLOATING_KEY
                 && let Some(frame) = floating_gesture_settings_frame.take()
@@ -19121,6 +19171,9 @@ pub(crate) fn run_foundation_window(
                 file_search: None,
                 folder_size_view: None,
                 file_lock_view: None,
+                diff_view: None,
+                diff_sequence: 0,
+                diff_running: Rc::default(),
                 duplicate_finder_view: None,
                 #[cfg(windows)]
                 zip_extractor_view: None,

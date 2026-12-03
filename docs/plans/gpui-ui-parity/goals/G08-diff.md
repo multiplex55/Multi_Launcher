@@ -43,6 +43,8 @@ Locked `fast-dev` library Nextest passed seven cases in runs `a4d9d9a0-119d-4cf1
 
 For the GPUI text slice, route a checked Diff Search action to a retained floating comparison, submit both text inputs through the workspace admission, and render pending, error and aligned result rows from the existing model. Associate each receiver and child draft with its retained view. Close and Back must retire deliveries for views that no longer exist. Verify invalid drafts, comparisons with changes and empty sides, rapid replacement, and close during calculation before expanding to the file-backed Text, Binary and Folder controls. [Windowing](../DAILY_DRIVER_WINDOWING.md) · [Execution strategy](../EXECUTION_STRATEGY.md)
 
+Attached GPUI memory text now uses the existing workspace admission and model worker. Back restores the previously submitted inputs and its retained result. Editing a draft leaves the submitted result visible with explicit provenance. One root-owned pending slot survives presentation retirement until the submitted work settles, and only the original retained view can receive its result. [Windows and automated evidence](../VALIDATION_LOG.md#g08-gpui-attached-memory-text-comparison)
+
 ### B — Implement the three primary comparison surfaces
 
 **Owner:** G08 frontend implementer. Recreate text, binary, and folder views with the same information hierarchy, controls, result selection, scrolling, and keyboard navigation. Preserve legends/status distinctions and source metadata. Use bounded rendering and caches where the baseline relies on them.

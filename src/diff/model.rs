@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1924,7 +1924,18 @@ impl TextViewModel {
         if self.recalculate_at.is_some_and(|t| Instant::now() >= t) {
             self.start_compare();
         }
-        let message = self.receiver.as_ref().and_then(|rx| rx.try_recv().ok());
+        let message = match self.receiver.as_ref().map(Receiver::try_recv) {
+            Some(Ok(message)) => Some(message),
+            Some(Err(TryRecvError::Disconnected))
+                if self.recalculating && self.recalculate_at.is_none() =>
+            {
+                self.receiver = None;
+                self.recalculating = false;
+                self.comparison_error = Some("The text comparison worker stopped before returning a result.".into());
+                None
+            }
+            _ => None,
+        };
         if let Some(message) = message
             && message.stamp.matches_model(self)
         {
@@ -3173,6 +3184,29 @@ mod tests {
         assert_eq!(model.origin, TextCompareOrigin::Memory);
         assert_eq!(model.left.source(), right);
         assert_eq!(model.right.source(), left);
+    }
+
+    #[test]
+    fn memory_text_disconnect_does_not_retire_a_scheduled_comparison() {
+        let mut model = TextViewModel::new_memory(
+            "left".into(),
+            "right".into(),
+            &DiffConfigV1::default(),
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        model.receiver = Some(receiver);
+        model.schedule_compare();
+        model.recalculate_at = Some(Instant::now() + Duration::from_secs(30));
+        model.poll();
+        assert!(model.recalculating);
+        assert!(model.comparison_error.is_none());
+
+        model.recalculate_at = None;
+        model.poll();
+        assert!(!model.recalculating);
+        assert!(model.comparison_error.is_some());
     }
 
     #[test]
