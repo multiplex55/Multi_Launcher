@@ -24,6 +24,7 @@ mod convert_panel;
 pub(crate) mod coordinate_tool;
 mod cpu_list_dialog;
 pub mod crop_dialog;
+pub mod crop_screenshot;
 mod dashboard_editor_dialog;
 mod data_recovery_dialog;
 mod date_time_studio_dialog;

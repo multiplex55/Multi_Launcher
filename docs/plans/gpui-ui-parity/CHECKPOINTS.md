@@ -3470,3 +3470,7 @@ The stock native Open and Save As workflow passed with a synthetic 96 × 72 PNG 
 ### G18 P1.14 GPUI file Crop
 
 The installed Crop Search provider admits the stock file aliases. The owned picker opens a retained attached floating editor with source-coordinate selection, zoom, pan, and shared PNG/JPEG/BMP output. Safe Save As uses exclusive destination creation, and an existing destination is presented for exact-path replacement. The native fixture canceled overwrite and saved a 75 × 72 selection with exact output pixels. Sol 6.2 Low implemented the cross-component batch. The orchestrator corrected GPUI API calls, the test macro import, startup stack usage via a separate render component, and provider registration. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p114-gpui-file-crop)
+
+### G18 P1.14 GPUI Screenshot-to-Crop
+
+The stock Crop provider now admits Screenshot and Clip. Both frontends use the same native rectangle worker and signed capture validation. GPUI holds the current visibility and cancellation receipt through overlay cleanup and background capture before replacing the retained editor. No Screenshot history or clipboard effect is part of this route. Sol 6.2 Low implemented the batch and the orchestrator corrected the installed Search publication and reran the launcher tests. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)

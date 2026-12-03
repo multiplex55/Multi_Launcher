@@ -360,3 +360,7 @@ The stock reference established native Open, full-image initial fit, output nami
 ### Resume after GPUI file Crop
 
 File Crop has owned Windows evidence for picker delivery, a right-handle resize, canceled overwrite, exact Save As, and accepted replacement of a disposable duplicate. Continue P1.14 by admitting `crop:screenshot` through the stock checked rectangle overlay into the same Crop source and canvas, preserving history skip. Then complete native Crop Pop Out and Dock with the retained crop selection, zoom and pan. [Checkpoint](CHECKPOINTS.md#g18-p114-gpui-file-crop) · [Overwrite verification](VALIDATION_LOG.md#g18-p114-gpui-accepted-overwrite) · [Crop criteria](gui/image-crop-editor.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+### Resume at native Crop Pop Out and Dock
+
+Screenshot and Clip is wired through the shared signed rectangle worker. Owned Windows verified close-triggered cancellation and preserved file selection. Continue by rehosting the same retained Crop state through the established native Pop Out and Dock contract. Keep pending writes and capture ownership checked across transitions. A later isolated replay must confirm native rectangle acquisition, selector-local Escape and pan. [Screenshot Crop checkpoint](CHECKPOINTS.md#g18-p114-gpui-screenshot-to-crop) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)

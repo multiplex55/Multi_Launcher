@@ -1976,6 +1976,7 @@ enum InstalledSearchRoute {
     ScreenshotCancel,
     ScreenshotUnavailable,
     CropImage,
+    CropScreenshot,
     ClipboardHistory,
     ClipboardModify(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload),
     FavoritesBrowse,
@@ -2055,6 +2056,7 @@ fn classify_installed_search_command(
             Ok(InstalledSearchRoute::ScreenshotCancel),
         Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
         Command::Crop(multi_launcher::commands::CropCommand::Image) => Ok(InstalledSearchRoute::CropImage),
+        Command::Crop(multi_launcher::commands::CropCommand::Screenshot) => Ok(InstalledSearchRoute::CropScreenshot),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
@@ -2694,6 +2696,8 @@ struct RootWindow {
     image_crop: Option<image_crop::ImageCrop>,
     image_crop_sequence: u64,
     image_crop_busy: bool,
+    image_crop_screenshot_picker: multi_launcher::gui::crop_screenshot::CropScreenshotPicker,
+    image_crop_screenshot: Option<Arc<AtomicBool>>,
     screenshot_editor_sequence: u64,
     screenshot_countdown: screenshot_countdown::DelayedScreenshot,
     screenshot_history_limit: usize,
@@ -11823,6 +11827,7 @@ impl RootWindow {
             InstalledSearchRoute::ScreenshotCapture(_, _, _)
                 | InstalledSearchRoute::ScreenshotSchedule(_, _, _, _)
                 | InstalledSearchRoute::ScreenshotCancel
+                | InstalledSearchRoute::CropScreenshot
         );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
@@ -11944,6 +11949,9 @@ impl RootWindow {
             }
             InstalledSearchRoute::CropImage => {
                 self.launcher_search_error = self.pick_file_to_crop(operation, window, cx).err();
+            }
+            InstalledSearchRoute::CropScreenshot => {
+                self.launcher_search_error = self.pick_screenshot_to_crop(operation, window, cx).err();
             }
             InstalledSearchRoute::ClipboardHistory => { drop(operation); self.open_clipboard_history(window, cx); }
             InstalledSearchRoute::ClipboardModify(section) => { drop(operation); self.open_clipboard_modify(section, window, cx); }
@@ -14178,7 +14186,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniSave) => { self.restart_status = Some(settings_omni::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
-            Some(RootCloseBlocker::ImageCropOperation) => { self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
@@ -18647,6 +18655,8 @@ pub(crate) fn run_foundation_window(
                 image_crop: None,
                 image_crop_sequence: 0,
                 image_crop_busy: false,
+                image_crop_screenshot_picker: Default::default(),
+                image_crop_screenshot: None,
                 screenshot_editor_sequence: 0,
                 screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
                 screenshot_history_limit: screenshot_history_limit_for_root,
@@ -19295,7 +19305,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_omni::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
-                    Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }

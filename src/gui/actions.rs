@@ -440,20 +440,14 @@ impl LauncherApp {
         }
         let backend: Arc<dyn crate::mkmacro::ScreenCaptureBackend> =
             Arc::new(crate::mkmacro::WindowsScreenCaptureBackend::system());
-        let desktop = match backend.virtual_desktop() {
-            Ok(desktop) => desktop,
+        let controller = self.mkmacro_dialog.visual_overlay_controller();
+        let operation = match super::crop_screenshot::begin_selection(&controller, backend.as_ref()) {
+            Ok(operation) => operation,
             Err(error) => {
-                self.report_error_message("crop.screenshot", error.to_string());
+                self.report_error_message("crop.screenshot", error);
                 return;
             }
         };
-        let operation = self
-            .mkmacro_dialog
-            .visual_overlay_controller()
-            .begin_rectangle_pick(
-                crate::gui::mkmacro_dialog::visual_overlay::RectanglePurpose::CropScreenshot,
-                desktop,
-            );
         self.crop_screenshot_operation = Some(operation);
         self.crop_screenshot_capture = Some(backend);
     }
@@ -469,20 +463,15 @@ impl LauncherApp {
         };
         self.crop_screenshot_operation = None;
         let backend = self.crop_screenshot_capture.take();
-        match event {
-            crate::gui::mkmacro_dialog::visual_overlay::VisualOverlayEvent::RectangleConfirmed {
-                operation_id,
-                purpose:
-                    crate::gui::mkmacro_dialog::visual_overlay::RectanglePurpose::CropScreenshot,
-                rect,
-            } if operation_id == expected => {
+        match super::crop_screenshot::selected_rect(expected, event) {
+            Ok(Some(rect)) => {
                 // The confirmation event means the interactive overlay has ended;
                 // capture only after it is gone, using the exact signed desktop rect.
                 let Some(backend) = backend else {
                     self.report_error_message("crop.screenshot", "capture backend unavailable");
                     return;
                 };
-                match backend.capture_rect(rect, &|| false) {
+                match super::crop_screenshot::capture_rect(backend.as_ref(), rect, &|| false) {
                     Ok(image) => {
                         if let Err(error) = self.crop_dialog.open_screenshot(
                             image,
@@ -491,22 +480,11 @@ impl LauncherApp {
                             self.report_error_message("crop.screenshot", error.to_string());
                         }
                     }
-                    Err(error) => self.report_error_message("crop.screenshot", error.to_string()),
+                    Err(error) => self.report_error_message("crop.screenshot", error),
                 }
             }
-            crate::gui::mkmacro_dialog::visual_overlay::VisualOverlayEvent::Cancelled {
-                operation_id,
-            }
-            | crate::gui::mkmacro_dialog::visual_overlay::VisualOverlayEvent::Expired {
-                operation_id,
-            } if operation_id == expected => {}
-            crate::gui::mkmacro_dialog::visual_overlay::VisualOverlayEvent::Error {
-                operation_id,
-                error,
-            } if operation_id == expected => {
-                self.report_error_message("crop.screenshot", error.to_string());
-            }
-            _ => {}
+            Ok(None) => {}
+            Err(error) => self.report_error_message("crop.screenshot", error),
         }
     }
 

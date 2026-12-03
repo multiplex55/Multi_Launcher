@@ -11,7 +11,9 @@ use multi_launcher::image_crop::{ImageCropRect, crop_rgba};
 use std::path::{Path, PathBuf};
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ImageCrop;
-pub(super) const WAIT: &str = "Finish the Image Crop picker or save before closing Multi Launcher.";
+pub(super) const WAIT: &str =
+    "Finish the Image Crop selection, picker or save before closing Multi Launcher.";
+pub(super) const SCREENSHOT_BUSY: &str = "A screenshot crop is already active.";
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 960.0,
     height: 680.0,
@@ -391,6 +393,134 @@ impl RootWindow {
         owner.current(self, window).then_some(owner)
     }
 
+    pub(super) fn cancel_screenshot_crop(&self) {
+        if let Some(cancelled) = &self.image_crop_screenshot {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn pick_screenshot_to_crop(
+        &mut self,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.image_crop_busy
+            || self
+                .image_crop
+                .as_ref()
+                .is_some_and(|crop| crop.confirmation.is_some())
+        {
+            return Err("Finish the current Image Crop operation first.".into());
+        }
+        if self.screenshot_countdown.is_busy() {
+            return Err(screenshot_countdown::WAIT.into());
+        }
+        if multi_launcher::hotkey::launcher_invocation::exclusive_owners() != 0 {
+            return Err("Finish the current screen selection or macro operation first.".into());
+        }
+        let owner = self.crop_picker_owner(window, cx).ok_or_else(|| {
+            "Activate the launcher before selecting a screenshot to crop.".to_owned()
+        })?;
+        let mut selection = self.image_crop_screenshot_picker.begin()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.image_crop_screenshot = Some(cancelled.clone());
+        self.image_crop_busy = true;
+        if let Some(crop) = &mut self.image_crop {
+            crop.drag = None;
+        }
+
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let _permit = permit;
+            // The overlay owns foreground input while active. Use the checked
+            // launcher visibility revision for the entire selection and capture.
+            let cancelled_now = || {
+                cancelled.load(Ordering::Acquire)
+                    || admission.is_fenced()
+                    || !json_utility::native_host_current(
+                        &visibility,
+                        owner.visibility_revision,
+                        Some(owner.native),
+                        false,
+                    )
+            };
+            let selected = loop {
+                if cancelled_now() {
+                    selection.cancel();
+                }
+                if let Some(terminal) = selection.poll() {
+                    break terminal;
+                }
+                cx.background_executor()
+                    .timer(multi_launcher::gui::screenshot_countdown::NATIVE_POLL_INTERVAL)
+                    .await;
+            };
+            let result = match selected {
+                Ok(Some(region)) if !cancelled_now() => {
+                    let cancelled = cancelled.clone();
+                    let visibility = visibility.clone();
+                    let admission = admission.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let pixels = region.capture(&|| {
+                                cancelled.load(Ordering::Acquire)
+                                    || admission.is_fenced()
+                                    || !json_utility::native_host_current(
+                                        &visibility,
+                                        owner.visibility_revision,
+                                        Some(owner.native),
+                                        false,
+                                    )
+                            })?;
+                            CropSource::new(
+                                CropSourceContext::Screenshot {
+                                    default_directory:
+                                        multi_launcher::plugins::screenshot::screenshot_dir(),
+                                },
+                                pixels,
+                            )
+                        })
+                        .await
+                        .map(Some)
+                }
+                Ok(_) => Ok(None),
+                Err(error) => Err(error),
+            };
+            let _ = weak.update_in(cx, |root, window, cx| {
+                if !root
+                    .image_crop_screenshot
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &cancelled))
+                {
+                    return;
+                }
+                root.image_crop_screenshot = None;
+                root.finish_crop_operation();
+                if !cancelled_now() && owner.current(root, window) {
+                    match result {
+                        Ok(Some(source)) => root.mount_image_crop(source, window, cx),
+                        Ok(None) => {}
+                        Err(error) => root.report_crop_source_error(error),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn report_crop_source_error(&mut self, error: String) {
+        if let Some(crop) = self.image_crop.as_mut() {
+            crop.error = Some(error);
+        } else {
+            self.launcher_search_error = Some(error);
+        }
+    }
+
     pub(super) fn pick_file_to_crop(
         &mut self,
         permit: EffectPermit,
@@ -444,13 +574,7 @@ impl RootWindow {
                     if owner.current(root, window) {
                         match result {
                             Some(Ok(source)) => root.mount_image_crop(source, window, cx),
-                            Some(Err(error)) => {
-                                if let Some(crop) = root.image_crop.as_mut() {
-                                    crop.error = Some(error);
-                                } else {
-                                    root.launcher_search_error = Some(error);
-                                }
-                            }
+                            Some(Err(error)) => root.report_crop_source_error(error),
                             None => {}
                         }
                     }
@@ -1196,7 +1320,7 @@ mod tests {
         use crate::gpui_frontend::search_providers::{InstalledLauncherProviders, search_routed};
         let providers = InstalledLauncherProviders::test_without_persisted_providers();
         let enabled = std::collections::HashSet::from(["crop".to_owned()]);
-        for query in ["crop", "crop image", "crop file"] {
+        for query in ["crop image", "crop file"] {
             let actions = search_routed(providers.plugins(), query, Some(&enabled), None);
             let [(provider, action)] = actions.as_slice() else {
                 panic!("unexpected crop results for {query}");
@@ -1207,9 +1331,29 @@ mod tests {
                     .expect("stock Crop Image dispatches to the picker");
             assert_eq!(installed.route, InstalledSearchRoute::CropImage);
         }
-        assert!(
-            search_routed(providers.plugins(), "crop screenshot", Some(&enabled), None).is_empty()
-        );
+    }
+
+    #[test]
+    fn stock_screenshot_crop_aliases_route_to_the_native_selection() {
+        use crate::gpui_frontend::search_providers::{InstalledLauncherProviders, search_routed};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = std::collections::HashSet::from(["crop".to_owned()]);
+        for query in ["crop screenshot", "crop screen", "crop clip"] {
+            let actions = search_routed(providers.plugins(), query, Some(&enabled), None);
+            let [(provider, action)] = actions.as_slice() else {
+                panic!("unexpected crop results for {query}");
+            };
+            assert_eq!(provider, "crop");
+            let installed =
+                parse_installed_search_invocation(action.clone(), ActivationSource::Enter)
+                    .expect("stock Screenshot Crop dispatches to the native selection");
+            assert_eq!(installed.route, InstalledSearchRoute::CropScreenshot);
+        }
+        let actions = search_routed(providers.plugins(), "crop", Some(&enabled), None);
+        assert_eq!(actions.len(), 2);
+        for expected in ["crop:screenshot", "crop:image"] {
+            assert!(actions.iter().any(|(_, action)| action.action == expected));
+        }
     }
 
     #[test]

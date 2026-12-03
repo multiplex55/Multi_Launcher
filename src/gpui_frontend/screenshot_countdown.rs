@@ -302,6 +302,9 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.ensure_screenshot_settings_reconciled()?;
+        if self.image_crop_screenshot.is_some() {
+            return Err(super::image_crop::SCREENSHOT_BUSY.into());
+        }
         if self.screenshot_countdown.is_busy() {
             return Err(WAIT.to_owned());
         }

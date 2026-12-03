@@ -217,6 +217,9 @@ impl SharedVisualOverlayController {
     pub(super) fn new_dialog_owner() -> Self {
         Self::from_factory(Arc::new(NativeVisualOverlayService::start), true)
     }
+    pub(in crate::gui) fn new_crop_owner() -> Self {
+        Self::from_factory(Arc::new(NativeVisualOverlayService::start), false)
+    }
     /// Legacy one-shot test constructor.  Because the controller is consumed by
     /// generation one, this constructor cannot validate worker restart.
     pub fn new(controller: VisualOverlayController) -> Self {

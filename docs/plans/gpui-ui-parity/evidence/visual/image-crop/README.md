@@ -17,3 +17,7 @@ The owned stock launcher exposed `Screenshot and Clip` for `crop clip`. The rout
 ## GPUI accepted overwrite
 
 The owned GPUI launcher opened a disposable copy using `crop file`, resized it to (0, 0, 69, 72), and displayed the exact duplicate path in overwrite confirmation. After explicit acceptance, all 4,968 pixels in the replacement matched the selected source rectangle. The original reference PNG was unchanged. [Exact-path confirmation](gpui/overwrite-confirmation.jpg)
+
+## GPUI Screenshot-to-Crop cancellation
+
+Starting Screenshot and Clip disabled the existing file editor's actions. Launcher close canceled native selection, and Save As and Close Crop became available again with the original file and the 75 × 72 selection. No live rectangle pixels were selected. [Retained file Crop](gpui/screenshot-cancel-retained.jpg) · [Validation](../../../VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)

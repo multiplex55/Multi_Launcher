@@ -1416,3 +1416,9 @@ Owned GPUI SHA-256 `00A11EC4B2DF1FAE871B257B5786E23CB851F5101B20365D2B240CFFDDD3
 ## G18 P1.14 GPUI accepted overwrite
 
 The same candidate admitted the exact duplicate via the stock `crop file` alias, resized the selection to 69 × 72, displayed the duplicate's exact path, and replaced it after explicit confirmation. All 4,968 selected RGBA pixels matched. The original source kept its earlier hash, the editor retired, and the owned launcher exited 0. [Overwrite evidence](evidence/visual/image-crop/README.md#gpui-accepted-overwrite)
+
+## G18 P1.14 GPUI Screenshot-to-Crop
+
+Locked single-job `fast-dev` Nextest run `3b77453c-774e-46b3-bfff-b8d903af1ce8` passed all 22 selected tests in 4.073s after 11m 04s compilation. Coverage includes the shared controller and signed rectangle, rejected stale ID and purpose, cancellation without acquisition, exact fake pixels, history skip, and existing countdown behavior. After correcting a Search provider filter exposed in the first Windows run, final launcher rerun `a742bae3-233e-4884-bcdb-d450604f796c` passed all four Crop tests including all published aliases. `git diff --check` passed.
+
+Owned Windows candidate `DFBA3CF869EF5746D6DE72DDF13BC29253CE4F30D0696B565B957292DFC210DD` admitted Screenshot and Clip with a 75 × 72 file Crop open. The active receipt disabled Save As and Close Crop. Escape sent to the launcher did not reach the native overlay. Launcher close then canceled the pending operation, restored the controls and preserved the same file and selection. The fixture exited 0 after a second close with no history file. No real rectangle pixels were selected. [Replay](evidence/visual/image-crop/README.md#gpui-screenshot-to-crop-cancellation)

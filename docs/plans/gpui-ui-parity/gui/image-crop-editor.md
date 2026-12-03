@@ -16,3 +16,5 @@ The matched stock file fixture also verified full-selection Save As and all outp
 GPUI now admits files through its owned native picker and opens the attached floating editor. The matched Windows fixture verified right-edge resize, overwrite cancellation, retained selection, Save As and exact output pixels. Screenshot input, native Pop Out/Dock, accepted replacement and native pan verification remain open. [GPUI evidence](../evidence/visual/image-crop/README.md#gpui-file-crop)
 
 An explicit overwrite of a disposable duplicate also passed. Confirmation identified the exact path and all 4,968 replacement pixels matched the selected source rectangle. [Overwrite evidence](../evidence/visual/image-crop/README.md#gpui-accepted-overwrite)
+
+Screenshot and Clip now uses the stock native selector and delivers the checked signed capture into the same Crop canvas. Native close-triggered cancellation preserved the loaded file and selection. Successful capture and selector-local Escape still need an owned native replay. [Validation](../VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)
