@@ -310,19 +310,12 @@ impl RootWindow {
                         Panel::JsonUtilityDialog => self.json_view.clone().is_some_and(|view| {
                             self.raise_attached_json(&view, window, cx)
                         }),
-                        Panel::XmlToolkitDialog => self.xml_view.as_ref().is_some_and(|view| {
-                            view.update(cx, |view, cx| {
-                                view.focus_editor(window, cx);
-                                view.contains_focus(window, cx)
-                            })
+                        Panel::XmlToolkitDialog => self.xml_view.clone().is_some_and(|view| {
+                            self.raise_attached_xml(&view, window, cx)
                         }),
                         _ => false,
                     };
                     if exact && mount.is_current() {
-                        match panel {
-                            Panel::XmlToolkitDialog => self.scroll_to_xml(cx),
-                            _ => {}
-                        }
                         panel_stack::promote(&mut self.panel_stack, panel);
                         cx.notify();
                     }

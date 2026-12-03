@@ -1032,12 +1032,7 @@ impl RootWindow {
                 self.activity_view
                     .as_ref()
                     .is_some_and(|view| view.read(cx).open),
-            )
-            + usize::from(self.root_window.is_some_and(|root| {
-                self.xml_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).is_mounted_in(root.window_id(), false))
-            }));
+            );
         self.root_scroll.scroll_to_top_of_item(index);
     }
     pub(super) fn open_regex_tester(&mut self, window: &mut Window, cx: &mut Context<Self>) {

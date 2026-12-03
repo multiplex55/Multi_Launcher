@@ -1,9 +1,10 @@
 //! Checked native presentation for the retained XML workspace.
 use super::utility_host::{
-    ShellGeometry, retire_failed_utility_candidate, shell_geometry_mount_is_current,
+    ShellGeometry, default_popup_geometry, retire_failed_utility_candidate,
+    shell_geometry_mount_is_current,
 };
 use super::utility_mount::UtilityPopup;
-use super::xml_utility::XmlWorkspace;
+use super::xml_utility::{self, XmlWorkspace};
 use super::*;
 use multi_launcher::settings::{RememberedPresentation, UtilityToolKey};
 
@@ -168,6 +169,7 @@ impl RootWindow {
             return;
         };
         if !source.is_current()
+            || !source.matches(&workspace.read(cx).mount_receipt())
             || !workspace.read(cx).rehosting
             || workspace.read(cx).popout == popout
         {
@@ -194,6 +196,15 @@ impl RootWindow {
             store.effective_native_geometry(key)
         });
         let root_native = self.native_window;
+        if gesture.is_some_and(|gesture| !xml_rehost_source_current(gesture, &visibility, !popout))
+            || (!popout && gesture.is_none())
+        {
+            workspace.update(cx, |view, cx| {
+                view.feedback = Some("The XML Toolkit source no longer owns foreground.".into());
+                view.finish_rehost(cx);
+            });
+            return;
+        }
         cx.spawn(async move |_, cx| {
             let _permit = permit;
             if popout {
@@ -201,10 +212,16 @@ impl RootWindow {
                 let opened = cx.update(|app| {
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::centered(
-                            size(px(1120.0), px(760.0)),
+                            size(
+                                px(xml_utility::DEFAULT_SIZE.width),
+                                px(xml_utility::DEFAULT_SIZE.height),
+                            ),
                             app,
                         )),
-                        window_min_size: Some(size(px(480.0), px(340.0))),
+                        window_min_size: Some(size(
+                            px(xml_utility::MIN_SIZE.width),
+                            px(xml_utility::MIN_SIZE.height),
+                        )),
                         titlebar: Some(TitlebarOptions {
                             title: Some("XML Toolkit".into()),
                             ..Default::default()
@@ -232,7 +249,12 @@ impl RootWindow {
                                 if source_in_transfer {
                                     return false;
                                 }
-                                if view.root.upgrade().is_some_and(|root| root.read(cx).structured_pins.saved(Panel::XmlToolkitDialog)) && view.is_mounted_in(local_id, true) { return false; }
+                                if view.root.upgrade().is_some_and(|root| {
+                                    root.read(cx).structured_pins.saved(Panel::XmlToolkitDialog)
+                                }) && view.is_mounted_in(local_id, true)
+                                {
+                                    return false;
+                                }
                                 if !view.is_mounted_in(local_id, true) {
                                     return true;
                                 }
@@ -248,18 +270,36 @@ impl RootWindow {
                             .unwrap_or(true)
                         });
                         app.new(|cx| {
-                            let activation = cx.observe_window_activation(window, |shell: &mut XmlShell, window, cx| {
-                                if !window.is_window_active() {
-                                    if shell.workspace.read(cx).is_mounted_in(window.window_handle().window_id(), true) {
-                                        shell.workspace.update(cx, |view, cx| view.retire_jump(cx));
+                            let activation = cx.observe_window_activation(
+                                window,
+                                |shell: &mut XmlShell, window, cx| {
+                                    if !window.is_window_active() {
+                                        if shell
+                                            .workspace
+                                            .read(cx)
+                                            .is_mounted_in(window.window_handle().window_id(), true)
+                                        {
+                                            shell
+                                                .workspace
+                                                .update(cx, |view, cx| view.retire_jump(cx));
+                                        }
+                                    } else {
+                                        let root = shell.workspace.read(cx).root.clone();
+                                        let id = window.window_handle().window_id();
+                                        let _ = root.update(cx, |root, cx| {
+                                            root.observe_structured_pin_activation(
+                                                Panel::XmlToolkitDialog,
+                                                id,
+                                                cx,
+                                            )
+                                        });
                                     }
-                                } else {
-                                    let root = shell.workspace.read(cx).root.clone();
-                                    let id = window.window_handle().window_id();
-                                    let _ = root.update(cx, |root, cx| root.observe_structured_pin_activation(Panel::XmlToolkitDialog, id, cx));
-                                }
-                            });
-                            XmlShell { workspace: shell_workspace, _activation: activation }
+                                },
+                            );
+                            XmlShell {
+                                workspace: shell_workspace,
+                                _activation: activation,
+                            }
                         })
                     })
                 });
@@ -276,24 +316,22 @@ impl RootWindow {
                 };
                 let mounted =
                     update_kit_window_content(window, &workspace, cx, |view, window_ref, cx| {
-                        if !source.is_current()
-                            || !view.open
-                            || !view.rehosting
-                            || !view.transfer_effects_idle()
-                        {
-                            return Err("XML mount changed".to_owned());
+                        let native = checked_native_window(window_ref)?
+                            .ok_or("XML window has no checked native handle")?;
+                        let receipt =
+                            view.stage_rehost(&source, window, Some(native), window_ref, cx)?;
+                        if gesture.is_some() {
+                            view.focus_editor(window_ref, cx);
                         }
-                        let native = checked_native_window(window_ref)?;
-                        if cfg!(windows) && native.is_none() {
-                            return Err("XML window has no checked native handle".to_owned());
-                        }
-                        view.replace_mount(window, native, window_ref, cx);
-                        view.popout = true;
-                        Ok(native)
+                        Ok::<_, String>((Some(native), receipt))
                     });
-                let native = match mounted {
-                    Ok(Ok(native)) => native,
-                    _ => {
+                let (native, mounted_receipt) = match mounted {
+                    Ok(Ok(mounted)) => mounted,
+                    failed => {
+                        let message = failed
+                            .ok()
+                            .and_then(Result::err)
+                            .unwrap_or_else(|| "Could not attach XML Toolkit window.".into());
                         let candidate_native = cx
                             .update(|app| {
                                 window.update(app, |_, window, _| {
@@ -302,6 +340,11 @@ impl RootWindow {
                             })
                             .ok()
                             .flatten();
+                        let _ = workspace.update(cx, |view, cx| {
+                            view.finish_rehost(cx);
+                            view.feedback = Some(message);
+                            cx.notify();
+                        });
                         retire_failed_utility_candidate(
                             &root,
                             window,
@@ -310,19 +353,20 @@ impl RootWindow {
                             cx,
                         )
                         .await;
-                        let _ = workspace.update(cx, |view, cx| {
-                            view.finish_rehost(cx);
-                            view.feedback = Some("Could not attach XML window.".into());
-                            cx.notify();
-                        });
                         return;
                     }
                 };
-                let mounted_receipt = cx.update(|app| workspace.read(app).mount_receipt());
-                if let (Some(native), Some(geometry)) = (native, geometry) {
+                if let Some(native) = native {
                     if mounted_receipt.is_current() && native_window_is_valid(native) {
                         if let Some(target) = checked_geometry_target(native) {
-                            if let Err(error) = restore_native_window_geometry(
+                            // Hidden GPUI creation can defer the requested client bounds.
+                            let geometry = geometry.or_else(|| {
+                                native_window_metrics(target, 1.0).ok().flatten().and_then(|metrics| {
+                                    default_popup_geometry(metrics, (xml_utility::DEFAULT_SIZE.width, xml_utility::DEFAULT_SIZE.height))
+                                })
+                            });
+                            if let Some(geometry) = geometry
+                                && let Err(error) = restore_native_window_geometry(
                                 target,
                                 Some(geometry),
                                 (480, 340),
@@ -399,53 +443,36 @@ impl RootWindow {
                         true
                     })
                     .unwrap_or(false);
-                let mut displayed = false;
-                if installed {
-                    if let Some(native) = native {
-                        if mounted_receipt.is_current() && native_window_is_valid(native) {
-                            displayed = match set_native_window_visible(native, true) {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    tracing::warn!(%error, "could not show XML window");
-                                    false
-                                }
-                            };
-                            let authorized = gesture.is_some_and(|gesture| {
-                                gesture.foreground_authorized
-                                    && super::json_utility::native_host_current(
-                                        &visibility,
-                                        gesture.visibility_revision,
-                                        Some(gesture.source),
-                                        false,
-                                    )
-                                    && current_foreground_identity()
-                                        == Some(gesture.source.identity)
-                            });
-                            if displayed && authorized && mounted_receipt.is_current() {
-                                let _ = activate_native_window(native);
+                let adopted = native
+                    .filter(|native| {
+                        installed
+                            && mounted_receipt.is_current()
+                            && gesture.is_none_or(|gesture| {
+                                xml_rehost_source_current(gesture, &visibility, false)
+                            })
+                            && set_native_window_visible(*native, true).is_ok()
+                            && gesture.is_none_or(|gesture| {
+                                xml_rehost_source_current(gesture, &visibility, false)
+                                    && activate_native_window(*native).is_ok()
+                                    && current_foreground_identity() == Some(native.identity)
+                            })
+                    })
+                    .is_some_and(|native| {
+                        update_kit_window_content(window, &workspace, cx, |view, window, cx| {
+                            if checked_native_window(window).ok().flatten() != Some(native)
+                                || (gesture.is_some()
+                                    && (current_foreground_identity() != Some(native.identity)
+                                        || !view.transfer_anchor_is_focused(window)))
+                            {
+                                return false;
                             }
-                            if displayed && mounted_receipt.is_current() {
-                                let _ = update_kit_window_content(
-                                    window,
-                                    &workspace,
-                                    cx,
-                                    |view, window, cx| {
-                                        if mounted_receipt.is_current()
-                                            && view.is_mounted_in(
-                                                window.window_handle().window_id(),
-                                                true,
-                                            )
-                                        {
-                                            view.focus_editor(window, cx);
-                                        }
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                if installed && displayed && mounted_receipt.is_current() {
+                            view.commit_rehost(&mounted_receipt, window, cx).is_ok()
+                        })
+                        .unwrap_or(false)
+                    });
+                if adopted {
                     let _ = root.update(cx, |root, cx| {
+                        root.floating_workspace.unmount(xml_utility::KEY);
                         if let (Some(native), Some(key)) = (native, key) {
                             match ShellGeometry::attach(
                                 native,
@@ -492,26 +519,18 @@ impl RootWindow {
                             root.xml_popup = None;
                         }
                     });
-                    let _ = update_kit_window_content(
-                        root_window,
-                        &workspace,
-                        cx,
-                        |view, window, cx| {
-                            if mounted_receipt.is_current() {
-                                view.replace_mount(root_window, root_native, window, cx);
-                                view.popout = false;
-                                view.finish_rehost(cx);
-                                view.feedback = Some("Could not show XML Toolkit window.".into());
-                                if gesture.is_some_and(|gesture| gesture.foreground_authorized)
-                                    && root_native.is_some_and(|native| {
-                                        current_foreground_identity() == Some(native.identity)
-                                    }) {
-                                    view.focus_editor(window, cx);
-                                }
-                                cx.notify();
-                            }
-                        },
-                    );
+                    let _ = workspace.update(cx, |view, cx| {
+                        if view.rollback_rehost(&mounted_receipt) {
+                            view.finish_rehost(cx);
+                            view.feedback =
+                                Some("Could not show or adopt the XML Toolkit window.".into());
+                            cx.notify();
+                        }
+                    });
+                    let _ = root.update(cx, |root, cx| {
+                        root.sync_xml_workspace_mount(cx);
+                        cx.notify();
+                    });
                     retire_failed_utility_candidate(
                         &root,
                         window,
@@ -530,41 +549,36 @@ impl RootWindow {
                     })
                     .ok()
                     .flatten();
-                let Some((popup, popup_native)) = source_popup else {
+                let Some((popup, popup_native)) = source_popup.filter(|(popup, native)| {
+                    gesture.is_some_and(|gesture| *native == Some(gesture.source))
+                        && cx.update(|app| {
+                            workspace.read(app).is_mounted_in(popup.window_id(), true)
+                        })
+                }) else {
                     let _ = workspace.update(cx, |view, cx| view.finish_rehost(cx));
                     return;
                 };
                 let _ = root.update(cx, |root, cx| root.drain_xml_native_geometry(cx, true));
                 let mounted =
                     update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
-                        if !source.is_current()
-                            || !view.open
-                            || !view.rehosting
-                            || !view.transfer_effects_idle()
-                        {
-                            return None;
-                        }
-                        view.replace_mount(root_window, root_native, window, cx);
-                        view.popout = false;
-                        Some(view.mount_receipt())
-                    })
-                    .ok()
-                    .flatten();
-                let Some(mount) = mounted else {
-                    let _ = workspace.update(cx, |view, cx| view.finish_rehost(cx));
-                    let _ = root.update(cx, |root, cx| {
-                        if root
-                            .xml_popup
-                            .as_ref()
-                            .is_some_and(|old| old.window.window_id() == popup.window_id())
-                            && source.is_current()
-                        {
-                            root.reattach_xml_geometry(cx);
-                        }
+                        view.stage_rehost(&source, root_window, root_native, window, cx)
                     });
-                    return;
+                let mount = match mounted {
+                    Ok(Ok(mount)) => mount,
+                    failed => {
+                        let message = failed.ok().and_then(Result::err).unwrap_or_else(|| {
+                            "Could not attach XML Toolkit to the launcher.".into()
+                        });
+                        let _ = workspace.update(cx, |view, cx| {
+                            view.finish_rehost(cx);
+                            view.feedback = Some(message);
+                            cx.notify();
+                        });
+                        let _ = root.update(cx, |root, cx| root.reattach_xml_geometry(cx));
+                        return;
+                    }
                 };
-                let committed = root
+                let staged = root
                     .update(cx, |root, cx| {
                         if !root
                             .xml_popup
@@ -574,56 +588,22 @@ impl RootWindow {
                         {
                             return false;
                         }
+                        let mounted = root.sync_xml_workspace_mount(cx).is_some();
                         cx.notify();
-                        true
+                        mounted
                     })
                     .unwrap_or(false);
-                if !committed {
-                    let _ = update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                        if mount.is_current() {
-                            view.replace_mount(popup, popup_native, window, cx);
-                            view.popout = true;
-                            view.finish_rehost(cx);
-                        }
-                    });
-                    let _ = root.update(cx, |root, cx| {
-                        if root
-                            .xml_popup
-                            .as_ref()
-                            .is_some_and(|old| old.window.window_id() == popup.window_id())
-                        {
-                            root.reattach_xml_geometry(cx);
-                        }
-                    });
-                    return;
-                }
-                {
-                    let ack = gesture
-                        .and_then(|gesture| visibility.request_xml_visible(gesture, mount.clone()));
-                    let Some((ack, accepted)) = ack else {
-                        let _ =
-                            update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                                if mount.is_current() {
-                                    view.replace_mount(popup, popup_native, window, cx);
-                                    view.popout = true;
-                                    view.finish_rehost(cx);
-                                    view.feedback = Some(
-                                        "Could not show the launcher to dock XML Toolkit.".into(),
-                                    );
-                                    if popup_native.is_some_and(|native| {
-                                        current_foreground_identity() == Some(native.identity)
-                                    }) {
-                                        view.focus_editor(window, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        let _ = root.update(cx, |root, cx| root.reattach_xml_geometry(cx));
-                        return;
-                    };
+                let dispatch = staged
+                    .then(|| {
+                        gesture.and_then(|gesture| {
+                            visibility.request_xml_visible(gesture, mount.clone())
+                        })
+                    })
+                    .flatten();
+                let activated = if let Some((ack, accepted)) = dispatch {
                     ack.wait().await;
                     let revision = accepted.load(Ordering::Acquire);
-                    let accepted = revision != 0
+                    revision != 0
                         && mount.is_current()
                         && root_native.is_some_and(|native| {
                             super::json_utility::native_host_current(
@@ -632,28 +612,36 @@ impl RootWindow {
                                 Some(native),
                                 false,
                             ) && current_foreground_identity() == Some(native.identity)
-                        });
-                    if !accepted {
-                        let _ =
-                            update_kit_window_content(popup, &workspace, cx, |view, window, cx| {
-                                if mount.is_current() {
-                                    view.replace_mount(popup, popup_native, window, cx);
-                                    view.popout = true;
-                                    view.finish_rehost(cx);
-                                    view.feedback = Some(
-                                        "Could not focus the launcher to dock XML Toolkit.".into(),
-                                    );
-                                    if popup_native.is_some_and(|native| {
-                                        current_foreground_identity() == Some(native.identity)
-                                    }) {
-                                        view.focus_editor(window, cx);
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        let _ = root.update(cx, |root, cx| root.reattach_xml_geometry(cx));
-                        return;
-                    }
+                        })
+                } else {
+                    false
+                };
+                let adopted = activated
+                    && update_kit_window_content(
+                        root_window,
+                        &workspace,
+                        cx,
+                        |view, window, cx| {
+                            view.transfer_anchor_is_focused(window)
+                                && view.commit_rehost(&mount, window, cx).is_ok()
+                        },
+                    )
+                    .unwrap_or(false);
+                if !adopted {
+                    let _ = workspace.update(cx, |view, cx| {
+                        if view.rollback_rehost(&mount) {
+                            view.finish_rehost(cx);
+                            view.feedback =
+                                Some("Could not dock XML Toolkit in the launcher.".into());
+                            cx.notify();
+                        }
+                    });
+                    let _ = root.update(cx, |root, cx| {
+                        root.sync_xml_workspace_mount(cx);
+                        root.reattach_xml_geometry(cx);
+                        cx.notify();
+                    });
+                    return;
                 }
                 let _ = root.update(cx, |root, cx| {
                     if root
@@ -670,20 +658,6 @@ impl RootWindow {
                         cx.notify();
                     }
                 });
-                let retired = remove_and_wait_for_hash_window(
-                    cx,
-                    RetiringHashWindow {
-                        window: popup,
-                        native_window: popup_native,
-                    },
-                )
-                .await;
-                if retired {
-                    let _ = root.update(cx, |root, _| {
-                        root.xml_retiring
-                            .retain(|item| item.window.window_id() != popup.window_id())
-                    });
-                }
                 let _ =
                     update_kit_window_content(root_window, &workspace, cx, |view, window, cx| {
                         view.finish_rehost(cx);
@@ -698,8 +672,39 @@ impl RootWindow {
                         }
                         cx.notify();
                     });
+                let retired = remove_and_wait_for_hash_window(
+                    cx,
+                    RetiringHashWindow {
+                        window: popup,
+                        native_window: popup_native,
+                    },
+                )
+                .await;
+                if retired {
+                    let _ = root.update(cx, |root, _| {
+                        root.xml_retiring
+                            .retain(|item| item.window.window_id() != popup.window_id())
+                    });
+                }
             }
         })
         .detach();
     }
+}
+
+fn xml_rehost_source_current(
+    gesture: hash_dock::Gesture,
+    visibility: &RootVisibility,
+    native_source: bool,
+) -> bool {
+    gesture.foreground_authorized
+        && current_foreground_identity() == Some(gesture.source.identity)
+        && native_window_is_valid(gesture.source)
+        && (native_source
+            || super::json_utility::native_host_current(
+                visibility,
+                gesture.visibility_revision,
+                Some(gesture.source),
+                false,
+            ))
 }

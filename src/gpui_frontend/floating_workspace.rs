@@ -38,6 +38,7 @@ pub(super) enum FloatingWindowKey {
     Favorites,
     LegacyMacros,
     JsonUtility,
+    XmlToolkit,
     PasteSequences,
     MkMacro,
     MkMacroCatalog,

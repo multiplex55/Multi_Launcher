@@ -1,5 +1,11 @@
 //! Retained XML Source workspace and its single engine owner.
 use super::*;
+
+mod floating;
+mod transfer;
+pub(super) use floating::{DEFAULT_SIZE, KEY, MAX_SIZE, MIN_SIZE, render_frame};
+
+const TITLE: &str = "XML Toolkit";
 use multi_launcher::commands::{XmlToolkitCommand, XmlToolkitCommandHost};
 use multi_launcher::xml_toolkit_engine::{XmlFormatMode, XmlNodeDetailKind, XmlNodeId};
 use multi_launcher::xml_toolkit_session::{
@@ -154,6 +160,7 @@ pub(super) struct XmlMount {
     pub(super) input: Entity<TextareaState>,
     pub(super) jump: super::xml_jump::XmlJump,
     pub(super) focus: FocusHandle,
+    resize: FocusHandle,
     return_focus: Option<FocusHandle>,
     output_focus: FocusHandle,
     tree_focus: FocusHandle,
@@ -188,6 +195,7 @@ pub(super) struct XmlWorkspace {
     pub(super) host: XmlMount,
     source: String,
     owner: utility_mount::MountOwner,
+    transfer: Option<transfer::XmlTransfer>,
     pub(super) mount: utility_mount::MountReceipt,
     epoch: Arc<AtomicU64>,
     output_epoch: Arc<AtomicU64>,
@@ -249,6 +257,7 @@ impl XmlMount {
                   event: &InputEvent,
                   cx: &mut Context<XmlWorkspace>| {
                 if !source_receipt.is_current()
+                    || !source_receipt.matches(&this.mount)
                     || !this.open
                     || this.schema_picker
                     || this.rehosting
@@ -271,12 +280,13 @@ impl XmlMount {
             cx.new(|cx| InputState::new(window, cx).placeholder("//item[@id='example']"));
         let focus = cx.focus_handle();
         let focus_receipt = receipt.clone();
-        let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut XmlWorkspace, _, _, cx| { if focus_receipt.is_current() { view.retire_jump(cx); } });
+        let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut XmlWorkspace, _, _, cx| { if focus_receipt.is_current() && focus_receipt.matches(&view.mount) { view.retire_jump(cx); } });
         let jump = super::xml_jump::XmlJump::new(jump_controller, cx);
         Self {
             input,
             jump,
             focus,
+            resize: cx.focus_handle(),
             return_focus: None,
             output_focus: cx.focus_handle(),
             tree_focus: cx.focus_handle(),
@@ -316,6 +326,7 @@ impl XmlWorkspace {
             host,
             source: String::new(),
             owner,
+            transfer: None,
             mount,
             epoch: Arc::new(AtomicU64::new(1)),
             output_epoch: Arc::new(AtomicU64::new(1)),
@@ -608,6 +619,8 @@ impl XmlWorkspace {
         self.review_shortcut = None;
         self.review_transfer = false;
         self.owner.retire();
+        self.abandon_staged_source();
+        self.rehosting = false;
         self.tree_epoch.fetch_add(1, Ordering::AcqRel);
         self.tree.revoke_copy_authority();
         self.tree.sync(&XmlSessionSnapshot::default());
@@ -677,15 +690,16 @@ impl XmlWorkspace {
     }
     pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.root.upgrade().is_some_and(|root| root.read(cx).structured_pins.saved(Panel::XmlToolkitDialog)) { return; }
-        if self.rehosting || super::xml_schema::pane_close_blocked(self.schema_picker || self.file_write_pending) {
+        if self.native_close_blocked() || self.admission.is_fenced() || super::xml_schema::pane_close_blocked(self.schema_picker || self.file_write_pending) {
             return;
         }
-        let restore = window.is_window_active() && self.focus.contains_focused(window, cx);
+        let restore = window.is_window_active() && (self.contains_focus(window, cx) || self.resize_focused(window));
         let popout = self.popout;
         if popout { let _ = self.root.update(cx, |root, cx| root.drain_xml_native_geometry(cx, true)); }
         self.shutdown(cx);
         let _ = self.root.update(cx, |root, cx| {
             panel_stack::retire(&mut root.panel_stack, Panel::XmlToolkitDialog);
+            root.floating_workspace.unmount(KEY);
             if popout {
                 if let Some(popup) = root.xml_popup.take() {
                     let retiring = RetiringHashWindow { window: popup.window, native_window: popup.native };
@@ -876,6 +890,7 @@ impl XmlWorkspace {
                   event: &InputEvent,
                   cx: &mut Context<Self>| {
                 if !receipt.is_current()
+                    || !receipt.matches(&view.mount)
                     || !view.xpath_live()
                     || !matches!(event, InputEvent::Change)
                 {
@@ -919,13 +934,13 @@ impl XmlWorkspace {
         let a = cx.subscribe(
             &prefix,
             move |view: &mut Self, _, event: &InputEvent, cx| {
-                if a_receipt.is_current() && matches!(event, InputEvent::Change) {
+                if a_receipt.is_current() && a_receipt.matches(&view.mount) && matches!(event, InputEvent::Change) {
                     view.xpath_namespace_changed(id, cx);
                 }
             },
         );
         let b = cx.subscribe(&uri, move |view: &mut Self, _, event: &InputEvent, cx| {
-            if b_receipt.is_current() && matches!(event, InputEvent::Change) {
+            if b_receipt.is_current() && b_receipt.matches(&view.mount) && matches!(event, InputEvent::Change) {
                 view.xpath_namespace_changed(id, cx);
             }
         });
@@ -2189,32 +2204,72 @@ impl XmlWorkspace {
         cx.notify();
     }
 }
-impl Render for XmlWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scope = super::xml_jump::Scope::new(self);
-        let jump_draft = self.host.jump.begin(scope);
-        let jump_publisher = jump_draft.clone().map(|draft| self.host.jump.publish(draft, self.mount.clone(), self.host.root_window.window_id(), scope, cx));
-        let escape_mount = self.mount.clone();
-        let open_mount = self.mount.clone();
-        let save_source_mount = self.mount.clone();
-        let save_output_mount = self.mount.clone();
-        let paste_mount = self.mount.clone();
-        let copy_mount = self.mount.clone();
-        let clear_mount = self.mount.clone();
-        let close_mount = self.mount.clone();
+#[derive(Clone, Copy)]
+enum XmlToolbarAction {
+    SaveSource,
+    SaveOutput,
+    Open,
+    Paste,
+    CopySource,
+    Format(XmlFormatMode, u64),
+    CopyOutput(u64),
+    ApplyOutput(u64),
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlTab {
+    Source,
+    Output,
+    Tree,
+    XPath,
+    Validation,
+}
+
+impl XmlWorkspace {
+    #[inline(never)]
+    fn render_host_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let rehost_mount = self.mount.clone();
-        let format_mount = self.mount.clone();
-        let minify_mount = self.mount.clone();
-        let apply_mount = self.mount.clone();
-        let output_copy_mount = self.mount.clone();
-        let source_tab_mount = self.mount.clone();
-        let output_tab_mount = self.mount.clone();
-        let tree_tab_mount = self.mount.clone();
-        let xpath_tab_mount = self.mount.clone();
-        let schema_tab_mount = self.mount.clone();
+        let close_mount = self.mount.clone();
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("xml-rehost")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(!self.can_offer_rehost())
+                    .tab_stop(self.can_offer_rehost())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if rehost_mount.is_current() {
+                            view.request_inline_rehost(!view.popout, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("xml-close")
+                    .label("Close")
+                    .disabled(self.native_close_blocked())
+                    .tab_stop(!self.native_close_blocked())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if close_mount.is_current() && view.open && !view.admission.is_fenced() {
+                            view.close(window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_actions(
+        &self,
+        snapshot: Option<&XmlSessionSnapshot>,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use XmlToolbarAction::*;
+
         let source_epoch = self.epoch.load(Ordering::Acquire);
         let output_epoch = self.output_epoch.load(Ordering::Acquire);
-        let snapshot = self.current_snapshot();
         let can_open_file = self.open
             && !self.rehosting
             && self.save_review.is_none()
@@ -2222,17 +2277,283 @@ impl Render for XmlWorkspace {
             && !self.clipboard_pending
             && !self.admission.is_fenced()
             && snapshot.is_some();
-        let can_format = !self.rehosting && snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.parse == XmlParseStatus::Ready);
-        let output = snapshot
-            .as_ref()
-            .and_then(|snapshot| multi_launcher::xml_source::current_output(snapshot));
-        let can_copy = output.is_some() && self.clipboard_available();
-        let can_apply = !self.rehosting && output.is_some_and(|output| {
-            output.text.len() <= multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES
-        });
-        let output_text = match snapshot.as_ref().map(|snapshot| &snapshot.output) {
+        let can_format = !self.rehosting
+            && snapshot.is_some_and(|snapshot| snapshot.parse == XmlParseStatus::Ready);
+        let output = snapshot.and_then(multi_launcher::xml_source::current_output);
+        let clipboard_available = self.clipboard_available();
+        let can_apply = !self.rehosting
+            && output.is_some_and(|output| {
+                output.text.len() <= multi_launcher::xml_toolkit_engine::MAX_XML_INPUT_BYTES
+            });
+        let actions = [
+            (Open, "xml-open-file", "Open XML…", can_open_file),
+            (Paste, "xml-paste", "Paste Clipboard", clipboard_available),
+            (CopySource, "xml-copy", "Copy Source", clipboard_available),
+            (Clear, "xml-clear", "Clear Source", !self.rehosting),
+            (
+                CopyOutput(output_epoch),
+                "xml-copy-output",
+                "Copy Output",
+                output.is_some() && clipboard_available,
+            ),
+            (
+                Format(XmlFormatMode::Pretty, source_epoch),
+                "xml-format",
+                "Format",
+                can_format,
+            ),
+            (
+                Format(XmlFormatMode::Minify, source_epoch),
+                "xml-minify",
+                "Minify",
+                can_format,
+            ),
+            (
+                ApplyOutput(output_epoch),
+                "xml-apply-output",
+                "Apply Output to Source",
+                can_apply,
+            ),
+            (
+                SaveSource,
+                "xml-save-source",
+                "Save Source As…",
+                can_open_file,
+            ),
+            (
+                SaveOutput,
+                "xml-save-output",
+                "Save Output As…",
+                can_open_file && output.is_some(),
+            ),
+        ];
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(actions.into_iter().map(|(action, id, label, enabled)| {
+                self.render_action_button(action, id, label, enabled, jump_draft.clone(), cx)
+            }))
+            .into_any_element()
+    }
+
+    // Build and erase one Kit button at a time. In debug builds the toolbar's
+    // typed builder temporaries otherwise exhaust the nested native layout stack.
+    #[inline(never)]
+    fn render_action_button(
+        &self,
+        action: XmlToolbarAction,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mount = self.mount.clone();
+        let button = Button::new(id)
+            .label(label)
+            .small()
+            .disabled(!enabled)
+            .tab_stop(enabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() {
+                    view.run_toolbar_action(action, window, cx);
+                }
+            }));
+        if matches!(action, XmlToolbarAction::SaveSource) {
+            return self.host.jump.wrap(
+                button.track_focus(&self.host.jump.save_focus),
+                super::xml_jump::Role::Save,
+                if enabled { jump_draft } else { None },
+                cx,
+            );
+        }
+        button.into_any_element()
+    }
+
+    fn run_toolbar_action(
+        &mut self,
+        action: XmlToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            XmlToolbarAction::SaveSource => self.save_source_as(window, cx),
+            XmlToolbarAction::SaveOutput => self.save_output_as(window, cx),
+            XmlToolbarAction::Open => self.open_xml_file(window, cx),
+            XmlToolbarAction::Paste => self.clipboard(ClipboardIntent::Paste, None, None, cx),
+            XmlToolbarAction::CopySource => self.clipboard(ClipboardIntent::Source, None, None, cx),
+            XmlToolbarAction::Format(mode, epoch)
+                if self.epoch.load(Ordering::Acquire) == epoch =>
+            {
+                self.format(mode, cx);
+            }
+            XmlToolbarAction::CopyOutput(epoch)
+                if self.output_epoch.load(Ordering::Acquire) == epoch =>
+            {
+                self.clipboard(ClipboardIntent::Output, None, None, cx);
+            }
+            XmlToolbarAction::ApplyOutput(epoch)
+                if self.output_epoch.load(Ordering::Acquire) == epoch =>
+            {
+                self.apply_output(window, cx);
+            }
+            XmlToolbarAction::Clear
+                if self.open
+                    && !self.rehosting
+                    && !self.schema_picker
+                    && !self.admission.is_fenced() =>
+            {
+                self.epoch.fetch_add(1, Ordering::AcqRel);
+                self.source.clear();
+                self.feedback = None;
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.submit(cx);
+                self.focus_editor(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn render_tabs(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use XmlTab::*;
+
+        let source = self.render_tab_button(Source, "xml-tab-source", "Source", None, None, cx);
+        let output = self.render_tab_button(
+            Output,
+            "xml-tab-output",
+            "Output",
+            Some(&self.output_focus),
+            None,
+            cx,
+        );
+        let tree = self.render_tab_button(
+            Tree,
+            "xml-tab-tree",
+            "Tree",
+            Some(&self.tree_focus),
+            None,
+            cx,
+        );
+        let xpath = self.render_tab_button(
+            XPath,
+            "xml-tab-xpath",
+            "XPath",
+            Some(&self.xpath_focus),
+            jump_draft,
+            cx,
+        );
+        let validation = self.render_tab_button(
+            Validation,
+            "xml-tab-validation",
+            "Validation",
+            Some(&self.schema_focus),
+            None,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children([source, tree, xpath, validation, output])
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_tab_button(
+        &self,
+        tab: XmlTab,
+        id: &'static str,
+        label: &'static str,
+        focus: Option<&FocusHandle>,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mount = self.mount.clone();
+        let button = Button::new(id)
+            .label(label)
+            .small()
+            .disabled(self.rehosting)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() {
+                    view.select_tab(tab, window, cx);
+                }
+            }));
+        let button = match focus {
+            Some(focus) => button.track_focus(focus),
+            None => button,
+        };
+        if tab == XmlTab::XPath {
+            return self
+                .host
+                .jump
+                .wrap(button, super::xml_jump::Role::XPathTab, jump_draft, cx);
+        }
+        button.into_any_element()
+    }
+
+    fn select_tab(&mut self, tab: XmlTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open || self.rehosting || self.admission.is_fenced() || self.schema_picker {
+            return;
+        }
+        if tab != XmlTab::XPath {
+            self.xpath_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.tree_epoch.fetch_add(1, Ordering::AcqRel);
+        self.tree.revoke_copy_authority();
+        self.tree_copy_visibility = None;
+        self.tree_copy_request = None;
+        self.schema_tab = tab == XmlTab::Validation;
+        self.xpath_tab = tab == XmlTab::XPath;
+        self.tree_tab = tab == XmlTab::Tree;
+        self.output_tab = tab == XmlTab::Output;
+        self.focus_editor(window, cx);
+        if matches!(tab, XmlTab::Tree | XmlTab::XPath) {
+            self.service_current_tree(cx);
+        }
+        cx.notify();
+    }
+
+    #[inline(never)]
+    fn render_content(
+        &mut self,
+        snapshot: Option<&XmlSessionSnapshot>,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.schema_tab {
+            return super::xml_schema::render(self, cx);
+        }
+        if self.xpath_tab {
+            return super::xml_xpath::render(self, jump_draft, cx);
+        }
+        if self.tree_tab {
+            return super::xml_tree::render(self, cx);
+        }
+        if !self.output_tab {
+            let editor = Textarea::new(&self.input)
+                .disabled(self.rehosting)
+                .aria_label("XML Source")
+                .tab_index(0);
+            let editor = self.host.jump.wrap(
+                if self.popout { editor } else { editor.h_full() },
+                super::xml_jump::Role::Source,
+                jump_draft,
+                cx,
+            );
+            return if self.popout {
+                editor
+            } else {
+                div().flex_1().min_h(px(100.)).child(editor).into_any_element()
+            };
+        }
+        let output_text = match snapshot.map(|snapshot| &snapshot.output) {
             Some(XmlOutputStatus::Pending(XmlFormatMode::Pretty)) => {
                 "Formatting the current XML…".to_owned()
             }
@@ -2244,7 +2565,7 @@ impl Render for XmlWorkspace {
                 multi_launcher::xml_source::xml_error_message(error)
             ),
             Some(XmlOutputStatus::Ready(output))
-                if snapshot.as_ref().is_some_and(|snapshot| {
+                if snapshot.is_some_and(|snapshot| {
                     multi_launcher::xml_source::current_output(snapshot).is_some()
                 }) =>
             {
@@ -2262,6 +2583,69 @@ impl Render for XmlWorkspace {
             }
             _ => "Format or minify the current parsed source to create output.".to_owned(),
         };
+        div()
+            .id("xml-output-preview")
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .font_family("Consolas")
+            .child(output_text)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_save_review(&self, id: u64, cx: &mut Context<Self>) -> AnyElement {
+        let present_mount = self.mount.clone();
+        let cancel_mount = self.mount.clone();
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("xml-review-save")
+                    .label("Review replacement")
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if present_mount.is_current() {
+                            view.present_xml_save_review(id, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("xml-cancel-save")
+                    .label("Cancel Save")
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if cancel_mount.is_current() {
+                            view.cancel_xml_save(id, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for XmlWorkspace {
+    #[inline(never)]
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scope = super::xml_jump::Scope::new(self);
+        let jump_draft = self.host.jump.begin(scope);
+        let jump_publisher = jump_draft.clone().map(|draft| {
+            self.host.jump.publish(
+                draft,
+                self.mount.clone(),
+                self.host.root_window.window_id(),
+                scope,
+                cx,
+            )
+        });
+        let escape_mount = self.mount.clone();
+        let snapshot = self.current_snapshot();
+        let host_controls = self.render_host_controls(cx);
+        let actions = self.render_actions(snapshot.as_deref(), jump_draft.clone(), cx);
+        let tabs = self.render_tabs(jump_draft.clone(), cx);
+        let content = self.render_content(snapshot.as_deref(), jump_draft, cx);
+        let save_review = self
+            .save_review
+            .as_ref()
+            .filter(|_| !self.rehosting)
+            .map(|(id, _)| self.render_save_review(*id, cx));
         let status = match &self.engine {
             Engine::Starting { .. } => "Starting XML session…".to_owned(),
             Engine::Closing(_) => "Stopping XML session…".to_owned(),
@@ -2315,10 +2699,17 @@ impl Render for XmlWorkspace {
                 },
             ))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if window.default_prevented() { return; }
-                if event.keystroke.key == "w" && event.keystroke.modifiers.control
-                    && view.focus.contains_focused(window, cx) && !window.has_active_dialog(cx)
-                    && view.root.upgrade().is_some_and(|root| root.read(cx).structured_pins.saved(Panel::XmlToolkitDialog)) {
+                if window.default_prevented() {
+                    return;
+                }
+                if event.keystroke.key == "w"
+                    && event.keystroke.modifiers.control
+                    && view.focus.contains_focused(window, cx)
+                    && !window.has_active_dialog(cx)
+                    && view.root.upgrade().is_some_and(|root| {
+                        root.read(cx).structured_pins.saved(Panel::XmlToolkitDialog)
+                    })
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -2326,353 +2717,15 @@ impl Render for XmlWorkspace {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Label::new("XML Toolkit"))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("xml-tab-source")
-                            .label("Source")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if source_tab_mount.is_current()
-                                    && view.open
-                                    && !view.admission.is_fenced()
-                                    && !view.schema_picker
-                                {
-                                    view.xpath_epoch.fetch_add(1, Ordering::AcqRel);
-                                    view.schema_tab = false;
-                                    view.xpath_tab = false;
-                                    view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                                    view.tree.revoke_copy_authority();
-                                    view.tree_copy_visibility = None;
-                                    view.tree_copy_request = None;
-                                    view.tree_tab = false;
-                                    view.output_tab = false;
-                                    view.input.focus_handle(cx).focus(window, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-tab-output")
-                            .label("Output")
-                            .track_focus(&self.output_focus)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if output_tab_mount.is_current()
-                                    && view.open
-                                    && !view.admission.is_fenced()
-                                    && !view.schema_picker
-                                {
-                                    view.xpath_epoch.fetch_add(1, Ordering::AcqRel);
-                                    view.schema_tab = false;
-                                    view.xpath_tab = false;
-                                    view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                                    view.tree.revoke_copy_authority();
-                                    view.tree_copy_visibility = None;
-                                    view.tree_copy_request = None;
-                                    view.tree_tab = false;
-                                    view.output_tab = true;
-                                    view.output_focus.focus(window, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                Button::new("xml-tab-tree")
-                    .label("Tree")
-                    .track_focus(&self.tree_focus)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if tree_tab_mount.is_current()
-                            && view.open
-                            && !view.schema_picker
-                            && !view.admission.is_fenced()
-                        {
-                            view.xpath_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.tree.revoke_copy_authority();
-                            view.tree_copy_visibility = None;
-                            view.tree_copy_request = None;
-                            view.schema_tab = false;
-                            view.xpath_tab = false;
-                            view.tree_tab = true;
-                            view.output_tab = false;
-                            view.tree_focus.focus(window, cx);
-                            view.service_current_tree(cx);
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                self.host.jump.wrap(Button::new("xml-tab-xpath")
-                    .label("XPath")
-                    .track_focus(&self.xpath_focus)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if xpath_tab_mount.is_current()
-                            && view.open
-                            && !view.schema_picker
-                            && !view.admission.is_fenced()
-                        {
-                            view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.tree.revoke_copy_authority();
-                            view.tree_copy_visibility = None;
-                            view.tree_copy_request = None;
-                            view.schema_tab = false;
-                            view.xpath_tab = true;
-                            view.tree_tab = false;
-                            view.output_tab = false;
-                            view.xpath_expression.focus_handle(cx).focus(window, cx);
-                            view.service_current_tree(cx);
-                            cx.notify();
-                        }
-                    })), super::xml_jump::Role::XPathTab, jump_draft.clone(), cx),
-            )
-            .child(
-                Button::new("xml-tab-validation")
-                    .label("Validation")
-                    .track_focus(&self.schema_focus)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if schema_tab_mount.is_current()
-                            && view.open
-                            && !view.schema_picker
-                            && !view.admission.is_fenced()
-                        {
-                            view.xpath_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                            view.tree.revoke_copy_authority();
-                            view.tree_copy_visibility = None;
-                            view.tree_copy_request = None;
-                            view.schema_tab = true;
-                            view.xpath_tab = false;
-                            view.tree_tab = false;
-                            view.output_tab = false;
-                            view.schema_focus.focus(window, cx);
-                            cx.notify();
-                        }
-                    })),
-            )
-            .children(self.schema_tab.then(|| super::xml_schema::render(self, cx)))
-            .children(self.xpath_tab.then(|| super::xml_xpath::render(self, jump_draft.clone(), cx)))
-            .children(self.tree_tab.then(|| super::xml_tree::render(self, cx)))
-            .when(
-                !self.output_tab && !self.tree_tab && !self.xpath_tab && !self.schema_tab,
-                |div| {
-                    div.child(
-                        self.host.jump.wrap(Textarea::new(&self.input)
-                            .disabled(self.rehosting)
-                            .aria_label("XML Source")
-                            .tab_index(0), super::xml_jump::Role::Source, jump_draft.clone(), cx),
-                    )
-                },
-            )
-            .when(self.output_tab, |container| {
-                container.child(
-                    div()
-                        .id("xml-output-preview")
-                        .max_h(px(240.0))
-                        .overflow_y_scroll()
-                        .font_family("Consolas")
-                        .child(output_text),
-                )
+            .when(!self.popout, |body| {
+                body.flex_1().min_h(px(0.)).overflow_y_scroll().p_2()
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        self.host.jump.wrap(Button::new("xml-save-source")
-                            .label("Save Source As…")
-                            .track_focus(&self.host.jump.save_focus)
-                            .disabled(!can_open_file)
-                            .tab_stop(can_open_file)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if save_source_mount.is_current() {
-                                    view.save_source_as(window, cx);
-                                }
-                            })), super::xml_jump::Role::Save, if can_open_file { jump_draft.clone() } else { None }, cx),
-                    )
-                    .child(
-                        Button::new("xml-save-output")
-                            .label("Save Output As…")
-                            .disabled(!can_open_file || output.is_none())
-                            .tab_stop(can_open_file && output.is_some())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if save_output_mount.is_current() {
-                                    view.save_output_as(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-open-file")
-                            .label("Open XML…")
-                            .disabled(!can_open_file)
-                            .tab_stop(can_open_file)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if open_mount.is_current() {
-                                    view.open_xml_file(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-paste")
-                            .label("Paste")
-                            .disabled(!self.clipboard_available())
-                            .tab_stop(self.clipboard_available())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if paste_mount.is_current() {
-                                    view.clipboard(ClipboardIntent::Paste, None, None, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-copy")
-                            .label("Copy Source")
-                            .disabled(!self.clipboard_available())
-                            .tab_stop(self.clipboard_available())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if copy_mount.is_current() {
-                                    view.clipboard(ClipboardIntent::Source, None, None, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-format")
-                            .label("Format")
-                            .disabled(!can_format)
-                            .tab_stop(can_format)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if format_mount.is_current()
-                                    && view.epoch.load(Ordering::Acquire) == source_epoch
-                                {
-                                    view.format(XmlFormatMode::Pretty, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-minify")
-                            .label("Minify")
-                            .disabled(!can_format)
-                            .tab_stop(can_format)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if minify_mount.is_current()
-                                    && view.epoch.load(Ordering::Acquire) == source_epoch
-                                {
-                                    view.format(XmlFormatMode::Minify, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-copy-output")
-                            .label("Copy Output")
-                            .disabled(!can_copy)
-                            .tab_stop(can_copy)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if output_copy_mount.is_current()
-                                    && view.output_epoch.load(Ordering::Acquire) == output_epoch
-                                {
-                                    view.clipboard(ClipboardIntent::Output, None, None, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-apply-output")
-                            .label("Apply Output to Source")
-                            .disabled(!can_apply)
-                            .tab_stop(can_apply)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if apply_mount.is_current()
-                                    && view.output_epoch.load(Ordering::Acquire) == output_epoch
-                                {
-                                    view.apply_output(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-clear")
-                            .label("Clear")
-                            .disabled(self.rehosting)
-                            .tab_stop(!self.rehosting)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if !clear_mount.is_current()
-                                    || !view.open
-                                    || view.rehosting
-                                    || view.schema_picker
-                                    || view.admission.is_fenced()
-                                {
-                                    return;
-                                }
-                                view.epoch.fetch_add(1, Ordering::AcqRel);
-                                view.source.clear();
-                                view.feedback = None;
-                                view.input
-                                    .update(cx, |input, cx| input.set_value("", window, cx));
-                                view.submit(cx);
-                                if view.schema_tab {
-                                    view.schema_focus.focus(window, cx);
-                                } else if view.xpath_tab {
-                                    view.xpath_expression.focus_handle(cx).focus(window, cx);
-                                } else if view.tree_tab {
-                                    view.tree_focus.focus(window, cx);
-                                } else if view.output_tab {
-                                    view.output_focus.focus(window, cx);
-                                } else {
-                                    view.input.focus_handle(cx).focus(window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-rehost")
-                            .label(if self.popout { "Dock" } else { "Pop Out" })
-                            .disabled(!self.can_offer_rehost())
-                            .tab_stop(self.can_offer_rehost())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if rehost_mount.is_current() { view.request_inline_rehost(!view.popout, window, cx); }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-close")
-                            .label("Close")
-                            .disabled(self.native_close_blocked())
-                            .tab_stop(!self.native_close_blocked())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if close_mount.is_current()
-                                    && view.open
-                                    && !view.admission.is_fenced()
-                                {
-                                    view.close(window, cx);
-                                }
-                            })),
-                    ),
-            )
-            .children(self.save_review.as_ref().filter(|_| !self.rehosting).map(|(id, _)| {
-                let id = *id;
-                let present_mount = self.mount.clone();
-                let cancel_mount = self.mount.clone();
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        Button::new("xml-review-save")
-                            .label("Review replacement")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if present_mount.is_current() {
-                                    view.present_xml_save_review(id, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("xml-cancel-save")
-                            .label("Cancel Save")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if cancel_mount.is_current() {
-                                    view.cancel_xml_save(id, cx);
-                                }
-                            })),
-                    )
-            }))
+            .child(host_controls)
+            .child(actions)
             .child(div().id("xml-status").role(Role::Status).child(status))
+            .child(tabs)
+            .child(content)
+            .children(save_review)
             .children(jump_publisher)
             .children(self.feedback.as_ref().map(|text| Label::new(text.clone())))
             .children(
@@ -2680,6 +2733,7 @@ impl Render for XmlWorkspace {
                     .as_ref()
                     .map(|text| Label::new(text.clone())),
             )
+            .into_any_element()
     }
 }
 impl RootWindow {
@@ -2691,19 +2745,17 @@ impl RootWindow {
         let native = self.native_window;
         view.update(cx, |view, cx| { view.replace_mount(root_window, native, window, cx); view.open = true; view.start(cx); });
         self.xml_view = Some(view.clone());
+        self.sync_xml_workspace_mount(cx);
         panel_stack::ensure(&mut self.panel_stack, Panel::XmlToolkitDialog);
-        let popout = multi_launcher::settings::UtilityToolKey::parse("xml-toolkit").ok().map(|key| self.utility_presentations.preference(key).unwrap_or(RememberedPresentation::Popout) == RememberedPresentation::Popout).unwrap_or(true);
+        let popout = multi_launcher::settings::UtilityToolKey::parse("xml-toolkit")
+            .ok()
+            .and_then(|key| self.utility_presentations.preference(key))
+            .unwrap_or(RememberedPresentation::Popout) == RememberedPresentation::Popout;
         if popout { view.update(cx, |view, cx| view.request_rehost_with_intent(true, true, cx)); }
-    }
-    pub(super) fn scroll_to_xml(&self, cx: &App) {
-        let index = self.file_search_scroll_item()
-            + usize::from(self.downloads_triage_open(cx))
-            + usize::from(self.plugin_editor.as_ref().is_some_and(|view| view.read(cx).open))
-            + usize::from(self.activity_view.as_ref().is_some_and(|view| view.read(cx).open));
-        self.root_scroll.scroll_to_top_of_item(index);
     }
     pub(super) fn retire_xml_workspace(&mut self, cx: &mut Context<Self>) {
         self.drain_xml_native_geometry(cx, true);
+        self.floating_workspace.unmount(KEY);
         if let Some(view) = self.xml_view.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
     }
     pub(super) fn open_xml_toolkit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2759,8 +2811,8 @@ impl RootWindow {
         let was_open = view.read(cx).open;
         let root_native = self.native_window;
         let should_popout = multi_launcher::settings::UtilityToolKey::parse("xml-toolkit").ok()
-            .map(|key| self.utility_presentations.preference(key).unwrap_or(RememberedPresentation::Popout) == RememberedPresentation::Popout)
-            .unwrap_or(true);
+            .and_then(|key| self.utility_presentations.preference(key))
+            .unwrap_or(RememberedPresentation::Popout) == RememberedPresentation::Popout;
         view.update(cx, |view, cx| {
             if !view.open {
                 view.popout = false;
@@ -2770,22 +2822,9 @@ impl RootWindow {
             view.reopen(window, cx);
         });
         self.xml_view = Some(view.clone());
-        if !was_open && should_popout { view.update(cx, |view, cx| view.request_rehost(true, cx)); }
         panel_stack::promote(&mut self.panel_stack, Panel::XmlToolkitDialog);
-        let index =
-            self.file_search_scroll_item()
-                + usize::from(self.downloads_triage_open(cx))
-                + usize::from(
-                    self.plugin_editor
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).open),
-                )
-                + usize::from(
-                    self.activity_view
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).open),
-                );
-        self.root_scroll.scroll_to_top_of_item(index);
+        self.raise_attached_xml(&view, window, cx);
+        if !was_open && should_popout { view.update(cx, |view, cx| view.request_rehost(true, cx)); }
         cx.notify();
     }
 }

@@ -38,6 +38,8 @@ Open uses the checked native picker and shared bounded UTF-8 loader. Source and 
 
 ## GPUI retained host
 
+The attached editor is now a separate movable and resizable XML window. Matched Windows evidence verifies Source and XPath selection and Undo across both host directions, stock native default and default size, anchored Search, Open XML and Save Source As cancellation. Native overwrite confirmation, isolated clipboard effects and broader schema-picker verification remain open. [Paired evidence](../evidence/visual/xml-toolkit/README.md)
+
 Fresh typed Open uses the saved presentation, with Pop Out as the stock default. Dock and Pop Out retain the same engine, draft and tab state. The popup starts hidden, restores saved geometry before show and uses the shared native geometry observer. Dock requires exact launcher visibility and foreground acknowledgement before retiring its source. A rejected transfer restores the original mount. New edits and effects wait for transfer to finish, and picker and accepted write authority stay with the original mount. An open [Overwrite review](xml-toolkit-overwrite.md) moves with its frozen target and payload. Saved pins restore the editor passively, retain the workspace during pinned Close, and close the exact mount after the canonical unpin acknowledgement. Paired native geometry, foreground, close, picker, review and pin verification remain pending.
 
 ## GPUI scoped Jump
