@@ -283,7 +283,7 @@ impl FolderSizeView {
 }
 impl Drop for FolderSizeView { fn drop(&mut self) { self.session.close(); self.wake.close(); } }
 impl Render for FolderSizeView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_report();
         let snapshot = self.session.view();
         let show_report = self.root_choice.as_ref().is_some_and(|root| self.report_root.as_ref() == Some(root));
@@ -370,7 +370,7 @@ impl Render for FolderSizeView {
                     summary.reparse_entries_excluded() + summary.cloud_placeholders_excluded(), summary.issue_count())));
             }
             if let Some(error) = snapshot.error() { panel = panel.child(Label::new(format!("Scan failed: {error}"))); }
-            panel = panel.child(report::render(self, window, cx));
+            panel = panel.child(report::ReportPane::new(cx.weak_entity()));
         } else if snapshot.status() == FolderSizeSessionStatus::Idle { panel = panel.child(Label::new("Choose a folder, then select Scan.")); }
         panel
     }

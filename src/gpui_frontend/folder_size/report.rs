@@ -149,7 +149,35 @@ fn row_status(row: &multi_launcher::folder_size::report::FolderSizeRow) -> Strin
     }
 }
 
-pub(super) fn render(view: &mut FolderSizeView, window: &mut Window, cx: &mut Context<FolderSizeView>) -> AnyElement {
+/// Render the result as a separate element after the host view has finished
+/// building its controls. This keeps the combined render stack bounded.
+#[derive(IntoElement)]
+pub(super) struct ReportPane {
+    view: WeakEntity<FolderSizeView>,
+}
+
+impl ReportPane {
+    pub(super) fn new(view: WeakEntity<FolderSizeView>) -> Self {
+        Self { view }
+    }
+}
+
+impl RenderOnce for ReportPane {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.view
+            .update(app, |view, cx| {
+                if view.is_mounted_in(window.window_handle().window_id(), view.popout) {
+                    render_report(view, window, cx)
+                } else {
+                    Empty.into_any_element()
+                }
+            })
+            .unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Context<FolderSizeView>) -> AnyElement {
     let Some(receipt) = Receipt::capture(view) else {
         view.report_ui.tile_focus.clear();
         return div().child("Waiting for scan results.").into_any_element();

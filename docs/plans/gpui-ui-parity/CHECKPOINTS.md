@@ -3486,3 +3486,7 @@ The common Settings host exposes the Color Picker swatch and exact sRGBA channel
 ### G05 G15 P1.16 Inline Calculator Save on Enter
 
 The shared Settings catalog reveals the Calculator checkbox in both frontends. GPUI applies live mode changes through the Calculator owner and rejects old in-flight publication. The scoped writer preserves sibling settings. Windows verified a checked draft through Pop Out and Dock, Cancel preserving live deferred behavior, Save and reopen, and the independent Calculation Pad and ordinary conversion entries. Luna High implemented the batch. The orchestrator corrected checkbox and retained entity API calls. Tests were corrected for JSON sibling semantics and idempotent boolean acknowledgement. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g05-g15-p116-inline-calculator-save-on-enter)
+
+### G10 P2.01 Folder Size matched Windows replay
+
+Separated GPUI report rendering from the Folder Size host controls after the first native scan overflowed the standard stack. The subsequent matched fixtures verified logical byte counts, shared view navigation and native rehosting of a completed result. The attached presentation and combined layout still differ from stock. The orchestrator implemented the focused render correction. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-matched-windows-replay)
