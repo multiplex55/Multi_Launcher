@@ -1,5 +1,7 @@
 //! Retained Folder Size scanner backed by the shared session.
 mod report;
+mod floating;
+pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 mod actions;
 use super::*;
 use multi_launcher::batch_rename::ExplicitDirectoryRoot;
@@ -90,6 +92,7 @@ pub(super) struct FolderSizeView {
     menu_close_waiting: bool,
     menu_activation_guard: Option<Subscription>,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
     pub(super) choose_focus: FocusHandle,
     message: Option<String>,
 }
@@ -127,13 +130,12 @@ impl FolderSizeView {
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(), action_anchor: cx.focus_handle(),
             menu_focus: cx.focus_handle(), menu_focus_guard: None, menu_escape_waiting: false,
             menu_close_waiting: false, menu_activation_guard: Some(menu_activation_guard),
-            focus: cx.focus_handle(), choose_focus: cx.focus_handle(), message: None }
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), choose_focus: cx.focus_handle(), message: None }
     }
     pub(super) fn host_close_blocked(&self) -> bool { self.picker || self.rehosting || self.effect_pending }
     pub(super) fn busy(&self) -> bool { self.picker || self.effect_pending || self.session.view().is_busy() }
-    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool { self.open && self.focus.contains_focused(window, cx) }
-    pub(super) fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open = true; self.choose_focus.focus(window, cx); cx.notify();
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open && (self.focus.contains_focused(window, cx) || (!self.popout && self.resize_focus.is_focused(window)))
     }
     pub(super) fn shutdown(&mut self) {
         if let Some(lease) = &self.effect_lease { lease.store(false, Ordering::Release); }
@@ -146,11 +148,17 @@ impl FolderSizeView {
         if self.rehosting { return; }
         if self.popout { let _ = self.root.update(cx, |root, cx| root.drain_folder_size_geometry(cx, true)); self.shutdown(); window.remove_window(); return; }
         let owns = self.owns_focus(window, cx); let retired_focus = self.focus.clone();
+        let retired_resize_focus = self.resize_focus.clone();
         let root = self.root.clone(); let owner = cx.entity_id(); let native = self.native;
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.shutdown();
-        if owns { window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
-            let current = root.folder_size_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
+            let retired = root.folder_size_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open);
+            if retired {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                panel_stack::retire(&mut root.panel_stack, Panel::FolderSizeDialog);
+            }
+            let current = owns && retired
                 && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                 && native.is_some_and(|native| root.native_window == Some(native)
                     && current_foreground_identity() == Some(native.identity)
@@ -158,10 +166,10 @@ impl FolderSizeView {
                 && window.is_window_active() && !window.has_active_dialog(cx)
                 && root.action_sheet.is_none() && root.context_favorite_popup.is_none()
                 && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                && window.focused(cx).is_none_or(|focus| retired_focus.contains(&focus, window));
-            if current { root.query.focus_handle(cx).focus(window, cx); root.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
+                && window.focused(cx).is_none_or(|focus| retired_focus.contains(&focus, window) || focus == retired_resize_focus);
+            if current { root.focus_focused_floating_window(window, cx); }
             cx.notify();
-        }); }); }
+        }); });
         cx.notify();
     }
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
@@ -178,7 +186,7 @@ impl FolderSizeView {
     }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
-        self.focus = cx.focus_handle(); self.choose_focus = cx.focus_handle(); self.report_ui.reset_host();
+        self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle(); self.report_ui.reset_host();
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle(); self.action_anchor = cx.focus_handle();
         self.menu_focus = cx.focus_handle(); self.menu_focus_guard = None; self.menu_escape_waiting = false; self.menu_close_waiting = false;
         self.menu_activation_guard = Some(cx.observe_window_activation(window, |view, window, cx| {
@@ -325,7 +333,7 @@ impl Render for FolderSizeView {
                 if event.keystroke.key == "escape" { view.menu_escape_waiting = false; }
                 if event.keystroke.key == "w" { view.menu_close_waiting = false; }
             })).flex().flex_col().gap_2().w_full().p_3()
-            .child(Label::new("Folder Size"))
+            .when(self.popout, |panel| panel.child(Label::new("Folder Size")))
             .child(Label::new(self.root_choice.as_ref().map_or_else(|| "No folder selected".into(), |root| root.as_path().display().to_string())))
             .child(div().id("folder-size-action-anchor").track_focus(&self.action_anchor));
         let weak = cx.entity().downgrade(); let mount = self.mount.clone();
@@ -370,7 +378,11 @@ impl Render for FolderSizeView {
                     summary.reparse_entries_excluded() + summary.cloud_placeholders_excluded(), summary.issue_count())));
             }
             if let Some(error) = snapshot.error() { panel = panel.child(Label::new(format!("Scan failed: {error}"))); }
-            panel = panel.child(report::ReportPane::new(cx.weak_entity()));
+            // Dock stages the attached mount while the native window is still retiring.
+            // Build the report after that transition, from the same retained session.
+            if self.popout || !self.rehosting {
+                panel = panel.child(report::ReportPane::new(cx.weak_entity()));
+            }
         } else if snapshot.status() == FolderSizeSessionStatus::Idle { panel = panel.child(Label::new("Choose a folder, then select Scan.")); }
         panel
     }
@@ -433,8 +445,8 @@ impl RootWindow {
             self.start_inherited_folder_size_rehost(mount, origin, permit, cx);
         } else {
             let Some(root_path) = origin.folder_root() else { return; };
-            view.update(cx, |view, cx| { view.prefill(root_path.clone(), cx); view.focus_host(window, cx); });
-            self.reveal_folder_size(window, cx); cx.notify();
+            view.update(cx, |view, cx| view.prefill(root_path.clone(), cx));
+            self.raise_folder_size_workspace(window, cx); cx.notify();
         }
     }
     pub(super) fn open_folder_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -444,15 +456,14 @@ impl RootWindow {
         if self.folder_size_popup.is_some() { self.reveal_folder_size_popup(window, cx); return; }
         if let Some(existing) = &self.folder_size_view {
             if existing.read(cx).rehosting { return; }
-            if existing.read(cx).open { existing.update(cx, |view, cx| view.show(window, cx)); self.reveal_folder_size(window, cx); cx.notify(); return; }
+            if existing.read(cx).open { self.raise_folder_size_workspace(window, cx); cx.notify(); return; }
             if existing.read(cx).busy() { self.launcher_search_error = Some(WAIT.into()); cx.notify(); return; }
         }
         let root = cx.entity().downgrade(); let native = self.native_window;
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let activity = self.activity_center.clone();
         let view = cx.new(|cx| FolderSizeView::new(window, cx, root, native, visibility, admission, activity));
-        view.update(cx, |view, cx| view.show(window, cx));
-        self.folder_size_view = Some(view.clone()); self.query_history.reset(); self.reveal_folder_size(window, cx);
+        self.folder_size_view = Some(view.clone()); self.query_history.reset(); self.raise_folder_size_workspace(window, cx);
         let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("folder-size").ok().is_some_and(|key|
             self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
                 == multi_launcher::settings::RememberedPresentation::Popout);
@@ -494,13 +505,6 @@ impl RootWindow {
                 if mount.is_current() && view.is_mounted_in(window.window_handle().window_id(), true) { view.focus_host(window, cx); cx.notify(); }
             }); }
         }).detach();
-    }
-    pub(super) fn reveal_folder_size(&self, window: &Window, cx: &App) {
-        let id = window.window_handle().window_id();
-        let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open);
-        self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(id, cx)
-            + usize::from(history) + usize::from(fill));
     }
 }
 

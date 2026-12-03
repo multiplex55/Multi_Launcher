@@ -427,11 +427,6 @@ impl RootWindow {
             )
             + usize::from(self.snippet_fill.as_ref().is_some_and(|v| v.read(cx).open))
             + usize::from(
-                self.folder_size_view
-                    .as_ref()
-                    .is_some_and(|v| v.read(cx).is_mounted_in(id, false)),
-            )
-            + usize::from(
                 self.file_lock_view
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_mounted_in(id, false)),

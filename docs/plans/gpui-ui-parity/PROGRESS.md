@@ -392,3 +392,7 @@ The attached Folder Size tool now uses the shared floating workspace and opens i
 Resume P2.01 from the existing worktree edits. First isolate the Windows stack overflow observed after Dock and Alt+F4. Replay with a settled Dock and compare root close with Folder Size open, with Folder Size closed, and against the last committed binary. Require clean exit, then commit the source before starting the pointer-anchored menu and active-scan Cancel/rehost work. Verify checked Copy and Explorer in an isolated environment, then proceed to P2.02 File Lock according to the priority and maturity registers. Keep the outstanding P0 physical gates open. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-floating-report) · [Validation](VALIDATION_LOG.md#g10-p201-folder-size-floating-report) · [Visual evidence](evidence/visual/folder-size/README.md)
 
 Execution paused here for the requested fresh session. The overall parity goal remains open.
+
+### Resume at Folder Size report actions
+
+The shared floating host, side-by-side Both, native retention and keyboard close have passed focused and owned Windows replay. Continue P2.01 with the pointer-anchored report action menu and an active-scan Cancel/rehost replay. Verify checked Copy and Explorer in an isolated environment, then continue P2.02 File Lock. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-floating-report-source) · [Validation](VALIDATION_LOG.md#report-keyboard-dispatch-isolation)

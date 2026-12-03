@@ -5890,6 +5890,8 @@ impl RootWindow {
                     .paste_sequences.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_search::FLOATING_KEY => self
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                folder_size::FLOATING_KEY => self
+                    .folder_size_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 mkmacro::FLOATING_KEY => self
                     .mkmacro.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 legacy_macros::KEY => self
@@ -6227,6 +6229,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                folder_size::FLOATING_KEY => {
+                    if let Some(view) = &self.folder_size_view {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 mkmacro::FLOATING_KEY => {
                     if let Some(view) = &self.mkmacro {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6308,6 +6315,7 @@ impl RootWindow {
                 | favorites::KEY
                 | paste_sequences::FLOATING_KEY
                 | file_search::FLOATING_KEY
+                | folder_size::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
                 | legacy_macros::KEY
                 | json_utility::KEY
@@ -6428,6 +6436,11 @@ impl RootWindow {
             }
             file_search::FLOATING_KEY => {
                 if let Some(view) = &self.file_search {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            folder_size::FLOATING_KEY => {
+                if let Some(view) = &self.folder_size_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6718,6 +6731,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            folder_size::FLOATING_KEY => {
+                if let Some(view) = &self.folder_size_view {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             mkmacro::FLOATING_KEY => {
                 if let Some(view) = &self.mkmacro {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -6962,6 +6980,11 @@ impl RootWindow {
                 file_search::FLOATING_MAX_SIZE,
                 self.floating_workspace.preferred_size(key, file_search::FLOATING_DEFAULT_SIZE),
             )),
+            folder_size::FLOATING_KEY => Some((
+                folder_size::MIN_SIZE,
+                folder_size::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, folder_size::DEFAULT_SIZE),
+            )),
             mkmacro::FLOATING_KEY => Some((
                 mkmacro::MIN_SIZE,
                 mkmacro::MAX_SIZE,
@@ -7093,6 +7116,8 @@ impl RootWindow {
                 .paste_sequences.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search::FLOATING_KEY => self
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            folder_size::FLOATING_KEY => self
+                .folder_size_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             mkmacro::FLOATING_KEY => self
                 .mkmacro.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             legacy_macros::KEY => self
@@ -7144,6 +7169,7 @@ impl RootWindow {
                 favorites::KEY => self.save_favorites_attached_size(preferred, cx),
                 paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
+                folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
                 mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(preferred, cx),
                 legacy_macros::KEY => self.save_legacy_macros_attached_size(preferred, cx),
                 json_utility::KEY => self.save_json_attached_size(preferred, cx),
@@ -7225,6 +7251,7 @@ impl RootWindow {
                         favorites::KEY => self.save_favorites_attached_size(size, cx),
                         paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
+                        folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
                         mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(size, cx),
                         legacy_macros::KEY => self.save_legacy_macros_attached_size(size, cx),
                         json_utility::KEY => self.save_json_attached_size(size, cx),
@@ -7273,6 +7300,7 @@ impl RootWindow {
             | favorites::KEY
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
+            | folder_size::FLOATING_KEY
             | mkmacro::FLOATING_KEY
             | legacy_macros::KEY
             | json_utility::KEY
@@ -7396,6 +7424,11 @@ impl RootWindow {
             }
             Some(file_search::FLOATING_KEY) => {
                 if let Some(view) = &self.file_search {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(folder_size::FLOATING_KEY) => {
+                if let Some(view) = &self.folder_size_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -15359,6 +15392,7 @@ impl Render for RootWindow {
         let floating_dashboard_editor_frame = dashboard_editor::render_current_frame(self, window, cx, metrics, palette);
         let floating_paste_sequences_frame = paste_sequences::render_current_frame(self, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
+        let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
         let floating_mkmacro_frame = mkmacro::render_current_frame(self, cx, metrics, palette);
         let floating_legacy_macros = legacy_macros::render_frame(self, cx, metrics, palette);
         let floating_json = json_utility::render_frame(self, cx, metrics, palette);
@@ -15786,9 +15820,6 @@ impl Render for RootWindow {
         if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.folder_size_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.file_lock_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15823,6 +15854,7 @@ impl Render for RootWindow {
             || floating_favorites_frame.is_some()
             || floating_paste_sequences_frame.is_some()
             || floating_file_search_frame.is_some()
+            || floating_folder_size.is_some()
             || floating_mkmacro_frame.is_some()
             || floating_legacy_macros.is_some()
             || floating_json.is_some()
@@ -16008,6 +16040,8 @@ impl Render for RootWindow {
             } else if key == file_search::FLOATING_KEY
                 && let Some(frame) = floating_file_search_frame.take()
             {
+                workspace = workspace.child(frame);
+            } else if key == folder_size::FLOATING_KEY && let Some(frame) = floating_folder_size.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::FLOATING_KEY
                 && let Some(frame) = floating_mkmacro_frame.take()
@@ -20325,7 +20359,7 @@ pub(crate) fn run_foundation_window(
                                     root.reveal_file_lock(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
                                 } else if let Some(view) = folder_size_view {
-                                    root.reveal_folder_size(window, cx);
+                                    root.raise_folder_size_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
                                 } else if let (Some(view), Some(receipt)) = (paste_sequences_view, paste_sequences_receipt) {
                                     let kind = utility_mount::UtilityKind::PasteSequences;

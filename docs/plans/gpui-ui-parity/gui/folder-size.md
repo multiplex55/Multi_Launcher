@@ -23,3 +23,5 @@ The matched Windows run verified idle folder choice, recursive and nonrecursive 
 The attached Folder Size tool now uses the shared floating workspace and opens in front of File Search. Both presents the table and treemap side by side at sufficient width and stacks them at compact widths. Native Dock stages the retained session before constructing the attached report, avoiding a Windows main-thread stack overflow observed in two intermediate candidates. The corrected native candidate preserved the 5-byte report and both outputs across Pop Out and Dock with File Search still open. [Validation](../VALIDATION_LOG.md#g10-p201-folder-size-floating-report) · [Visual evidence](../evidence/visual/folder-size/README.md)
 
 Pending acceptance includes clean root exit after Dock, active-scan Cancel/rehost, pointer-anchored report actions and isolated checks of Copy and Explorer.
+
+The fixed-height virtual table passed Windows Tab and Alt+F4 after a completed Both report was docked. [Keyboard validation](../VALIDATION_LOG.md#report-keyboard-dispatch-isolation)

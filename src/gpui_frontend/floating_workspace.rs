@@ -47,6 +47,7 @@ pub(super) enum FloatingWindowKey {
     MkMacroCatalog,
     MkMacroActionEditor,
     FileSearch,
+    FolderSize,
     FilePreview,
     TimerFinished,
 }
