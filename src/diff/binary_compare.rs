@@ -1,17 +1,26 @@
 //! File-backed, block-oriented binary comparison.
 use crate::diff::model::{BinaryCompareState, validated_splitter};
+use crate::diff::source::CheckedSource;
 use crate::diff::text_compare::NavigationDirection;
+use crate::diff::worker::CancellationToken;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const COMPARISON_BLOCK_SIZE: usize = 64 * 1024;
+pub const MAX_BINARY_PAGE_ROWS: usize = 128;
+
+#[derive(Debug)]
+enum BinaryFile {
+    Read(File),
+    Checked(CheckedSource),
+}
 
 #[derive(Debug)]
 pub struct BinaryDocument {
     pub path: Option<PathBuf>,
     pub len: u64,
-    file: Option<File>,
+    file: Option<BinaryFile>,
     memory: Option<Vec<u8>>,
 }
 impl BinaryDocument {
@@ -26,7 +35,7 @@ impl BinaryDocument {
                 Ok(Self {
                     path: Some(path.to_owned()),
                     len,
-                    file: Some(file),
+                    file: Some(BinaryFile::Read(file)),
                     memory: None,
                 })
             }
@@ -38,18 +47,43 @@ impl BinaryDocument {
             }),
         }
     }
+
+    fn from_checked(source: Option<CheckedSource>) -> Self {
+        Self {
+            path: source.as_ref().map(|source| source.path().to_owned()),
+            len: source.as_ref().map_or(0, |source| source.metadata().len()),
+            file: source.map(BinaryFile::Checked),
+            memory: None,
+        }
+    }
+
+    fn check_source(&self) -> Result<(), String> {
+        if let Some(BinaryFile::Checked(source)) = &self.file {
+            source
+                .recheck()
+                .map_err(|error| format!("{}: {error}", source.path().display()))?;
+        }
+        Ok(())
+    }
+
     pub fn read_at(&mut self, offset: u64, limit: usize) -> Result<Vec<u8>, String> {
         if let Some(bytes) = &self.memory {
             let start = (offset as usize).min(bytes.len());
             let end = start.saturating_add(limit).min(bytes.len());
             return Ok(bytes[start..end].to_vec());
         }
-        let Some(file) = &mut self.file else {
-            return Ok(vec![]);
+        let file = match &mut self.file {
+            Some(BinaryFile::Read(file)) => file,
+            Some(BinaryFile::Checked(source)) => source.file_mut(),
+            None => return Ok(vec![]),
         };
+        let count = (limit as u64).min(self.len.saturating_sub(offset)) as usize;
+        if count == 0 {
+            return Ok(vec![]);
+        }
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        let mut out = vec![0; limit.min(self.len.saturating_sub(offset) as usize)];
+        let mut out = vec![0; count];
         file.read_exact(&mut out).map_err(|e| e.to_string())?;
         Ok(out)
     }
@@ -96,11 +130,21 @@ pub struct BinaryDifferenceIndex {
 
 impl BinaryDifferenceIndex {
     pub fn build(left: &mut BinaryDocument, right: &mut BinaryDocument) -> Result<Self, String> {
+        Self::build_cancellable(left, right, &CancellationToken::default())
+    }
+
+    fn build_cancellable(
+        left: &mut BinaryDocument,
+        right: &mut BinaryDocument,
+        token: &CancellationToken,
+    ) -> Result<Self, String> {
+        checkpoint(token)?;
         let total = left.len.max(right.len);
         let mut ranges = Vec::<BinaryDiffRange>::new();
         let mut offset = 0u64;
         while offset < total {
-            let count = COMPARISON_BLOCK_SIZE.min((total - offset) as usize);
+            checkpoint(token)?;
+            let count = (COMPARISON_BLOCK_SIZE as u64).min(total - offset) as usize;
             let l = left.read_at(offset, count)?;
             let r = right.read_at(offset, count)?;
             let mut i = 0;
@@ -129,13 +173,22 @@ impl BinaryDifferenceIndex {
             }
             offset += count as u64;
         }
+        checkpoint(token)?;
         Ok(Self { ranges })
     }
     pub fn contains(&self, offset: u64) -> bool {
-        self.ranges
-            .iter()
-            .any(|r| offset >= r.start && offset < r.start + r.left_len.max(r.right_len))
+        let index = self.ranges.partition_point(|range| range.start <= offset);
+        index.checked_sub(1).is_some_and(|index| {
+            let range = &self.ranges[index];
+            offset - range.start < range.left_len.max(range.right_len)
+        })
     }
+}
+
+fn checkpoint(token: &CancellationToken) -> Result<(), String> {
+    token
+        .checkpoint()
+        .map_err(|_| "Binary comparison canceled.".into())
 }
 
 #[derive(Debug)]
@@ -172,7 +225,51 @@ impl BinaryViewModel {
         let mut left = BinaryDocument::open(state.left.as_deref())?;
         let mut right = BinaryDocument::open(state.right.as_deref())?;
         let differences = BinaryDifferenceIndex::build(&mut left, &mut right)?;
-        Ok(Self {
+        Ok(Self::from_documents(left, right, differences, splitter))
+    }
+
+    pub fn load_checked(
+        state: &BinaryCompareState,
+        splitter: f32,
+        token: &CancellationToken,
+    ) -> Result<Self, String> {
+        checkpoint(token)?;
+        let open = |path: Option<&Path>| {
+            path.map(|path| {
+                CheckedSource::open(path).map_err(|error| format!("{}: {error}", path.display()))
+            })
+            .transpose()
+        };
+        Self::from_checked_sources(
+            open(state.left.as_deref())?,
+            open(state.right.as_deref())?,
+            splitter,
+            token,
+        )
+    }
+
+    pub(super) fn from_checked_sources(
+        left: Option<CheckedSource>,
+        right: Option<CheckedSource>,
+        splitter: f32,
+        token: &CancellationToken,
+    ) -> Result<Self, String> {
+        let mut left = BinaryDocument::from_checked(left);
+        let mut right = BinaryDocument::from_checked(right);
+        let differences = BinaryDifferenceIndex::build_cancellable(&mut left, &mut right, token)?;
+        left.check_source()?;
+        right.check_source()?;
+        checkpoint(token)?;
+        Ok(Self::from_documents(left, right, differences, splitter))
+    }
+
+    fn from_documents(
+        left: BinaryDocument,
+        right: BinaryDocument,
+        differences: BinaryDifferenceIndex,
+        splitter: f32,
+    ) -> Self {
+        Self {
             left,
             right,
             differences,
@@ -183,7 +280,7 @@ impl BinaryViewModel {
             pending_scroll_offset: None,
             generation: 1,
             stale: false,
-        })
+        }
     }
     /// Reopens both files and atomically publishes a completely rebuilt index.
     pub fn refresh_external(&mut self, state: &BinaryCompareState) -> Result<(), String> {
@@ -221,6 +318,57 @@ impl BinaryViewModel {
             self.bytes_per_row,
             &self.differences,
         ))
+    }
+
+    pub fn row_count(&self) -> u64 {
+        self.left
+            .len
+            .max(self.right.len)
+            .div_ceil(self.bytes_per_row as u64)
+    }
+
+    /// Reads a bounded, contiguous window from the held binary sources.
+    pub fn read_page(
+        &mut self,
+        first_row: u64,
+        count: usize,
+        token: &CancellationToken,
+    ) -> Result<Vec<BinaryRow>, String> {
+        checkpoint(token)?;
+        let count = (count.min(MAX_BINARY_PAGE_ROWS) as u64)
+            .min(self.row_count().saturating_sub(first_row)) as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let width = self.bytes_per_row;
+        let offset = first_row * width as u64;
+        self.left.check_source()?;
+        self.right.check_source()?;
+        let left = self.left.read_at(offset, count * width)?;
+        let right = self.right.read_at(offset, count * width)?;
+        self.left.check_source()?;
+        self.right.check_source()?;
+        checkpoint(token)?;
+        Ok((0..count)
+            .map(|row| {
+                let start = row * width;
+                let slice = |side: &[u8]| {
+                    side.get(start..)
+                        .unwrap_or_default()
+                        .iter()
+                        .take(width)
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                BinaryRow::new(
+                    offset + start as u64,
+                    slice(&left),
+                    slice(&right),
+                    width,
+                    &self.differences,
+                )
+            })
+            .collect())
     }
 }
 

@@ -70,6 +70,7 @@ pub mod model;
 pub mod persistence;
 pub mod query;
 pub mod settings;
+mod source;
 pub mod syntax;
 pub mod text_compare;
 pub mod text_export;

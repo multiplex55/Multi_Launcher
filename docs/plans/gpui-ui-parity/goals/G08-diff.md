@@ -47,6 +47,8 @@ Attached GPUI memory text now uses the existing workspace admission and model wo
 
 File-backed Text now uses the same attached workspace. Search parses the visible payload before any filesystem access, and the background loader prepares the ordered pair and reads from held handles before starting comparison. A failed replacement leaves the accepted result visible. [Windows and automated evidence](../VALIDATION_LOG.md#g08-gpui-checked-file-backed-text-comparison)
 
+Attached Binary classifies and indexes the ordered pair through the same held handles. Its joint viewport fetches bounded pages off-thread and renders both offsets, hex and ASCII. The existing model drives First, Previous, Next and Last. Windows replay verified off-page navigation, a missing byte and wraparound. [Binary evidence](../VALIDATION_LOG.md#g08-gpui-checked-binary-comparison-and-paging)
+
 ### B — Implement the three primary comparison surfaces
 
 **Owner:** G08 frontend implementer. Recreate text, binary, and folder views with the same information hierarchy, controls, result selection, scrolling, and keyboard navigation. Preserve legends/status distinctions and source metadata. Use bounded rendering and caches where the baseline relies on them.

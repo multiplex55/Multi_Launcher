@@ -3576,3 +3576,7 @@ The coordinator implemented the attached memory Text workspace over the canonica
 ## G08 P2.05 checked file-backed Text
 
 The coordinator split pure Search payload parsing from path admission and reused the stock classifier. Independent review identified a gap between source observations and separate file opens. The corrected loader uses held, cancellable reads and verifies current source identity before starting comparison. Native replay verified the exact ordered pair and retained result on a failed replacement. Binary, Folder and remaining acceptance are open. [Replay and tests](VALIDATION_LOG.md#g08-gpui-checked-file-backed-text-comparison) · [Continuation](PROGRESS.md#resume-at-diff-binary-view)
+
+## G08 P2.05 checked Binary Diff
+
+The coordinator connected the checked path route to the authoritative Binary model and added a bounded asynchronous row cache and synchronized view. Independent review found a mode-classification handle gap and insufficient ASCII lane width. The corrected source classifies and compares through the same handles and renders complete lanes with a shared horizontal viewport. GPUI and stock egui replay used one Windows candidate. GPUI verified all four navigation controls, a page beyond the initial rows, and a missing final byte. Continue with Folder runtime and view. [Replay and tests](VALIDATION_LOG.md#g08-gpui-checked-binary-comparison-and-paging) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

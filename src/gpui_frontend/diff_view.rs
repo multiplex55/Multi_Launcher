@@ -1,4 +1,5 @@
 //! Attached Diff workspace backed by the shared text comparison model.
+use super::diff_binary::{BinaryPresentation, LoadedBinary};
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
@@ -73,8 +74,15 @@ pub(super) fn provider_is_current(
 
 struct LoadedPaths {
     prepared: PreparedPaths,
-    model: TextViewModel,
-    lines: [Vec<Range<usize>>; 2],
+    comparison: LoadedComparison,
+}
+
+enum LoadedComparison {
+    Text {
+        model: Box<TextViewModel>,
+        lines: [Vec<Range<usize>>; 2],
+    },
+    Binary(Box<LoadedBinary>),
 }
 
 fn load_paths(
@@ -85,23 +93,28 @@ fn load_paths(
     if cancellation.is_cancelled() {
         return Err("Comparison canceled.".into());
     }
-    let prepared = PreparedPaths::resolve(paths, &settings)?;
-    let state = match prepared.view() {
-        DomainView::TextCompare(state) => state,
+    let mut prepared = PreparedPaths::resolve(paths, &settings, cancellation)?;
+    let comparison = match prepared.view() {
+        DomainView::TextCompare(_) => {
+            let model = prepared.load_text(&settings, cancellation)?;
+            let lines = Comparison::index_sources(&model);
+            LoadedComparison::Text {
+                model: Box::new(model),
+                lines,
+            }
+        }
         DomainView::BinaryCompare(_) => {
-            return Err("This pair requires the Binary comparison view.".into());
+            let model = prepared.load_binary(settings.pane_split, cancellation)?;
+            LoadedComparison::Binary(Box::new(LoadedBinary::from_model(model, cancellation)?))
         }
         DomainView::FolderCompare(_) => {
             return Err("This pair requires the Folder comparison view.".into());
         }
         DomainView::Start => return Err("Choose two text files to compare.".into()),
     };
-    let model = TextViewModel::load_checked_pair(state, &settings, cancellation)?;
-    let lines = Comparison::index_sources(&model);
     Ok(LoadedPaths {
         prepared,
-        model,
-        lines,
+        comparison,
     })
 }
 
@@ -219,8 +232,12 @@ mod tests {
                 if [payload.left.as_deref(), payload.right.as_deref()] == paths.each_ref().map(|path| Some(path.as_str()))));
         let cancellation = CancellationToken::default();
         let super::LoadedPaths {
-            prepared, model, ..
+            prepared,
+            comparison,
         } = load_paths(paths.clone(), DiffConfigV1::default(), &cancellation).unwrap();
+        let super::LoadedComparison::Text { model, .. } = comparison else {
+            panic!("expected Text comparison");
+        };
         let mut workspace = DiffWorkspace::default();
         let previous = workspace.current_view.id;
         let identity = workspace.workspace_id;
@@ -257,6 +274,7 @@ pub(super) struct DiffView {
     workspace: DiffWorkspace,
     pending: Option<u64>,
     comparisons: HashMap<u64, Comparison>,
+    pub(super) binary: HashMap<u64, BinaryPresentation>,
     error: Option<String>,
 }
 
@@ -297,6 +315,7 @@ impl DiffView {
             workspace: DiffWorkspace::default(),
             pending: None,
             comparisons: HashMap::new(),
+            binary: HashMap::new(),
             error: None,
         }
     }
@@ -309,6 +328,10 @@ impl DiffView {
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window)
+    }
+
+    pub(super) fn current_view_id(&self) -> u64 {
+        self.workspace.current_view.id
     }
 
     fn compare(&mut self, cx: &mut Context<Self>) {
@@ -424,7 +447,11 @@ impl DiffView {
         let running = self.running.clone();
         cx.spawn(async move |_, cx| {
             let mut result = task.await;
-            if let Ok(LoadedPaths { model, .. }) = &mut result {
+            if let Ok(LoadedPaths {
+                comparison: LoadedComparison::Text { model, .. },
+                ..
+            }) = &mut result
+            {
                 while model.recalculating {
                     cx.background_executor()
                         .timer(Duration::from_millis(32))
@@ -447,15 +474,8 @@ impl DiffView {
                 match result {
                     Ok(LoadedPaths {
                         prepared,
-                        model,
-                        lines,
-                    }) if model.comparison_error.is_none() => {
-                        let id = view.workspace.adopt_prepared_paths(prepared);
-                        view.comparisons.clear();
-                        view.comparisons
-                            .insert(id, Comparison::with_lines(model, lines));
-                    }
-                    Ok(LoadedPaths { model, .. }) => view.error = model.comparison_error,
+                        comparison,
+                    }) => view.accept_paths(prepared, comparison, expected),
                     Err(error) => view.error = Some(error),
                 }
                 cx.notify();
@@ -470,6 +490,33 @@ impl DiffView {
         cx.notify();
     }
 
+    fn accept_paths(
+        &mut self,
+        prepared: PreparedPaths,
+        comparison: LoadedComparison,
+        sources: [String; 2],
+    ) {
+        if let LoadedComparison::Text { model, .. } = &comparison
+            && let Some(error) = &model.comparison_error
+        {
+            self.error = Some(error.clone());
+            return;
+        }
+        let id = self.workspace.adopt_prepared_paths(prepared);
+        self.comparisons.clear();
+        self.binary.clear();
+        match comparison {
+            LoadedComparison::Text { model, lines } => {
+                self.comparisons
+                    .insert(id, Comparison::with_lines(*model, lines));
+            }
+            LoadedComparison::Binary(loaded) => {
+                self.binary
+                    .insert(id, BinaryPresentation::new(*loaded, sources));
+            }
+        }
+    }
+
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_paths();
         let retired = self.workspace.current_view.id;
@@ -480,6 +527,7 @@ impl DiffView {
             self.pending = None;
         }
         self.comparisons.remove(&retired);
+        self.binary.remove(&retired);
         let texts = self
             .comparisons
             .get(&self.workspace.current_view.id)
@@ -498,6 +546,9 @@ impl DiffView {
         let id = self.workspace.current_view.id;
         if self.pending == Some(id) {
             return Some(Label::new("Comparing submitted text…").into_any_element());
+        }
+        if let Some(binary) = self.binary.get(&id) {
+            return Some(diff_binary::render(binary, id, cx));
         }
         let comparison = self.comparisons.get(&id)?;
         let model = &comparison.model;

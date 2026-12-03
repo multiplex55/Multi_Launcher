@@ -24,6 +24,7 @@ mod legacy_macros;
 mod file_search;
 mod folder_size;
 mod file_lock;
+mod diff_binary;
 mod diff_view;
 mod duplicate_finder;
 #[cfg(windows)]

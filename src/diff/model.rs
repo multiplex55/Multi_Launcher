@@ -470,7 +470,7 @@ impl DiffWorkspace {
 
     /// Publish a prepared path comparison without replacing workspace identity.
     pub fn adopt_prepared_paths(&mut self, prepared: PreparedPaths) -> u64 {
-        let PreparedPaths { visible: [left, right], normalized: [left_path, right_path], view } = prepared;
+        let PreparedPaths { visible: [left, right], normalized: [left_path, right_path], view, .. } = prepared;
         self.left_visible = left;
         self.right_visible = right;
         self.left_normalized = Some(left_path);
@@ -716,75 +716,133 @@ pub struct PreparedPaths {
     visible: [String; 2],
     normalized: [PathBuf; 2],
     view: DiffView,
+    files: Option<[super::source::CheckedSource; 2]>,
 }
 
 impl PreparedPaths {
-    pub fn resolve(visible: [String; 2], settings: &DiffConfigV1) -> Result<Self, String> {
+    pub fn resolve(
+        visible: [String; 2], settings: &DiffConfigV1, token: &super::worker::CancellationToken,
+    ) -> Result<Self, String> {
+        use super::source::CheckedSource;
+        token.checkpoint().map_err(|_| "Comparison canceled.")?;
         let normalized = visible.each_ref().map(|path| crate::diff::query::normalize_path(path));
-        let view = classify_paths(&normalized[0], &normalized[1], settings)?;
-        Ok(Self { visible, normalized, view })
+        let [left, right] = &normalized;
+        let (view, files) = if paths_are_files(left, right)? {
+            let open = |path: &Path| CheckedSource::open(path).map_err(|error| format!("{}: {error}", path.display()));
+            let mut left_source = open(left)?;
+            token.checkpoint().map_err(|_| "Comparison canceled.")?;
+            let mut right_source = open(right)?;
+            let binary = checked_source_is_binary(&mut left_source)?
+                || checked_source_is_binary(&mut right_source)?;
+            (file_view(left, right, binary), Some([left_source, right_source]))
+        } else {
+            (folder_view(left, right, settings), None)
+        };
+        token.checkpoint().map_err(|_| "Comparison canceled.")?;
+        Ok(Self { visible, normalized, view, files })
     }
 
     pub fn view(&self) -> &DiffView {
         &self.view
     }
+
+    pub fn load_text(
+        &mut self, settings: &DiffConfigV1, token: &super::worker::CancellationToken,
+    ) -> Result<TextViewModel, String> {
+        let DiffView::TextCompare(state) = &self.view else { return Err("Expected a Text comparison.".into()); };
+        let files = self.files.take().ok_or("Comparison sources have already been used.")?;
+        TextViewModel::from_checked_pair(state, settings, files, token)
+    }
+
+    pub fn load_binary(
+        &mut self, splitter: f32, token: &super::worker::CancellationToken,
+    ) -> Result<super::binary_compare::BinaryViewModel, String> {
+        if !matches!(self.view, DiffView::BinaryCompare(_)) {
+            return Err("Expected a Binary comparison.".into());
+        }
+        let [left, right] = self.files.take().ok_or("Comparison sources have already been used.")?;
+        super::binary_compare::BinaryViewModel::from_checked_sources(
+            Some(left), Some(right), splitter, token,
+        )
+    }
 }
 
-fn classify_paths(left: &Path, right: &Path, settings: &DiffConfigV1) -> Result<DiffView, String> {
-    let (left_meta, right_meta) = match (metadata(left, "Left"), metadata(right, "Right")) {
+fn paths_are_files(left: &Path, right: &Path) -> Result<bool, String> {
+    let (left, right) = match (metadata(left, "Left"), metadata(right, "Right")) {
         (Ok(left), Ok(right)) => (left, right),
         (left, right) => return Err([left.err(), right.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
     };
-    if left_meta.is_file() && right_meta.is_file() {
-        let view = if paths_are_binary(Some(left), Some(right)) {
-            DiffView::BinaryCompare(BinaryCompareState {
-                left: Some(left.to_path_buf()),
-                right: Some(right.to_path_buf()),
-                relative_path: None,
-            })
-        } else {
-            DiffView::TextCompare(TextCompareState {
-                left: Some(left.to_path_buf()),
-                right: Some(right.to_path_buf()),
-                relative_path: None,
-                origin: TextCompareOrigin::FileBacked,
-            })
-        };
-        Ok(view)
-    } else if left_meta.is_dir() && right_meta.is_dir() {
-        let mut folder = FolderCompareState {
-            left_root: left.to_path_buf(),
-            right_root: right.to_path_buf(),
-            ..FolderCompareState::default()
-        };
-        folder.apply_table_preferences(settings);
-        Ok(DiffView::FolderCompare(Box::new(folder)))
+    if left.is_file() && right.is_file() {
+        Ok(true)
+    } else if left.is_dir() && right.is_dir() {
+        Ok(false)
     } else {
         Err("Left and right paths must both be files or both be directories".into())
     }
 }
 
+fn classify_paths(left: &Path, right: &Path, settings: &DiffConfigV1) -> Result<DiffView, String> {
+    if paths_are_files(left, right)? {
+        Ok(file_view(left, right, paths_are_binary(Some(left), Some(right))))
+    } else {
+        Ok(folder_view(left, right, settings))
+    }
+}
+
+fn file_view(left: &Path, right: &Path, binary: bool) -> DiffView {
+    let left = Some(left.to_path_buf());
+    let right = Some(right.to_path_buf());
+    if binary {
+        DiffView::BinaryCompare(BinaryCompareState { left, right, relative_path: None })
+    } else {
+        DiffView::TextCompare(TextCompareState {
+            left, right, relative_path: None, origin: TextCompareOrigin::FileBacked,
+        })
+    }
+}
+
+fn folder_view(left: &Path, right: &Path, settings: &DiffConfigV1) -> DiffView {
+    let mut folder = FolderCompareState {
+        left_root: left.to_path_buf(), right_root: right.to_path_buf(), ..FolderCompareState::default()
+    };
+    folder.apply_table_preferences(settings);
+    DiffView::FolderCompare(Box::new(folder))
+}
+
 fn metadata(path: &Path, side: &str) -> Result<fs::Metadata, String> {
     fs::metadata(path).map_err(|e| format!("{side} path '{}': {e}", path.display()))
 }
+
+fn archive_extension(path: &Path) -> bool {
+    const ARCHIVES: &[&str] = &[
+        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz", "jar", "war", "apk",
+        "cab", "arj", "iso", "dmg", "deb", "rpm",
+    ];
+    path.extension().and_then(|v| v.to_str())
+        .is_some_and(|v| ARCHIVES.iter().any(|x| v.eq_ignore_ascii_case(x)))
+}
+
+fn sniff_binary(file: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut bytes = [0; 8192];
+    let n = file.read(&mut bytes)?;
+    Ok(bytes[..n].contains(&0) || std::str::from_utf8(&bytes[..n]).is_err())
+}
+
+fn checked_source_is_binary(source: &mut super::source::CheckedSource) -> Result<bool, String> {
+    use std::io::Seek;
+    if archive_extension(source.path()) { return Ok(true); }
+    let read = |file: &mut fs::File| {
+        let binary = sniff_binary(file)?;
+        file.rewind()?;
+        Ok::<_, std::io::Error>(binary)
+    };
+    read(source.file_mut()).map_err(|error| format!("{}: {error}", source.path().display()))
+}
+
 fn paths_are_binary(left: Option<&Path>, right: Option<&Path>) -> bool {
-    let binary = |p: &Path| {
-        const ARCHIVES: &[&str] = &[
-            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz", "jar", "war", "apk",
-            "cab", "arj", "iso", "dmg", "deb", "rpm",
-        ];
-        if p.extension()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| ARCHIVES.iter().any(|x| v.eq_ignore_ascii_case(x)))
-        {
-            return true;
-        }
-        let mut bytes = [0; 8192];
-        use std::io::Read;
-        fs::File::open(p)
-            .ok()
-            .and_then(|mut f| f.read(&mut bytes).ok())
-            .is_some_and(|n| bytes[..n].contains(&0) || std::str::from_utf8(&bytes[..n]).is_err())
+    let binary = |path: &Path| {
+        archive_extension(path) || fs::File::open(path).and_then(|mut file| sniff_binary(&mut file)).unwrap_or(false)
     };
     left.is_some_and(binary) || right.is_some_and(binary)
 }
@@ -1652,25 +1710,18 @@ impl TextViewModel {
 
     /// Starts comparison only after both held text sources have been read
     /// and their paths still resolve to the same files.
-    pub fn load_checked_pair(
+    fn from_checked_pair(
         state: &TextCompareState,
         settings: &DiffConfigV1,
-        token: &crate::diff::worker::CancellationToken,
+        [mut left_file, mut right_file]: [super::source::CheckedSource; 2],
+        token: &super::worker::CancellationToken,
     ) -> Result<Self, String> {
-        use crate::diff::text_file::CheckedTextSource;
-        if state.origin != TextCompareOrigin::FileBacked {
-            return Err("Choose two files to compare.".into());
-        }
-        let (Some(left), Some(right)) = (&state.left, &state.right) else {
-            return Err("Choose two files to compare.".into());
-        };
-        let side = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
-        let mut left_file = CheckedTextSource::open(left).map_err(|error| side(left, error))?;
-        let mut right_file = CheckedTextSource::open(right).map_err(|error| side(right, error))?;
-        let left_loaded = left_file.read(token).map_err(|error| side(left, error))?;
-        let right_loaded = right_file.read(token).map_err(|error| side(right, error))?;
-        left_file.recheck().map_err(|error| side(left, error))?;
-        right_file.recheck().map_err(|error| side(right, error))?;
+        use crate::diff::text_file::read_checked_text;
+        let error_at = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+        let left_loaded = read_checked_text(&mut left_file, token).map_err(|error| error_at(left_file.path(), error))?;
+        let right_loaded = read_checked_text(&mut right_file, token).map_err(|error| error_at(right_file.path(), error))?;
+        left_file.recheck().map_err(|error| error_at(left_file.path(), error))?;
+        right_file.recheck().map_err(|error| error_at(right_file.path(), error))?;
         let left_doc = TextDocument::from_loaded(&left_loaded).ok_or("Left file is binary.")?;
         let right_doc = TextDocument::from_loaded(&right_loaded).ok_or("Right file is binary.")?;
         token.checkpoint().map_err(|_| "Comparison canceled.")?;

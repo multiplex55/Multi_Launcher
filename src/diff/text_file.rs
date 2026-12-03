@@ -105,7 +105,12 @@ pub fn load_text_file_as(display: &Path, operation: &Path) -> io::Result<LoadedT
     Ok(decode_file(display, operation, &bytes, &metadata))
 }
 
-fn decode_file(display: &Path, operation: &Path, bytes: &[u8], metadata: &fs::Metadata) -> LoadedTextFile {
+fn decode_file(
+    display: &Path,
+    operation: &Path,
+    bytes: &[u8],
+    metadata: &fs::Metadata,
+) -> LoadedTextFile {
     let (content, encoding, bom) = decode(bytes);
     let (ending, trailing) = content_text_policy(&content);
     LoadedTextFile {
@@ -123,48 +128,13 @@ fn decode_file(display: &Path, operation: &Path, bytes: &[u8], metadata: &fs::Me
     }
 }
 
-/// Retains the same handle for classification-independent file reading and
-/// metadata checks. Reopening the pathname is only a custody check.
-pub(crate) struct CheckedTextSource<'a> {
-    path: &'a Path,
-    file: fs::File,
-    metadata: fs::Metadata,
-    #[cfg(windows)]
-    native: crate::file_operations::NativeFileIdentity,
-}
-
-impl<'a> CheckedTextSource<'a> {
-    pub(crate) fn open(path: &'a Path) -> io::Result<Self> {
-        let file = fs::File::open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected a regular file"));
-        }
-        Ok(Self {
-            path,
-            #[cfg(windows)]
-            native: crate::file_operations::native_file_identity(&file)?,
-            file,
-            metadata,
-        })
-    }
-
-    pub(crate) fn read(&mut self, token: &super::worker::CancellationToken) -> io::Result<LoadedTextFile> {
-        let bytes = super::worker::read_cancellable(&mut self.file, token, None)?;
-        Ok(decode_file(self.path, self.path, &bytes, &self.metadata))
-    }
-
-    pub(crate) fn recheck(&self) -> io::Result<()> {
-        let current = Self::open(self.path)?;
-        let matches = identity(&self.metadata) == identity(&self.file.metadata()?)
-            && identity(&self.metadata) == identity(&current.metadata);
-        #[cfg(windows)]
-        let matches = matches && self.native == current.native;
-        if !matches {
-            return Err(io::Error::other("Source changed while loading. Compare the files again."));
-        }
-        Ok(())
-    }
+pub(super) fn read_checked_text(
+    source: &mut super::source::CheckedSource,
+    token: &super::worker::CancellationToken,
+) -> io::Result<LoadedTextFile> {
+    let bytes = super::worker::read_cancellable(source.file_mut(), token, None)?;
+    let path = source.path();
+    Ok(decode_file(path, path, &bytes, source.metadata()))
 }
 
 fn identity(m: &fs::Metadata) -> FileIdentity {
