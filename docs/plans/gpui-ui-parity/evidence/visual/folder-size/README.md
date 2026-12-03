@@ -9,3 +9,13 @@ Both frontends scanned the same generated tree, with a 3-byte top-level file, a 
 | Native nonrecursive window | [Native](egui/native-nonrecursive.jpg) | [Native](gpui/native-nonrecursive.jpg) |
 
 The stock attached tool uses its own internal floating frame and places the table and treemap side by side. GPUI displays an inline attached pane and stacks the combined views. The replay covered scan and read-only navigation without exercising clipboard, Explorer, or File Search prefill. [Validation](../../../VALIDATION_LOG.md#g10-p201-folder-size-matched-windows-replay)
+
+## File Search prefill baseline
+
+In both frontends, right-clicking the exact Nested directory result and choosing Analyze folder size staged the same path with Scan still idle. Stock brought Folder Size forward and the explicit scan returned 5 bytes. In the inline GPUI presentation, File Search covered the Scan button. Closing the source window exposed Scan and the same explicit 5-byte result. [Stock prefill](egui/file-search-prefill.jpg) · [GPUI inline overlap](gpui/inline-prefill-occlusion.jpg)
+
+## Floating report comparison
+
+GUI ID Folder Size (P2.01), Windows, December 3, 2026, owned disposable profile, inherited theme and scale from the matched launcher fixture. The launcher capture baseline is 1516 × 937 physical pixels. Entry route was File Search on the generated fixture, right-click Nested, then Analyze folder size. The 5-byte `detail.bin` was scanned explicitly and selected in Both.
+
+[Attached prefill](gpui/floating-prefill.jpg) · [Both](gpui/floating-both.jpg) · [After move and resize](gpui/floating-both-resized.jpg) use the intermediate `F2A5DBB3AB2879B9633FBF2EF97D94017341AE64F1900DC6DAB9C28E4C4C6429` binary based on `1ec2f462b`. [After native Dock](gpui/floating-docked.jpg) uses the corrected checkpoint candidate `938513FA9102AE905D0777A776CE1DCEC9238DADFE678D9D6E03CDE1558057D9`. The corrected candidate displayed the retained report after Dock. The process later overflowed after the Alt+F4 step, so the native lifecycle remains open. [Validation](../../../VALIDATION_LOG.md#g10-p201-folder-size-floating-report)

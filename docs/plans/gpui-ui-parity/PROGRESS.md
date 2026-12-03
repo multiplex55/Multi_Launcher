@@ -384,3 +384,11 @@ P1.16 retains the already verified inline Calculator, Base and Unit routes. The 
 ### Resume at Folder Size attached window parity
 
 The current Folder Size report no longer overflows the standard Windows stack. Matched native replay verified the 8-byte recursive and 3-byte nonrecursive scans, report navigation and Pop Out/Dock. Next, mount Folder Size in the shared internal floating workspace while retaining the existing scanner, checked native rehost and report state. Restore the stock side-by-side Both layout and then compare matched snapshots. Native File Search prefill, active-scan rehost/cancel, and pointer and external effects remain open. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-matched-windows-replay) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+### Resume after Folder Size floating report
+
+The attached Folder Size tool now uses the shared floating workspace and opens in front of File Search. Both presents the table and treemap side by side at sufficient width and stacks them at compact widths. Native Dock stages the retained session before constructing the attached report, avoiding a Windows main-thread stack overflow observed in two intermediate candidates. The corrected native candidate preserved the 5-byte report and both outputs across Pop Out and Dock with File Search still open.
+
+Resume P2.01 from the existing worktree edits. First isolate the Windows stack overflow observed after Dock and Alt+F4. Replay with a settled Dock and compare root close with Folder Size open, with Folder Size closed, and against the last committed binary. Require clean exit, then commit the source before starting the pointer-anchored menu and active-scan Cancel/rehost work. Verify checked Copy and Explorer in an isolated environment, then proceed to P2.02 File Lock according to the priority and maturity registers. Keep the outstanding P0 physical gates open. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-floating-report) · [Validation](VALIDATION_LOG.md#g10-p201-folder-size-floating-report) · [Visual evidence](evidence/visual/folder-size/README.md)
+
+Execution paused here for the requested fresh session. The overall parity goal remains open.
