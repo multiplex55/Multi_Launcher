@@ -17,7 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub const MACROS_FILE: &str = "macros.json";
 
 pub fn legacy_macro_open_action() -> Action {
-    Action { label: "macro: edit macros".into(), desc: "Macro".into(), action: "macro:dialog".into(), args: None }
+    Action {
+        label: "macro: edit macros".into(),
+        desc: "Macro".into(),
+        action: "macro:dialog".into(),
+        args: None,
+    }
 }
 pub static STEP_MESSAGES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
 pub static ERROR_MESSAGES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
@@ -154,6 +159,17 @@ pub fn open_legacy_macro_document(path: impl AsRef<Path>) -> anyhow::Result<Lega
         path,
         baseline_bytes,
     })
+}
+
+/// Recheck the exact canonical bytes captured by the opened document.
+pub fn verify_legacy_macro_document(opened: &LegacyMacroDocument) -> anyhow::Result<()> {
+    let _transaction = macros_transaction_guard();
+    let (_, bytes) = read_legacy_macros_exact(&opened.path)?;
+    anyhow::ensure!(
+        bytes == opened.baseline_bytes,
+        "Macros changed before the run started. Search again."
+    );
+    Ok(())
 }
 
 /// Append a new legacy macro only if the document shown to the caller is still
@@ -469,50 +485,65 @@ pub fn search_first_action(query: &str) -> Option<Action> {
     .next()
 }
 
+/// Normalize and resolve one step using the caller's admitted Search provider.
+pub fn resolve_legacy_macro_step(
+    step: &MacroStep,
+    resolve: impl FnOnce(&str) -> Option<Action>,
+) -> Action {
+    let mut command = step.command.trim().to_string();
+    let mut args = step.args.clone();
+    if let Some(ref s) = args
+        && s.trim().is_empty()
+    {
+        args = None;
+    }
+
+    let mut query = if let Some(q) = command.strip_prefix("query:") {
+        q.to_string()
+    } else {
+        command.clone()
+    };
+    if let Some(ref a) = args {
+        if !query.ends_with(' ') {
+            query.push(' ');
+        }
+        query.push_str(a);
+    }
+
+    if let Some(res) = resolve(&query) {
+        command = res.action;
+        args = res.args;
+    } else if command.starts_with("query:") {
+        command = query;
+        args = None;
+    }
+    Action {
+        label: step.label.clone(),
+        desc: String::new(),
+        action: command,
+        args,
+    }
+}
+
+/// Stock delay applies between steps only.
+pub fn legacy_macro_delay_after(entry: &MacroEntry, index: usize) -> Option<std::time::Duration> {
+    let step = entry.steps.get(index)?;
+    let delay = entry.auto_delay_ms.unwrap_or(step.delay_ms);
+    (delay > 0 && index + 1 < entry.steps.len()).then(|| std::time::Duration::from_millis(delay))
+}
+
 pub fn run_macro(name: &str) -> anyhow::Result<()> {
     let list = load_macros(MACROS_FILE)?;
     if let Some(entry) = list.iter().find(|m| m.label.eq_ignore_ascii_case(name)) {
         for (i, step) in entry.steps.iter().enumerate() {
-            let mut command = step.command.trim().to_string();
-            let mut args = step.args.clone();
-            if let Some(ref s) = args
-                && s.trim().is_empty()
-            {
-                args = None;
-            }
-
-            let mut query = if let Some(q) = command.strip_prefix("query:") {
-                q.to_string()
-            } else {
-                command.clone()
-            };
-            if let Some(ref a) = args {
-                if !query.ends_with(' ') {
-                    query.push(' ');
-                }
-                query.push_str(a);
-            }
-
-            if let Some(res) = search_first_action(&query) {
-                command = res.action;
-                args = res.args;
-            } else if command.starts_with("query:") {
-                command = query;
-                args = None;
-            }
+            let act = resolve_legacy_macro_step(step, search_first_action);
             tracing::info!(
                 step = i + 1,
                 label = %step.label,
-                command = %command,
-                args = ?args,
+                command = %act.action,
+                args = ?act.args,
                 "running macro step"
             );
-            let act = Action {
-                label: step.label.clone(),
-                desc: String::new(),
-                action: command,
-                args,
-            };
             if let Err(e) = launch_action(&act) {
                 tracing::error!(?e, "failed to run macro step");
                 if let Ok(mut errs) = ERROR_MESSAGES.lock() {
@@ -522,12 +553,8 @@ pub fn run_macro(name: &str) -> anyhow::Result<()> {
             if let Ok(mut msgs) = STEP_MESSAGES.lock() {
                 msgs.push(format!("Step {}: {}", i + 1, step.label));
             }
-            let delay = match entry.auto_delay_ms {
-                Some(ms) => ms,
-                None => step.delay_ms,
-            };
-            if delay > 0 && i + 1 < entry.steps.len() {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+            if let Some(delay) = legacy_macro_delay_after(entry, i) {
+                std::thread::sleep(delay);
             }
         }
     }
@@ -546,7 +573,7 @@ impl MacrosPlugin {
         Self::new_for_path(MACROS_FILE)
     }
 
-    fn new_for_path(path: &str) -> Self {
+    pub fn new_for_path(path: &str) -> Self {
         let data = {
             let _transaction = macros_transaction_guard();
             let startup = match load_macros(path) {
@@ -577,26 +604,47 @@ impl MacrosPlugin {
         }
     }
 
-    fn list(&self, filter: &str) -> Vec<Action> {
-        let guard = match self.data.lock() {
-            Ok(g) => g,
-            Err(_) => return Vec::new(),
-        };
-        guard
-            .iter()
-            .filter(|m| {
-                filter.is_empty()
-                    || self.matcher.fuzzy_match(&m.label, filter).is_some()
-                    || self.matcher.fuzzy_match(&m.desc, filter).is_some()
-            })
-            .map(|m| Action {
-                label: m.label.clone(),
-                desc: "Macro".into(),
-                action: format!("macro:{}", m.label),
-                args: None,
-            })
-            .collect()
+    pub fn snapshot(&self) -> Vec<MacroEntry> {
+        self.data
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default()
     }
+}
+
+fn legacy_macro_projection(
+    entries: &[MacroEntry],
+    matcher: &SkimMatcherV2,
+    query: &str,
+) -> Vec<Action> {
+    let trimmed = query.trim();
+    if trimmed.eq_ignore_ascii_case("macro") {
+        return vec![legacy_macro_open_action()];
+    }
+    let Some(filter) = crate::common::strip_prefix_ci(trimmed, "macro list")
+        .or_else(|| crate::common::strip_prefix_ci(trimmed, "macro "))
+    else {
+        return Vec::new();
+    };
+    let filter = filter.trim();
+    entries
+        .iter()
+        .filter(|entry| {
+            filter.is_empty()
+                || matcher.fuzzy_match(&entry.label, filter).is_some()
+                || matcher.fuzzy_match(&entry.desc, filter).is_some()
+        })
+        .map(|entry| Action {
+            label: entry.label.clone(),
+            desc: "Macro".into(),
+            action: format!("macro:{}", entry.label),
+            args: None,
+        })
+        .collect()
+}
+
+pub fn project_legacy_macro_search(entries: &[MacroEntry], query: &str) -> Vec<Action> {
+    legacy_macro_projection(entries, &SkimMatcherV2::default(), query)
 }
 
 fn reload_macro_snapshot(path: &str, data: &Arc<Mutex<Vec<MacroEntry>>>) -> anyhow::Result<()> {
@@ -623,22 +671,13 @@ impl Default for MacrosPlugin {
 
 impl Plugin for MacrosPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        let trimmed = query.trim();
-        if trimmed.eq_ignore_ascii_case("macro") {
+        if query.trim().eq_ignore_ascii_case("macro") {
             return vec![legacy_macro_open_action()];
         }
-
-        const LIST_PREFIX: &str = "macro list";
-        if let Some(rest) = crate::common::strip_prefix_ci(trimmed, LIST_PREFIX) {
-            return self.list(rest.trim());
-        }
-
-        const PREFIX: &str = "macro ";
-        let rest = match crate::common::strip_prefix_ci(trimmed, PREFIX) {
-            Some(r) => r,
-            None => return Vec::new(),
+        let Ok(entries) = self.data.lock() else {
+            return Vec::new();
         };
-        self.list(rest.trim())
+        legacy_macro_projection(&entries, &self.matcher, query)
     }
 
     fn name(&self) -> &str {

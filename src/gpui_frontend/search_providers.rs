@@ -288,13 +288,20 @@ impl multi_launcher::plugin::Plugin for WindowsMetadata {
     }
 }
 
-struct LegacyMacroOpener;
-impl multi_launcher::plugin::Plugin for LegacyMacroOpener {
+#[derive(Default)]
+struct LegacyMacroProvider {
+    source: Option<multi_launcher::plugins::macros::MacrosPlugin>,
+    projected: Arc<Vec<multi_launcher::plugins::macros::MacroEntry>>,
+}
+
+impl multi_launcher::plugin::Plugin for LegacyMacroProvider {
     fn name(&self) -> &str { "macros" }
     fn description(&self) -> &str { "Run command macros (prefix: `macro`)" }
     fn capabilities(&self) -> &[&str] { &["search"] }
     fn query_prefixes(&self) -> &[&str] { &["macro"] }
-    fn search(&self, query: &str) -> Vec<Action> { super::legacy_macros::opener(query).into_iter().collect() }
+    fn search(&self, query: &str) -> Vec<Action> {
+        multi_launcher::plugins::macros::project_legacy_macro_search(&self.projected, query)
+    }
 }
 
 struct MkMacroBarePlugin;
@@ -570,7 +577,7 @@ pub(super) struct InstalledLauncherProviders {
     paste_sequences: PasteSequenceCatalogProvider,
     file_search: FileSearchBarePlugin,
     mkmacro: MkMacroBarePlugin,
-    legacy_macros: LegacyMacroOpener,
+    legacy_macros: LegacyMacroProvider,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
     quick_notes: QuickNotesBare,
@@ -600,6 +607,29 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    pub(super) fn install_legacy_macro_source(&mut self, path: &std::path::Path) {
+        if let Some(path) = path.to_str() {
+            self.legacy_macros.source = Some(multi_launcher::plugins::macros::MacrosPlugin::new_for_path(path));
+        }
+    }
+
+    pub(super) fn prepare_legacy_macro_projection(&mut self, query: &str) {
+        let (base, _) = multi_launcher::common::query::split_action_filters(query);
+        if multi_launcher::common::strip_prefix_ci(base.trim(), "macro ").is_none() {
+            return;
+        }
+        if let Some(source) = &self.legacy_macros.source {
+            let entries = source.snapshot();
+            if *self.legacy_macros.projected != entries {
+                self.legacy_macros.projected = Arc::new(entries);
+            }
+        }
+    }
+
+    pub(super) fn legacy_macro_projection(&self) -> Arc<Vec<multi_launcher::plugins::macros::MacroEntry>> {
+        self.legacy_macros.projected.clone()
+    }
+
     pub(super) fn publish_paste_sequence_catalog(&self, catalog: multi_launcher::paste_sequence::SavedSequenceCatalog) -> bool {
         let Ok(mut current) = self.paste_sequences.catalog.lock() else { return false; };
         if *current == catalog || current.revision > catalog.revision { return false; }
@@ -731,7 +761,7 @@ impl InstalledLauncherProviders {
             },
             paste_sequences: PasteSequenceCatalogProvider::default(),
             mkmacro: MkMacroBarePlugin,
-            legacy_macros: LegacyMacroOpener,
+            legacy_macros: LegacyMacroProvider::default(),
             file_search: FileSearchBarePlugin(
                 multi_launcher::plugins::file_search::FileSearchPlugin::default(),
             ),

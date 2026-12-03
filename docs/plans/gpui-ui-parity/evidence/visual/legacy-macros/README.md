@@ -22,8 +22,16 @@ In a separate stock disposable profile with **Macros** frontmost, clicking its s
 
 With the panel closed, `macro list` showed **Inert legacy fixture** and **Legacy witness**, in saved order. `macro Legacy w` narrowed the results to the witness. Neither row was selected. [List](egui/named-list.jpg) · [Filtered list](egui/named-filter.jpg)
 
+A separate stock fixture activated **Inert ordered fixture** from `macro list`. Its log recorded First inert step and Second inert step in order, about 31 ms apart with a stored 30 ms delay. Both steps were the typed informational `missing:status:complete` action with empty arguments. The process exited 0, and the macro file stayed at SHA-256 `C0B2D63E0AB2FE4446931A903E1B696896B832FEFFCD2B6EAA7DC6CAFAAE5E62`. [Before](egui/named-inert-before.jpg) · [After](egui/named-inert-after.jpg)
+
 ## GPUI checked saved toolbar
 
 Artifact `1DB612AD8B4BE4FF42D2925B9F61FEF7FFE4A39301FCA3DBAE6C7F3DF4502FC7` loaded the stock-matched pin. With Mouse/Keyboard Macros in front, the Macros toolbar button raised its attached panel and retained the saved pin. Title Close kept a modified label in the pinned draft. Clicking its frontmost toolbar button removed the pin and closed only the Legacy panel after the Settings write. The separate Mouse/Keyboard Macros panel stayed open. [Before](gpui/pinned-toolbar-before.jpg) · [Raised](gpui/pinned-toolbar-raised.jpg) · [After](gpui/pinned-toolbar-after.jpg)
 
 The Settings file lost `MacroDialog` and both macro files kept SHA-256 `560371B5FEC1AC0DC8E318B6F267ED54527926808FBC1F1F9D3D6542E5C37FC5`. Both frontends exited 0. Cold GPUI startup kept the pin absent, and the bare Search command opened the two saved rows without the unsaved label.
+
+## GPUI checked named Search
+
+Artifact `55A6EA554E712DB7304CE820D3B0C5E0F03A73494226EC89EFAACC61FBA698F8` showed the named list in stock saved order and narrowed the query to the witness. Selecting the exact inert row acknowledged two steps in order and reported **Macro completed · 2 steps**. The logs recorded about 44 ms between the acknowledgements with a stored 30 ms delay. The file matched the stock SHA-256 `C0B2D63E0AB2FE4446931A903E1B696896B832FEFFCD2B6EAA7DC6CAFAAE5E62`, and the process exited 0. [List](gpui/named-inert-before.jpg) · [Filtered](gpui/named-filter.jpg) · [Completed](gpui/named-inert-after.jpg)
+
+A distinct profile placed an unsupported dialog step after a permitted informational step. GPUI refused the plan at step 2. The log had zero step acknowledgements, and no dialog opened. The file stayed at SHA-256 `8AF3C59E38DE45EF7D50838FADC1ABFF7FCE30F2FF6B376B84A912829CE6B5FC`, and the process exited 0. The current runner accepts only the inert informational action. Ordinary effectful steps remain open. [Refused plan](gpui/named-refusal.jpg)

@@ -2674,6 +2674,7 @@ struct RootWindow {
     file_search: Option<Entity<file_search::FileSearchView>>,
     mkmacro: Option<Entity<mkmacro::Manager>>,
     legacy_macros: Option<Entity<legacy_macros::LegacyMacrosView>>,
+    legacy_macro_run: legacy_macros::NamedRun,
     legacy_macros_pinned: bool,
     legacy_macros_pin_focus: FocusHandle,
     mkmacro_store: Option<Arc<multi_launcher::mkmacro::MkMacroStore>>,
@@ -9901,6 +9902,7 @@ impl RootWindow {
         };
         if missing_enabled { self.start_missing_watch(cx); }
         let effective = plugin_editor::effective_membership(self.enabled_plugins.as_ref(), self.plugin_membership_pending);
+        self.search_catalog.providers.prepare_legacy_macro_projection(&query);
         let mut raw_provider_actions = search_providers::search_routed_excluding(
             self.search_catalog.providers.plugins(),
             &query,
@@ -10055,7 +10057,7 @@ impl RootWindow {
                 } else if provider == "paste_sequence" {
                     self.search_catalog.providers.paste_sequence_row_current(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "macros" {
-                    legacy_macros::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                    self.legacy_macro_row_is_current(&query, action)
                 } else if provider == "mkmacro" {
                     mkmacro::current_provider(&query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "file_search" {
@@ -11270,6 +11272,8 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "macros") {
             if legacy_macros::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_legacy_macros(false, window, cx);
+            } else {
+                self.start_named_legacy_macro(query, result.action, generation, search_command_epoch, window, cx);
             }
             return;
         }
@@ -15082,6 +15086,9 @@ impl Render for RootWindow {
                     .text_size(px(metrics.small_text_size))
                     .line_height(px(metrics.line_height))
             }))
+            .children(self.legacy_macro_run.status_element(
+                self.search_command_epoch, self.launcher_results.query.as_str(), metrics.small_text_size,
+            ))
             .children(self.tempfile_search.diagnostic().map(|error| {
                 Label::new(error.clone())
                     .w_full()
@@ -17807,8 +17814,9 @@ pub(crate) fn run_foundation_window(
     let external_launch_preferences_for_root = external_launch_preferences;
     let todo_slot = Arc::new(Mutex::new(None));
     let calendar_slot = Arc::new(Mutex::new(None));
-    let launcher_search_catalog =
+    let mut launcher_search_catalog =
         LauncherSearchCatalog::new(search_startup, enabled_plugins.as_ref());
+    launcher_search_catalog.providers.install_legacy_macro_source(&app_data_root.path().join(multi_launcher::plugins::macros::MACROS_FILE));
     if let Ok(saved) = multi_launcher::paste_sequence::SequenceStore::new(
         app_data_root.path().join(multi_launcher::paste_sequence::PASTE_SEQUENCES_FILE),
     ).load() {
@@ -18405,6 +18413,7 @@ pub(crate) fn run_foundation_window(
                 file_search_retiring: Vec::new(),
                 mkmacro: None,
                 legacy_macros: None,
+                legacy_macro_run: legacy_macros::NamedRun::default(),
                 legacy_macros_pinned: saved_pinned_panels.contains(&Panel::MacroDialog),
                 legacy_macros_pin_focus: cx.focus_handle(),
                 mkmacro_store: None,

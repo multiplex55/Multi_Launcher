@@ -7,6 +7,8 @@ use super::*;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size};
 mod floating;
 mod picker;
+mod named;
+pub(super) use named::NamedRun;
 pub(super) use floating::{DEFAULT_SIZE, KEY, MAX_SIZE, MIN_SIZE, render_frame};
 use multi_launcher::plugins::macros::{
     LegacyMacroDocument, MacroEntry, MacroStep, add_legacy_macro, edit_legacy_macro,

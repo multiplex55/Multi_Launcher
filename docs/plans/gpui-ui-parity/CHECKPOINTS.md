@@ -3338,3 +3338,9 @@ Mouse Click now authors four ordinary coordinate targets, five buttons, signed X
 The Legacy Macros toolbar now raises its background panel and removes the saved pin from the frontmost panel after the checked Settings write. The exact panel closes and other attached tools keep their sessions. The [paired Windows replay](evidence/visual/legacy-macros/README.md#gpui-checked-saved-toolbar) verified persisted unpin, unchanged macro bytes and cold bare Search.
 
 Locked Nextest `1ce36b62-3802-4f45-9c06-299b8f57744a` passed all 11 cases in 1.077 s after a 9 min 59 s build. Next reconcile the stock named Legacy Macros Search projection and a checked shared runner. Keep whole-plan preflight and supported execution boundaries explicit. Stage 2 continues for both plugins.
+
+### G19 checked named Legacy Macros Search
+
+The named route shares stock list and fuzzy matching and retains the exact Search result, provider, query and canonical row. The runner checks every step before acknowledging any of them. The first supported action is the explicit inert informational completion row. The stock engine and GPUI share step resolution and saved delay ordering. GPUI uses the app-owned run with restart fencing and a visible terminal status.
+
+Locked Nextest `794f3b60-8423-4e04-b10f-d18f044d67c4` passed all 16 grouped cases in 1.628 s after a 9 min 46 s build. [Paired Windows evidence](evidence/visual/legacy-macros/README.md#gpui-checked-named-search) confirms stock result ordering, fuzzy filtering, two precise inert acknowledgements, whole-plan refusal before step one, unchanged canonical bytes and clean exits. Named effectful commands still require checked dispatch through existing GPUI owners. Legacy Macros remains Stage 2.
