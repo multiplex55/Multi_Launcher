@@ -9,3 +9,11 @@ Saving to a separate scratch path closed the editor. A complete pixel comparison
 ## GPUI file Crop
 
 The owned 1516 × 937 GPUI launcher opened the same source. A right-handle drag set the selection to (0, 0, 75, 72). Overwrite Current opened confirmation. Cancel preserved the selection, and Save As produced all 5,400 expected RGBA pixels. The source hash stayed unchanged. GPUI uses its floating frame, a larger lower starting position, and a lighter selection border. Its magnified preview is softer than stock. [Initial editor](gpui/file-editor.jpg) · [Resized selection](gpui/resized-selection.jpg) · [Validation](../../../VALIDATION_LOG.md#g18-p114-gpui-file-crop)
+
+## Stock Screenshot-to-Crop route
+
+The owned stock launcher exposed `Screenshot and Clip` for `crop clip`. The route was invoked and the fixture exited 0 after Escape and Close without an editor opening or any rectangle being selected. The native overlay itself was outside the launcher accessibility tree. The implementation uses the shared rectangle overlay and captures its confirmed signed rectangle after the overlay retires. [Stock command owner](../../../../../../src/gui/actions.rs)
+
+## GPUI accepted overwrite
+
+The owned GPUI launcher opened a disposable copy using `crop file`, resized it to (0, 0, 69, 72), and displayed the exact duplicate path in overwrite confirmation. After explicit acceptance, all 4,968 pixels in the replacement matched the selected source rectangle. The original reference PNG was unchanged. [Exact-path confirmation](gpui/overwrite-confirmation.jpg)

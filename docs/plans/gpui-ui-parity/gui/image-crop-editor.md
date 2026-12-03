@@ -14,3 +14,5 @@ Select `crop_queries_return_stable_gui_action_ids`, `crop_routes_through_the_typ
 The matched stock file fixture also verified full-selection Save As and all output RGBA pixels for a generated 96 × 72 source. [Stock evidence](../evidence/visual/image-crop/README.md)
 
 GPUI now admits files through its owned native picker and opens the attached floating editor. The matched Windows fixture verified right-edge resize, overwrite cancellation, retained selection, Save As and exact output pixels. Screenshot input, native Pop Out/Dock, accepted replacement and native pan verification remain open. [GPUI evidence](../evidence/visual/image-crop/README.md#gpui-file-crop)
+
+An explicit overwrite of a disposable duplicate also passed. Confirmation identified the exact path and all 4,968 replacement pixels matched the selected source rectangle. [Overwrite evidence](../evidence/visual/image-crop/README.md#gpui-accepted-overwrite)
