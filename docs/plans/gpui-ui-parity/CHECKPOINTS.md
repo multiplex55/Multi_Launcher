@@ -3572,3 +3572,7 @@ The committed Create candidate verified native folder staging, active write canc
 ## G08 P2.05 attached GPUI memory text comparison
 
 The coordinator implemented the attached memory Text workspace over the canonical comparison model. Independent source review found draft provenance, single-flight execution, and keyboard ownership gaps. The follow-up fenced delivery to the retained view and scoped focus and Escape. Windows replay found a stack overflow and then an accessibility identity collision. Independent frame rendering and distinct element IDs resolved both. Native replay verified changed and identical input, Back, keyboard submission, and close to Search. Path admission and the remaining G08 scopes stay open. [Replay and automated results](VALIDATION_LOG.md#g08-gpui-attached-memory-text-comparison) · [Continuation](PROGRESS.md#resume-at-diff-path-admission)
+
+## G08 P2.05 checked file-backed Text
+
+The coordinator split pure Search payload parsing from path admission and reused the stock classifier. Independent review identified a gap between source observations and separate file opens. The corrected loader uses held, cancellable reads and verifies current source identity before starting comparison. Native replay verified the exact ordered pair and retained result on a failed replacement. Binary, Folder and remaining acceptance are open. [Replay and tests](VALIDATION_LOG.md#g08-gpui-checked-file-backed-text-comparison) · [Continuation](PROGRESS.md#resume-at-diff-binary-view)

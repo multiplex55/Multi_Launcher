@@ -16,7 +16,7 @@ The initial program has 27 goals. All remain on **one migration branch** with a 
 | G05 | [Main launcher, search, navigation, Jump Mode, and universal actions](goals/G05-main-launcher.md) | G00–G04 | In implementation |
 | G06 | [Settings, plugin configuration, authoring, and recovery](goals/G06-settings-and-authoring.md) | G00–G05 | In implementation |
 | G07 | [File Search, previews, filters, and window modes](goals/G07-file-search.md) | G00–G05 | In implementation |
-| G08 | [Text, binary, and folder Diff with all child flows](goals/G08-diff.md) | G00–G05; G07 for search handoffs | In implementation. Shared ownership and attached GPUI memory text have evidence. File-backed modes, children and full windowing remain open. |
+| G08 | [Text, binary, and folder Diff with all child flows](goals/G08-diff.md) | G00–G05; G07 for search handoffs | In implementation. Attached memory and file-backed Text have evidence. Binary, Folder, children and full windowing remain open. |
 | G09 | [Batch Rename and Search & Replace](goals/G09-rename-and-replace.md) | G00–G05; shared file contracts | Not started |
 | G10 | [ZIP, duplicate finding, folder size, and file locks](goals/G10-file-utilities.md) | G00–G05; G04 owns Hash Generator | In implementation for Folder Size, File Lock, Duplicate Finder and ZIP |
 | G11 | [File Operations Center, Downloads Triage, and Explorer Tabs](goals/G11-file-workflows.md) | G00–G05; relevant G07–G10 handoffs | In implementation for Downloads Triage |

@@ -27,6 +27,30 @@ pub enum DiffCommand {
 }
 
 pub fn parse_diff_query(query: &str) -> Option<DiffCommand> {
+    Some(match parse_visible_diff_query(query)? {
+        Ok(DiffOpenPayload { left: None, .. }) => DiffCommand::Open,
+        Ok(DiffOpenPayload {
+            left: Some(visible),
+            right: None,
+        }) => DiffCommand::OpenWithLeft {
+            normalized: normalize_path(&visible),
+            visible,
+        },
+        Ok(DiffOpenPayload {
+            left: Some(left),
+            right: Some(right),
+        }) => DiffCommand::Compare {
+            left_normalized: normalize_path(&left),
+            right_normalized: normalize_path(&right),
+            left_visible: left,
+            right_visible: right,
+        },
+        Err(error) => DiffCommand::Error(error),
+    })
+}
+
+/// Parses the Search action without resolving either path on the filesystem.
+pub fn parse_visible_diff_query(query: &str) -> Option<Result<DiffOpenPayload, String>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -38,9 +62,7 @@ pub fn parse_diff_query(query: &str) -> Option<DiffCommand> {
             .next()
             .is_some_and(|h| h.eq_ignore_ascii_case("diff")) =>
         {
-            return Some(DiffCommand::Error(
-                "Malformed quoting in diff command".into(),
-            ));
+            return Some(Err("Malformed quoting in diff command".into()));
         }
         None => return None,
     };
@@ -50,22 +72,14 @@ pub fn parse_diff_query(query: &str) -> Option<DiffCommand> {
     {
         return None;
     }
-    match tokens.as_slice() {
-        [_] => Some(DiffCommand::Open),
-        [_, left] => Some(DiffCommand::OpenWithLeft {
-            visible: left.clone(),
-            normalized: normalize_path(left),
-        }),
-        [_, left, right] => Some(DiffCommand::Compare {
-            left_visible: left.clone(),
-            right_visible: right.clone(),
-            left_normalized: normalize_path(left),
-            right_normalized: normalize_path(right),
-        }),
-        _ => Some(DiffCommand::Error(
-            "Usage: diff [<left-path> [<right-path>]]".into(),
-        )),
-    }
+    let mut paths = tokens.into_iter().skip(1);
+    let left = paths.next();
+    let right = paths.next();
+    Some(if paths.next().is_none() {
+        Ok(DiffOpenPayload { left, right })
+    } else {
+        Err("Usage: diff [<left-path> [<right-path>]]".into())
+    })
 }
 
 pub fn normalize_path(value: &str) -> PathBuf {

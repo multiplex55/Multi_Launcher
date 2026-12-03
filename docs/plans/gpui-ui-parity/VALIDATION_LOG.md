@@ -1587,3 +1587,13 @@ The two launcher cases also passed after the keyboard and layout fixes in run `1
 Locked `fast-dev` library Nextest run `4297e7a0-9d1e-47e1-a442-69243a947c7d` passed both the disconnect/debounce regression and the existing stale comparison replacement case (9188 skipped, compile 11m, test execution 0.706s).
 
 The slice allows one pending comparison across Close and reopen and retires result delivery for absent views. Cooperative termination of an already running shared computation, explicit close-during-work replay, native accessibility focus, and the remaining G08 criteria stay open.
+
+## G08 GPUI checked file-backed text comparison
+
+December 3 Windows replay used a disposable dark profile with only Diff enabled and both Paste Sequence shortcuts unset. Source based on `f6c3a388d`, Diff module Git blob `a8145488f6c3904ff21b247db50a9cf9bf4eb8ea`. The locked `fast-dev` Windows executable built in 12m 13s. SHA-256 `D7DA7F28B322CA5EC947AD49F2ACDE19D4DAB04723888A3C0F2C87859ED5CFFD`.
+
+Search `diff "left file.txt"` populated only the left path and placed input focus in the right path. Typing `right file.txt`, then Tab and Enter, produced the expected one changed row. Selecting Search `diff "right file.txt" "left file.txt"` compared the reversed pair automatically. A missing right path reported an error and preserved the previous pair and rows. Exit code was 0. Both fixture SHA-256 values were unchanged: `B5DDF0FDBD7B2E89E8E47157FF5EEF69C1A75D43D0A03C9941C2931B6F26EAA3` and `793A6B4B9668B87C9B4E912F12FDD66908987BD2BD5BD3D2B73BBCC1C311BCE8`. [Ordered comparison](evidence/visual/diff-workbench/gpui/file-text-comparison.jpg)
+
+The loader uses canonical paths, held read handles and matching native identities on Windows before it starts the existing comparison worker. Path edits, explicit Cancel and owner retirement fence pending publication. The core read checks cancellation between chunks. Native cancellation during an active load, watcher reconciliation and configured comparison rules were outside this default-profile replay. Binary, Folder and formal G08 acceptance remain open.
+
+Locked `fast-dev` Nextest run `25d06a51-b03a-4cb0-a714-847dcfcd09f2` passed all eight selected cases across the launcher and `plugin_queries` targets. Five cases preserved stock Diff search behavior. The GPUI cases exercised quoted payload revalidation, exact default Text loading and transactional adoption, pre-cancellation, memory Search, and line offsets. Compile took 10m 04s and test execution took 1.969s (1055 skipped).

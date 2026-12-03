@@ -3,8 +3,13 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     diff::{
-        model::{DiffWorkspace, TextViewModel},
+        model::{
+            DiffView as DomainView, DiffWorkspace, PreparedPaths, TextCompareOrigin, TextViewModel,
+        },
+        query::DiffOpenPayload,
+        settings::DiffConfigV1,
         text_compare::DiffRowKind,
+        worker::CancellationToken,
     },
     plugin::Plugin,
 };
@@ -32,7 +37,7 @@ impl Plugin for DiffOpener {
         self.0.name()
     }
     fn description(&self) -> &str {
-        "Compare two text inputs"
+        "Compare text inputs or files"
     }
     fn capabilities(&self) -> &[&str] {
         self.0.capabilities()
@@ -41,18 +46,16 @@ impl Plugin for DiffOpener {
         self.0.query_prefixes()
     }
     fn search(&self, query: &str) -> Vec<Action> {
-        if query.trim().eq_ignore_ascii_case("diff") {
-            self.0
-                .search(query)
-                .into_iter()
-                .map(|mut action| {
+        self.0
+            .search(query)
+            .into_iter()
+            .map(|mut action| {
+                if action.action != "error" {
                     action.desc = self.description().into();
-                    action
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
+                }
+                action
+            })
+            .collect()
     }
 }
 
@@ -68,6 +71,40 @@ pub(super) fn provider_is_current(
         .any(|(_, current)| current == *action)
 }
 
+struct LoadedPaths {
+    prepared: PreparedPaths,
+    model: TextViewModel,
+    lines: [Vec<Range<usize>>; 2],
+}
+
+fn load_paths(
+    paths: [String; 2],
+    settings: DiffConfigV1,
+    cancellation: &CancellationToken,
+) -> Result<LoadedPaths, String> {
+    if cancellation.is_cancelled() {
+        return Err("Comparison canceled.".into());
+    }
+    let prepared = PreparedPaths::resolve(paths, &settings)?;
+    let state = match prepared.view() {
+        DomainView::TextCompare(state) => state,
+        DomainView::BinaryCompare(_) => {
+            return Err("This pair requires the Binary comparison view.".into());
+        }
+        DomainView::FolderCompare(_) => {
+            return Err("This pair requires the Folder comparison view.".into());
+        }
+        DomainView::Start => return Err("Choose two text files to compare.".into()),
+    };
+    let model = TextViewModel::load_checked_pair(state, &settings, cancellation)?;
+    let lines = Comparison::index_sources(&model);
+    Ok(LoadedPaths {
+        prepared,
+        model,
+        lines,
+    })
+}
+
 struct Comparison {
     model: TextViewModel,
     lines: [Vec<Range<usize>>; 2],
@@ -76,11 +113,20 @@ struct Comparison {
 
 impl Comparison {
     fn new(model: TextViewModel) -> Self {
+        let lines = Self::index_sources(&model);
+        Self::with_lines(model, lines)
+    }
+
+    fn index_sources(model: &TextViewModel) -> [Vec<Range<usize>>; 2] {
+        [
+            line_ranges(model.left.source()),
+            line_ranges(model.right.source()),
+        ]
+    }
+
+    fn with_lines(model: TextViewModel, lines: [Vec<Range<usize>>; 2]) -> Self {
         Self {
-            lines: [
-                line_ranges(model.left.source()),
-                line_ranges(model.right.source()),
-            ],
+            lines,
             model,
             scroll: gpui_kit::UniformListScrollHandle::default(),
         }
@@ -102,7 +148,9 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffOpener, line_ranges, provider_is_current};
+    use super::{DiffOpener, line_ranges, load_paths, provider_is_current};
+    use multi_launcher::diff::worker::CancellationToken;
+    use multi_launcher::diff::{model::DiffWorkspace, settings::DiffConfigV1};
     use multi_launcher::plugin::Plugin;
     use std::collections::{HashMap, HashSet};
 
@@ -154,6 +202,46 @@ mod tests {
         );
         assert!(line_ranges("").is_empty());
     }
+
+    #[test]
+    fn diff_file_paths_load_exact_text_and_commit_only_on_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let left = directory.path().join("left file.txt");
+        let right = directory.path().join("right file.txt");
+        std::fs::write(&left, "same\nleft").unwrap();
+        std::fs::write(&right, "same\nright").unwrap();
+        let paths = [left, right].map(|path| path.to_string_lossy().into_owned());
+        let query = format!(r#"diff "{}" "{}""#, paths[0], paths[1]);
+        let action = DiffOpener::default().search(&query).pop().unwrap();
+        assert!(provider_is_current(&query, &action, None, None));
+        assert!(matches!(super::parse_action(&action),
+            Ok(super::Command::Diff(multi_launcher::commands::DiffCommand::Open(payload)))
+                if [payload.left.as_deref(), payload.right.as_deref()] == paths.each_ref().map(|path| Some(path.as_str()))));
+        let cancellation = CancellationToken::default();
+        let super::LoadedPaths {
+            prepared, model, ..
+        } = load_paths(paths.clone(), DiffConfigV1::default(), &cancellation).unwrap();
+        let mut workspace = DiffWorkspace::default();
+        let previous = workspace.current_view.id;
+        let identity = workspace.workspace_id;
+        let adopted = workspace.adopt_prepared_paths(prepared);
+        assert_ne!(adopted, previous);
+        assert_eq!(workspace.workspace_id, identity);
+        assert_eq!(model.left.source(), "same\nleft");
+        assert_eq!(model.right.source(), "same\nright");
+        let missing = directory.path().join("missing.txt");
+        assert!(
+            load_paths(
+                [paths[0].clone(), missing.to_string_lossy().into_owned()],
+                DiffConfigV1::default(),
+                &cancellation
+            )
+            .is_err()
+        );
+        assert_eq!(workspace.current_view.id, adopted);
+        cancellation.cancel();
+        assert!(load_paths(paths, DiffConfigV1::default(), &cancellation).is_err());
+    }
 }
 
 pub(super) struct DiffView {
@@ -163,6 +251,9 @@ pub(super) struct DiffView {
     focus: FocusHandle,
     pub(super) resize_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
+    paths: [Entity<InputState>; 2],
+    path_request: Option<([String; 2], CancellationToken)>,
+    _path_subscriptions: [Subscription; 2],
     workspace: DiffWorkspace,
     pending: Option<u64>,
     comparisons: HashMap<u64, Comparison>,
@@ -177,6 +268,20 @@ impl DiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let paths = std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx)));
+        let subscriptions = paths.each_ref().map(|path| {
+            cx.subscribe(path, |view: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && view
+                        .path_request
+                        .as_ref()
+                        .is_some_and(|(expected, _)| *expected != view.path_draft(cx))
+                {
+                    view.cancel_paths();
+                    cx.notify();
+                }
+            })
+        });
         Self {
             mount,
             root,
@@ -186,6 +291,9 @@ impl DiffView {
             inputs: std::array::from_fn(|_| {
                 cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 5))
             }),
+            paths,
+            path_request: None,
+            _path_subscriptions: subscriptions,
             workspace: DiffWorkspace::default(),
             pending: None,
             comparisons: HashMap::new(),
@@ -251,7 +359,119 @@ impl DiffView {
         cx.notify();
     }
 
+    fn path_draft(&self, cx: &App) -> [String; 2] {
+        self.paths
+            .each_ref()
+            .map(|input| input.read(cx).value().to_string())
+    }
+
+    fn cancel_paths(&mut self) {
+        if let Some((_, request)) = self.path_request.take() {
+            request.cancel();
+        }
+    }
+
+    fn open_payload(
+        &mut self,
+        payload: DiffOpenPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(left) = payload.left else {
+            return;
+        };
+        self.cancel_paths();
+        let compare = payload.right.is_some();
+        for (input, path) in self
+            .paths
+            .iter()
+            .zip([left, payload.right.unwrap_or_default()])
+        {
+            input.update(cx, |input, cx| input.set_value(path, window, cx));
+        }
+        self.paths[1].focus_handle(cx).focus(window, cx);
+        if compare {
+            self.compare_files(cx);
+        }
+        cx.notify();
+    }
+
+    fn compare_files(&mut self, cx: &mut Context<Self>) {
+        if self.running.get() {
+            self.error = Some(
+                "Wait for the previous comparison to finish, then compare these paths.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let paths = self.path_draft(cx);
+        if paths.iter().any(|path| path.trim().is_empty()) {
+            self.error = Some("Enter both file paths.".into());
+            cx.notify();
+            return;
+        }
+        let cancellation = CancellationToken::default();
+        self.path_request = Some((paths.clone(), cancellation.clone()));
+        self.error = None;
+        self.running.set(true);
+        let settings = self.workspace.settings.clone();
+        let worker_cancellation = cancellation.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_paths(paths, settings, &worker_cancellation) });
+        let owner = cx.weak_entity();
+        let root = self.root.clone();
+        let running = self.running.clone();
+        cx.spawn(async move |_, cx| {
+            let mut result = task.await;
+            if let Ok(LoadedPaths { model, .. }) = &mut result {
+                while model.recalculating {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(32))
+                        .await;
+                    model.poll();
+                }
+            }
+            running.set(false);
+            let _ = owner.update(cx, |view, cx| {
+                if cancellation.is_cancelled() {
+                    return;
+                }
+                let Some((expected, _)) = view.path_request.take() else {
+                    return;
+                };
+                if expected != view.path_draft(cx) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(LoadedPaths {
+                        prepared,
+                        model,
+                        lines,
+                    }) if model.comparison_error.is_none() => {
+                        let id = view.workspace.adopt_prepared_paths(prepared);
+                        view.comparisons.clear();
+                        view.comparisons
+                            .insert(id, Comparison::with_lines(model, lines));
+                    }
+                    Ok(LoadedPaths { model, .. }) => view.error = model.comparison_error,
+                    Err(error) => view.error = Some(error),
+                }
+                cx.notify();
+            });
+            let _ = root.update(cx, |root, cx| {
+                if let Some(view) = &root.diff_view {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_paths();
         let retired = self.workspace.current_view.id;
         if !self.workspace.back() {
             return;
@@ -263,6 +483,7 @@ impl DiffView {
         let texts = self
             .comparisons
             .get(&self.workspace.current_view.id)
+            .filter(|item| item.model.origin == TextCompareOrigin::Memory)
             .map_or(["", ""], |item| {
                 [item.model.left.source(), item.model.right.source()]
             });
@@ -348,12 +569,26 @@ impl DiffView {
             .flex_1()
             .min_h(px(0.0))
             .w_full();
+        let sources = match &self.workspace.current_view.view {
+            DomainView::TextCompare(state) if state.origin == TextCompareOrigin::FileBacked => {
+                Some(
+                    Label::new(format!(
+                        "Left: {}   |   Right: {}",
+                        self.workspace.left_visible, self.workspace.right_visible
+                    ))
+                    .id("diff-compared-paths")
+                    .truncate(),
+                )
+            }
+            _ => None,
+        };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
+                .children(sources)
                 .child(Label::new(summary))
                 .child(rows)
                 .into_any_element(),
@@ -417,6 +652,7 @@ impl Render for DiffView {
             .p_2()
             .track_focus(&self.focus)
             .key_context("DiffPane")
+            .child(self.render_path_draft(cx))
             .child(inputs)
             .child(
                 div()
@@ -439,16 +675,81 @@ impl Render for DiffView {
             )
             .children(self.error.clone().map(Label::new))
             .children(
-                (self.running.get() && self.pending.is_none())
+                (self.running.get() && self.pending.is_none() && self.path_request.is_none())
                     .then(|| Label::new("Previous comparison is finishing.")),
             )
             .children(self.render_result(cx))
     }
 }
 
+impl DiffView {
+    #[inline(never)]
+    fn render_path_draft(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().flex().gap_2().children(
+                    ["Left file path", "Right file path"]
+                        .into_iter()
+                        .zip(&self.paths)
+                        .map(|(label, input)| {
+                            div()
+                                .id(label)
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(Label::new(label).id("diff-path-label"))
+                                .child(Input::new(input).aria_label(label).tab_index(0))
+                        }),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("diff-compare-files")
+                            .label("Compare files")
+                            .tab_stop(true)
+                            .disabled(self.running.get())
+                            .on_click(cx.listener(|view, _, _, cx| view.compare_files(cx))),
+                    )
+                    .children(self.path_request.is_some().then(|| {
+                        Button::new("diff-cancel-paths")
+                            .label("Cancel file comparison")
+                            .tab_stop(true)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.cancel_paths();
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .children(
+                self.path_request
+                    .is_some()
+                    .then(|| Label::new("Comparing files…")),
+            )
+            .into_any_element()
+    }
+}
+
+impl Drop for DiffView {
+    fn drop(&mut self) {
+        self.cancel_paths();
+    }
+}
+
 impl RootWindow {
     #[inline(never)]
-    pub(super) fn open_diff_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_diff_view(
+        &mut self,
+        payload: DiffOpenPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.restart_admission.is_fenced()
             || window.has_active_dialog(cx)
             || self
@@ -472,6 +773,9 @@ impl RootWindow {
             mount
         };
         self.raise_floating_workspace_window(KEY, mount, window, cx);
+        if let Some(view) = &self.diff_view {
+            view.update(cx, |view, cx| view.open_payload(payload, window, cx));
+        }
         cx.notify();
     }
 

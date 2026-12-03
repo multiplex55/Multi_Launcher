@@ -335,7 +335,7 @@ pub struct WrappedLayoutKey {
     pub wrap: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CancellationToken(Arc<AtomicBool>);
 impl CancellationToken {
     fn new() -> Self {

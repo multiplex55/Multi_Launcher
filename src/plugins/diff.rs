@@ -1,7 +1,5 @@
 use crate::actions::Action;
-use crate::diff::query::{
-    DiffCommand, DiffOpenPayload, OPEN_PREFIX, encode_payload, parse_diff_query,
-};
+use crate::diff::query::{DiffOpenPayload, OPEN_PREFIX, encode_payload, parse_visible_diff_query};
 use crate::diff::settings::DiffConfigV1;
 use crate::plugin::Plugin;
 use eframe::egui;
@@ -12,18 +10,10 @@ pub struct DiffPlugin {
 }
 impl Plugin for DiffPlugin {
     fn search(&self, query: &str) -> Vec<Action> {
-        match parse_diff_query(query) {
+        match parse_visible_diff_query(query) {
             None => vec![],
-            Some(DiffCommand::Open) => vec![open_action(None, None)],
-            Some(DiffCommand::OpenWithLeft { visible, .. }) => {
-                vec![open_action(Some(visible), None)]
-            }
-            Some(DiffCommand::Compare {
-                left_visible,
-                right_visible,
-                ..
-            }) => vec![open_action(Some(left_visible), Some(right_visible))],
-            Some(DiffCommand::Error(e)) => vec![Action {
+            Some(Ok(DiffOpenPayload { left, right })) => vec![open_action(left, right)],
+            Some(Err(e)) => vec![Action {
                 label: "Invalid diff command".into(),
                 desc: e,
                 action: "error".into(),

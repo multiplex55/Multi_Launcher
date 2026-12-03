@@ -11776,7 +11776,14 @@ impl RootWindow {
         }
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "diff") {
             if diff_view::provider_is_current(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
-                self.open_diff_view(window, cx);
+                match parse_action(&result.action) {
+                    Ok(Command::Diff(multi_launcher::commands::DiffCommand::Open(payload))) => self.open_diff_view(payload, window, cx),
+                    _ if result.action.action == "error" => {
+                        self.launcher_search_error = Some(result.action.desc.clone());
+                        cx.notify();
+                    }
+                    _ => {}
+                }
             }
             return;
         }

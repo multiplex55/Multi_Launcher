@@ -457,55 +457,37 @@ impl DiffWorkspace {
         let rp = crate::diff::query::normalize_path(&self.right_visible);
         self.left_normalized = Some(lp.clone());
         self.right_normalized = Some(rp.clone());
-        let lm = metadata(&lp, "Left");
-        let rm = metadata(&rp, "Right");
-        let (lm, rm) = match (lm, rm) {
-            (Ok(l), Ok(r)) => (l, r),
-            (l, r) => {
-                let msg = [l.err(), r.err()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                self.error = Some(msg.clone());
-                return Err(msg);
+        let view = match classify_paths(&lp, &rp, &self.settings) {
+            Ok(view) => view,
+            Err(error) => {
+                self.error = Some(error.clone());
+                return Err(error);
             }
         };
-        let view = if lm.is_file() && rm.is_file() {
-            if paths_are_binary(Some(&lp), Some(&rp)) {
-                DiffView::BinaryCompare(BinaryCompareState {
-                    left: Some(lp.clone()),
-                    right: Some(rp.clone()),
-                    relative_path: None,
-                })
-            } else {
-                DiffView::TextCompare(TextCompareState {
-                    left: Some(lp.clone()),
-                    right: Some(rp.clone()),
-                    relative_path: None,
-                    origin: TextCompareOrigin::FileBacked,
-                })
-            }
-        } else if lm.is_dir() && rm.is_dir() {
-            let mut folder = FolderCompareState {
-                left_root: lp,
-                right_root: rp,
-                ..FolderCompareState::default()
-            };
-            folder.apply_table_preferences(&self.settings);
-            DiffView::FolderCompare(Box::new(folder))
-        } else {
-            let msg = "Left and right paths must both be files or both be directories".to_string();
-            self.error = Some(msg.clone());
-            return Err(msg);
-        };
+        self.adopt_path_view(view);
+        Ok(())
+    }
+
+    /// Publish a prepared path comparison without replacing workspace identity.
+    pub fn adopt_prepared_paths(&mut self, prepared: PreparedPaths) -> u64 {
+        let PreparedPaths { visible: [left, right], normalized: [left_path, right_path], view } = prepared;
+        self.left_visible = left;
+        self.right_visible = right;
+        self.left_normalized = Some(left_path);
+        self.right_normalized = Some(right_path);
+        self.focus_left_requested = false;
+        self.adopt_path_view(view)
+    }
+
+    fn adopt_path_view(&mut self, view: DiffView) -> u64 {
         self.navigation_stack.clear();
         self.current_view = RetainedView { id: id(), view };
         self.current_job_generation += 1;
         self.error = None;
         self.status = Some("Comparison ready".into());
-        Ok(())
+        self.current_view.id
     }
+
     /// Assigns a picker result without starting or disturbing a comparison.
     pub fn assign_selected_path(&mut self, side: DiffSide, selected: Option<PathBuf>) {
         let Some(path) = selected else { return };
@@ -727,6 +709,61 @@ pub fn validated_window_geometry(
     });
     (size, position)
 }
+/// Classified source pair ready for workspace admission. The caller owns
+/// request validation and any model loading before committing this view.
+#[derive(Debug)]
+pub struct PreparedPaths {
+    visible: [String; 2],
+    normalized: [PathBuf; 2],
+    view: DiffView,
+}
+
+impl PreparedPaths {
+    pub fn resolve(visible: [String; 2], settings: &DiffConfigV1) -> Result<Self, String> {
+        let normalized = visible.each_ref().map(|path| crate::diff::query::normalize_path(path));
+        let view = classify_paths(&normalized[0], &normalized[1], settings)?;
+        Ok(Self { visible, normalized, view })
+    }
+
+    pub fn view(&self) -> &DiffView {
+        &self.view
+    }
+}
+
+fn classify_paths(left: &Path, right: &Path, settings: &DiffConfigV1) -> Result<DiffView, String> {
+    let (left_meta, right_meta) = match (metadata(left, "Left"), metadata(right, "Right")) {
+        (Ok(left), Ok(right)) => (left, right),
+        (left, right) => return Err([left.err(), right.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+    };
+    if left_meta.is_file() && right_meta.is_file() {
+        let view = if paths_are_binary(Some(left), Some(right)) {
+            DiffView::BinaryCompare(BinaryCompareState {
+                left: Some(left.to_path_buf()),
+                right: Some(right.to_path_buf()),
+                relative_path: None,
+            })
+        } else {
+            DiffView::TextCompare(TextCompareState {
+                left: Some(left.to_path_buf()),
+                right: Some(right.to_path_buf()),
+                relative_path: None,
+                origin: TextCompareOrigin::FileBacked,
+            })
+        };
+        Ok(view)
+    } else if left_meta.is_dir() && right_meta.is_dir() {
+        let mut folder = FolderCompareState {
+            left_root: left.to_path_buf(),
+            right_root: right.to_path_buf(),
+            ..FolderCompareState::default()
+        };
+        folder.apply_table_preferences(settings);
+        Ok(DiffView::FolderCompare(Box::new(folder)))
+    } else {
+        Err("Left and right paths must both be files or both be directories".into())
+    }
+}
+
 fn metadata(path: &Path, side: &str) -> Result<fs::Metadata, String> {
     fs::metadata(path).map_err(|e| format!("{side} path '{}': {e}", path.display()))
 }
@@ -1611,6 +1648,33 @@ impl TextViewModel {
         let left = doc(state.left.as_ref())?;
         let right = doc(state.right.as_ref())?;
         Self::from_documents(state, settings, left, right)
+    }
+
+    /// Starts comparison only after both held text sources have been read
+    /// and their paths still resolve to the same files.
+    pub fn load_checked_pair(
+        state: &TextCompareState,
+        settings: &DiffConfigV1,
+        token: &crate::diff::worker::CancellationToken,
+    ) -> Result<Self, String> {
+        use crate::diff::text_file::CheckedTextSource;
+        if state.origin != TextCompareOrigin::FileBacked {
+            return Err("Choose two files to compare.".into());
+        }
+        let (Some(left), Some(right)) = (&state.left, &state.right) else {
+            return Err("Choose two files to compare.".into());
+        };
+        let side = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+        let mut left_file = CheckedTextSource::open(left).map_err(|error| side(left, error))?;
+        let mut right_file = CheckedTextSource::open(right).map_err(|error| side(right, error))?;
+        let left_loaded = left_file.read(token).map_err(|error| side(left, error))?;
+        let right_loaded = right_file.read(token).map_err(|error| side(right, error))?;
+        left_file.recheck().map_err(|error| side(left, error))?;
+        right_file.recheck().map_err(|error| side(right, error))?;
+        let left_doc = TextDocument::from_loaded(&left_loaded).ok_or("Left file is binary.")?;
+        let right_doc = TextDocument::from_loaded(&right_loaded).ok_or("Right file is binary.")?;
+        token.checkpoint().map_err(|_| "Comparison canceled.")?;
+        Self::from_documents(state, settings, left_doc, right_doc)
     }
 
     /// Creates a memory-backed comparison using the same comparison model and
