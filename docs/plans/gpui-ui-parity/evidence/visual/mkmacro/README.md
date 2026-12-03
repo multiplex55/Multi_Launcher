@@ -158,3 +158,9 @@ The Unicode multiline Description selection transferred through Pop Out and Dock
 The stock table showed exact context actions for a flat three-step Delay macro. Duplicate selected a new copy of Middle delay. Alt+Up moved that copy above the original. Exact context Delete removed First delay without a dialog. The unrelated bookmarked Witness delay stayed last. [Row menu](egui/step-row-context.jpg) · [Moved copy](egui/step-row-copy-moved.jpg) · [Final draft](egui/step-row-final-draft.jpg)
 
 The saved IDs were 55, 53 and 54 in that order. The separate macro and witness annotation stayed intact. The canonical file SHA-256 was `F1CFE978E05295C13421F402DB7E3EA4742FFBDE57A949E5C5EA6FA3533DC397`, and the fixture exited 0. No step was run.
+
+## GPUI ordinary step row commands
+
+Artifact `7B63F2F942B6A992FC55E3E3F22AA3363AD97C30CCFAD4687C949BAEF89279C6` opened the matched three-Delay fixture. The row context menu offered Duplicate, Move Up, Move Down and Delete. Duplicate selected the new Middle delay copy. Pop Out carried the selection, and native Alt+Up moved it without another click in the table. Dock retained the copy and its table keyboard focus. Exact context Delete removed First delay. Save and cold reopen matched stock IDs 55, 53 and 54 and the exact stock file hash. [Context menu](gpui/step-row-context.jpg) · [Native selection after Move Up](gpui/step-row-copy-native.jpg) · [Final draft](gpui/step-row-final-draft.jpg)
+
+Table Enter opened the bookmarked Witness delay’s exact 1,200 ms editor and comment. A separate invalid Repeat draft received Delete in its text field, while all three rows remained. Explicit Discard left the saved file unchanged. Both frontends exited 0, and no step was run. [Repeat focus](gpui/step-row-numeric-focus.jpg)

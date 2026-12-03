@@ -101,6 +101,7 @@ impl DescriptionReceipt {
 enum ManagerFocus {
     Input(usize),
     Description,
+    StepTable,
 }
 
 fn folder_choices(document: &MkMacroDocument) -> Vec<(Option<u64>, String)> {
@@ -261,6 +262,9 @@ pub(super) struct Manager {
     pending: Option<Arc<()>>,
     fields: [Entity<InputState>; 2],
     step_rows: std::collections::BTreeMap<(u64, u64), step_fields::Row>,
+    step_selection: Option<step_fields::RowId>,
+    step_table_epoch: Arc<()>,
+    step_table_focus: FocusHandle,
     subscriptions: Vec<Subscription>,
     focus: FocusHandle,
     resize: FocusHandle,
@@ -319,6 +323,9 @@ impl Manager {
             pending: None,
             fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
             step_rows: Default::default(),
+            step_selection: None,
+            step_table_epoch: Arc::new(()),
+            step_table_focus: cx.focus_handle(),
             subscriptions: Vec::new(),
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
@@ -443,6 +450,8 @@ impl Manager {
         let selected = id.filter(|id| self.draft.macros.iter().any(|item| item.id == *id));
         if self.selected != selected {
             self.prior_focus = None;
+            self.step_selection = None;
+            self.step_table_epoch = Arc::new(());
         }
         self.selected = selected;
         self.description_epoch = Arc::new(());
@@ -476,6 +485,10 @@ impl Manager {
                 ManagerFocus::Description => {
                     self.description.focus_handle(cx).focus(window, cx);
                 }
+                ManagerFocus::StepTable if self.step_selection.is_some() => {
+                    self.step_table_focus.focus(window, cx);
+                }
+                ManagerFocus::StepTable => self.focus.focus(window, cx),
             }
         } else if !self.focus_is_exact(window, cx) {
             self.focus.focus(window, cx);
@@ -601,6 +614,7 @@ impl Manager {
                         view.store = Some(store.clone());
                         view.observed = Some(store.snapshot());
                         view.draft = baseline.document().as_ref().clone();
+                        view.step_table_epoch = Arc::new(());
                         view.baseline = Some(baseline);
                         view.status = None;
                     }
@@ -713,6 +727,7 @@ impl Manager {
                         }
                         Ok(fresh) => {
                             view.draft = fresh.document().as_ref().clone();
+                            view.step_table_epoch = Arc::new(());
                             view.baseline = Some(fresh);
                             view.select(view.selected, window, cx);
                         }
@@ -774,6 +789,7 @@ impl Manager {
                 match result {
                     Ok(saved) => {
                         view.draft = saved.document().as_ref().clone();
+                        view.step_table_epoch = Arc::new(());
                         view.observed = Some(saved.document().clone());
                         view.baseline = Some(saved);
                         view.status = Some("Macro document saved.".into());
@@ -930,6 +946,7 @@ impl Manager {
             item.steps.push(new_step);
             repair_ids(&mut self.draft);
         }
+        self.step_table_epoch = Arc::new(());
         self.dismiss_child(cx);
         cx.notify();
     }
@@ -965,7 +982,9 @@ impl Manager {
             cx.notify();
             return;
         }
-        self.prior_focus = if self.description.focus_handle(cx).is_focused(window) {
+        self.prior_focus = if self.step_table_focus.is_focused(window) {
+            Some(ManagerFocus::StepTable)
+        } else if self.description.focus_handle(cx).is_focused(window) {
             Some(ManagerFocus::Description)
         } else {
             self.manager_inputs()
@@ -1402,8 +1421,16 @@ impl Manager {
             .upgrade()
             .and_then(|root| root.read(cx).mkmacro_playback.snapshot())
             .filter(|snapshot| snapshot.macro_id == Some(item.id));
-        area = area
-            .child(self.identity_properties(item, locked, cx))
+        area = area.child(self.identity_properties(item, locked, cx));
+        let flat = step_fields::flat_step_rows(&item.steps);
+        let mut table = div()
+            .id("mkmacro-steps-table")
+            .role(Role::Group)
+            .aria_label("Macro steps")
+            .track_focus(&self.step_table_focus)
+            .flex()
+            .flex_col()
+            .gap_2()
             .child(cells(
                 "mkmacro-step-columns".into(),
                 [
@@ -1507,9 +1534,9 @@ impl Manager {
                 format!("{} — ", step.metadata.label)
             };
             let text = format!("{annotations}{label}{text}");
-            let row = self.step_row(item.id, step, index, kind, text, status, locked, cx);
+            let row = self.step_row(item.id, step, index, kind, text, status, locked, flat, cx);
             let id = step.id;
-            area = area.child(div().flex().items_center().gap_2().child(row).children(
+            table = table.child(div().flex().items_center().gap_2().child(row).children(
                 action_draft::Kind::of(&step.action).map(|kind| {
                     self.button(
                         ("mkmacro-edit-delay", id),
@@ -1521,7 +1548,7 @@ impl Manager {
                 }),
             ));
         }
-        area.into_any_element()
+        area.child(table).into_any_element()
     }
 
     #[inline(never)]
@@ -1948,7 +1975,9 @@ impl Render for Manager {
                 .into_any_element();
         }
         if !self.rehosting {
-            if self.description.focus_handle(cx).is_focused(window) {
+            if self.step_table_focus.is_focused(window) {
+                self.prior_focus = Some(ManagerFocus::StepTable);
+            } else if self.description.focus_handle(cx).is_focused(window) {
                 self.prior_focus = Some(ManagerFocus::Description);
             } else if let Some(index) = self
                 .manager_inputs()
@@ -1991,6 +2020,11 @@ impl Render for Manager {
                     && view.live(&mount, window)
                 {
                     view.cycle_delete_focus(event.keystroke.modifiers.shift, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if view.handle_step_table_key(&mount, event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                     return;

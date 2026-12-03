@@ -288,3 +288,5 @@ G19 MkMacro Action Editor now carries step annotations and error policy through 
 G19 named Legacy Macros can now open the exact saved Folder as a checked final effect. Matched Windows replay confirmed the disposable Explorer address and unchanged canonical stores. Legacy Macros remains Stage 2 pending broader execution. [Checkpoint](CHECKPOINTS.md#g19-checked-named-final-folder-step)
 
 G19 MkMacro now has retained multiline Description, exact existing folder assignment and Description filtering. Windows verified native editor transfer, stock-identical Save and explicit Discard. Next add ordinary step row commands. [Checkpoint](CHECKPOINTS.md#g19-retained-mkmacro-identity-and-folder-assignment)
+
+G19 MkMacro now has ordinary row Duplicate, Move, Delete and exact keyboard Edit. Windows verified selection and table focus through Pop Out/Dock, stock-identical saved IDs, exact numeric input ownership and byte-preserving Discard. [Checkpoint](CHECKPOINTS.md#g19-ordinary-retained-mkmacro-step-row-commands)
