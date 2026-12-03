@@ -404,3 +404,7 @@ The report action overlay matches stock pointer anchoring and was verified attac
 ### Resume at Folder Size checked external effects
 
 The compact toolbar and active-scan Pop Out, Dock and Cancel have passed focused tests and native replay. Verify the checked Copy path and Explorer reveal using an isolated clipboard and disposable Explorer fixture. Then proceed to P2.02 File Lock according to the priority register. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-compact-toolbar-and-active-scan)
+
+### Resume at P2.02 File Lock Inspector
+
+Folder Size native Explorer reveal selected the exact synthetic file. Native Copy remains tracked with the isolated-clipboard dependency. Next, capture stock and current GPUI File Lock around the owned disposable Restart Manager holder. Start with idle File Search prefill, explicit Inspect, selection and retained Pop Out/Dock. Compare keyboard and compact report layout, and verify checked Explorer reveal only for the exact live holder. [File Lock criteria](gui/file-lock.md) · [Folder Size effects](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal)

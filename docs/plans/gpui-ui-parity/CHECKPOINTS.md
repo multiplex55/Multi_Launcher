@@ -3512,3 +3512,7 @@ Report actions now use the existing GPUI deferred-anchored overlay pattern. Tabl
 ## G10 P2.01 Folder Size compact toolbar and active scan
 
 Grouped ordinary scan controls, checked effects and recursive scope on one wrapping row with the path below and a compact host switch above. The owned Windows fixture verified active rehosting and Cancel in both directions. Parent implemented and verified the batch. Weekly allowance measurement unavailable. Remaining P2.01 verification is checked Copy and Explorer in an isolated environment. The active fixture is reproducible as `target/folder-size-active-fixture/ActiveBatch/dir-{00000..07499}/file-{0..2}.bin`, one byte per file. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-active-scan-rehosting)
+
+## G10 P2.01 Folder Size checked Explorer reveal
+
+Parent verified the checked Folder Size row action against a disposable exact path, with selection confirmed in a newly opened native Explorer window. Weekly allowance measurement unavailable. Native Copy remains pending with an isolated clipboard. Continue eligible P2.02 File Lock work while that dependency is tracked. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal) · [File Lock criteria](gui/file-lock.md)

@@ -18,6 +18,7 @@ Independent implementation can continue. The current Windows environment leaves 
 | P1.13 Region Screenshot selection | Owned Search and synthetic worker evidence cover admission and cancellation. The stock Windows picker publishes to the shared clipboard. [Region criteria](gui/screenshot-region-selection.md) | An isolated Windows clipboard and synthetic image target for immediate selection, delayed selection, and picker Escape. |
 | P1.13 Raw Screenshot destinations | Search and fake sinks covered the routes and output order. Real raw clipboard output and Windows PNG file open remain unverified. [Checks](VALIDATION_LOG.md#g18-p113-screenshot-clipboard-and-file-destinations) | An isolated clipboard, an unobstructed owned capture target, and a disposable PNG viewer association or owned viewer. |
 | P1.15 Screen Color Picker | The production overlay freezes the desktop. Configured and typed Search are verified on Windows. [Criteria](gui/screen-color-picker.md) | An isolated display with a known RGB fixture for the native pick, Escape and restoration, and an isolated clipboard for the three explicit Copy rows. |
+| P2.01 Folder Size Copy path | The checked action has fake-backend payload and late-revocation coverage. The current desktop clipboard is shared. [Evidence](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal) | An isolated Windows clipboard to verify publication from the actual row menu. |
 
 These gates keep their original scope. Continue the next eligible implementation and keep unperformed native checks out of maturity claims.
 
