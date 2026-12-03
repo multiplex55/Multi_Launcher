@@ -1,10 +1,12 @@
 //! Retained Windows ZIP catalog and extraction preview.
 mod floating;
 mod layout;
+mod create;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
 use super::*;
 use super::utility_host::ColdUtilityOrigin;
 use gpui_kit::EntityInputHandler;
+use multi_launcher::archive::create::{ArchiveCreateSession, CreateRevision};
 use multi_launcher::archive::{ArchiveCatalog, ArchiveEntryId, EntryKind, SelectionTarget};
 use multi_launcher::archive::extract::{
     ArchiveExtractSession, ExtractAcknowledgement, ExtractPreviewId, ExtractRevision, ExtractSnapshot,
@@ -29,7 +31,26 @@ pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&Ha
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Picker { Archive, Destination }
+enum Mode { Extract, Create }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Picker { Archive, Destination, CreateFiles, CreateFolder, CreateOutput }
+
+impl Picker {
+    fn mode(self) -> Mode {
+        match self {
+            Self::Archive | Self::Destination => Mode::Extract,
+            Self::CreateFiles | Self::CreateFolder | Self::CreateOutput => Mode::Create,
+        }
+    }
+}
+
+enum Picked {
+    Archive(PathBuf),
+    Destination(PathBuf),
+    CreateSources(Vec<PathBuf>),
+    CreateOutput(PathBuf),
+}
 
 struct Inputs {
     filter: Entity<InputState>,
@@ -40,6 +61,7 @@ struct PreparedInputs {
     inputs: Inputs,
     filter: InputTransferReceipt,
     destination: InputTransferReceipt,
+    members: Vec<create::PreparedMemberInput>,
 }
 
 fn new_inputs(window: &mut Window, cx: &mut Context<ZipExtractorView>, filter: SharedString, destination: SharedString) -> Inputs {
@@ -107,6 +129,10 @@ pub(super) struct ZipExtractorView {
     visibility: RootVisibility,
     owner: utility_mount::MountOwner,
     session: ArchiveExtractSession,
+    creation: ArchiveCreateSession,
+    create_draft: create::Draft,
+    mode: Mode,
+    mode_epoch: u64,
     permit: Option<EffectPermit>,
     source: Option<PathBuf>,
     suggestion_source: Option<PathBuf>,
@@ -138,6 +164,8 @@ impl ZipExtractorView {
         let mut view = Self {
             open: true, root, native, popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             mount, admission, host, visibility, owner, session: ArchiveExtractSession::new(profile),
+            creation: ArchiveCreateSession::default(), create_draft: create::Draft::default(),
+            mode: Mode::Extract, mode_epoch: 0,
             permit: None, source: None, suggestion_source: None, destination: None, acknowledged: None,
             inputs: new_inputs(window, cx, "".into(), "".into()),
             input_host: host.window_id(), prepared: None, subscriptions: Vec::new(), focus: cx.focus_handle(),
@@ -155,7 +183,7 @@ impl ZipExtractorView {
                 if matches!(event, InputEvent::Change) { cx.notify(); }
             }),
             cx.subscribe(&self.inputs.destination, |this, _, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Change) || this.rehosting || !this.open { return; }
+                if !matches!(event, InputEvent::Change) || this.rehosting || !this.open || this.mode != Mode::Extract { return; }
                 let text = this.inputs.destination.read(cx).value();
                 if this.destination.as_ref().is_some_and(|path| path.to_string_lossy() == text.as_str()) { return; }
                 if text.len() > MAX_DESTINATION_BYTES {
@@ -172,7 +200,16 @@ impl ZipExtractorView {
 
     pub(super) fn host_close_blocked(&self) -> bool { self.rehosting || self.picker.is_some() }
     pub(super) fn host_close_blocked_for_transfer(&self) -> bool { !self.open || self.picker.is_some() || self.admission.is_fenced() }
-    pub(super) fn busy(&self) -> bool { self.picker.is_some() || self.session.busy() }
+    pub(super) fn busy(&self) -> bool { self.picker.is_some() || self.operation_busy() }
+    fn operation_busy(&self) -> bool { self.session.busy() || self.creation.busy() }
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if self.busy() || self.mode == mode { return; }
+        self.mode = mode;
+        self.mode_epoch = self.mode_epoch.wrapping_add(1);
+        self.message = None;
+        cx.notify();
+    }
     pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
         self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
     }
@@ -187,16 +224,19 @@ impl ZipExtractorView {
         let inputs = new_inputs(window, cx, self.inputs.filter.read(cx).value(), self.inputs.destination.read(cx).value());
         let filter = self.inputs.filter.read(cx).preflight_transfer_to(inputs.filter.read(cx)).map_err(transfer_error)?;
         let destination = self.inputs.destination.read(cx).preflight_transfer_to(inputs.destination.read(cx)).map_err(transfer_error)?;
-        self.prepared = Some(PreparedInputs { inputs, filter, destination });
+        let members = self.create_draft.prepare_transfer(window, cx)?;
+        self.prepared = Some(PreparedInputs { inputs, filter, destination, members });
         Ok(())
     }
     pub(super) fn commit_editor_transfer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let prepared = self.prepared.take().ok_or_else(|| "The ZIP Extractor input transfer was superseded.".to_owned())?;
         let filter = self.inputs.filter.read(cx).validate_transfer_to(prepared.inputs.filter.read(cx), prepared.filter).map_err(transfer_error)?;
         let destination = self.inputs.destination.read(cx).validate_transfer_to(prepared.inputs.destination.read(cx), prepared.destination).map_err(transfer_error)?;
+        let members = self.create_draft.validate_transfer(prepared.members, cx)?;
         self.inputs.filter.update(cx, |source, cx| prepared.inputs.filter.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, filter, cx))).map_err(transfer_error)?;
         self.inputs.destination.update(cx, |source, cx| prepared.inputs.destination.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, destination, cx))).map_err(transfer_error)?;
         self.inputs = prepared.inputs;
+        self.create_draft.commit_transfer(members, cx)?;
         self.input_host = self.host.window_id();
         self.subscribe_inputs(cx);
         Ok(())
@@ -228,6 +268,8 @@ impl ZipExtractorView {
         self.finish_rehost(false);
         self.acknowledged = None;
         self.session.close();
+        self.creation.close();
+        self.create_draft = create::Draft::default();
         self.rows = CatalogRows::default();
         self.selected_rows = None;
     }
@@ -236,7 +278,7 @@ impl ZipExtractorView {
         if self.host_close_blocked_for_transfer() || !self.current(window, cx) { return; }
         let composing = [&self.inputs.filter, &self.inputs.destination].iter().any(|input| {
             input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
-        });
+        }) || self.create_draft.is_composing(window, cx);
         if composing {
             self.presentation_error = Some("Finish entering text before changing windows.".to_owned());
             cx.notify();
@@ -397,9 +439,10 @@ impl ZipExtractorView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(32)).await;
                 let active = weak.update(cx, |view, cx| {
-                    let changed = view.session.poll();
-                    let busy = view.session.busy();
-                    if changed || (view.open && busy && last_refresh.elapsed() >= PROGRESS_REFRESH_INTERVAL) {
+                    let extracted = view.session.poll();
+                    let created = view.creation.poll();
+                    let busy = view.operation_busy();
+                    if extracted || created || (view.open && busy && last_refresh.elapsed() >= PROGRESS_REFRESH_INTERVAL) {
                         last_refresh = Instant::now();
                         cx.notify();
                     }
@@ -420,7 +463,7 @@ impl ZipExtractorView {
     }
 
     fn choose(&mut self, kind: Picker, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.is_some() || self.session.busy() || !self.current(window, cx) { return; }
+        if self.busy() || kind.mode() != self.mode || !self.current(window, cx) { return; }
         let Some(native) = checked_active_dialog_owner(window).ok().flatten().filter(|native| Some(*native) == self.native) else {
             self.message = Some("Activate ZIP Extractor before opening a picker.".to_owned());
             cx.notify();
@@ -430,8 +473,10 @@ impl ZipExtractorView {
         self.picker_attempt = self.picker_attempt.wrapping_add(1);
         let attempt = self.picker_attempt;
         self.picker = Some(kind);
-        let snapshot = self.session.snapshot().revision;
-        let destination = self.inputs.destination.read(cx).value();
+        let mode_epoch = self.mode_epoch;
+        let extract_basis = (kind.mode() == Mode::Extract)
+            .then(|| (self.session.snapshot().revision, self.inputs.destination.read(cx).value()));
+        let create_basis = (kind.mode() == Mode::Create).then(|| self.creation.snapshot().revision);
         let host = self.host;
         let popout = self.popout;
         let mount = self.mount.clone();
@@ -444,8 +489,12 @@ impl ZipExtractorView {
             if !worker_mount.is_current() || admission.is_fenced() || current_foreground_identity() != Some(native.identity)
                 || !json_utility::native_host_current(&visibility, revision, Some(native), popout) { return None; }
             match kind {
-                Picker::Archive => picker.add_filter("ZIP archives", &["zip"]).pick_file(),
-                Picker::Destination => picker.pick_folder(),
+                Picker::Archive => picker.add_filter("ZIP archives", &["zip"]).pick_file().map(Picked::Archive),
+                Picker::Destination => picker.pick_folder().map(Picked::Destination),
+                Picker::CreateFiles => picker.pick_files().map(Picked::CreateSources),
+                Picker::CreateFolder => picker.pick_folder().map(|path| Picked::CreateSources(vec![path])),
+                Picker::CreateOutput => picker.add_filter("ZIP archives", &["zip"]).set_file_name("archive.zip")
+                    .save_file().map(Picked::CreateOutput),
             }
         });
         let weak = cx.weak_entity();
@@ -456,15 +505,23 @@ impl ZipExtractorView {
             let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
                 if view.picker_attempt != attempt || view.picker != Some(kind) { return; }
                 view.picker = None;
-                if mount.is_current() && mount.matches(&view.mount) && view.native == Some(native)
+                let current = mount.is_current() && mount.matches(&view.mount) && view.native == Some(native)
                     && json_utility::native_host_current(&view.visibility, revision, Some(native), popout)
-                    && view.session.snapshot().revision == snapshot
-                    && view.inputs.destination.read(cx).value() == destination
-                    && view.current(window, cx) && let Some(path) = selected
-                {
-                    match kind {
-                        Picker::Archive => view.begin_open(path, window, cx),
-                        Picker::Destination => view.replace_destination(Some(path), window, cx),
+                    && view.mode_epoch == mode_epoch && view.mode == kind.mode() && view.current(window, cx)
+                    && extract_basis.as_ref().is_none_or(|(snapshot, destination)| {
+                        view.session.snapshot().revision == *snapshot && view.inputs.destination.read(cx).value() == *destination
+                    })
+                    && create_basis.is_none_or(|snapshot| view.creation.snapshot().revision == snapshot);
+                if current && let Some(selected) = selected {
+                    match selected {
+                        Picked::Archive(path) => view.begin_open(path, window, cx),
+                        Picked::Destination(path) => view.replace_destination(Some(path), window, cx),
+                        Picked::CreateSources(paths) => {
+                            if let Some(basis) = create_basis { view.add_create_sources(basis, paths, cx); }
+                        }
+                        Picked::CreateOutput(path) => {
+                            if let Some(basis) = create_basis { view.message = view.creation.set_output(basis, path).err(); }
+                        }
                     }
                 }
                 cx.notify();
@@ -534,10 +591,11 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use multi_launcher::archive::SelectionTarget;
+    use multi_launcher::archive::create::{ArchiveCreateSession, CreationPhase};
     use multi_launcher::archive::extract::{ArchiveExtractSession, suggested_extract_destination};
     use multi_launcher::platform::app_data::AppDataRoot;
-    use std::{fs, io::Write, path::PathBuf, thread, time::{Duration, Instant}};
-    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    use std::{fs, io::{Read, Write}, path::PathBuf, thread, time::{Duration, Instant}};
+    use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
     fn settle(session: &mut ArchiveExtractSession) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -639,5 +697,65 @@ mod tests {
         assert!(!destination.join("alpha.txt").exists());
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(session.confirm(current_review).is_err(), "confirmation cannot be replayed");
+    }
+
+    fn settle_create(session: &mut ArchiveCreateSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.busy() {
+            assert!(Instant::now() < deadline, "ZIP creation worker did not retire");
+            session.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn zip_create_requires_validated_revision_and_preserves_occupied_output() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("create-source.txt");
+        let unused = fixture.path().join("unused.zip");
+        let occupied = fixture.path().join("occupied.zip");
+        let output = fixture.path().join("create-result.zip");
+        fs::write(&source, b"created source").unwrap();
+        fs::write(&occupied, b"existing output").unwrap();
+        let mut session = ArchiveCreateSession::default();
+        session.add_sources(session.snapshot().revision, vec![source.clone()]).unwrap();
+        settle_create(&mut session);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.members.len(), 1);
+        let member = snapshot.members[0].id;
+        session.set_output(snapshot.revision, unused.clone()).unwrap();
+        assert!(session.start(session.snapshot().revision).is_err());
+        session.validate(session.snapshot().revision).unwrap();
+        settle_create(&mut session);
+        let validated = session.snapshot().revision;
+        session.edit(validated, member, "nested/renamed.txt".into()).unwrap();
+        assert!(session.start(validated).is_err());
+        assert!(session.start(session.snapshot().revision).is_err());
+        session.validate(session.snapshot().revision).unwrap();
+        settle_create(&mut session);
+        assert!(!unused.exists(), "layout validation must not create a ZIP");
+
+        let old_output = session.snapshot().revision;
+        session.set_output(old_output, occupied.clone()).unwrap();
+        assert!(session.start(old_output).is_err(), "the output receipt changed");
+        session.start(session.snapshot().revision).unwrap();
+        settle_create(&mut session);
+        assert_eq!(session.snapshot().progress.phase, CreationPhase::Failed);
+        assert_eq!(fs::read(&occupied).unwrap(), b"existing output");
+
+        session.set_output(session.snapshot().revision, output.clone()).unwrap();
+        session.start(session.snapshot().revision).unwrap();
+        settle_create(&mut session);
+        let result = session.snapshot();
+        assert_eq!(result.progress.phase, CreationPhase::Finished);
+        assert_eq!(result.run_output.as_deref(), Some(output.as_path()));
+        assert_eq!(fs::read(&source).unwrap(), b"created source");
+        let mut archive = ZipArchive::new(fs::File::open(output).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut entry = archive.by_name("nested/renamed.txt").unwrap();
+        let mut archived = Vec::new();
+        entry.read_to_end(&mut archived).unwrap();
+        assert_eq!(archived, b"created source");
+        assert!(!unused.exists());
     }
 }

@@ -12,12 +12,13 @@ impl ZipExtractorView {
         (&selection.entries, &selection.folders)
     }
 
-    fn control<F>(&self, id: &'static str, label: &'static str, disabled: bool, cx: &mut Context<Self>, run: F) -> Button
+    pub(super) fn control<F>(&self, id: &'static str, label: &'static str, disabled: bool, cx: &mut Context<Self>, run: F) -> Button
     where F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static {
         let mount = self.mount.clone();
+        let epoch = self.mode_epoch;
         Button::new(id).label(label).small().disabled(disabled)
             .on_click(cx.listener(move |view, _, window, cx| {
-                if mount.is_current() && mount.matches(&view.mount) && view.current(window, cx) {
+                if mount.is_current() && mount.matches(&view.mount) && view.mode_epoch == epoch && view.current(window, cx) {
                     run(view, window, cx);
                 }
             }))
@@ -37,6 +38,7 @@ impl ZipExtractorView {
         let mount = self.mount.clone();
         let view = cx.weak_entity();
         let revision = snapshot.revision;
+        let epoch = self.mode_epoch;
         gpui_kit::uniform_list("zip-catalog-rows", visible.len(), move |range, _, _| {
             range.filter_map(|index| {
                 let entry = catalog.entries().get(*visible.get(index)?)?;
@@ -61,8 +63,8 @@ impl ZipExtractorView {
                         .child(Label::new(name).id(("zip-entry-name", ordinal)).truncate()))
                     .on_change(move |state, _, window, app| {
                         let _ = weak.update(app, |view, cx| {
-                            if !mount.is_current() || !mount.matches(&view.mount) || view.picker.is_some()
-                                || view.session.busy() || !view.current(window, cx) { return; }
+                            if !mount.is_current() || !mount.matches(&view.mount) || view.mode_epoch != epoch
+                                || view.mode != Mode::Extract || view.busy() || !view.current(window, cx) { return; }
                             view.message = view.session.set_selected(revision, target, state == CheckboxState::Checked)
                                 .err().map(str::to_owned);
                             cx.notify();
@@ -90,8 +92,9 @@ fn selected_rows(snapshot: &ExtractSnapshot) -> SelectedRows {
     SelectedRows { revision: snapshot.revision, entries: Arc::new(entries), folders: Arc::new(folders) }
 }
 
-impl Render for ZipExtractorView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ZipExtractorView {
+    #[inline(never)]
+    fn render_extract(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = self.session.snapshot();
         let busy = self.session.busy();
         let locked = self.rehosting || self.picker.is_some();
@@ -174,6 +177,7 @@ impl Render for ZipExtractorView {
             let preview_id = preview.id;
             let reviewed = self.acknowledged.is_some_and(|acknowledged| acknowledged.matches(preview_id));
             let mount = self.mount.clone();
+            let epoch = self.mode_epoch;
             let weak = cx.weak_entity();
             let acknowledgement_label = "I reviewed this preview and destination";
             let acknowledge = Checkbox::new("zip-review-preview").accessibility_label(acknowledgement_label)
@@ -182,7 +186,8 @@ impl Render for ZipExtractorView {
                     .child(Label::new(acknowledgement_label)))
                 .on_change(move |state, _, window, app| {
                     let _ = weak.update(app, |view, cx| {
-                        if mount.is_current() && mount.matches(&view.mount) && view.current(window, cx) {
+                        if mount.is_current() && mount.matches(&view.mount) && view.mode_epoch == epoch
+                            && view.mode == Mode::Extract && view.current(window, cx) {
                             view.set_reviewed(preview_id, state == CheckboxState::Checked, cx);
                         }
                     });
@@ -234,6 +239,40 @@ impl Render for ZipExtractorView {
         if let (Some(catalog), Some(visible)) = (snapshot.catalog.clone(), catalog_rows) {
             body = body.child(div().flex_shrink_0().child(self.render_catalog(&snapshot, catalog, visible, idle_controls_locked, cx)));
         }
+        body.into_any_element()
+    }
+}
+
+// Build the active mode after the outer window has finished constructing its controls.
+#[derive(IntoElement)]
+struct ModeBody {
+    owner: WeakEntity<ZipExtractorView>,
+}
+
+impl RenderOnce for ModeBody {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |view, cx| {
+            if !view.is_mounted_in(window.window_handle().window_id(), view.popout) {
+                return Empty.into_any_element();
+            }
+            match view.mode {
+                Mode::Extract => view.render_extract(window, cx),
+                Mode::Create => view.render_create(cx),
+            }
+        }).unwrap_or_else(|_| Empty.into_any_element())
+    }
+}
+
+impl Render for ZipExtractorView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.rehosting || self.picker.is_some();
+        let mode_locked = locked || self.operation_busy();
+        let extract_tab = self.control("zip-mode-extract", "Extract", mode_locked, cx, |view, _, cx| view.set_mode(Mode::Extract, cx));
+        let create_tab = self.control("zip-mode-create", "Create", mode_locked, cx, |view, _, cx| view.set_mode(Mode::Create, cx));
+        let (extract_tab, create_tab) = match self.mode {
+            Mode::Extract => (extract_tab.primary(), create_tab),
+            Mode::Create => (extract_tab, create_tab.primary()),
+        };
         let mount = self.mount.clone();
         div().id("zip-extractor-pane").role(Role::Group).aria_label("ZIP Extractor").key_context("ZipExtractorPane")
             .track_focus(&self.focus).size_full().flex().flex_col().min_h(px(0.0)).min_w(px(0.0)).gap_2().p_2()
@@ -259,6 +298,7 @@ impl Render for ZipExtractorView {
             }))
             .child(div().flex().flex_shrink_0().child(self.control("zip-rehost", if self.popout { "Dock" } else { "Pop Out" },
                 locked, cx, |view, window, cx| view.request_rehost(window, cx))))
-            .child(body)
+            .child(div().flex().gap_1().flex_shrink_0().child(extract_tab).child(create_tab))
+            .child(ModeBody { owner: cx.weak_entity() })
     }
 }

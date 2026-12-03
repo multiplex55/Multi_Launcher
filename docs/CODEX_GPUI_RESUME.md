@@ -1,6 +1,6 @@
 # Resume Existing GPUI Goal — Full Agent Restart and Usage-Efficiency-First Strategy
 
-For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#resume-at-zip-create-session) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
+For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#resume-at-zip-remaining-native-parity) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
 
 ## Primary instruction
 

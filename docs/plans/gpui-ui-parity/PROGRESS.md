@@ -448,3 +448,7 @@ GPUI exact `zip` Search, native archive picker, physical selection/filter, read-
 ### Resume at ZIP Create session
 
 GPUI checked Extract is wired through the canonical writer. Owned Windows replay verified stale-review revocation, existing-file rejection, exact two-file Deflated output, and result retention after Dock. Next add Create to the retained ZIP window using the canonical CreationSession. Match stock input and output pickers, per-member path edit/Apply and validation, and preview-backed no-overwrite publication. Verify the supplied 14-byte Create source against the stock one-member archive. Native Extract cancellation has passed with a separate active writer. Later cover Downloads Triage handoff and Create cancellation. [Extract cancellation](VALIDATION_LOG.md#zip-native-active-cancellation) [Checkpoint](CHECKPOINTS.md#g10-p204-gpui-checked-zip-extraction)
+
+### Resume at ZIP remaining native parity
+
+ZIP Extract and Create now run through the existing canonical archive sessions. The owned replay verified staged member edits through Pop Out/Dock, current validation before publication and the exact written ZIP. Finish Create folder input and active cancellation with disposable fixtures, confirm a populated Extract draft also survives a mode round trip, and preserve the remaining Downloads Triage handoff requirement. Continue next to P2.05 Diff tools after this bounded replay. [Create checkpoint](CHECKPOINTS.md#g10-p204-gpui-create-zip)

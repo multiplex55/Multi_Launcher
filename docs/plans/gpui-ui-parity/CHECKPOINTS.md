@@ -3560,3 +3560,7 @@ The installed exact `zip` provider opens a retained Extract shell in the shared 
 ## G10 P2.04 GPUI checked ZIP extraction
 
 GPUI now uses the canonical writer through a preview-specific acknowledgement and the checked current-host action. Destination edits, subsequent previews and retired mounts invalidate stale decisions. Progress, cancellation and result use the retained session. Sol 6.2 Low implemented the batch; parent fixed the explicit progress timer import and verified the existing-file block and exact native output. Weekly allowance measurement unavailable. Continue to Create ZIP using the existing CreationSession and retained mode/host transfer. Downloads Triage handoff and native active cancellation still remain. [Validation](VALIDATION_LOG.md#g10-p204-gpui-checked-zip-extraction)
+
+## G10 P2.04 GPUI Create ZIP
+
+The retained ZIP utility now hosts checked Extract and Create sessions. Create uses canonical validation, source and output pickers, member editors, progress and no-overwrite publication. Sol 6.2 Low implemented the cross-component batch. Parent corrected transfer ownership at compile time and split active-mode rendering after a native stack overflow. Weekly allowance measurement unavailable. Verified exact publication, draft retention through window moves and mode switching. Next verify Create folder picker/cancellation, retained Extract state through mode moves, and the exact Downloads Triage handoff as its dependency permits. [Validation](VALIDATION_LOG.md#g10-p204-gpui-create-zip)

@@ -21,11 +21,11 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct CreationSourceId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct CreationMemberId(pub u64);
+pub struct CreationMemberId(pub u64);
 #[derive(Clone, Debug)]
-pub(crate) struct CreationMember {
+pub struct CreationMember {
     pub id: CreationMemberId,
-    pub source: CreationSourceId,
+    pub(crate) source: CreationSourceId,
     pub source_path: PathBuf,
     pub destination: String,
     pub kind: EntryKind,
@@ -41,7 +41,7 @@ struct SourceRoot {
     evidence: CreationDirectoryEvidence,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CreationIssueKind {
+pub enum CreationIssueKind {
     UnsafePath,
     Duplicate,
     FileDirectory,
@@ -49,13 +49,13 @@ pub(crate) enum CreationIssueKind {
     Limit,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CreationIssue {
+pub struct CreationIssue {
     pub member: CreationMemberId,
     pub related: Option<CreationMemberId>,
     pub kind: CreationIssueKind,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CreationPhase {
+pub enum CreationPhase {
     Idle,
     Scanning,
     Validating,
@@ -65,7 +65,7 @@ pub(crate) enum CreationPhase {
     Cancelled,
 }
 #[derive(Clone, Debug)]
-pub(crate) struct CreationProgress {
+pub struct CreationProgress {
     pub phase: CreationPhase,
     pub input_bytes: u64,
     pub output_bytes: u64,
