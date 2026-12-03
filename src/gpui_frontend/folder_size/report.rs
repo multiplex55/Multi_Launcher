@@ -1,6 +1,7 @@
 //! Retained presentation of the shared Folder Size report.
 use super::*;
 use gpui_kit::base::Selectable;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::folder_size::report::{FolderSizeProjection, FolderSizeReport, KindFilter, ProjectionKey, SortColumn, SortDirection};
 use multi_launcher::folder_size::FolderSizeEntryKind;
 
@@ -218,28 +219,10 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
                 view.report_ui.report.up(generation, index); cx.notify();
             }
         })));
-    let mut panel = div().flex().flex_col().gap_2().child(controls)
+    let panel = div().flex().flex_col().gap_2().child(controls)
         .child(Label::new(view.report_ui.report.directory_path().or_else(|| view.report_root.as_ref().map(|r| r.as_path()))
             .map_or_else(String::new, |p| p.display().to_string())));
-    if let Some(menu) = view.report_ui.menu.clone() {
-        let serial = menu.serial;
-        if menu.receipt.row_current(view, menu.index, window, cx)
-            && view.report_ui.report.selected() == Some((menu.receipt.key.generation(), menu.index)) {
-            let omitted = view.report_ui.report.projection().and_then(|p| p.row(menu.index))
-                .is_none_or(|row| matches!(row.kind(), FolderSizeEntryKind::Omitted(_)));
-            panel = panel.child(div().id("folder-size-row-menu").role(Role::Menu).aria_label("Folder Size entry actions")
-                .track_focus(&view.menu_focus).flex().gap_1()
-                .on_mouse_down_out(cx.listener(move |view, _, _, cx| {
-                    if view.report_ui.menu.as_ref().is_some_and(|menu| menu.serial == serial) {
-                        view.dismiss_report_menu(); cx.notify();
-                    }
-                }))
-                .child(Button::new("folder-size-menu-copy").label("Copy path").on_click(cx.listener(move |view, _, window, cx|
-                    view.choose_menu_action(serial, super::actions::Action::Copy, window, cx))))
-                .child(Button::new("folder-size-menu-reveal").label("Reveal in Explorer").disabled(omitted).on_click(cx.listener(move |view, _, window, cx|
-                    view.choose_menu_action(serial, super::actions::Action::RevealRow, window, cx)))));
-        } else { view.dismiss_report_menu(); }
-    }
+    let menu = render_row_menu(view, window, cx);
     let both = view.report_ui.mode == Mode::Both;
     let mut outputs = div().flex().flex_wrap().items_start().gap_3().w_full().min_w(px(0.0));
     if matches!(view.report_ui.mode, Mode::Table | Mode::Both) {
@@ -250,7 +233,35 @@ fn render_report(view: &mut FolderSizeView, window: &mut Window, cx: &mut Contex
     } else {
         view.report_ui.tile_focus.clear();
     }
-    panel.child(outputs).into_any_element()
+    panel.child(outputs).children(menu).into_any_element()
+}
+
+#[inline(never)]
+fn render_row_menu(view: &mut FolderSizeView, window: &mut Window, cx: &mut Context<FolderSizeView>) -> Option<AnyElement> {
+    if let Some(menu) = view.report_ui.menu.clone() {
+        let serial = menu.serial;
+        if menu.receipt.row_current(view, menu.index, window, cx)
+            && view.report_ui.report.selected() == Some((menu.receipt.key.generation(), menu.index)) {
+            let omitted = view.report_ui.report.projection().and_then(|p| p.row(menu.index))
+                .is_none_or(|row| matches!(row.kind(), FolderSizeEntryKind::Omitted(_)));
+            let popup = div().id("folder-size-row-menu").role(Role::Menu).aria_label("Folder Size entry actions")
+                .track_focus(&view.menu_focus).occlude().flex().flex_col().gap_1().p_2().rounded_md()
+                .border_1().border_color(cx.theme().border).bg(cx.theme().background)
+                .on_mouse_down_out(cx.listener(move |view, _, _, cx| {
+                    if view.report_ui.menu.as_ref().is_some_and(|menu| menu.serial == serial) {
+                        view.dismiss_report_menu(); cx.notify();
+                    }
+                }))
+                .child(Button::new("folder-size-menu-copy").label("Copy path").on_click(cx.listener(move |view, _, window, cx|
+                    view.choose_menu_action(serial, super::actions::Action::Copy, window, cx))))
+                .child(Button::new("folder-size-menu-reveal").label("Reveal in Explorer").disabled(omitted).on_click(cx.listener(move |view, _, window, cx|
+                    view.choose_menu_action(serial, super::actions::Action::RevealRow, window, cx))));
+            return Some(deferred(anchored().position(menu.position).anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.0)).child(popup))
+                .with_priority(gpui_kit::base::POPUP_PRIORITY).into_any_element());
+        } else { view.dismiss_report_menu(); }
+    }
+    None
 }
 
 #[inline(never)]
@@ -322,11 +333,11 @@ fn render_table_row(
             if issued.row_current(view, index, window, cx) { view.report_ui.report.select(issued.key.generation(), index); cx.notify(); }
         }); });
     let menu = Button::new(SharedString::from(format!("folder-size-row-menu-{index}"))).label("…")
-        .on_click(move |_, window, app| { let _ = menu_owner.update(app, |view, cx|
-            view.open_row_menu(menu_receipt.clone(), index, window, cx)); });
+        .on_click(move |event, window, app| { let _ = menu_owner.update(app, |view, cx|
+            view.open_row_menu(menu_receipt.clone(), index, event.position(), window, cx)); });
     Some(div().id(SharedString::from(format!("folder-size-report-row-{index}"))).flex().items_center().gap_1().w_full().h(px(32.0))
-        .on_mouse_down(MouseButton::Right, move |_, window, app| {
-            let _ = right_owner.update(app, |view, cx| view.open_row_menu(right_receipt.clone(), index, window, cx));
+        .on_mouse_down(MouseButton::Right, move |event, window, app| {
+            let _ = right_owner.update(app, |view, cx| view.open_row_menu(right_receipt.clone(), index, event.position, window, cx));
             app.stop_propagation();
         })
         .child(div().flex_1().min_w(px(0.0)).overflow_hidden().flex().child(name).child(menu))
@@ -383,9 +394,9 @@ fn render_treemap(
                 .track_focus(&focus).tab_stop(true).role(Role::Button).aria_label(label.clone())
                 .overflow_hidden().bg(rgb(color)).when(label_visible, |tile| tile.child(Label::new(label)))
                 .when(focused, |tile| tile.border_1().border_color(rgb(0xffffff)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |view, _, window, cx| {
+                .on_mouse_down(MouseButton::Right, cx.listener(move |view, event: &MouseDownEvent, window, cx| {
                     if (view.report_ui.width - width).abs() <= 0.5 {
-                        view.open_row_menu(menu_receipt.clone(), index, window, cx);
+                        view.open_row_menu(menu_receipt.clone(), index, event.position, window, cx);
                         cx.stop_propagation();
                     }
                 }))

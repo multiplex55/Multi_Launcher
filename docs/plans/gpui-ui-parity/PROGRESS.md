@@ -396,3 +396,7 @@ Execution paused here for the requested fresh session. The overall parity goal r
 ### Resume at Folder Size report actions
 
 The shared floating host, side-by-side Both, native retention and keyboard close have passed focused and owned Windows replay. Continue P2.01 with the pointer-anchored report action menu and an active-scan Cancel/rehost replay. Verify checked Copy and Explorer in an isolated environment, then continue P2.02 File Lock. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-floating-report-source) · [Validation](VALIDATION_LOG.md#report-keyboard-dispatch-isolation)
+
+### Resume at Folder Size active scan and effects
+
+The report action overlay matches stock pointer anchoring and was verified attached and popped out. Replay active-scan Cancel/rehost with a deterministic disposable fixture, then verify checked Copy and Explorer in an isolated environment. Continue P2.02 File Lock afterward. [Checkpoint](CHECKPOINTS.md#g10-p201-folder-size-pointer-anchored-actions)

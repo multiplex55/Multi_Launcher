@@ -25,3 +25,5 @@ The attached Folder Size tool now uses the shared floating workspace and opens i
 Pending acceptance includes clean root exit after Dock, active-scan Cancel/rehost, pointer-anchored report actions and isolated checks of Copy and Explorer.
 
 The fixed-height virtual table passed Windows Tab and Alt+F4 after a completed Both report was docked. [Keyboard validation](../VALIDATION_LOG.md#report-keyboard-dispatch-isolation)
+
+The row and tile actions now open in a pointer-anchored overlay. Escape dismissal was verified in attached and native presentations. Active cancellation and external effects still need isolated native evidence. [Matched captures](../evidence/visual/folder-size/README.md#pointer-anchored-report-menu)

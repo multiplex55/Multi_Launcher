@@ -7,6 +7,7 @@ pub(super) struct Menu {
     pub(super) serial: u64,
     pub(super) receipt: report::Receipt,
     pub(super) index: usize,
+    pub(super) position: Point<Pixels>,
 }
 
 #[derive(Clone)]
@@ -68,14 +69,14 @@ impl FolderSizeView {
         }
         Some(Target::Root { mount: self.mount.clone(), root })
     }
-    pub(super) fn open_row_menu(&mut self, receipt: report::Receipt, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_row_menu(&mut self, receipt: report::Receipt, index: usize, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if !receipt.row_current(self, index, window, cx) || self.picker { return; }
         if self.report_ui.report.projection().and_then(|p| p.row(index)).is_none() { return; }
         self.report_ui.report.select(receipt.key.generation(), index);
         self.report_ui.menu_serial = self.report_ui.menu_serial.wrapping_add(1);
         let serial = self.report_ui.menu_serial;
         let prior_focus = window.focused(cx);
-        self.report_ui.menu = Some(Menu { serial, receipt, index });
+        self.report_ui.menu = Some(Menu { serial, receipt, index, position });
         self.menu_focus_guard = Some(cx.on_focus_out(&self.menu_focus, window, move |view, _, _, cx| {
             if view.report_ui.menu.as_ref().is_some_and(|menu| menu.serial == serial) {
                 view.dismiss_report_menu(); cx.notify();

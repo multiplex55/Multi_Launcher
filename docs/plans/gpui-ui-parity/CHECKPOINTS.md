@@ -3504,3 +3504,7 @@ Resume P2.01 from the existing worktree edits. First isolate the Windows stack o
 Accepted and committed the floating wrapper, side-by-side Both, retained native report and fixed-height virtual table. The main stack is unchanged. The keyboard dispatch controls isolated the earlier failure to the uniform list on redraw. The final candidate verified Tab and native Alt+F4 with a completed docked report. Parent handled the keyboard investigation and final integration. Weekly allowance measurement unavailable. [Validation](VALIDATION_LOG.md#report-keyboard-dispatch-isolation)
 
 Next, implement the pointer-anchored report menu and replay active-scan Cancel/rehost. Verify checked Copy and Explorer in an isolated environment before P2.02 File Lock. The original daily-driver gates remain open.
+
+## G10 P2.01 Folder Size pointer-anchored actions
+
+Report actions now use the existing GPUI deferred-anchored overlay pattern. Table and tile secondary clicks use the event position. The ellipsis uses the activation position, including the button edge for keyboard activation. Checked selection, mount receipts and focus dismissal continue to own action admission. Parent implemented and verified the change. Weekly allowance measurement unavailable. Active-scan Cancel/rehost and checked native effects remain open. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-pointer-anchored-actions)
