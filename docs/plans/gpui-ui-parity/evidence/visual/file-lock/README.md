@@ -11,3 +11,7 @@ Both frontends reported the same PID and creation FILETIME. Stock refresh after 
 ## Floating Inspector candidate
 
 December 3, 2026, paired GPUI screenshots at 1516 × 937 physical pixels on the same dark disposable profile. Candidate `4B06F666B47E75A6D24CF6E13672D45DF7A1C65FC10CF364FA4B82F3786568F3` was built atop `7c0a384c4`. The disposable file and System32 PowerShell holder were used for the exact File Search entry route. [Idle prefill](gpui/floating-prefill.jpg) shows the Inspector in front of the still-open source. [Selected holder after Dock](gpui/floating-holder.jpg) shows the preserved selection and enabled Reveal. Default-size GPUI still truncates the flat process row and should adopt the stock split details on the next pass. [Validation](../../../VALIDATION_LOG.md#g10-p202-file-lock-floating-workspace)
+
+## Structured report at narrower width
+
+December 3, 2026, same dark 1516 × 937 physical Windows launcher baseline. Candidate `4895A5478D45588741CEBE5604BC22BB5BA7B22B733832CD7148D33307EBC55C` built atop `255c5e87f`. The attached Inspector was moved and narrowed with File Search still open. The owned PowerShell process was selected with Shift+Tab and Enter. PID, start and raw FILETIME, and the complete executable path remain separately readable. [Structured report](gpui/structured-report.jpg) · [Validation](../../../VALIDATION_LOG.md#g10-p202-file-lock-structured-report-and-keyboard)

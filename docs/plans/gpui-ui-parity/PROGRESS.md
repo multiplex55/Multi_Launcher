@@ -416,3 +416,7 @@ Stock and GPUI matched the owned holder PID and creation time. GPUI retains the 
 ### Resume at File Lock structured report parity
 
 File Lock now opens above File Search and the attached inspection works with the source left open. Completed report selection, Pop Out/Dock, native checked Reveal and an empty report after release were verified. Next restore the stock process hierarchy with separately readable PID, start time and executable details, then cover pointer move/resize, refresh of an already displayed report after release, keyboard selection and isolated snapshot Copy. [Checkpoint](CHECKPOINTS.md#g10-p202-file-lock-floating-workspace)
+
+### Resume at P2.03 Duplicate Finder
+
+File Lock now has the structured stock-style process report and verified attached move/resize, keyboard selection and same-report Refresh after the holder releases. Native snapshot Copy remains tracked with the isolated clipboard dependency. Begin Duplicate Finder with a matched stock and GPUI disposable duplicate set. Confirm idle prefill, explicit scan, grouping, checked actions and attached/native presentation before changing the current implementation. [File Lock checkpoint](CHECKPOINTS.md#g10-p202-file-lock-structured-report-and-keyboard) · [User priorities](USER_PRIORITIES.md)

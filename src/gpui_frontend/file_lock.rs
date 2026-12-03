@@ -363,10 +363,10 @@ impl Render for FileLockView {
                 let label = if !process.application_name.is_empty() { process.application_name.clone() }
                     else if !process.service_name.is_empty() { process.service_name.clone() } else { "Process details unavailable".into() };
                 let executable = process.executable_path.as_ref().map_or_else(|| "Executable provenance unavailable".into(), |path| path.display().to_string());
-                let text = format!("PID {} · {} · Started {} · FILETIME {} · {}", key.pid, label, process_start(key.created), key.created, executable);
                 let issued = mount.clone();
-                rows = rows.child(Button::new(SharedString::from(format!("file-lock-process-{}-{}", key.pid, key.created)))
-                    .label(text).selected(self.selected == Some(key)).on_click(cx.listener(move |view, _, window, cx| {
+                rows = rows.child(div().flex().flex_col().gap_1().min_w(px(0.0))
+                    .child(Button::new(SharedString::from(format!("file-lock-process-{}-{}", key.pid, key.created)))
+                    .label(format!("PID {} · {}", key.pid, label)).tab_stop(true).selected(self.selected == Some(key)).on_click(cx.listener(move |view, _, window, cx| {
                         if issued.is_current() && issued.matches(&view.mount) && view.current(window, cx) {
                             let snapshot = view.session.view();
                             if submission_current(view.submitted.as_ref(), view.selected_file.as_ref(), key.generation)
@@ -377,9 +377,17 @@ impl Render for FileLockView {
                                 view.selected = Some(key); cx.notify();
                             }
                         }
-                    })));
+                    })))
+                    .child(Label::new(format!("Started {} · FILETIME {}", process_start(key.created), key.created))
+                        .w_full().min_w(px(0.0)).whitespace_normal())
+                    .child(Label::new(format!("Executable: {executable}"))
+                        .w_full().min_w(px(0.0)).whitespace_normal()));
             }
             panel = panel.child(rows);
+            if !inspection.reports_no_processes() {
+                panel = panel.child(Label::new("Windows reports users of this file. The list does not establish which process is denying access.")
+                    .w_full().min_w(px(0.0)).whitespace_normal());
+            }
         }
         panel
     }

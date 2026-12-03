@@ -3526,3 +3526,7 @@ Parent captured stock and current GPUI on the same disposable locked file and ve
 File Lock now raises as an attached floating window after exact File Search prefill, keeps its own geometry, uses the shared move/resize and stale-mount authority, and retains the existing native utility rehost. Sol 6.2 Low implemented the cross-component scope; parent integrated and validated. Exhaustive key dispatch was completed before the accepted build. Weekly allowance measurement unavailable. Native evidence covers active source coexistence, explicit inspection, retained selection, keyboard responsiveness, checked reveal and a fresh empty inspection after release. [Validation](VALIDATION_LOG.md#g10-p202-file-lock-floating-workspace)
 
 Next reconcile the stock structured PID/start/executable display and compact action grouping. Verify pointer move and resize, refresh of a live report after holder release, keyboard selection and isolated snapshot Copy as applicable.
+
+## G10 P2.02 File Lock structured report and keyboard
+
+The report now uses a selectable PID/name row and separate wrapping start time, FILETIME and executable lines. It explains the limits of Windows’ reported use. Parent implemented and validated the scoped change. Weekly allowance measurement unavailable. Native move, resize, keyboard selection, and Refresh after release passed. Native Copy snapshot remains pending an isolated clipboard. Continue P2.03 Duplicate Finder under the existing priorities. [Validation](VALIDATION_LOG.md#g10-p202-file-lock-structured-report-and-keyboard)
