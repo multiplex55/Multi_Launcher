@@ -408,3 +408,7 @@ The compact toolbar and active-scan Pop Out, Dock and Cancel have passed focused
 ### Resume at P2.02 File Lock Inspector
 
 Folder Size native Explorer reveal selected the exact synthetic file. Native Copy remains tracked with the isolated-clipboard dependency. Next, capture stock and current GPUI File Lock around the owned disposable Restart Manager holder. Start with idle File Search prefill, explicit Inspect, selection and retained Pop Out/Dock. Compare keyboard and compact report layout, and verify checked Explorer reveal only for the exact live holder. [File Lock criteria](gui/file-lock.md) · [Folder Size effects](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal)
+
+### Resume at File Lock attached window parity
+
+Stock and GPUI matched the owned holder PID and creation time. GPUI retains the selected report through Pop Out and Dock, but File Search covers the inline Inspector after prefill. Move the attached Inspector into the shared floating workspace and verify Inspect is reachable with the source window still open. Preserve stock-like toolbar grouping and report hierarchy, and keep native checked reveal and isolated Copy verification open. [Checkpoint](CHECKPOINTS.md#g10-p202-file-lock-baseline-and-prefill-obstruction) · [Visual evidence](evidence/visual/file-lock/README.md)

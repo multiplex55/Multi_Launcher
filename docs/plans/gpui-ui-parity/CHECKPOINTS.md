@@ -3516,3 +3516,7 @@ Grouped ordinary scan controls, checked effects and recursive scope on one wrapp
 ## G10 P2.01 Folder Size checked Explorer reveal
 
 Parent verified the checked Folder Size row action against a disposable exact path, with selection confirmed in a newly opened native Explorer window. Weekly allowance measurement unavailable. Native Copy remains pending with an isolated clipboard. Continue eligible P2.02 File Lock work while that dependency is tracked. [Validation](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal) · [File Lock criteria](gui/file-lock.md)
+
+## G10 P2.02 File Lock baseline and prefill obstruction
+
+Parent captured stock and current GPUI on the same disposable locked file and verified retained native GPUI selection. Start the next source batch at the attached layout owner. Use the shared floating workspace to raise the Inspector after File Search prefill, preserve exact picker, worker and action receipts, and leave native rehosting and remembered presentation routed through the utility host. Keep the stock compact toolbar and structured listing as the visual reference. Weekly allowance measurement unavailable. [Validation](VALIDATION_LOG.md#g10-p202-file-lock-baseline-and-prefill-obstruction)
