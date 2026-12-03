@@ -18,3 +18,5 @@ December 3, 2026, Windows candidate `1827AB47C8411CCC4B2777824E0BFE108B2F2DC871D
 ## GPUI confirmation and completed output
 
 December 3, 2026, dark disposable Windows profile, candidate `87560C7D1A090EE97CF634C741FE46D97E601EE8630FEB84735233616A194E5D` atop `c3484b6e4`. The [native reviewed preview](gpui/checked-native-preview.jpg) shows the same vacant destination and two-file plan after Pop Out with confirmation enabled. The [attached completed report](gpui/extract-completed.jpg) shows two files and nine actual bytes retained after Dock at the 1516 × 937 launcher baseline. Exact byte verification and the collision replay are recorded in [Validation](../../../VALIDATION_LOG.md#g10-p204-gpui-checked-zip-extraction).
+
+The [docked partial report](gpui/extract-cancelled.jpg) follows explicit Cancel in the native window with a separate twelve-member synthetic archive. No file was published. The created destination directory was empty after cancellation. [Validation](../../../VALIDATION_LOG.md#zip-native-active-cancellation)
