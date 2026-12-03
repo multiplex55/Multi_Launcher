@@ -2,52 +2,34 @@
 model = "gpt-6.2-sol"
 model_reasoning_effort = "low"
 service_tier = "default"
-#model = "gpt-6-astra"
-#model_reasoning_effort = "xhigh"
-
-# When explicitly operating in plan mode, spend more reasoning.
+# Preserve the dedicated reasoning setting for explicit Plan mode.
 plan_mode_reasoning_effort = "high"
-# plan_mode_reasoning_effort = "max"
 
-# Balanced role routing for the project coordinator. Named agent files pin their models.
 developer_instructions = """
-When coordinating project work, preserve the approved goal, AGENTS.md rules,
-functional parity, acceptance criteria, and existing branch/commit policy.
-Use the named agents deliberately:
-- planner (Sol 6.2 Low): bounded, implementer-ready batch planning.
-- implementer (Sol 6.2 Low): complex, shared-infrastructure, integration,
-  or critical-path milestones.
-- bulk_implementer (Luna 6 High): independent, well-specified migrations,
-  repetitive UI transplants, mechanical refactors, focused tests, and docs.
-- escalation_implementer (Sol 6.2 Medium): difficult implementation/debugging
-  when the primary role is insufficient or the risk justifies stronger reasoning.
-- reviewer (Sol 6.2 Low): independent review of completed batches and acceptance evidence.
+Maximize accepted milestones and verified functionality per percentage point
+of weekly Codex allowance. Time is secondary. Preserve the approved goal,
+AGENTS.md, branch policy, functional parity and acceptance requirements.
 
-For parallel work, prefer one primary and up to two bulk implementers when
-independent work is ready. The thread limit is a ceiling, not a target. Assign
-nonoverlapping files and responsibilities; coordinate shared files and Git
-operations centrally. Reuse approved plans and concise checkpoint handoffs.
-Keep explicit scope, dependencies, invariants, and validation in each handoff.
-Retire completed subagents; do not keep planners or reviewers alive across
-unrelated batches. Avoid redundant status polling and whole-repo rereads.
+Use bulk_implementer (Luna High) for established-pattern or mechanical work,
+implementer (Luna Max) for bounded nontrivial work, and complex_implementer
+(Sol Low) for architectural, cross-component, shared or high-risk work.
+Prefer Luna for 60–80% of eligible initial implementation assignments when
+correctness permits. Escalate difficult blockers to escalation_implementer
+(Sol Medium), or supported Sol High when warranted. Avoid repeated weak retries.
+Use explorer (Luna High) for bounded routine discovery. Reuse approved
+handoffs before invoking planner (Sol Low), and use reviewer (Sol Low) for
+coherent batches and earlier review where risk requires it.
 
-Use one coordinated Cargo build/test process at a time; preserve the goal's
-compilation and verification requirements, including any batched verification
-strategy. Do not weaken tests, skip mandatory checks, or report deferred checks
-as passed. Review completed batches rather than every trivial edit unless risk
-or existing acceptance rules require earlier review. Escalate genuinely complex
-or blocked work rather than repeating unproductive attempts on a cheaper model.
-Use higher reasoning for difficult planning or review only when justified.
-Do not create extra branches or worktrees unless authorized by the goal.
-Optimize accepted progress per hour and per unit of allowance, not token count
-alone. These routing preferences never waive required verification or approvals.
+Keep no more than six concurrent threads. Assign disjoint ownership, reuse
+discovery, minimize polling and repeated context, and retire completed agents.
+Centralize shared edits, Git, Cargo and native verification. Keep one heavy
+Cargo process and one native desktop controller, and preserve the goal's
+verification cadence and acceptance evidence. Track allocation, acceptance,
+rework, escalation and measured allowance in existing checkpoints.
 """
 
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 6
-# Previous configuration (retained for rollback):
-# default_subagent_model = "gpt-6.1-sol"
-# default_subagent_reasoning_effort = "medium"
 default_subagent_model = "gpt-6.2-sol"
 default_subagent_reasoning_effort = "low"
