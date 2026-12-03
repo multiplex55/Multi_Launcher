@@ -3538,3 +3538,9 @@ Matched native screenshots confirmed explicit-scanning parity and exposed the st
 ## G10 P2.03 Duplicate Finder retained windowing
 
 Shared floating and native hosts preserve the scanner, root draft, complete report and text editor authority. The stock-style root toolbar and fixed scan footer are in place. Sol 6.2 Low implemented the cross-component batch; parent added exhaustive workspace arms, the theme import and unique accessibility IDs after native diagnosis. Weekly allowance measurement unavailable. Native replay verified round trip, remembered presentation, and fresh report on true close. Next implement checked member Open and Reveal and group Copy Paths with exact current projection and alias proof. Pointer geometry, active-scan rehost and a role for the fallback focus target still need scoped verification or follow-up. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-retained-windowing)
+
+## G10 P2.03 Duplicate Finder checked report actions
+
+Both frontends share exact verified alias revalidation and bounded group Copy Paths preparation. GPUI adds current report, mount, focus, foreground and action lane admission. A Sol 6.2 Low worker implemented the batch; parent corrected test scope imports and verified native attached Open and Reveal, native popout Reveal, stale-file rejection and stock Reveal. Weekly allowance measurement unavailable. Native clipboard publication remains pending with an isolated clipboard. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-checked-report-actions)
+
+Next ensure the roots list remains visible or scrollable at the narrowed completed-report size, then proceed to P2.04 ZIP Extract and Create. Geometry and active-scan rehost are already evidenced.

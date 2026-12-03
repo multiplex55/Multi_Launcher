@@ -2,6 +2,7 @@
 use super::{model::{DiscoverySnapshot, DiscoveryStatus}, projection::{build_result_rows, ResultRow},
     session::{DuplicateFinderSession, DuplicateFinderSessionError, DuplicateFinderSessionView}};
 use crate::activity::ActivityCenter;
+use super::report_actions::{DuplicateCandidateProof, VerifiedGroupPaths, prepare_verified_group_paths, proof_for_known_alias};
 use std::{path::{Path, PathBuf}, sync::Arc};
 
 pub const MAX_ROOTS: usize = super::discovery::MAX_SELECTED_ROOTS;
@@ -124,6 +125,37 @@ impl DuplicateFinderReport {
         self.snapshot.diagnostics.iter().map(|diagnostic| (diagnostic.path.as_deref(), diagnostic.message.as_str()))
     }
     pub fn diagnostics_truncated(&self) -> bool { self.snapshot.diagnostics_truncated }
+    /// Resolve the exact proof behind the visible row. A known member of a
+    /// mixed match still has a verified identity of its own.
+    pub fn file_action_target(&self, index: usize) -> Result<DuplicateCandidateProof, String> {
+        let (size_group, verified) = match self.rows.get(index) {
+            Some(ResultRow::VerifiedMember { group, member }) => {
+                let group = self.snapshot.verified_duplicate_groups.get(*group)
+                    .ok_or_else(|| "The duplicate group is no longer available.".to_owned())?;
+                (group.size_group_index, group.known_files.get(*member))
+            }
+            Some(ResultRow::UnverifiedKnownMember { group, member }) => {
+                let group = self.snapshot.identity_unverified_matches.get(*group)
+                    .ok_or_else(|| "The content match is no longer available.".to_owned())?;
+                (group.size_group_index, group.known_files.get(*member))
+            }
+            _ => return Err("This result has no verified file identity.".to_owned()),
+        };
+        let verified = verified.ok_or_else(|| "The verified file is no longer available.".to_owned())?;
+        let proof = proof_for_known_alias(&self.snapshot, size_group, verified)?;
+        if proof.path().to_str().is_none() {
+            return Err("This path cannot be represented safely for a file action.".to_owned());
+        }
+        Ok(proof)
+    }
+
+    pub fn group_copy_target(&self, index: usize) -> Result<VerifiedGroupPaths, String> {
+        let Some(ResultRow::VerifiedHeader(group)) = self.rows.get(index) else {
+            return Err("This result is not a verified duplicate group.".to_owned());
+        };
+        prepare_verified_group_paths(&self.snapshot, *group)
+    }
+
     pub fn row(&self, index: usize) -> Option<DuplicateFinderRow<'_>> {
         let row = *self.rows.get(index)?;
         match row {
@@ -164,18 +196,24 @@ impl DuplicateFinderReport {
 mod tests {
     use super::{DuplicateFinderReport, DuplicateFinderRow, build_result_rows};
     use crate::duplicate_finder::{DiscoverySnapshot, FileAlias, IdentityUnverifiedMatch, IdentityUnverifiedPath,
-        KnownFile, KnownFileIdentity, SizeGroup, VerifiedDuplicateGroup, VerifiedKnownFile};
-    use std::{path::PathBuf, sync::Arc};
+        KnownFile, KnownFileIdentity, RootScan, RootScanStatus, SizeGroup, VerifiedDuplicateGroup, VerifiedKnownFile};
+    use std::{path::{Path, PathBuf}, sync::Arc, time::UNIX_EPOCH};
 
-    #[test]
-    fn verified_rows_use_exact_alias_and_leave_unverified_totals_separate() {
+    fn fixture_report() -> DuplicateFinderReport {
         let mut snapshot = DiscoverySnapshot::idle(8);
+        snapshot.roots.push(RootScan {
+            selected_path: PathBuf::from("root"),
+            canonical_root: Some(PathBuf::from("root")),
+            identity: Some(KnownFileIdentity { volume_serial_number: 1, file_id: [1; 16] }),
+            status: RootScanStatus::Complete,
+            counts: Default::default(),
+        });
         snapshot.size_groups.push(SizeGroup { size_bytes: 4, known_files: vec![KnownFile {
-            identity: KnownFileIdentity { volume_serial_number: 1, file_id: [2; 16] }, size_bytes: 4, modified: None,
+            identity: KnownFileIdentity { volume_serial_number: 1, file_id: [2; 16] }, size_bytes: 4, modified: Some(UNIX_EPOCH),
             aliases: vec![FileAlias { root_index: 0, path: PathBuf::from("old") },
                 FileAlias { root_index: 0, path: PathBuf::from("verified") }],
         }, KnownFile { identity: KnownFileIdentity { volume_serial_number: 1, file_id: [3; 16] },
-            size_bytes: 4, modified: None, aliases: vec![FileAlias { root_index: 0, path: PathBuf::from("other") }] }],
+            size_bytes: 4, modified: Some(UNIX_EPOCH), aliases: vec![FileAlias { root_index: 0, path: PathBuf::from("other") }] }],
             unverified_paths: vec![IdentityUnverifiedPath { root_index: 0, size_bytes: 4,
             observed_identity: Default::default(), modified: None, path: PathBuf::from("unknown") }] });
         let member = VerifiedKnownFile { known_file_index: 0, alias_index: 1 };
@@ -188,7 +226,12 @@ mod tests {
         snapshot.duplicate_totals.identity_unverified_matches = 1;
         let mut rows = Vec::new();
         let truncated = build_result_rows(&snapshot, &mut rows);
-        let report = DuplicateFinderReport { snapshot: Arc::new(snapshot), rows, truncated };
+        DuplicateFinderReport { snapshot: Arc::new(snapshot), rows, truncated }
+    }
+
+    #[test]
+    fn verified_rows_use_exact_alias_and_leave_unverified_totals_separate() {
+        let report = fixture_report();
         assert!(matches!(report.row(1), Some(DuplicateFinderRow::VerifiedFile { path, .. }) if path == std::path::Path::new("verified")));
         assert!(matches!(report.row(4), Some(DuplicateFinderRow::UnverifiedKnownFile { path, .. }) if path == std::path::Path::new("verified")));
         assert!(matches!(report.row(5), Some(DuplicateFinderRow::UnverifiedPath { path, .. }) if path == std::path::Path::new("unknown")));
@@ -196,5 +239,36 @@ mod tests {
         assert_eq!(report.totals().verified_files, 2);
         assert_eq!(report.totals().logical_duplicate_bytes, 4);
         assert_eq!(report.totals().identity_unverified_matches, 1);
+    }
+
+    #[test]
+    fn report_actions_require_exact_known_members_and_revalidate_every_copied_path() {
+        let report = fixture_report();
+        for row in [1, 4] {
+            let proof = report.file_action_target(row).unwrap();
+            assert_eq!(proof.path(), Path::new("verified"));
+            assert_eq!(proof.fixture_generation(), 8);
+            assert_eq!(proof.fixture_identity().file_id(), [2; 16]);
+        }
+        assert!(report.file_action_target(5).is_err());
+        assert!(report.group_copy_target(1).is_err());
+        assert!(report.group_copy_target(3).is_err());
+        let group = report.group_copy_target(0).unwrap();
+        let mut visited = Vec::new();
+        let text = group.revalidated_text(|proof| {
+            visited.push(proof.path().to_path_buf());
+            Ok(())
+        }).unwrap();
+        assert_eq!(visited, [PathBuf::from("verified"), PathBuf::from("other")]);
+        assert_eq!(text, "verified\nother\n");
+        assert_eq!(
+            group.revalidated_text(|proof| {
+                if proof.path() == Path::new("other") {
+                    return Err("stale alias".to_owned());
+                }
+                Ok(())
+            }),
+            Err("stale alias".to_owned()),
+        );
     }
 }

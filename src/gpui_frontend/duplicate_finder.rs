@@ -1,6 +1,7 @@
 //! Retained read-only Duplicate Finder over the shared scanner and report.
 use gpui_kit::component::ActiveTheme as _;
 mod floating;
+mod actions;
 pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 use super::*;
 use super::utility_host::ColdUtilityOrigin;
@@ -46,9 +47,10 @@ pub(super) struct DuplicateFinderView {
     pub(super) admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
     pub(super) mount: utility_mount::MountReceipt,
-    session: DuplicateFinder,
+    session: Arc<DuplicateFinder>,
     wake: Arc<HashWakeSignal>,
     permit: Option<EffectPermit>,
+    pending_action: Option<actions::PendingAction>,
     editor: Entity<InputState>,
     editor_host: WindowId,
     focus: FocusHandle,
@@ -68,7 +70,7 @@ impl DuplicateFinderView {
     fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>, native: Option<NativeWindow>,
         visibility: RootVisibility, admission: Arc<RestartAdmission>, activity: multi_launcher::activity::ActivityCenter) -> Self {
         let wake = Arc::new(HashWakeSignal::default()); let signal = wake.clone();
-        let session = DuplicateFinder::new(move || signal.notify(), activity);
+        let session = Arc::new(DuplicateFinder::new(move || signal.notify(), activity));
         let owner = utility_mount::MountOwner::default(); let mount = owner.attach();
         let weak = cx.entity().downgrade(); let receiver = wake.clone();
         cx.spawn(async move |_, cx| {
@@ -96,18 +98,18 @@ impl DuplicateFinderView {
             }
         }).detach();
         Self { open: true, root, host: window.window_handle(), native, visibility, admission, owner, mount,
-            session, wake, permit: None, editor_host: window.window_handle().window_id(), editor: cx.new(|cx| InputState::new(window, cx).placeholder("Folder path")),
+            session, wake, permit: None, pending_action: None, editor_host: window.window_handle().window_id(), editor: cx.new(|cx| InputState::new(window, cx).placeholder("Folder path")),
             focus: cx.focus_handle(), resize_focus: cx.focus_handle(), prepared_editor: None,
             popout: false, rehosting: false, presentation_error: None, geometry_error: None, roots: Vec::new(), roots_revision: 0, picker: false, picker_attempt: 0, reopening: false,
             report: None, scroll: gpui_kit::UniformListScrollHandle::default(), body_scroll: ScrollHandle::new(), message: None }
     }
-    pub(super) fn busy(&self) -> bool { self.picker || self.reopening || self.session.view().busy() }
+    pub(super) fn busy(&self) -> bool { self.picker || self.pending_action.is_some() || self.reopening || self.session.view().busy() }
     pub(super) fn host_close_blocked(&self) -> bool {
-        self.picker || self.rehosting
+        self.picker || self.rehosting || self.pending_action.is_some()
     }
 
     pub(super) fn host_close_blocked_for_transfer(&self) -> bool {
-        self.picker || !self.open || self.admission.is_fenced()
+        self.picker || self.pending_action.is_some() || !self.open || self.admission.is_fenced()
     }
 
     pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
@@ -171,6 +173,7 @@ impl DuplicateFinderView {
     }
 
     pub(super) fn shutdown(&mut self) {
+        if let Some(pending) = &self.pending_action { pending.lease.store(false, Ordering::Release); }
         self.owner.retire();
         self.picker_attempt = self.picker_attempt.wrapping_add(1);
         self.open = false;
@@ -180,12 +183,16 @@ impl DuplicateFinderView {
         self.session.close();
     }
 
-    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn input_owner_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.open && !self.rehosting && self.mount.is_current() && !self.admission.is_fenced()
             && self.host.window_id() == window.window_handle().window_id() && window.is_window_active() && !window.has_active_dialog(cx)
             && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)
                 && json_utility::native_host_current(&self.visibility, self.visibility.request_revision.load(Ordering::Acquire), Some(native), self.popout))
             && (self.popout || self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
+    }
+
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.pending_action.is_none() && self.input_owner_current(window, cx)
     }
 
     fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -212,7 +219,7 @@ impl DuplicateFinderView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picker { self.message = Some(WAIT.into()); cx.notify(); return; }
+        if self.picker || self.pending_action.is_some() { self.message = Some(WAIT.into()); cx.notify(); return; }
         if !self.current(window, cx) { return; }
         if self.popout {
             let _ = self.root.update(cx, |root, cx| root.drain_duplicate_finder_geometry(cx, true));
@@ -247,7 +254,7 @@ impl DuplicateFinderView {
         cx.notify();
     }
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
-        if !self.owns_focus(window, cx) || !self.current(window, cx) { return false; }
+        if !self.owns_focus(window, cx) || !self.input_owner_current(window, cx) { return false; }
         if !held { self.close(window, cx); } true
     }
     fn add(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,7 +314,11 @@ impl DuplicateFinderView {
     }
 }
 impl Drop for DuplicateFinderView {
-    fn drop(&mut self) { self.session.close(); self.wake.close(); }
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending_action { pending.lease.store(false, Ordering::Release); }
+        self.session.close();
+        self.wake.close();
+    }
 }
 impl Render for DuplicateFinderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -320,11 +331,13 @@ impl Render for DuplicateFinderView {
         let draft = self.editor.read(cx).value().to_string(); let mount = self.mount.clone();
         let picker_attempt = self.picker_attempt;
         let shortcut_mount = mount.clone();
-        let panel = div().id("duplicate-finder-pane").key_context("DuplicateFinderPane").track_focus(&self.focus)
+        let report_action_pending = self.pending_action.is_some();
+        let panel = div().id("duplicate-finder-pane").role(Role::Group).aria_label("Duplicate Finder")
+            .key_context("DuplicateFinderPane").track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !window.default_prevented() && shortcut_mount.is_current() && shortcut_mount.matches(&view.mount)
                     && event.keystroke.key == "w" && event.keystroke.modifiers == (Modifiers { control: true, ..Modifiers::default() })
-                    && view.owns_focus(window, cx) && view.current(window, cx) {
+                    && view.owns_focus(window, cx) && view.input_owner_current(window, cx) {
                     if !event.is_held { view.close(window, cx); }
                     window.prevent_default(); cx.stop_propagation();
                 }
@@ -339,7 +352,7 @@ impl Render for DuplicateFinderView {
             })).flex().flex_col().gap_2().size_full().min_h(px(0.0)).min_w(px(0.0)).p_2()
             .child(div().flex().flex_shrink_0().child(
                 Button::new("dff-presentation").label(if self.popout { "Dock" } else { "Pop Out" })
-                    .disabled(self.picker || self.rehosting)
+                    .disabled(self.picker || self.rehosting || report_action_pending)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) { view.request_rehost(window, cx); }
                     }) }),
@@ -349,12 +362,12 @@ impl Render for DuplicateFinderView {
             .child(Label::new("Choose one or more folders. Duplicate discovery runs only after Start."))
             .child(div().flex().flex_wrap().items_center().gap_1()
                 .when(self.editor_host == window.window_handle().window_id(), |bar| bar.child(div().w(px(360.0)).max_w_full()
-                    .child(Input::new(&self.editor).aria_label("Folder path").disabled(self.picker || self.rehosting))))
-                .child(Button::new("dff-choose").label("Choose Folder…").disabled(self.picker || self.rehosting)
+                    .child(Input::new(&self.editor).aria_label("Folder path").disabled(self.picker || self.rehosting || report_action_pending))))
+                .child(Button::new("dff-choose").label("Choose Folder…").disabled(self.picker || self.rehosting || report_action_pending)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
                     }) }))
-                .child(Button::new("dff-add").label("Add Root").disabled(self.picker || self.rehosting)
+                .child(Button::new("dff-add").label("Add Root").disabled(self.picker || self.rehosting || report_action_pending)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.roots_revision == revision && !view.picker
                             && view.editor.read(cx).value().as_str() == draft && view.current(window, cx) {
@@ -363,7 +376,7 @@ impl Render for DuplicateFinderView {
                     }) })));
         let border = cx.theme().border;
         let footer = div().flex().flex_shrink_0().flex_wrap().gap_1().border_t_1().border_color(border).pt_1().pr_5()
-                .child(Button::new("dff-start").label("Start Scan").disabled(self.picker || self.rehosting || self.reopening || state.closed() || state.busy() || self.roots.is_empty())
+                .child(Button::new("dff-start").label("Start Scan").disabled(self.picker || self.rehosting || report_action_pending || self.reopening || state.closed() || state.busy() || self.roots.is_empty())
                     .on_click({ let mount = mount.clone(); let roots = self.roots.clone(); cx.listener(move |view, _, window, cx| {
                         if !mount.is_current() || !mount.matches(&view.mount) || view.picker || view.reopening || view.session.view().closed() || view.roots_revision != revision
                             || view.roots != roots || view.session.view().generation() != generation || view.session.view().busy() || !view.current(window, cx) { return; }
@@ -374,12 +387,12 @@ impl Render for DuplicateFinderView {
                         }
                         cx.notify();
                     }) }))
-                .child(Button::new("dff-cancel").label("Cancel Scan").disabled(self.rehosting || !state.busy())
+                .child(Button::new("dff-cancel").label("Cancel Scan").disabled(self.rehosting || report_action_pending || !state.busy())
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation
                             && view.current(window, cx) { let _ = view.session.cancel(); cx.notify(); }
                     }) }))
-                .child(Button::new("dff-close").label("Close").disabled(self.rehosting).on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                .child(Button::new("dff-close").label("Close").disabled(self.rehosting || report_action_pending).on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.close(window, cx); }
                 }) }));
         for message in [&self.message, &self.presentation_error, &self.geometry_error].into_iter().flatten() {
@@ -390,7 +403,7 @@ impl Render for DuplicateFinderView {
         for (index, path) in self.roots.iter().enumerate() {
             let path = path.clone(); let issued = mount.clone();
             root_list = root_list.child(div().flex().gap_2().child(Label::new(path.display().to_string()).id(SharedString::from(format!("dff-root-label-{index}"))))
-                .child(Button::new(SharedString::from(format!("dff-remove-{index}"))).label("Remove").disabled(self.rehosting || self.picker)
+                .child(Button::new(SharedString::from(format!("dff-remove-{index}"))).label("Remove").disabled(self.rehosting || self.picker || report_action_pending)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if issued.is_current() && issued.matches(&view.mount) && view.roots_revision == revision
                             && view.roots.get(index) == Some(&path) && !view.picker && view.current(window, cx) {
@@ -439,10 +452,16 @@ impl Render for DuplicateFinderView {
         body = body.child(diagnostics);
         if report.truncated() { body = body.child(Label::new("The visible result list reached its display limit; scan totals remain unchanged.")); }
         if report.len() != 0 {
+            use actions::ResultAction;
             let row_report = report.clone();
+            let action_basis = actions::RowActionBasis::new(self, report.clone(), cx);
             let list = gpui_kit::uniform_list("dff-results", report.len(), move |range, _, _| {
                 range.filter_map(|index| {
-                    let (text, detail) = match row_report.row(index)? {
+                    let row = row_report.row(index)?;
+                    let group_copy = matches!(&row, DuplicateFinderRow::VerifiedGroup { .. });
+                    let member_actions = matches!(&row, DuplicateFinderRow::VerifiedFile { .. } | DuplicateFinderRow::UnverifiedKnownFile { .. });
+                    let member_available = member_actions && row_report.file_action_target(index).is_ok();
+                    let (text, detail) = match row {
                         DuplicateFinderRow::VerifiedGroup { bytes, files, duplicate_bytes } => (
                             format!("Verified duplicate group · {bytes} bytes each · {files} distinct files"),
                             Some(format!("{duplicate_bytes} logical duplicate bytes")),
@@ -461,11 +480,17 @@ impl Render for DuplicateFinderView {
                     };
                     Some(div().id(SharedString::from(format!("dff-result-{index}")))
                         .h(px(28.0)).w_full().flex().items_center().gap_2().px_1()
-                        .overflow_x_scrollbar()
-                        .child(Label::new(text).id(SharedString::from(format!("dff-result-label-{index}"))).whitespace_nowrap().flex_shrink_0())
+                        .child(div().id(SharedString::from(format!("dff-result-path-{index}")))
+                            .min_w(px(0.0)).flex_1().overflow_x_scrollbar()
+                            .child(Label::new(text).id(SharedString::from(format!("dff-result-label-{index}")))
+                                .whitespace_nowrap().flex_shrink_0()))
                         .when_some(detail, |row, detail| row.child(Label::new(detail)
                             .id(SharedString::from(format!("dff-result-detail-{index}")))
-                            .whitespace_nowrap().flex_shrink_0().ml_auto()))
+                            .whitespace_nowrap().truncate().max_w(px(150.0))))
+                        .when(group_copy, |row| row.child(action_basis.button(index, ResultAction::CopyPaths, true)))
+                        .when(member_actions, |row| row
+                            .child(action_basis.button(index, ResultAction::Open, member_available))
+                            .child(action_basis.button(index, ResultAction::Reveal, member_available)))
                         .into_any_element())
                 }).collect::<Vec<_>>()
             }).track_scroll(&self.scroll).h(px(280.0)).w_full();

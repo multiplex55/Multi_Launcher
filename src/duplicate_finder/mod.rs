@@ -7,6 +7,7 @@
 mod content;
 mod discovery;
 mod model;
+pub(crate) mod report_actions;
 mod session;
 pub(crate) mod projection;
 mod api;
@@ -14,6 +15,7 @@ mod api;
 pub use api::{DuplicateFinder, DuplicateFinderCounts, DuplicateFinderProgress, DuplicateFinderReport, DuplicateFinderRow,
     DuplicateFinderStatus, DuplicateFinderTotals, DuplicateFinderView, MAX_ROOTS, MAX_ROOT_PATH_BYTES};
 pub use discovery::path_bytes as encoded_root_path_bytes;
+pub use report_actions::{DuplicateCandidateProof, VerifiedGroupPaths};
 pub use session::DuplicateFinderSessionError;
 
 #[cfg(any(test, feature = "dev-smoke-binaries"))]

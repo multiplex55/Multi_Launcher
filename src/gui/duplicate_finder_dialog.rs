@@ -1,3 +1,5 @@
+pub(crate) use crate::duplicate_finder::DuplicateCandidateProof as CandidateProof;
+use crate::duplicate_finder::report_actions::{prepare_verified_group_paths, proof_for_known_alias};
 use crate::duplicate_finder::projection::{build_result_rows, ResultRow};
 use crate::duplicate_finder::encoded_root_path_bytes;
 use crate::duplicate_finder::{
@@ -16,36 +18,6 @@ const COPY_PATHS_BUTTON_WIDTH: f32 = 88.0;
 const OPEN_PATH_BUTTON_WIDTH: f32 = 64.0;
 const REVEAL_PATH_BUTTON_WIDTH: f32 = 76.0;
 const RESULT_SIZE_LABEL_WIDTH: f32 = 88.0;
-const MAX_COPY_PATHS: usize = 256;
-const MAX_COPY_TEXT_BYTES: usize = 1024 * 1024;
-
-#[derive(Clone)]
-pub(crate) struct CandidateProof {
-    root: crate::file_operations::DuplicateDiscoveryRootIdentity,
-    generation: u64,
-    path: PathBuf,
-    identity: crate::file_operations::NativeFileIdentity,
-    length: u64,
-    modified: std::time::SystemTime,
-}
-
-impl CandidateProof {
-    #[cfg(any(test, feature = "dev-smoke-binaries"))]
-    pub(super) fn fixture_generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[cfg(any(test, feature = "dev-smoke-binaries"))]
-    pub(super) fn fixture_path(&self) -> &Path {
-        &self.path
-    }
-
-    #[cfg(any(test, feature = "dev-smoke-binaries"))]
-    pub(super) fn fixture_identity(&self) -> &crate::file_operations::NativeFileIdentity {
-        &self.identity
-    }
-}
-
 pub(crate) trait DuplicateFinderActions: Send + Sync {
     fn revalidate(&self, proof: &CandidateProof) -> Result<(), String>;
     fn open(&self, path: &Path) -> Result<(), String>;
@@ -57,26 +29,7 @@ pub(crate) struct SystemDuplicateFinderActions;
 
 impl DuplicateFinderActions for SystemDuplicateFinderActions {
     fn revalidate(&self, proof: &CandidateProof) -> Result<(), String> {
-        use crate::file_operations::{
-            DuplicateDiscoveryContentRequest, RenameScanGeneration, ScanCancellation,
-            open_duplicate_discovery_content_file,
-        };
-
-        let cancellation = ScanCancellation::new();
-        let request = DuplicateDiscoveryContentRequest {
-            root: proof.root.clone(),
-            generation: RenameScanGeneration(proof.generation),
-            path: proof.path.clone(),
-            identity: proof.identity,
-            length: proof.length,
-            modified: proof.modified,
-        };
-        let file = open_duplicate_discovery_content_file(request, &cancellation)
-            .map_err(|error| format!("The scanned file is no longer current: {error}"))?;
-        file.revalidate(&cancellation)
-            .map_err(|error| format!("The scanned file changed before the action: {error}"))?;
-        drop(file);
-        Ok(())
+        proof.revalidate()
     }
 
     fn open(&self, path: &Path) -> Result<(), String> {
@@ -2066,12 +2019,12 @@ impl DuplicateFinderDialogState {
             if !Arc::ptr_eq(snapshot, &self.session.view().snapshot) {
                 return Err("The scan results changed before the file action.".to_owned());
             }
-            if proof.path.to_str().is_none() {
+            if proof.path().to_str().is_none() {
                 return Err("This path cannot be represented safely for a file action.".into());
             }
             match action {
-                KnownFileAction::Open => self.actions.open(&proof.path),
-                KnownFileAction::Reveal => self.actions.reveal(&proof.path),
+                KnownFileAction::Open => self.actions.open(proof.path()),
+                KnownFileAction::Reveal => self.actions.reveal(proof.path()),
             }
         })();
         #[cfg(any(test, feature = "dev-smoke-binaries"))]
@@ -2099,46 +2052,18 @@ impl DuplicateFinderDialogState {
 
     fn copy_verified_group(&mut self, snapshot: &Arc<DiscoverySnapshot>, group_index: usize) {
         let result = (|| {
-            let group = snapshot
-                .verified_duplicate_groups
-                .get(group_index)
-                .ok_or_else(|| "The duplicate group is no longer available.".to_owned())?;
-            if group.known_files.len() > MAX_COPY_PATHS {
-                return Err(format!(
-                    "This group has more than {MAX_COPY_PATHS} paths; copy paths one group at a time after narrowing the scan."
-                ));
-            }
-            let mut proofs = Vec::with_capacity(group.known_files.len());
-            let mut total_bytes = 0usize;
-            for member in &group.known_files {
-                let proof = proof_for_known_alias(snapshot, group.size_group_index, member)?;
-                let text = proof
-                    .path
-                    .to_str()
-                    .ok_or_else(|| "A group path cannot be represented safely as text.".to_owned())?
-                    .to_owned();
-                total_bytes = total_bytes
-                    .checked_add(text.len())
-                    .and_then(|bytes| bytes.checked_add(1))
-                    .ok_or_else(|| "The path list is too large to copy safely.".to_owned())?;
-                if total_bytes > MAX_COPY_TEXT_BYTES {
-                    return Err("The path list exceeds the 1 MiB clipboard limit.".into());
-                }
-                proofs.push((proof, text));
-            }
-            let mut copied = String::with_capacity(total_bytes);
-            for (proof, text) in &proofs {
+            let paths = prepare_verified_group_paths(snapshot, group_index)?;
+            let copied = paths.revalidated_text(|proof| {
                 self.actions.revalidate(proof)?;
                 if !Arc::ptr_eq(snapshot, &self.session.view().snapshot) {
                     return Err("The scan results changed before the path list was copied.".into());
                 }
-                copied.push_str(text);
-                copied.push('\n');
-            }
+                Ok(())
+            })?;
             if !Arc::ptr_eq(snapshot, &self.session.view().snapshot) {
                 return Err("The scan results changed before the path list was copied.".into());
             }
-            self.actions.copy_paths(&copied)
+            self.actions.copy_paths(copied)
         })();
         #[cfg(any(test, feature = "dev-smoke-binaries"))]
         if self.fixture_action_receipts.len() < 64 {
@@ -2295,55 +2220,6 @@ enum KnownFileAction {
     Reveal,
 }
 
-fn proof_for_known_alias(
-    snapshot: &DiscoverySnapshot,
-    size_group_index: usize,
-    member: &VerifiedKnownFile,
-) -> Result<CandidateProof, String> {
-    let size_group = snapshot
-        .size_groups
-        .get(size_group_index)
-        .ok_or_else(|| "The result's size group is no longer available.".to_owned())?;
-    let known = size_group
-        .known_files
-        .get(member.known_file_index)
-        .ok_or_else(|| "The verified file is no longer available.".to_owned())?;
-    let alias = known
-        .aliases
-        .get(member.alias_index)
-        .ok_or_else(|| "The verified alias is no longer available.".to_owned())?;
-    let root = snapshot
-        .roots
-        .get(alias.root_index)
-        .ok_or_else(|| "The scanned root is no longer available.".to_owned())?;
-    let canonical_root = root
-        .canonical_root
-        .clone()
-        .ok_or_else(|| "The selected root was not admitted for scanning.".to_owned())?;
-    let root_identity = root
-        .identity
-        .ok_or_else(|| "The selected root identity is no longer available.".to_owned())?;
-    let modified = known.modified.ok_or_else(|| {
-        "The file's modification time was not recorded; the action is disabled.".to_owned()
-    })?;
-    Ok(CandidateProof {
-        root: crate::file_operations::DuplicateDiscoveryRootIdentity {
-            canonical_root,
-            identity: crate::file_operations::NativeFileIdentity::from_parts(
-                root_identity.volume_serial_number,
-                root_identity.file_id,
-            ),
-        },
-        generation: snapshot.generation,
-        path: alias.path.clone(),
-        identity: crate::file_operations::NativeFileIdentity::from_parts(
-            known.identity.volume_serial_number,
-            known.identity.file_id,
-        ),
-        length: known.size_bytes,
-        modified,
-    })
-}
 
 fn show_diagnostic(ui: &mut egui::Ui, diagnostic: &DiscoveryDiagnostic) {
     ui.horizontal_wrapped(|ui| {
@@ -2552,10 +2428,10 @@ mod tests {
             alias_index: 1,
         };
         let proof = proof_for_known_alias(&snapshot, 0, &member).unwrap();
-        assert_eq!(proof.path, PathBuf::from("C:\\selected\\current.bin"));
-        assert_eq!(proof.generation, 4);
-        assert_eq!(proof.identity.file_id(), [14; 16]);
-        assert_eq!(proof.root.identity.file_id(), [12; 16]);
+        assert_eq!(proof.path(), Path::new("C:\\selected\\current.bin"));
+        assert_eq!(proof.fixture_generation(), 4);
+        assert_eq!(proof.fixture_identity().file_id(), [14; 16]);
+        assert_eq!(proof.fixture_root_identity().file_id(), [12; 16]);
         struct AcceptProof(std::sync::atomic::AtomicUsize);
         impl DuplicateFinderActions for AcceptProof {
             fn revalidate(&self, _: &CandidateProof) -> Result<(), String> {
@@ -3051,7 +2927,7 @@ mod tests {
         impl DuplicateFinderActions for RecordingActions {
             fn revalidate(&self, proof: &CandidateProof) -> Result<(), String> {
                 SystemDuplicateFinderActions.revalidate(proof)?;
-                self.revalidated.lock().unwrap().push(proof.path.clone());
+                self.revalidated.lock().unwrap().push(proof.path().to_path_buf());
                 Ok(())
             }
 
@@ -3725,21 +3601,24 @@ mod tests {
             &first_member,
         )
         .expect("first exact verified alias has action proof")
-        .path;
+        .path()
+        .to_path_buf();
         let expected_reveal = proof_for_known_alias(
             &completed.snapshot,
             verified_group.size_group_index,
             &second_member,
         )
         .expect("second exact verified alias has action proof")
-        .path;
+        .path()
+        .to_path_buf();
         let expected_copy = verified_group
             .known_files
             .iter()
             .map(|member| {
                 proof_for_known_alias(&completed.snapshot, verified_group.size_group_index, member)
                     .expect("each copied alias has its own exact proof")
-                    .path
+                    .path()
+                    .to_path_buf()
             })
             .collect::<Vec<_>>();
         let completed_generation = completed.snapshot.generation;

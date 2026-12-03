@@ -428,3 +428,7 @@ Stock and GPUI matched the expected read-only verified group; the stock native r
 ### Resume at Duplicate Finder checked report actions
 
 Duplicate Finder now floats, pops out and docks with the same report and draft. The Windows replay verified remembered native presentation on reopen and unchanged fixture hashes. Continue with stock checked member Open/Reveal and group Copy Paths. Preserve exact alias and publication receipts and address the focus-role warning. Native pointer move/resize and active-scan rehost with Cancel passed on the retained-windowing candidate. [Windowing replay](VALIDATION_LOG.md#duplicate-finder-active-scan-and-geometry) [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-retained-windowing)
+
+### Resume at Duplicate Finder compact roots and P2.04 ZIP
+
+Checked member Open/Reveal, stale-file rejection and stock compatibility passed. Group Copy Paths preparation passed focused checks; native clipboard publication needs isolation. The compact completed report capture exposes the root list collapsing beneath the fixed-height result viewport. Keep it reachable in the vertically scrollable body and verify at the stored narrow geometry, then proceed to ZIP Extract and Create. [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-checked-report-actions)

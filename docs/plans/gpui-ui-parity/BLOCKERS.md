@@ -20,6 +20,7 @@ Independent implementation can continue. The current Windows environment leaves 
 | P1.15 Screen Color Picker | The production overlay freezes the desktop. Configured and typed Search are verified on Windows. [Criteria](gui/screen-color-picker.md) | An isolated display with a known RGB fixture for the native pick, Escape and restoration, and an isolated clipboard for the three explicit Copy rows. |
 | P2.01 Folder Size Copy path | The checked action has fake-backend payload and late-revocation coverage. The current desktop clipboard is shared. [Evidence](VALIDATION_LOG.md#g10-p201-folder-size-checked-explorer-reveal) | An isolated Windows clipboard to verify publication from the actual row menu. |
 | P2.02 File Lock Copy snapshot | Checked fake-backend Unicode and late-revocation coverage passed. The desktop clipboard is shared. [Evidence](VALIDATION_LOG.md#g10-p202-file-lock-structured-report-and-keyboard) | An isolated Windows clipboard for the native snapshot effect. |
+| P2.03 Duplicate Finder Copy Paths | Exact group membership, bounded preparation and failure on stale aliases have focused coverage. The desktop clipboard is shared. [Evidence](VALIDATION_LOG.md#g10-p203-duplicate-finder-checked-report-actions) | An isolated Windows clipboard to verify actual group publication. |
 
 These gates keep their original scope. Continue the next eligible implementation and keep unperformed native checks out of maturity claims.
 
