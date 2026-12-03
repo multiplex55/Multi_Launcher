@@ -1355,13 +1355,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.screenshot_reconciliation {
-            return Err("Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before capturing a screenshot.".to_owned());
-        }
-        if !self.screenshot_editor_enabled {
-            return Err(
-                "Screenshot Editor is disabled in settings; GPUI does not support this screenshot destination yet".to_owned(),
-            );
+        self.ensure_screenshot_editor_enabled()?;
+        if self.screenshot_countdown.is_busy() {
+            return Err(super::screenshot_countdown::WAIT.to_owned());
         }
         let Some(native) = self.native_window else {
             return Err("the launcher has no checked native window target".to_owned());
@@ -1394,65 +1390,85 @@ impl RootWindow {
                 )
                 .map_err(|error| error.to_string())?;
 
-            let (image_width, image_height) = captured.dimensions();
-            if !dimensions_are_admissible(image_width, image_height) {
-                return Err(format!(
-                    "the captured image must be nonempty and no larger than {MAX_RETAINED_IMAGE_PIXELS} pixels"
-                ));
-            }
-            let retained_pixels = self
-                .screenshot_editors
-                .values()
-                .try_fold(0_u64, |total, editor| {
-                    let editor = editor.read(cx);
-                    let pixels = u64::from(editor.image_width)
-                        .checked_mul(u64::from(editor.image_height))?;
-                    total.checked_add(pixels)
-                })
-                .ok_or_else(|| {
-                    "the retained Screenshot Editor image budget is inconsistent".to_owned()
-                })?;
-            if !retained_dimensions_are_admissible(retained_pixels, image_width, image_height) {
-                return Err(format!(
-                    "the retained Screenshot Editor image budget is {MAX_RETAINED_IMAGE_PIXELS} pixels"
-                ));
-            }
-
-            let id = self
-                .screenshot_editor_sequence
-                .checked_add(1)
-                .ok_or_else(|| "Screenshot Editor session IDs are exhausted".to_owned())?;
-            let mount = MountIdentity {
-                generation: id,
-                session_epoch: id,
-            };
-            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-            let default_output_path =
-                default_screenshot_output_path(&self.screenshot_output_dir, &timestamp);
-            let image = render_shared_preview(&captured, &[])
-                .map_err(|_| "the captured screenshot pixels could not be converted for GPUI")?;
-            let editor = cx.new(|cx| {
-                ScreenshotEditor::new(
-                    mount,
-                    captured,
-                    image,
-                    image_width,
-                    image_height,
-                    default_output_path,
-                    self.screenshot_auto_save,
-                    self.screenshot_save_file,
-                    cx,
-                )
-            });
-
-            self.screenshot_editor_sequence = id;
-            self.screenshot_editors.insert(id, editor);
-            self.floating_workspace
-                .mount(FloatingWindowKey::ScreenshotEditor(id), mount);
-            panel_stack::ensure(&mut self.panel_stack, Panel::ScreenshotEditor);
-            cx.notify();
-            Ok(())
+            self.open_captured_screenshot_editor(captured, cx)
         }
+    }
+
+    pub(super) fn ensure_screenshot_editor_enabled(&self) -> Result<(), String> {
+        if self.screenshot_reconciliation {
+            return Err("Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before capturing a screenshot.".to_owned());
+        }
+        if !self.screenshot_editor_enabled {
+            return Err(
+                "Screenshot Editor is disabled in settings; GPUI does not support this screenshot destination yet".to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_captured_screenshot_editor(
+        &mut self,
+        captured: image::RgbaImage,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (image_width, image_height) = captured.dimensions();
+        if !dimensions_are_admissible(image_width, image_height) {
+            return Err(format!(
+                "the captured image must be nonempty and no larger than {MAX_RETAINED_IMAGE_PIXELS} pixels"
+            ));
+        }
+        let retained_pixels = self
+            .screenshot_editors
+            .values()
+            .try_fold(0_u64, |total, editor| {
+                let editor = editor.read(cx);
+                let pixels = u64::from(editor.image_width)
+                    .checked_mul(u64::from(editor.image_height))?;
+                total.checked_add(pixels)
+            })
+            .ok_or_else(|| {
+                "the retained Screenshot Editor image budget is inconsistent".to_owned()
+            })?;
+        if !retained_dimensions_are_admissible(retained_pixels, image_width, image_height) {
+            return Err(format!(
+                "the retained Screenshot Editor image budget is {MAX_RETAINED_IMAGE_PIXELS} pixels"
+            ));
+        }
+
+        let id = self
+            .screenshot_editor_sequence
+            .checked_add(1)
+            .ok_or_else(|| "Screenshot Editor session IDs are exhausted".to_owned())?;
+        let mount = MountIdentity {
+            generation: id,
+            session_epoch: id,
+        };
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let default_output_path =
+            default_screenshot_output_path(&self.screenshot_output_dir, &timestamp);
+        let image = render_shared_preview(&captured, &[])
+            .map_err(|_| "the captured screenshot pixels could not be converted for GPUI")?;
+        let editor = cx.new(|cx| {
+            ScreenshotEditor::new(
+                mount,
+                captured,
+                image,
+                image_width,
+                image_height,
+                default_output_path,
+                self.screenshot_auto_save,
+                self.screenshot_save_file,
+                cx,
+            )
+        });
+
+        self.screenshot_editor_sequence = id;
+        self.screenshot_editors.insert(id, editor);
+        self.floating_workspace
+            .mount(FloatingWindowKey::ScreenshotEditor(id), mount);
+        panel_stack::ensure(&mut self.panel_stack, Panel::ScreenshotEditor);
+        cx.notify();
+        Ok(())
     }
 
     fn close_screenshot_editor(

@@ -133,8 +133,7 @@ pub(crate) fn capture_raw_excluding(
 }
 
 /// Capture through the same foreground lookup used to choose the window. The
-/// optional expectation is supplied only by an explicit QA capture request;
-/// normal application captures have no target allowlist.
+/// optional expectation binds a checked capture to its intended foreground window.
 pub(crate) fn capture_raw_for_owned_target(
     mode: Mode,
     excluded_windows: &[usize],
@@ -218,7 +217,7 @@ pub(crate) fn capture_raw_for_owned_target(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WindowCaptureTarget {
+pub struct WindowCaptureTarget {
     pub process_id: u32,
     pub hwnd: usize,
 }

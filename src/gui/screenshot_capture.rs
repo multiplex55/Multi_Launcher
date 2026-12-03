@@ -16,12 +16,32 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Wake policy for a frontend hosting the delayed capture runtime.
+pub trait ScreenshotWake: Clone + Send + 'static {
+    fn wake_after(&self, delay: Duration);
+}
+
+impl ScreenshotWake for egui::Context {
+    fn wake_after(&self, delay: Duration) {
+        if delay.is_zero() {
+            self.request_repaint_of(egui::ViewportId::ROOT);
+        } else {
+            self.request_repaint_after(delay);
+        }
+    }
+}
+
+/// A host with its own bounded timer polls the runtime independently.
+impl ScreenshotWake for () {
+    fn wake_after(&self, _: Duration) {}
+}
+
 type CaptureFn = dyn Fn(ScreenshotMode, &[usize], Option<WindowCaptureTarget>) -> Result<Option<RgbaImage>, String>
     + Send
     + Sync;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScreenshotRequestId(u64);
+pub struct ScreenshotRequestId(u64);
 
 impl ScreenshotRequestId {
     pub(crate) fn get(self) -> u64 {
@@ -35,7 +55,7 @@ impl ScreenshotRequestId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScreenshotCapturePhase {
+pub enum ScreenshotCapturePhase {
     Waiting,
     AwaitingPresentation,
     Capturing,
@@ -43,7 +63,7 @@ pub(crate) enum ScreenshotCapturePhase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScreenshotCaptureSnapshot {
+pub struct ScreenshotCaptureSnapshot {
     pub request_id: ScreenshotRequestId,
     pub deadline: Instant,
     pub scheduled_at_unix_ms: u64,
@@ -85,7 +105,7 @@ struct CaptureWorker {
     reap_permit: ReapPermit,
 }
 
-pub(crate) struct ScreenshotCaptureCompletion {
+pub struct ScreenshotCaptureCompletion {
     pub request_id: ScreenshotRequestId,
     pub mode: ScreenshotMode,
     pub destination: ScreenshotDestination,
@@ -106,7 +126,7 @@ pub(crate) struct ScreenshotCaptureCompletion {
 /// One delayed request and, while it drains, its one owned capture worker.
 /// Expiry only enters `AwaitingPresentation`; a current generation must also
 /// receive an explicit visibility grant before a foreground target is read.
-pub(crate) struct ScreenshotCaptureOwner {
+pub struct ScreenshotCaptureOwner {
     generation: u64,
     request: Option<ScreenshotRequest>,
     phase: Option<ScreenshotCapturePhase>,
@@ -125,7 +145,7 @@ impl Default for ScreenshotCaptureOwner {
 }
 
 impl ScreenshotCaptureOwner {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::with_capture(Arc::new(|mode, excluded_windows, expected_target| {
             let mode = match mode {
                 ScreenshotMode::Window => crate::actions::screenshot::Mode::Window,
@@ -158,7 +178,7 @@ impl ScreenshotCaptureOwner {
         }
     }
 
-    pub(crate) fn attach_activity_center(&mut self, center: ActivityCenter) {
+    pub fn attach_activity_center(&mut self, center: ActivityCenter) {
         self.activity_center = Some(center);
     }
 
@@ -172,7 +192,7 @@ impl ScreenshotCaptureOwner {
         history_query: &str,
         root_policy: RootLauncherPolicy,
         now: Instant,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
     ) -> Result<ScreenshotRequestId, String> {
         self.schedule_for_window_target(
             delay,
@@ -188,7 +208,7 @@ impl ScreenshotCaptureOwner {
         )
     }
 
-    pub(crate) fn schedule_for_window_target(
+    pub fn schedule_for_window_target(
         &mut self,
         delay: ScreenshotDelay,
         mode: ScreenshotMode,
@@ -198,7 +218,7 @@ impl ScreenshotCaptureOwner {
         history_query: &str,
         root_policy: RootLauncherPolicy,
         now: Instant,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
         expected_window_target: Option<WindowCaptureTarget>,
     ) -> Result<ScreenshotRequestId, String> {
         if self.shutdown {
@@ -244,15 +264,15 @@ impl ScreenshotCaptureOwner {
             activity,
         });
         self.phase = Some(ScreenshotCapturePhase::Waiting);
-        ctx.request_repaint_after(delay.duration());
+        ctx.wake_after(delay.duration());
         Ok(id)
     }
 
     /// Advances the deadline and polls the owned worker without blocking.
-    pub(crate) fn tick(
+    pub fn tick(
         &mut self,
         now: Instant,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
     ) -> Option<ScreenshotCaptureCompletion> {
         if self
             .request
@@ -267,9 +287,9 @@ impl ScreenshotCaptureOwner {
         {
             if now >= request.deadline {
                 self.phase = Some(ScreenshotCapturePhase::AwaitingPresentation);
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.wake_after(Duration::ZERO);
             } else {
-                ctx.request_repaint_after(request.deadline.saturating_duration_since(now));
+                ctx.wake_after(request.deadline.saturating_duration_since(now));
             }
         }
 
@@ -292,7 +312,7 @@ impl ScreenshotCaptureOwner {
         }
         if !worker.join.is_finished() {
             if worker.result.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(8));
+                ctx.wake_after(Duration::from_millis(8));
             }
             return None;
         }
@@ -360,16 +380,37 @@ impl ScreenshotCaptureOwner {
         &mut self,
         request_id: ScreenshotRequestId,
         now: Instant,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
     ) -> Result<(), String> {
         self.grant_presentation_excluding(request_id, now, ctx, Vec::new())
     }
 
-    pub(crate) fn grant_presentation_excluding(
+    pub fn grant_for_window_target(
         &mut self,
         request_id: ScreenshotRequestId,
         now: Instant,
-        ctx: &egui::Context,
+        wake: &impl ScreenshotWake,
+        excluded_windows: Vec<usize>,
+        target: WindowCaptureTarget,
+    ) -> Result<(), String> {
+        let Some(request) = self.request.as_mut().filter(|request| {
+            request.id == request_id
+                && request.mode == ScreenshotMode::Window
+                && self.phase == Some(ScreenshotCapturePhase::AwaitingPresentation)
+                && now >= request.deadline
+                && request.expected_window_target.is_none()
+        }) else {
+            return Err("Screenshot capture target grant is stale".into());
+        };
+        request.expected_window_target = Some(target);
+        self.grant_presentation_excluding(request_id, now, wake, excluded_windows)
+    }
+
+    pub fn grant_presentation_excluding(
+        &mut self,
+        request_id: ScreenshotRequestId,
+        now: Instant,
+        ctx: &impl ScreenshotWake,
         excluded_windows: Vec<usize>,
     ) -> Result<(), String> {
         if self.shutdown {
@@ -381,6 +422,7 @@ impl ScreenshotCaptureOwner {
         if request.id != request_id
             || self.phase != Some(ScreenshotCapturePhase::AwaitingPresentation)
             || now < request.deadline
+            || request.cancelled.load(Ordering::Acquire)
         {
             return Err("Screenshot capture presentation grant is stale".into());
         }
@@ -444,7 +486,7 @@ impl ScreenshotCaptureOwner {
                     activity.finish(outcome, diagnostic, ActivityRetirement::Unavailable);
                 }
                 let _ = result_tx.try_send(result);
-                wake.request_repaint_of(egui::ViewportId::ROOT);
+                wake.wake_after(Duration::ZERO);
                 drop(completion_notifier);
             })
             .map_err(|error| {
@@ -481,7 +523,7 @@ impl ScreenshotCaptureOwner {
     /// Invalidates a request immediately. An active platform capture cannot
     /// always be interrupted, so its owned slot remains in Draining until the
     /// worker exits and any late image is discarded.
-    pub(crate) fn cancel(&mut self) -> bool {
+    pub fn cancel(&mut self) -> bool {
         let had_request = self.request.is_some();
         if !had_request {
             return false;
@@ -511,7 +553,7 @@ impl ScreenshotCaptureOwner {
         true
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         self.shutdown = true;
         let _ = self.cancel();
         self.request = None;
@@ -531,7 +573,7 @@ impl ScreenshotCaptureOwner {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Option<ScreenshotCaptureSnapshot> {
+    pub fn snapshot(&self) -> Option<ScreenshotCaptureSnapshot> {
         let request = self.request.as_ref()?;
         Some(ScreenshotCaptureSnapshot {
             request_id: request.id,
@@ -548,7 +590,7 @@ impl ScreenshotCaptureOwner {
         })
     }
 
-    pub(crate) fn is_busy(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
         self.request.is_some() || self.worker.is_some()
     }
 
@@ -697,6 +739,33 @@ mod tests {
             0,
             "capture runs on the worker"
         );
+    }
+
+    #[test]
+    fn screenshot_delay_binds_the_checked_target_only_at_the_current_grant() {
+        let target = WindowCaptureTarget { hwnd: 42, process_id: 7 };
+        let (sent, received) = mpsc::sync_channel(1);
+        let mut owner = ScreenshotCaptureOwner::with_capture(Arc::new(move |mode, excluded, checked| {
+            sent.send((mode, excluded.to_vec(), checked)).unwrap();
+            Ok(None)
+        }));
+        let now = Instant::now();
+        let (mode, destination, markup) = options();
+        let id = owner.schedule_for_window_target(
+            ScreenshotDelay::ThreeSeconds, mode, destination, markup, &invocation(),
+            "", RootLauncherPolicy::PreserveOrdinaryState, now, &(), None,
+        ).unwrap();
+        assert!(owner.grant_for_window_target(id, now, &(), vec![1, 2], target).is_err());
+        assert_eq!(owner.snapshot().unwrap().expected_window_target, None);
+        let deadline = now + Duration::from_secs(3);
+        assert!(owner.tick(deadline, &()).is_none());
+        assert!(received.try_recv().is_err());
+        owner.grant_for_window_target(id, deadline, &(), vec![1, 2], target).unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (ScreenshotMode::Window, vec![1, 2], Some(target)),
+        );
+        assert!(owner.grant_for_window_target(id, deadline, &(), vec![], target).is_err());
     }
 
     #[test]

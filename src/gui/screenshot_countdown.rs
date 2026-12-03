@@ -4,9 +4,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use eframe::egui;
 
-use super::screenshot_capture::{ScreenshotCaptureSnapshot, ScreenshotRequestId};
+use super::screenshot_capture::{ScreenshotCaptureSnapshot, ScreenshotRequestId, ScreenshotWake};
 
 fn unix_millis() -> u64 {
     SystemTime::now()
@@ -19,7 +20,7 @@ fn unix_millis() -> u64 {
 const WINDOW_CREATE_TIMEOUT: Duration = Duration::from_secs(4);
 const WINDOW_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(3);
 const WINDOW_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-pub(crate) const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(40);
+pub const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 const WINDOW_WIDTH_DIP: i32 = 360;
 const WINDOW_HEIGHT_DIP: i32 = 142;
@@ -409,7 +410,7 @@ struct NativeCountdownGeometry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CountdownEvent {
+pub enum CountdownEvent {
     Visible(ScreenshotRequestId),
     Cancel(ScreenshotRequestId),
     NativeClosed(ScreenshotRequestId),
@@ -422,7 +423,7 @@ pub(crate) enum CountdownEvent {
 /// Creation, visibility changes, and destruction are synchronous Win32 calls
 /// made by ROOT, so there is no deferred child creation that can outlive cancel.
 #[derive(Default)]
-pub(crate) struct ScreenshotCountdownPresentation {
+pub struct ScreenshotCountdownPresentation {
     active: Option<CountdownWindow>,
     #[cfg(feature = "qa-framebuffer-capture")]
     last_qa_snapshot: Option<ScreenshotCountdownQaSnapshot>,
@@ -431,7 +432,7 @@ pub(crate) struct ScreenshotCountdownPresentation {
 }
 
 impl ScreenshotCountdownPresentation {
-    pub(crate) fn begin(
+    pub fn begin(
         &mut self,
         capture: ScreenshotCaptureSnapshot,
         now: Instant,
@@ -475,7 +476,7 @@ impl ScreenshotCountdownPresentation {
         Ok(())
     }
 
-    pub(crate) fn is_busy(&self) -> bool {
+    pub fn is_busy(&self) -> bool {
         self.active.is_some()
     }
 
@@ -484,11 +485,11 @@ impl ScreenshotCountdownPresentation {
         self.test_native = Some(native);
     }
 
-    pub(crate) fn request_id(&self) -> Option<ScreenshotRequestId> {
+    pub fn request_id(&self) -> Option<ScreenshotRequestId> {
         self.active.as_ref().map(|active| active.capture.request_id)
     }
 
-    pub(crate) fn hwnd(&self, request_id: ScreenshotRequestId) -> Option<usize> {
+    pub fn hwnd(&self, request_id: ScreenshotRequestId) -> Option<usize> {
         self.active
             .as_ref()
             .filter(|active| active.capture.request_id == request_id)
@@ -523,13 +524,13 @@ impl ScreenshotCountdownPresentation {
         Some(snapshot)
     }
 
-    pub(crate) fn visible_acknowledged(&self, request_id: ScreenshotRequestId) -> bool {
+    pub fn visible_acknowledged(&self, request_id: ScreenshotRequestId) -> bool {
         self.active.as_ref().is_some_and(|active| {
             active.capture.request_id == request_id && active.stage == Stage::Visible
         })
     }
 
-    pub(crate) fn hidden_acknowledged(&self, request_id: ScreenshotRequestId) -> bool {
+    pub fn hidden_acknowledged(&self, request_id: ScreenshotRequestId) -> bool {
         self.active.as_ref().is_some_and(|active| {
             active.capture.request_id == request_id && active.stage == Stage::Hidden
         })
@@ -538,9 +539,9 @@ impl ScreenshotCountdownPresentation {
     /// Creates the native window only on the ROOT runtime tick. The HWND is
     /// owned by ROOT at creation and remains hidden until its activation guard
     /// is installed.
-    pub(crate) fn poll_native(
+    pub fn poll_native(
         &mut self,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
         root_hwnd: Option<usize>,
         now: Instant,
     ) -> Option<CountdownEvent> {
@@ -590,7 +591,7 @@ impl ScreenshotCountdownPresentation {
                             active.stage_started_at = now;
                             match self.show_native(window, &active.title, &active.signals) {
                                 Ok(()) => {
-                                    ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+                                    ctx.wake_after(NATIVE_POLL_INTERVAL);
                                     None
                                 }
                                 Err(error) => Self::fail(&mut active, &error),
@@ -603,7 +604,7 @@ impl ScreenshotCountdownPresentation {
                         }
                     }
                 } else {
-                    ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+                    ctx.wake_after(NATIVE_POLL_INTERVAL);
                     None
                 }
             }
@@ -658,7 +659,7 @@ impl ScreenshotCountdownPresentation {
                             Some(CountdownEvent::Hidden(id))
                         }
                         Stage::Hiding | Stage::Showing => {
-                            ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+                            ctx.wake_after(NATIVE_POLL_INTERVAL);
                             None
                         }
                         Stage::Visible if !visible => Some(CountdownEvent::NativeClosed(id)),
@@ -675,14 +676,14 @@ impl ScreenshotCountdownPresentation {
                                     Self::fail(&mut active, &error)
                                 } else {
                                     active.displayed_seconds = Some(seconds);
-                                    ctx.request_repaint_after(countdown_repaint_delay(
+                                    ctx.wake_after(countdown_repaint_delay(
                                         active.capture.deadline,
                                         now,
                                     ));
                                     None
                                 }
                             } else {
-                                ctx.request_repaint_after(countdown_repaint_delay(
+                                ctx.wake_after(countdown_repaint_delay(
                                     active.capture.deadline,
                                     now,
                                 ));
@@ -712,7 +713,7 @@ impl ScreenshotCountdownPresentation {
                                 active.close_timeout_reported = true;
                                 Some(CountdownEvent::Failed(id, error))
                             } else {
-                                ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+                                ctx.wake_after(NATIVE_POLL_INTERVAL);
                                 None
                             }
                         }
@@ -734,7 +735,7 @@ impl ScreenshotCountdownPresentation {
                         "countdown native window retirement is still unverified".into(),
                     ))
                 } else {
-                    ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+                    ctx.wake_after(NATIVE_POLL_INTERVAL);
                     None
                 }
             }
@@ -755,10 +756,10 @@ impl ScreenshotCountdownPresentation {
         event
     }
 
-    pub(crate) fn request_hide(
+    pub fn request_hide(
         &mut self,
         request_id: ScreenshotRequestId,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
         now: Instant,
     ) -> Result<(), String> {
         let (window, title, signals) = {
@@ -776,14 +777,14 @@ impl ScreenshotCountdownPresentation {
         active.stage = Stage::Hiding;
         active.stage_started_at = now;
         active.hide_requested_at_unix_ms = Some(unix_millis());
-        ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+        ctx.wake_after(NATIVE_POLL_INTERVAL);
         Ok(())
     }
 
-    pub(crate) fn request_close(
+    pub fn request_close(
         &mut self,
         request_id: ScreenshotRequestId,
-        ctx: &egui::Context,
+        ctx: &impl ScreenshotWake,
     ) -> Result<(), String> {
         let active = self.current_mut(request_id)?;
         if active.stage != Stage::Closing {
@@ -792,11 +793,11 @@ impl ScreenshotCountdownPresentation {
             active.close_timeout_reported = false;
             active.close_requested_at_unix_ms = Some(unix_millis());
         }
-        ctx.request_repaint_after(NATIVE_POLL_INTERVAL);
+        ctx.wake_after(NATIVE_POLL_INTERVAL);
         Ok(())
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) {
         if let Some(active) = self.active.take()
             && let Some(window) = active.window
             && let Err(error) = self.destroy_native(window, &active.title, &active.signals)

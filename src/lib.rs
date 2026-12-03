@@ -58,7 +58,8 @@ pub mod indexer;
 pub mod json_transform;
 pub mod json_utility_session;
 pub mod launcher;
-pub(crate) mod launcher_parking;
+#[doc(hidden)]
+pub mod launcher_parking;
 pub mod linking;
 pub mod logging;
 pub(crate) mod notifications;

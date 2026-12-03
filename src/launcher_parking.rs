@@ -87,7 +87,7 @@ impl LauncherWindowApi for SystemLauncherWindowApi {
 /// Owns one launcher parking attempt. Dropping an uncommitted transaction
 /// restores its exact pre-parking native rectangle, including during early
 /// returns and unwinding.
-pub(crate) struct LauncherParkingTransaction<G: Copy> {
+pub struct LauncherParkingTransaction<G: Copy> {
     generation: G,
     original_snapshot: LauncherWindowSnapshot,
     parked_rect: LauncherWindowRect,
@@ -111,7 +111,7 @@ impl<G: Copy + fmt::Debug> fmt::Debug for LauncherParkingTransaction<G> {
 }
 
 impl<G: Copy> LauncherParkingTransaction<G> {
-    pub(crate) fn begin(
+    pub fn begin(
         generation: G,
         hwnd: usize,
         virtual_desktop: ScreenRect,
@@ -188,13 +188,13 @@ impl<G: Copy> LauncherParkingTransaction<G> {
 
     /// A committed transaction deliberately leaves the launcher parked when
     /// ownership is released after Screen Draw becomes usable.
-    pub(crate) fn commit_hidden(&mut self) {
+    pub fn commit_hidden(&mut self) {
         if self.state == LauncherParkingState::Active {
             self.state = LauncherParkingState::Committed;
         }
     }
 
-    pub(crate) fn verify(&self) -> Result<bool, String> {
+    pub fn verify(&self) -> Result<bool, String> {
         if self.state == LauncherParkingState::Restored {
             return Ok(false);
         }
@@ -202,13 +202,24 @@ impl<G: Copy> LauncherParkingTransaction<G> {
             .is_capture_safe(self.original_snapshot.hwnd, self.virtual_desktop)
     }
 
-    pub(crate) fn restore(&mut self) -> Result<(), String> {
+    pub fn restore(&mut self) -> Result<(), String> {
         if self.state == LauncherParkingState::Restored {
             return Ok(());
         }
         self.window_api.restore(self.original_snapshot)?;
         self.state = LauncherParkingState::Restored;
         Ok(())
+    }
+
+    /// A newer presentation may have already moved the window. Restore only
+    /// geometry still owned by this parking transaction.
+    pub fn restore_if_still_parked(&mut self) -> Result<(), String> {
+        if self.window_api.snapshot(self.original_snapshot.hwnd)?.rect() == self.parked_rect {
+            self.restore()
+        } else {
+            self.commit_hidden();
+            Ok(())
+        }
     }
 
     /// Return to the transaction-owned capture-safe rectangle when a newer

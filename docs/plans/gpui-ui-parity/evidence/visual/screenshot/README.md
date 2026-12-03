@@ -51,3 +51,11 @@ Windows replay used candidate `63F612350959F667AF34E60BAA23EC066FE6C22C546BCA260
 An unsaved directory retained its exact value through native Settings Pop Out and Dock. Common Settings Cancel left the prior four values on disk. The owned fixtures exited 0 with no PNG effects.
 
 [GPUI settings](gpui/settings.jpg) · [Stock reopened after GPUI Save](egui/settings-after-gpui-save.jpg)
+
+## Stock delayed-window route
+
+The stock `ss delay 10` fixture exposed the typed active-window result. The controller did not list the passive countdown separately, but the owned launcher accessibility tree identified its native child, the 10-second status, and the Cancel screenshot control. Both that button and the typed `ss cancel` route were invoked before expiry in separate runs. Pressing the native button retired the countdown and opened no editor. The fixtures exited 0 and produced no PNGs.
+
+## GPUI delayed-window cancellation
+
+Candidate `8F5178C6C85B3BA956F3B770403BC695B8CE0E6D3D0FB3CDD3322010C1173C16` published the typed delayed-window rows. The owned launcher tree identified the native 10-second countdown and Cancel screenshot control. Native Cancel and typed `ss cancel` on a five-second request both retired the countdown without opening an editor. In a three-second replay with a second disposable launcher selected as foreground, the capture guard reported foreign-window coverage and the GPUI launcher returned. The GPUI fixture exited 0, emitted no PNGs, and did not create a history file.

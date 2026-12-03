@@ -114,8 +114,10 @@ mod regex_tester_dialog;
 mod render;
 mod screen_draw_restore;
 mod screen_draw_toolbar;
-pub(crate) mod screenshot_capture;
-pub(crate) mod screenshot_countdown;
+#[doc(hidden)]
+pub mod screenshot_capture;
+#[doc(hidden)]
+pub mod screenshot_countdown;
 mod screenshot_editor;
 mod search;
 mod search_replace_dialog;

@@ -1,0 +1,350 @@
+use super::{
+    ActivationSource, CommandInvocation, Context, InstalledSearchRoute, NativeWindow, Ordering,
+    RootWindow, Window, capture_foreground_identity, classify_installed_search_command,
+    current_foreground_identity, native_window_is_valid, native_window_is_visible,
+    set_native_window_visible,
+};
+use crate::gpui_restart::EffectPermit;
+use multi_launcher::actions::{Action, screenshot::WindowCaptureTarget};
+use multi_launcher::commands::{
+    ScreenshotDelay, ScreenshotDestination, ScreenshotMarkup, ScreenshotMode,
+};
+use multi_launcher::gui::screenshot_capture::{
+    ScreenshotCaptureCompletion, ScreenshotCaptureOwner, ScreenshotCapturePhase,
+    ScreenshotRequestId,
+};
+use multi_launcher::gui::screenshot_countdown::{
+    CountdownEvent, NATIVE_POLL_INTERVAL, ScreenshotCountdownPresentation,
+};
+use multi_launcher::launcher_parking::LauncherParkingTransaction;
+use multi_launcher::universal_actions::RootLauncherPolicy;
+use std::time::Instant;
+
+pub(super) const WAIT: &str = "Wait for the delayed screenshot to finish, or cancel it.";
+
+pub(super) fn published_action_supported(action: &Action) -> bool {
+    action.args.is_none()
+        && multi_launcher::commands::parse_action(action)
+            .ok()
+            .is_some_and(|command| {
+                matches!(
+                    classify_installed_search_command(&command, ActivationSource::Enter),
+                    Ok(InstalledSearchRoute::ScreenshotWindow
+                        | InstalledSearchRoute::ScreenshotSchedule(_)
+                        | InstalledSearchRoute::ScreenshotCancel)
+                )
+            })
+}
+
+struct CaptureSession {
+    id: ScreenshotRequestId,
+    root: NativeWindow,
+    revision: u64,
+    parking: Option<LauncherParkingTransaction<ScreenshotRequestId>>,
+    completion: Option<ScreenshotCaptureCompletion>,
+    _permit: EffectPermit,
+}
+
+#[derive(Default)]
+pub(super) struct DelayedScreenshot {
+    capture: ScreenshotCaptureOwner,
+    countdown: ScreenshotCountdownPresentation,
+    session: Option<CaptureSession>,
+}
+
+impl Drop for DelayedScreenshot {
+    fn drop(&mut self) {
+        self.capture.shutdown();
+        self.countdown.shutdown();
+    }
+}
+
+impl DelayedScreenshot {
+    pub(super) fn is_busy(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn cancel(&mut self) -> bool {
+        let cancelled = self.capture.cancel();
+        let dropped_completion = self
+            .session
+            .as_mut()
+            .is_some_and(|session| session.completion.take().is_some());
+        if let Some(id) = self.countdown.request_id() {
+            let _ = self.countdown.request_close(id, &());
+        }
+        cancelled || dropped_completion
+    }
+
+    fn poll(&mut self, now: Instant) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if let Some(completion) = self.capture.tick(now, &()) {
+            session.completion = Some(completion);
+        }
+        match self
+            .countdown
+            .poll_native(&(), Some(session.root.identity.hwnd), now)
+        {
+            Some(CountdownEvent::Cancel(id) | CountdownEvent::NativeClosed(id))
+                if id == session.id =>
+            {
+                self.cancel();
+                return Ok(());
+            }
+            Some(CountdownEvent::Failed(id, error)) if id == session.id => return Err(error),
+            _ => {}
+        }
+
+        let Some(snapshot) = self.capture.snapshot() else {
+            if let Some(id) = self.countdown.request_id() {
+                self.countdown.request_close(id, &())?;
+            }
+            return Ok(());
+        };
+        if snapshot.request_id != session.id
+            || snapshot.phase != ScreenshotCapturePhase::AwaitingPresentation
+        {
+            return Ok(());
+        }
+        if session.parking.is_none() && self.countdown.visible_acknowledged(session.id) {
+            session.park()?;
+            self.countdown.request_hide(session.id, &(), now)?;
+        }
+        if !self.countdown.hidden_acknowledged(session.id) {
+            return Ok(());
+        }
+
+        if native_window_is_visible(session.root)?
+            || !session
+                .parking
+                .as_ref()
+                .map(|parking| parking.verify())
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Err("Launcher capture-safe parking could not be verified".into());
+        }
+        let target = capture_foreground_identity()
+            .filter(|identity| identity.process_id != std::process::id())
+            .ok_or_else(|| {
+                "There is no checked external foreground window to capture".to_owned()
+            })?;
+        let mut excluded = vec![session.root.identity.hwnd];
+        if let Some(hwnd) = self.countdown.hwnd(session.id) {
+            excluded.push(hwnd);
+        }
+        self.capture.grant_for_window_target(
+            session.id,
+            now,
+            &(),
+            excluded,
+            WindowCaptureTarget {
+                hwnd: target.hwnd,
+                process_id: target.process_id,
+            },
+        )?;
+        self.countdown.request_close(session.id, &())?;
+        Ok(())
+    }
+}
+
+impl CaptureSession {
+    #[cfg(windows)]
+    fn park(&mut self) -> Result<(), String> {
+        use multi_launcher::mkmacro::screen::{ScreenCaptureBackend, WindowsScreenCaptureBackend};
+
+        let desktop = WindowsScreenCaptureBackend::system()
+            .virtual_desktop()
+            .map_err(|error| error.to_string())?;
+        let parking = LauncherParkingTransaction::begin(self.id, self.root.identity.hwnd, desktop)?;
+        if !parking.verify()? {
+            return Err("Launcher did not reach capture-safe parking".into());
+        }
+        self.parking = Some(parking);
+        // Hide releases foreground if Search was still active. The countdown is
+        // nonactivating and is separately checked before any pixels are read.
+        set_native_window_visible(self.root, false)
+    }
+
+    #[cfg(not(windows))]
+    fn park(&mut self) -> Result<(), String> {
+        Err("Delayed screenshot capture requires Windows native presentation".into())
+    }
+
+    fn restore(&mut self, revision_current: bool) -> Result<(), String> {
+        let Some(mut parking) = self.parking.take() else {
+            return Ok(());
+        };
+        if !native_window_is_valid(self.root) {
+            parking.commit_hidden();
+            return Err(
+                "The checked launcher window disappeared before screenshot retirement".into(),
+            );
+        }
+        if revision_current {
+            parking.restore()?;
+            set_native_window_visible(self.root, true)?;
+        } else {
+            // A newer visibility request owns the native visibility and any
+            // placement it has already applied.
+            parking.restore_if_still_parked()?;
+        }
+        Ok(())
+    }
+}
+
+impl RootWindow {
+    pub(super) fn schedule_screenshot_window_editor(
+        &mut self,
+        delay: ScreenshotDelay,
+        invocation: CommandInvocation,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.ensure_screenshot_editor_enabled()?;
+        if self.screenshot_countdown.is_busy() {
+            return Err(WAIT.to_owned());
+        }
+        let native = self
+            .native_window
+            .filter(|native| native_window_is_valid(*native))
+            .ok_or_else(|| "The launcher has no checked native window target".to_owned())?;
+        let revision = self
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        if self.restart_admission.is_fenced()
+            || !self.root_visibility.is_current(revision, true)
+            || self
+                .root_window
+                .is_none_or(|root| root.window_id() != window.window_handle().window_id())
+            || !window.is_window_active()
+            || current_foreground_identity() != Some(native.identity)
+            || !native_window_is_visible(native)?
+        {
+            return Err("Activate the owned launcher window before scheduling a screenshot".into());
+        }
+        let history_query = invocation
+            .query_override
+            .clone()
+            .unwrap_or_else(|| self.query.read(cx).value().to_string());
+        let now = Instant::now();
+        let delayed = &mut self.screenshot_countdown;
+        delayed
+            .capture
+            .attach_activity_center(self.activity_center.clone());
+        let id = delayed.capture.schedule_for_window_target(
+            delay,
+            ScreenshotMode::Window,
+            ScreenshotDestination::Editor,
+            ScreenshotMarkup::Rectangle,
+            &invocation,
+            &history_query,
+            RootLauncherPolicy::PreserveOrdinaryState,
+            now,
+            &(),
+            None,
+        )?;
+        let snapshot = delayed
+            .capture
+            .snapshot()
+            .ok_or_else(|| "The delayed screenshot request was not retained".to_owned())?;
+        if let Err(error) = delayed.countdown.begin(snapshot, now) {
+            delayed.capture.cancel();
+            return Err(error);
+        }
+        delayed.session = Some(CaptureSession {
+            id,
+            root: native,
+            revision,
+            parking: None,
+            completion: None,
+            _permit: permit,
+        });
+
+        cx.spawn_in(window, async move |root, cx| {
+            loop {
+                if !root
+                    .update_in(cx, |root, _, cx| root.poll_delayed_screenshot(id, cx))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                cx.background_executor().timer(NATIVE_POLL_INTERVAL).await;
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    pub(super) fn cancel_screenshot_window_editor(&mut self) -> Result<(), String> {
+        if self.screenshot_countdown.cancel() {
+            Ok(())
+        } else {
+            Err("No delayed screenshot is pending".into())
+        }
+    }
+
+    fn poll_delayed_screenshot(&mut self, id: ScreenshotRequestId, cx: &mut Context<Self>) -> bool {
+        let delayed = &mut self.screenshot_countdown;
+        let Some(session) = delayed.session.as_ref().filter(|session| session.id == id) else {
+            return false;
+        };
+        let current = self.native_window == Some(session.root)
+            && native_window_is_valid(session.root)
+            && self.root_visibility.is_current(session.revision, true)
+            && !self.restart_admission.is_fenced();
+        if !current {
+            delayed.cancel();
+        }
+        if let Err(error) = delayed.poll(Instant::now()) {
+            delayed.cancel();
+            self.launcher_search_error = Some(format!("Delayed screenshot failed: {error}"));
+            cx.notify();
+        }
+        if delayed.capture.is_busy() || delayed.countdown.is_busy() {
+            return true;
+        }
+        let Some(mut session) = delayed.session.take() else {
+            return false;
+        };
+        let result = session.restore(current).and_then(|_| {
+            if !current {
+                return Ok(());
+            }
+            let Some(completion) = session.completion.take() else {
+                return Ok(());
+            };
+            if let Some(error) = completion.error {
+                return Err(error);
+            }
+            let Some(image) = completion.image else {
+                return Ok(());
+            };
+            self.ensure_screenshot_editor_enabled()?;
+            self.open_captured_screenshot_editor(image, cx)?;
+            let query = completion.history_query;
+            multi_launcher::history::append_history(
+                multi_launcher::history::HistoryEntry {
+                    query_lc: String::new(),
+                    query,
+                    action: completion.invocation.original_action,
+                    source: Some(completion.invocation.source.label().to_owned()),
+                    timestamp: 0,
+                },
+                self.screenshot_history_limit,
+            )
+            .map_err(|error| {
+                format!("Screenshot opened, but its history could not be saved: {error}")
+            })
+        });
+        if let Err(error) = result {
+            self.launcher_search_error = Some(error);
+        }
+        cx.notify();
+        false
+    }
+}

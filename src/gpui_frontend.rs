@@ -64,6 +64,7 @@ mod json_utility;
 mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
+mod screenshot_countdown;
 mod regex_substitution;
 mod regex_cases;
 mod regex_inspectors;
@@ -1961,6 +1962,8 @@ enum InstalledSearchRoute {
     XmlUtility,
     RegexTester,
     ScreenshotWindow,
+    ScreenshotSchedule(multi_launcher::commands::ScreenshotDelay),
+    ScreenshotCancel,
     ScreenshotUnavailable,
     ClipboardHistory,
     ClipboardModify(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload),
@@ -2020,6 +2023,14 @@ fn classify_installed_search_command(
             markup: multi_launcher::commands::ScreenshotMarkup::Rectangle,
             compatibility: multi_launcher::commands::ScreenshotCompatibility::Shared,
         }) => Ok(InstalledSearchRoute::ScreenshotWindow),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Schedule {
+            delay,
+            mode: multi_launcher::commands::ScreenshotMode::Window,
+            destination: multi_launcher::commands::ScreenshotDestination::Editor,
+            markup: multi_launcher::commands::ScreenshotMarkup::Rectangle,
+        }) => Ok(InstalledSearchRoute::ScreenshotSchedule(*delay)),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::CancelDelayed) =>
+            Ok(InstalledSearchRoute::ScreenshotCancel),
         Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
@@ -2658,6 +2669,8 @@ struct RootWindow {
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
     screenshot_editor_sequence: u64,
+    screenshot_countdown: screenshot_countdown::DelayedScreenshot,
+    screenshot_history_limit: usize,
     screenshot_editor_enabled: bool,
     screenshot_output_dir: std::path::PathBuf,
     screenshot_auto_save: bool,
@@ -4042,6 +4055,7 @@ enum RootCloseBlocker {
     SettingsActionsSave,
     SettingsRehost,
     SettingsScreenshotSave,
+    ScreenshotCapture,
     SettingsScreenshotDraft,
     SettingsOmniSave,
     SettingsOmniDraft,
@@ -8054,6 +8068,7 @@ impl RootWindow {
         }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_omni::WAIT.to_owned()); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
+        if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_screenshot::WAIT.to_owned()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
@@ -11751,6 +11766,8 @@ impl RootWindow {
         let screenshot_window = matches!(
             &installed_invocation.route,
             InstalledSearchRoute::ScreenshotWindow
+                | InstalledSearchRoute::ScreenshotSchedule(_)
+                | InstalledSearchRoute::ScreenshotCancel
         );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
@@ -11844,6 +11861,15 @@ impl RootWindow {
                 self.launcher_search_error = result
                     .err()
                     .map(|error| format!("Could not capture the active window: {error}"));
+            }
+            InstalledSearchRoute::ScreenshotSchedule(delay) => {
+                let result = self.schedule_screenshot_window_editor(
+                    delay, invocation, operation, window, cx,
+                );
+                self.launcher_search_error = result.err();
+            }
+            InstalledSearchRoute::ScreenshotCancel => {
+                self.launcher_search_error = self.cancel_screenshot_window_editor().err();
             }
             InstalledSearchRoute::ScreenshotUnavailable => {
                 drop(operation);
@@ -14084,6 +14110,7 @@ impl RootWindow {
             Some(RootCloseBlocker::ClipboardModifyBlocked) => { self.restart_status = Some(clipboard_modify_view::BLOCK_WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsOmniSave) => { self.restart_status = Some(settings_omni::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
+            Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_screenshot_window_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
@@ -14353,6 +14380,7 @@ impl RootWindow {
         file_picker_pending: bool,
         cx: &App,
     ) -> Option<RootCloseBlocker> {
+        if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
@@ -18003,6 +18031,7 @@ pub(crate) fn run_foundation_window(
     saved_utility_sizes: UtilityDialogSizes,
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
+    let screenshot_history_limit_for_root = startup_settings.history_limit;
     let screenshot_editor_enabled_for_root = startup_settings.screenshot_use_editor;
     let screenshot_output_dir_for_root = startup_settings
         .screenshot_dir
@@ -18540,6 +18569,8 @@ pub(crate) fn run_foundation_window(
                 regex_view: None,
                 screenshot_editors: HashMap::new(),
                 screenshot_editor_sequence: 0,
+                screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
+                screenshot_history_limit: screenshot_history_limit_for_root,
                 screenshot_editor_enabled: screenshot_editor_enabled_for_root,
                 screenshot_output_dir: screenshot_output_dir_for_root.clone(),
                 screenshot_auto_save: screenshot_auto_save_for_root,
@@ -19184,6 +19215,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ClipboardModifyBlocked) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(clipboard_modify_view::BLOCK_WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsOmniSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_omni::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_screenshot_window_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }
@@ -22956,7 +22988,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_search_route_admits_only_active_window_editor_capture() {
+    fn screenshot_search_route_admits_active_window_editor_and_delayed_cancel() {
         let active_window = parse_installed_search_invocation(
             saved_action("Active window", "screenshot:window", None),
             ActivationSource::Enter,
@@ -22966,6 +22998,24 @@ mod tests {
             active_window.route,
             InstalledSearchRoute::ScreenshotWindow
         ));
+        for (action, expected) in [
+            ("screenshot:delay:3:window", InstalledSearchRoute::ScreenshotSchedule(
+                multi_launcher::commands::ScreenshotDelay::ThreeSeconds,
+            )),
+            ("screenshot:delay:5:window", InstalledSearchRoute::ScreenshotSchedule(
+                multi_launcher::commands::ScreenshotDelay::FiveSeconds,
+            )),
+            ("screenshot:delay:10:window", InstalledSearchRoute::ScreenshotSchedule(
+                multi_launcher::commands::ScreenshotDelay::TenSeconds,
+            )),
+            ("screenshot:cancel", InstalledSearchRoute::ScreenshotCancel),
+        ] {
+            let route = parse_installed_search_invocation(
+                saved_action("Screenshot action", action, None),
+                ActivationSource::Enter,
+            ).unwrap().route;
+            assert_eq!(route, expected);
+        }
 
         for action in [
             "screenshot:region",
@@ -22974,8 +23024,10 @@ mod tests {
             "screenshot:window_clip",
             "screenshot:region_clip",
             "screenshot:desktop_clip",
-            "screenshot:delay:3:window",
-            "screenshot:cancel",
+            "screenshot:delay:3:region",
+            "screenshot:delay:3:window_clip",
+            "screenshot:delay:5:desktop",
+            "screenshot:delay:4:window",
         ] {
             let route = parse_installed_search_invocation(
                 saved_action("Screenshot action", action, None),

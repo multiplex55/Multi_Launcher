@@ -24,7 +24,14 @@ impl multi_launcher::plugin::Plugin for ScreenshotWindowProvider {
     fn query_prefixes(&self) -> &[&str] { &["ss"] }
 
     fn search(&self, query: &str) -> Vec<Action> {
-        if !query.trim().eq_ignore_ascii_case("ss") {
+        let query = query.trim();
+        let mut tokens = query.split_whitespace();
+        if !tokens.next().is_some_and(|prefix| prefix.eq_ignore_ascii_case("ss")) {
+            return Vec::new();
+        }
+        if tokens.next().is_some_and(|suffix| {
+            !suffix.eq_ignore_ascii_case("delay") && !suffix.eq_ignore_ascii_case("cancel")
+        }) {
             return Vec::new();
         }
         multi_launcher::plugin::Plugin::search(
@@ -32,7 +39,7 @@ impl multi_launcher::plugin::Plugin for ScreenshotWindowProvider {
             query,
         )
         .into_iter()
-        .filter(|action| action.action == "screenshot:window" && action.args.is_none())
+        .filter(|action| super::screenshot_countdown::published_action_supported(action))
         .collect()
     }
 }
@@ -1372,14 +1379,26 @@ mod tests {
     }
 
     #[test]
-    fn installed_screenshot_provider_publishes_only_the_supported_route() {
+    fn installed_screenshot_provider_publishes_window_editor_and_cancel_routes() {
         let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
         let enabled = HashSet::from(["screenshot".to_owned()]);
         let rows = super::search_routed(providers.plugins(), "ss", Some(&enabled), None);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].0, "screenshot");
         assert_eq!(rows[0].1.action, "screenshot:window");
-        assert!(super::search_routed(providers.plugins(), "ss delay", Some(&enabled), None).is_empty());
+        for (query, expected) in [
+            ("ss delay 3", "screenshot:delay:3:window"),
+            ("ss delay 5", "screenshot:delay:5:window"),
+            ("ss delay 10", "screenshot:delay:10:window"),
+            ("ss cancel", "screenshot:cancel"),
+        ] {
+            let rows = super::search_routed(providers.plugins(), query, Some(&enabled), None);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].1.action, expected);
+        }
+        for query in ["ss delay 4", "ss delay 3 region", "ss cancel extra"] {
+            assert!(super::search_routed(providers.plugins(), query, Some(&enabled), None).is_empty());
+        }
         let caps = HashMap::from([("screenshot".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "ss", Some(&enabled), Some(&caps)).is_empty());
     }
