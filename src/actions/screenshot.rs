@@ -105,6 +105,27 @@ pub fn capture_raw(mode: Mode) -> anyhow::Result<image::RgbaImage> {
     capture_raw_excluding(mode, &[])
 }
 
+/// Capture the specified, currently foreground owned window after checking
+/// that no foreign window covers it.
+///
+/// This narrow entry point is shared by frontends that need to bind a window
+/// capture to the launcher window that initiated it. It always uses window
+/// capture and cannot be used to authorize desktop or region captures.
+#[cfg(windows)]
+pub fn capture_active_window_for_owned_target(
+    expected_process_id: u32,
+    expected_hwnd: usize,
+) -> anyhow::Result<image::RgbaImage> {
+    capture_raw_for_owned_target(
+        Mode::Window,
+        &[],
+        Some(WindowCaptureTarget {
+            process_id: expected_process_id,
+            hwnd: expected_hwnd,
+        }),
+    )
+}
+
 /// Capture using one foreground-window lookup and refuse a delayed target that
 /// resolves to one of the launcher's own native windows.
 pub(crate) fn capture_raw_excluding(

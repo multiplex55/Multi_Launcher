@@ -3410,3 +3410,7 @@ Luna Max handled the pin integration and the parent integrated the diagnostic. O
 ### G18 P1.13 stock Screenshot Editor reference
 
 The owned egui replay established the immediate window capture and editor layout. The existing pixel compositor and markup history are in the stock editor module, while image capture and delayed ownership have separate production boundaries. Continue G18-A by integrating bounded GPUI image presentation with the shared model. [Visual reference](evidence/visual/screenshot/README.md)
+
+### G18 P1.13 GPUI active-window image preview
+
+The normal `ss` provider publishes the typed active-window editor route. The shared Windows capture path checks exact window and process identity and rejects foreign coverage. Independent attached frames retain bounded GPUI images and release the atlas entry on Close. Editor-disabled settings refuse before capture. All 33 scoped tests and owned Windows capture and Close passed. Luna Max implemented the preview, and the parent wired the provider. An image crate boundary required one corrective pass. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-gpui-active-window-image-preview)

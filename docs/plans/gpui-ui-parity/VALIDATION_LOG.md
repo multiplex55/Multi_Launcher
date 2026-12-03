@@ -1326,3 +1326,9 @@ Windows candidate SHA-256 `125FFD6C006D6786A0DBFC6D81D28E18FF2BC9F92F12C3BBEE5A8
 ## G18 P1.13 stock Screenshot Editor reference
 
 The stock `ss` active-window entry opened Screenshot Editor using the owned launcher as the capture source. Windows exposed Rectangle, the seven markup tools, Undo/Redo and the Solid/Blur/Pixelate redaction controls. Two owned 1516 × 937 captures were inspected. Editor Close retired the surface, the process exited 0, and the fixture contained zero PNG files. [Evidence](evidence/visual/screenshot/README.md)
+
+## G18 P1.13 GPUI active-window image preview
+
+Locked single-job `fast-dev` Nextest run `5fe9c1dc-634f-463c-83b2-656285611201` passed 33 tests with 969 skipped in 3.216s after a 2m 19s build. It covered image bounds and BGRA bytes, the published and typed route, floating workspace, Screenshot plugin and cancellation, and typed bus architecture. Before the successful run, the compile caught the difference between the shared capture library's image type and GPUI's Image 0.25 frame type.
+
+Windows replay showed the exact active-window Search result, protected refusal under the controller's cursor overlays, and capture and Close in the matched owned profile after changing fixture Z-order. The fixture exited 0 and produced zero PNGs. Multiple preview interactions, movement, and resize remain unverified in Windows. No clipboard or region action was invoked. [Visual evidence](evidence/visual/screenshot/README.md#gpui-active-window-preview)

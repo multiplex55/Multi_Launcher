@@ -15,6 +15,28 @@ pub(super) struct CalculatorMetadata(multi_launcher::plugins_builtin::Calculator
 pub(super) struct MultiManagerBare;
 pub(super) struct TimerBare;
 pub(super) struct CalendarBare;
+struct ScreenshotWindowProvider;
+
+impl multi_launcher::plugin::Plugin for ScreenshotWindowProvider {
+    fn name(&self) -> &str { "screenshot" }
+    fn description(&self) -> &str { "Capture the active window (prefix: `ss`)" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["ss"] }
+
+    fn search(&self, query: &str) -> Vec<Action> {
+        if !query.trim().eq_ignore_ascii_case("ss") {
+            return Vec::new();
+        }
+        multi_launcher::plugin::Plugin::search(
+            &multi_launcher::plugins::screenshot::ScreenshotPlugin,
+            query,
+        )
+        .into_iter()
+        .filter(|action| action.action == "screenshot:window" && action.args.is_none())
+        .collect()
+    }
+}
+
 impl multi_launcher::plugin::Plugin for CalendarBare {
     fn name(&self) -> &str { "calendar" }
     fn description(&self) -> &str { "View the calendar" }
@@ -566,6 +588,7 @@ pub(super) struct InstalledLauncherProviders {
     json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
+    screenshot: ScreenshotWindowProvider,
     timer: TimerBare,
     calendar: CalendarBare,
     todo_view: TodoViewBare,
@@ -747,6 +770,7 @@ impl InstalledLauncherProviders {
             json_utility: multi_launcher::plugins::json_utility::JsonUtilityPlugin,
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
+            screenshot: ScreenshotWindowProvider,
             timer: TimerBare,
             calendar: CalendarBare,
             todo_view: TodoViewBare,
@@ -804,6 +828,7 @@ impl InstalledLauncherProviders {
             Some(&self.json_utility as &dyn multi_launcher::plugin::Plugin),
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
             Some(&self.regex_tester as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timer as &dyn multi_launcher::plugin::Plugin),
             Some(&self.calendar as &dyn multi_launcher::plugin::Plugin),
             Some(&self.todo_view as &dyn multi_launcher::plugin::Plugin),
@@ -1344,6 +1369,19 @@ mod tests {
         assert!(super::search_routed(providers.plugins(), "filelock", Some(&HashSet::new()), None).is_empty());
         let disabled = HashMap::from([("file_lock".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "filelock", Some(&enabled), Some(&disabled)).is_empty());
+    }
+
+    #[test]
+    fn installed_screenshot_provider_publishes_only_the_supported_route() {
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["screenshot".to_owned()]);
+        let rows = super::search_routed(providers.plugins(), "ss", Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "screenshot");
+        assert_eq!(rows[0].1.action, "screenshot:window");
+        assert!(super::search_routed(providers.plugins(), "ss delay", Some(&enabled), None).is_empty());
+        let caps = HashMap::from([("screenshot".to_owned(), Vec::new())]);
+        assert!(super::search_routed(providers.plugins(), "ss", Some(&enabled), Some(&caps)).is_empty());
     }
 
     #[test]

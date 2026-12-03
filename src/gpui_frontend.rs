@@ -62,6 +62,7 @@ mod wake;
 mod json_utility;
 mod xml_utility;
 mod regex_tester;
+mod screenshot_editor;
 mod regex_substitution;
 mod regex_cases;
 mod regex_inspectors;
@@ -1958,6 +1959,8 @@ enum InstalledSearchRoute {
     JsonUtility(multi_launcher::commands::JsonUtilityIntent),
     XmlUtility,
     RegexTester,
+    ScreenshotWindow,
+    ScreenshotUnavailable,
     ClipboardHistory,
     ClipboardModify(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload),
     FavoritesBrowse,
@@ -2010,6 +2013,13 @@ fn classify_installed_search_command(
         Command::Dialog(DialogCommand::Help) => Ok(InstalledSearchRoute::Help),
         Command::Dialog(DialogCommand::Activity) => Ok(InstalledSearchRoute::Activity),
         Command::Dialog(DialogCommand::RegexTester) => Ok(InstalledSearchRoute::RegexTester),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Capture {
+            mode: multi_launcher::commands::ScreenshotMode::Window,
+            destination: multi_launcher::commands::ScreenshotDestination::Editor,
+            markup: multi_launcher::commands::ScreenshotMarkup::Rectangle,
+            compatibility: multi_launcher::commands::ScreenshotCompatibility::Shared,
+        }) => Ok(InstalledSearchRoute::ScreenshotWindow),
+        Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
@@ -2644,6 +2654,9 @@ struct RootWindow {
     json_view: Option<Entity<json_utility::JsonWorkspace>>,
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
+    screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
+    screenshot_editor_sequence: u64,
+    screenshot_editor_enabled: bool,
     clipboard_history: Option<Entity<clipboard_history::ClipboardHistory>>,
     snippets_view: Option<Entity<snippets::SnippetsView>>,
     snippets_popup: Option<utility_mount::UtilityPopup>,
@@ -5813,6 +5826,8 @@ impl RootWindow {
                     .xml_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 regex_tester::floating::KEY => self
                     .regex_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
+                    .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
@@ -6177,6 +6192,7 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                floating_workspace::FloatingWindowKey::ScreenshotEditor(_) => {}
                 floating_workspace::FloatingWindowKey::TimerFinished => {}
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
@@ -6217,6 +6233,7 @@ impl RootWindow {
                 | json_utility::KEY
                 | xml_utility::KEY
                 | regex_tester::floating::KEY
+                | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
                 | mkmacro::CATALOG_KEY
                 | mkmacro::EDITOR_KEY
                 | file_search_preview::FLOATING_KEY
@@ -6383,6 +6400,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
+            floating_workspace::FloatingWindowKey::ScreenshotEditor(_) => {}
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             _ => return,
         }
@@ -6658,6 +6676,13 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => {
+                if payload.capture.kind == floating_workspace::PointerKind::Resize {
+                    if let Some(view) = self.screenshot_editors.get(&id) {
+                        view.update(cx, |view, cx| view.focus_resize_handle(window, cx));
+                    }
+                }
+            }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
@@ -6881,6 +6906,11 @@ impl RootWindow {
                 gesture_settings::FLOATING_MAX_SIZE,
                 self.floating_workspace.preferred_size(key, gesture_settings::FLOATING_DEFAULT_SIZE),
             )),
+            floating_workspace::FloatingWindowKey::ScreenshotEditor(_) => Some((
+                screenshot_editor::MIN_SIZE,
+                screenshot_editor::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, screenshot_editor::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
@@ -6983,6 +7013,8 @@ impl RootWindow {
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
+                .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).resize_is_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -7150,6 +7182,7 @@ impl RootWindow {
             | json_utility::KEY
             | xml_utility::KEY
             | regex_tester::floating::KEY
+            | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
@@ -7304,6 +7337,7 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
+            Some(floating_workspace::FloatingWindowKey::ScreenshotEditor(_)) => {}
             Some(floating_workspace::FloatingWindowKey::TimerFinished) => {}
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
@@ -11695,6 +11729,10 @@ impl RootWindow {
             &installed_invocation.route,
             InstalledSearchRoute::FavoritesBrowse | InstalledSearchRoute::FavoritesNamed(_)
         );
+        let screenshot_window = matches!(
+            &installed_invocation.route,
+            InstalledSearchRoute::ScreenshotWindow
+        );
         let Some(operation) = self.restart_admission.admit() else {
             if query_set {
                 self.launcher_search_error =
@@ -11711,6 +11749,9 @@ impl RootWindow {
             } else if favorites_open {
                 self.launcher_search_error =
                     Some("GPUI is closing; Favorites can no longer be opened.".to_owned());
+            } else if screenshot_window {
+                self.launcher_search_error =
+                    Some("GPUI is closing; screenshots can no longer be captured.".to_owned());
             } else {
                 self.hash_open_error =
                     Some("GPUI is closing; new utility operations are disabled.".to_owned());
@@ -11778,6 +11819,20 @@ impl RootWindow {
             }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
             InstalledSearchRoute::RegexTester => { drop(operation); self.open_regex_tester(window, cx); }
+            InstalledSearchRoute::ScreenshotWindow => {
+                let result = self.capture_screenshot_window_editor(window, cx);
+                drop(operation);
+                self.launcher_search_error = result
+                    .err()
+                    .map(|error| format!("Could not capture the active window: {error}"));
+            }
+            InstalledSearchRoute::ScreenshotUnavailable => {
+                drop(operation);
+                self.launcher_search_error = Some(
+                    "GPUI currently supports active-window capture into the Screenshot Editor only."
+                        .to_owned(),
+                );
+            }
             InstalledSearchRoute::ClipboardHistory => { drop(operation); self.open_clipboard_history(window, cx); }
             InstalledSearchRoute::ClipboardModify(section) => { drop(operation); self.open_clipboard_modify(section, window, cx); }
             InstalledSearchRoute::FavoritesBrowse => {
@@ -15112,6 +15167,7 @@ impl Render for RootWindow {
         let floating_json = json_utility::render_frame(self, cx, metrics, palette);
         let floating_xml = xml_utility::render_frame(self, cx, metrics, palette);
         let floating_regex = regex_tester::floating::render_frame(self, cx, metrics, palette);
+        let floating_screenshot_frames = screenshot_editor::render_frames(self, cx, metrics, palette);
         let floating_mkmacro_catalog = mkmacro::children::render_frame(self, mkmacro::CATALOG_KEY, cx, metrics, palette);
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
@@ -15567,6 +15623,7 @@ impl Render for RootWindow {
             || floating_json.is_some()
             || floating_xml.is_some()
             || floating_regex.is_some()
+            || !floating_screenshot_frames.is_empty()
             || floating_mkmacro_catalog.is_some()
             || floating_mkmacro_action.is_some()
             || floating_file_preview_frame.is_some()
@@ -15662,6 +15719,8 @@ impl Render for RootWindow {
         let mut floating_json = floating_json;
         let mut floating_xml = floating_xml;
         let mut floating_regex = floating_regex;
+        let mut floating_screenshot_frames: HashMap<_, _> =
+            floating_screenshot_frames.into_iter().collect();
         let mut floating_mkmacro_catalog = floating_mkmacro_catalog;
         let mut floating_mkmacro_action = floating_mkmacro_action;
         let mut floating_file_preview_frame = floating_file_preview_frame;
@@ -15756,6 +15815,10 @@ impl Render for RootWindow {
             } else if key == regex_tester::floating::KEY && let Some(frame) = floating_regex.take() {
                 workspace = workspace.child(frame);
             } else if key == xml_utility::KEY && let Some(frame) = floating_xml.take() {
+                workspace = workspace.child(frame);
+            } else if let floating_workspace::FloatingWindowKey::ScreenshotEditor(id) = key
+                && let Some(frame) = floating_screenshot_frames.remove(&id)
+            {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::CATALOG_KEY && let Some(frame) = floating_mkmacro_catalog.take() {
                 workspace = workspace.child(frame);
@@ -17917,6 +17980,7 @@ pub(crate) fn run_foundation_window(
     saved_utility_sizes: UtilityDialogSizes,
     settings_save_workers: SettingsSaveWorkerRegistry,
 ) -> Result<Option<RestartPlan>, String> {
+    let screenshot_editor_enabled_for_root = startup_settings.screenshot_use_editor;
     let quick_help_shortcut_admission = admit_quick_help_shortcut(
         configured_help_hotkey.as_deref(),
         hotkey,
@@ -18443,6 +18507,9 @@ pub(crate) fn run_foundation_window(
                 json_view: None,
                 xml_view: None,
                 regex_view: None,
+                screenshot_editors: HashMap::new(),
+                screenshot_editor_sequence: 0,
+                screenshot_editor_enabled: screenshot_editor_enabled_for_root,
                 clipboard_history: None,
                 snippets_view: None,
                 snippets_popup: None,
@@ -22849,6 +22916,41 @@ mod tests {
         )
         .expect("Hash Open remains installed");
         assert!(matches!(hash.route, InstalledSearchRoute::HashOpen));
+    }
+
+    #[test]
+    fn screenshot_search_route_admits_only_active_window_editor_capture() {
+        let active_window = parse_installed_search_invocation(
+            saved_action("Active window", "screenshot:window", None),
+            ActivationSource::Enter,
+        )
+        .expect("the stock active-window editor command is installed");
+        assert!(matches!(
+            active_window.route,
+            InstalledSearchRoute::ScreenshotWindow
+        ));
+
+        for action in [
+            "screenshot:region",
+            "screenshot:region_markup",
+            "screenshot:desktop",
+            "screenshot:window_clip",
+            "screenshot:region_clip",
+            "screenshot:desktop_clip",
+            "screenshot:delay:3:window",
+            "screenshot:cancel",
+        ] {
+            let route = parse_installed_search_invocation(
+                saved_action("Screenshot action", action, None),
+                ActivationSource::Enter,
+            )
+            .expect("the Screenshot command remains explicit in Search")
+            .route;
+            assert!(
+                matches!(route, InstalledSearchRoute::ScreenshotUnavailable),
+                "unsupported GPUI screenshot action {action} must not appear supported"
+            );
+        }
     }
 
     #[test]
