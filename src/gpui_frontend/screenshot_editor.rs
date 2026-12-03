@@ -41,6 +41,13 @@ enum ActiveTool {
     Redact,
 }
 
+fn initial_tool(markup: multi_launcher::commands::ScreenshotMarkup) -> ActiveTool {
+    match markup {
+        multi_launcher::commands::ScreenshotMarkup::Rectangle => ActiveTool::Rectangle,
+        multi_launcher::commands::ScreenshotMarkup::Pen => ActiveTool::Pen,
+    }
+}
+
 #[derive(Clone)]
 struct ActiveMarkup {
     tool: ActiveTool,
@@ -254,6 +261,7 @@ impl ScreenshotEditor {
         default_output_path: std::path::PathBuf,
         auto_save: bool,
         save_file_on_copy: bool,
+        markup: multi_launcher::commands::ScreenshotMarkup,
         cx: &mut Context<Self>,
     ) -> Self {
         let zoom_slider = cx.new(|_| {
@@ -339,7 +347,7 @@ impl ScreenshotEditor {
             text_draft: None,
             canvas_bounds: None,
             viewport_scroll: ScrollHandle::new(),
-            tool: ActiveTool::Rectangle,
+            tool: initial_tool(markup),
             color_index: 0,
             thickness: 4.0,
             zoom: 1.0,
@@ -1353,6 +1361,7 @@ impl RootWindow {
     pub(super) fn capture_screenshot_editor(
         &mut self,
         mode: multi_launcher::commands::ScreenshotMode,
+        markup: multi_launcher::commands::ScreenshotMarkup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1399,12 +1408,15 @@ impl RootWindow {
                     )
                 }
                 multi_launcher::commands::ScreenshotMode::Region => {
-                    return Err("GPUI does not support immediate region capture".to_owned());
+                    return Err(
+                        "Region capture is admitted through the asynchronous screenshot owner"
+                            .to_owned(),
+                    );
                 }
             }
             .map_err(|error| error.to_string())?;
 
-            self.open_captured_screenshot_editor(captured, cx)
+            self.open_captured_screenshot_editor(captured, markup, cx)
         }
     }
 
@@ -1423,6 +1435,7 @@ impl RootWindow {
     pub(super) fn open_captured_screenshot_editor(
         &mut self,
         captured: image::RgbaImage,
+        markup: multi_launcher::commands::ScreenshotMarkup,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let (image_width, image_height) = captured.dimensions();
@@ -1472,6 +1485,7 @@ impl RootWindow {
                 default_output_path,
                 self.screenshot_auto_save,
                 self.screenshot_save_file,
+                markup,
                 cx,
             )
         });
@@ -2915,10 +2929,12 @@ impl AttachedFrame {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS, MountIdentity, Pos2,
-        Rect, ScreenshotImageClipboardSink, bgra_for_render_image, compose_and_crop,
+        ActiveTool, Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS,
+        MountIdentity, Pos2, Rect, ScreenshotImageClipboardSink, bgra_for_render_image,
+        compose_and_crop,
         crop_selection_from_drag, default_screenshot_output_path, dimensions_are_admissible,
-        image_crop_rect, point, publish_composed_screenshot_then, publish_screenshot_png, px,
+        image_crop_rect, initial_tool, point, publish_composed_screenshot_then,
+        publish_screenshot_png, px,
         redaction_operation_from_drag, retained_dimensions_are_admissible,
         screenshot_effect_receipt_is_current, screenshot_save_destination, size,
         stock_text_selection, stock_text_value, text_draft_layout,
@@ -3382,5 +3398,17 @@ mod tests {
         assert_eq!(history.next_marker_number(), Some(1));
         assert!(history.redo());
         assert_eq!(history.next_marker_number(), Some(2));
+    }
+
+    #[test]
+    fn screenshot_markup_selects_the_requested_initial_editor_tool() {
+        assert_eq!(
+            initial_tool(multi_launcher::commands::ScreenshotMarkup::Rectangle),
+            ActiveTool::Rectangle,
+        );
+        assert_eq!(
+            initial_tool(multi_launcher::commands::ScreenshotMarkup::Pen),
+            ActiveTool::Pen,
+        );
     }
 }

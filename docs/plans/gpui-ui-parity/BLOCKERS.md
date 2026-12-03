@@ -15,6 +15,7 @@ Independent implementation can continue. The current Windows environment leaves 
 | P1.13 Screenshot Copy | Fake clipboard tests verify output and follow-up ordering. The Windows clipboard is shared. [Copy checks](VALIDATION_LOG.md#g18-p113-screenshot-explicit-copy) | An isolated clipboard and unobstructed owned launcher for native Copy and optional PNG replay. |
 | P1.13 delayed Screenshot delivery | Native and typed cancellation passed. Expiry with a second owned foreground launcher reached the foreign-window guard and restored the GPUI launcher without delivery. [Replay](VALIDATION_LOG.md#g18-p113-delayed-window-screenshot-and-cancellation) | An unobstructed external fixture window at the capture grant. |
 | P1.13 Desktop Screenshot delivery | Native Search and synthetic Desktop pixels passed. Live Desktop Editor capture was left unactivated on the shared display. [Checks](VALIDATION_LOG.md#g18-p113-desktop-screenshot-editor-routes) | An isolated display with synthetic content for immediate and delayed Desktop acquisition. |
+| P1.13 Region Screenshot selection | Owned Search and synthetic worker evidence cover admission and cancellation. The stock Windows picker publishes to the shared clipboard. [Region criteria](gui/screenshot-region-selection.md) | An isolated Windows clipboard and synthetic image target for immediate selection, delayed selection, and picker Escape. |
 
 These gates keep their original scope. Continue the next eligible implementation and keep unperformed native checks out of maturity claims.
 

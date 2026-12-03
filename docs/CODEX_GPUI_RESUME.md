@@ -1,6 +1,6 @@
 # Resume Existing GPUI Goal — Full Agent Restart and Usage-Efficiency-First Strategy
 
-For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#p113-screenshot-editor) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
+For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#resume-after-the-region-editor-checkpoint) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
 
 ## Primary instruction
 

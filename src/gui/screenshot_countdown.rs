@@ -1024,10 +1024,10 @@ fn countdown_label(mode: crate::commands::ScreenshotMode, seconds: u64) -> Strin
         crate::commands::ScreenshotMode::Region => "Region",
         crate::commands::ScreenshotMode::Desktop => "Desktop",
     };
-    let preparation = if mode == crate::commands::ScreenshotMode::Desktop {
-        "Prepare the desktop."
-    } else {
-        "Prepare the target window."
+    let preparation = match mode {
+        crate::commands::ScreenshotMode::Window => "Prepare the target window.",
+        crate::commands::ScreenshotMode::Region => "Prepare the region selection.",
+        crate::commands::ScreenshotMode::Desktop => "Prepare the desktop.",
     };
     format!("{title} capture starts in {seconds} seconds. {preparation}")
 }
@@ -1842,6 +1842,10 @@ mod tests {
         assert_eq!(
             countdown_label(crate::commands::ScreenshotMode::Desktop, 3),
             "Desktop capture starts in 3 seconds. Prepare the desktop."
+        );
+        assert_eq!(
+            countdown_label(crate::commands::ScreenshotMode::Region, 3),
+            "Region capture starts in 3 seconds. Prepare the region selection."
         );
     }
 

@@ -1961,10 +1961,14 @@ enum InstalledSearchRoute {
     JsonUtility(multi_launcher::commands::JsonUtilityIntent),
     XmlUtility,
     RegexTester,
-    ScreenshotCapture(multi_launcher::commands::ScreenshotMode),
+    ScreenshotCapture(
+        multi_launcher::commands::ScreenshotMode,
+        multi_launcher::commands::ScreenshotMarkup,
+    ),
     ScreenshotSchedule(
         multi_launcher::commands::ScreenshotDelay,
         multi_launcher::commands::ScreenshotMode,
+        multi_launcher::commands::ScreenshotMarkup,
     ),
     ScreenshotCancel,
     ScreenshotUnavailable,
@@ -2026,14 +2030,49 @@ fn classify_installed_search_command(
             destination: multi_launcher::commands::ScreenshotDestination::Editor,
             markup: multi_launcher::commands::ScreenshotMarkup::Rectangle,
             compatibility: multi_launcher::commands::ScreenshotCompatibility::Shared,
-        }) => Ok(InstalledSearchRoute::ScreenshotCapture(*mode)),
-        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Schedule {
-            delay,
-            mode: mode @ (multi_launcher::commands::ScreenshotMode::Window
-            | multi_launcher::commands::ScreenshotMode::Desktop),
+        }) => Ok(InstalledSearchRoute::ScreenshotCapture(
+            *mode,
+            multi_launcher::commands::ScreenshotMarkup::Rectangle,
+        )),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Capture {
+            mode: multi_launcher::commands::ScreenshotMode::Region,
             destination: multi_launcher::commands::ScreenshotDestination::Editor,
             markup: multi_launcher::commands::ScreenshotMarkup::Rectangle,
-        }) => Ok(InstalledSearchRoute::ScreenshotSchedule(*delay, *mode)),
+            compatibility: multi_launcher::commands::ScreenshotCompatibility::Shared,
+        }) => Ok(InstalledSearchRoute::ScreenshotCapture(
+            multi_launcher::commands::ScreenshotMode::Region,
+            multi_launcher::commands::ScreenshotMarkup::Rectangle,
+        )),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Capture {
+            mode: multi_launcher::commands::ScreenshotMode::Region,
+            destination: multi_launcher::commands::ScreenshotDestination::Editor,
+            markup: multi_launcher::commands::ScreenshotMarkup::Pen,
+            compatibility: multi_launcher::commands::ScreenshotCompatibility::GuiOnly,
+        }) => Ok(InstalledSearchRoute::ScreenshotCapture(
+            multi_launcher::commands::ScreenshotMode::Region,
+            multi_launcher::commands::ScreenshotMarkup::Pen,
+        )),
+        Command::Screenshot(multi_launcher::commands::ScreenshotCommand::Schedule {
+            delay,
+            mode,
+            destination: multi_launcher::commands::ScreenshotDestination::Editor,
+            markup,
+        }) if matches!(
+            (*mode, *markup),
+            (
+                multi_launcher::commands::ScreenshotMode::Window
+                    | multi_launcher::commands::ScreenshotMode::Desktop,
+                multi_launcher::commands::ScreenshotMarkup::Rectangle
+            ) | (
+                multi_launcher::commands::ScreenshotMode::Region,
+                multi_launcher::commands::ScreenshotMarkup::Rectangle
+                    | multi_launcher::commands::ScreenshotMarkup::Pen
+            )
+        ) => {
+            Ok(InstalledSearchRoute::ScreenshotSchedule(
+                *delay, *mode, *markup,
+            ))
+        }
         Command::Screenshot(multi_launcher::commands::ScreenshotCommand::CancelDelayed) =>
             Ok(InstalledSearchRoute::ScreenshotCancel),
         Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
@@ -11770,8 +11809,8 @@ impl RootWindow {
         );
         let screenshot_capture = matches!(
             &installed_invocation.route,
-            InstalledSearchRoute::ScreenshotCapture(_)
-                | InstalledSearchRoute::ScreenshotSchedule(_, _)
+            InstalledSearchRoute::ScreenshotCapture(_, _)
+                | InstalledSearchRoute::ScreenshotSchedule(_, _, _)
                 | InstalledSearchRoute::ScreenshotCancel
         );
         let Some(operation) = self.restart_admission.admit() else {
@@ -11860,16 +11899,23 @@ impl RootWindow {
             }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
             InstalledSearchRoute::RegexTester => { drop(operation); self.open_regex_tester(window, cx); }
-            InstalledSearchRoute::ScreenshotCapture(mode) => {
-                let result = self.capture_screenshot_editor(mode, window, cx);
-                drop(operation);
+            InstalledSearchRoute::ScreenshotCapture(mode, markup) => {
+                let result = if mode == multi_launcher::commands::ScreenshotMode::Region {
+                    self.capture_region_screenshot_editor(
+                        mode, markup, invocation, operation, window, cx,
+                    )
+                } else {
+                    let result = self.capture_screenshot_editor(mode, markup, window, cx);
+                    drop(operation);
+                    result
+                };
                 self.launcher_search_error = result
                     .err()
                     .map(|error| format!("Could not capture the screenshot: {error}"));
             }
-            InstalledSearchRoute::ScreenshotSchedule(delay, mode) => {
+            InstalledSearchRoute::ScreenshotSchedule(delay, mode, markup) => {
                 let result = self.schedule_screenshot_editor(
-                    delay, mode, invocation, operation, window, cx,
+                    delay, mode, markup, invocation, operation, window, cx,
                 );
                 self.launcher_search_error = result.err();
             }
@@ -11879,7 +11925,7 @@ impl RootWindow {
             InstalledSearchRoute::ScreenshotUnavailable => {
                 drop(operation);
                 self.launcher_search_error = Some(
-                    "GPUI currently supports active-window and desktop capture into the Screenshot Editor, including delayed capture."
+                    "GPUI currently supports active-window, Region, and desktop capture into the Screenshot Editor, including delayed capture."
                         .to_owned(),
                 );
             }
@@ -15456,6 +15502,10 @@ impl Render for RootWindow {
                     )
                 {
                     root.close_command_help(window, cx, true);
+                    cx.stop_propagation();
+                } else if root.screenshot_countdown.is_busy() {
+                    let _ = root.cancel_delayed_screenshot_editor();
+                    cx.notify();
                     cx.stop_propagation();
                 }
             }))
@@ -22993,18 +23043,20 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_search_route_admits_window_and_desktop_editors_and_delayed_cancel() {
+    fn screenshot_search_route_admits_region_rectangle_and_pen_editors() {
+        use multi_launcher::commands::{
+            ScreenshotDelay as Delay, ScreenshotMarkup as Markup, ScreenshotMode as Mode,
+        };
+
         let active_window = parse_installed_search_invocation(
             saved_action("Active window", "screenshot:window", None),
             ActivationSource::Enter,
         )
         .expect("the stock active-window editor command is installed");
-        assert!(matches!(
+        assert_eq!(
             active_window.route,
-            InstalledSearchRoute::ScreenshotCapture(
-                multi_launcher::commands::ScreenshotMode::Window
-            )
-        ));
+            InstalledSearchRoute::ScreenshotCapture(Mode::Window, Markup::Rectangle)
+        );
         let desktop = parse_installed_search_invocation(
             saved_action("Desktop", "screenshot:desktop", None),
             ActivationSource::Enter,
@@ -23012,51 +23064,64 @@ mod tests {
         .expect("the stock desktop editor command is installed");
         assert_eq!(
             desktop.route,
-            InstalledSearchRoute::ScreenshotCapture(
-                multi_launcher::commands::ScreenshotMode::Desktop
-            )
+            InstalledSearchRoute::ScreenshotCapture(Mode::Desktop, Markup::Rectangle)
         );
+
         for (action, expected) in [
-            ("screenshot:delay:3:window", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::ThreeSeconds,
-                multi_launcher::commands::ScreenshotMode::Window,
-            )),
-            ("screenshot:delay:5:window", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::FiveSeconds,
-                multi_launcher::commands::ScreenshotMode::Window,
-            )),
-            ("screenshot:delay:10:window", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::TenSeconds,
-                multi_launcher::commands::ScreenshotMode::Window,
-            )),
-            ("screenshot:delay:3:desktop", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::ThreeSeconds,
-                multi_launcher::commands::ScreenshotMode::Desktop,
-            )),
-            ("screenshot:delay:5:desktop", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::FiveSeconds,
-                multi_launcher::commands::ScreenshotMode::Desktop,
-            )),
-            ("screenshot:delay:10:desktop", InstalledSearchRoute::ScreenshotSchedule(
-                multi_launcher::commands::ScreenshotDelay::TenSeconds,
-                multi_launcher::commands::ScreenshotMode::Desktop,
-            )),
-            ("screenshot:cancel", InstalledSearchRoute::ScreenshotCancel),
+            (
+                "screenshot:region",
+                InstalledSearchRoute::ScreenshotCapture(Mode::Region, Markup::Rectangle),
+            ),
+            (
+                "screenshot:region_markup",
+                InstalledSearchRoute::ScreenshotCapture(Mode::Region, Markup::Pen),
+            ),
         ] {
             let route = parse_installed_search_invocation(
-                saved_action("Screenshot action", action, None),
+                saved_action("Region screenshot", action, None),
                 ActivationSource::Enter,
-            ).unwrap().route;
-            assert_eq!(route, expected);
+            )
+            .expect("stock Region Editor routes must be admitted");
+            assert_eq!(route.route, expected);
         }
 
+        for (delay, parsed_delay) in [
+            ("3", Delay::ThreeSeconds),
+            ("5", Delay::FiveSeconds),
+            ("10", Delay::TenSeconds),
+        ] {
+            for (mode_arg, mode, markup) in [
+                ("window", Mode::Window, Markup::Rectangle),
+                ("desktop", Mode::Desktop, Markup::Rectangle),
+                ("region", Mode::Region, Markup::Rectangle),
+                ("region_markup", Mode::Region, Markup::Pen),
+            ] {
+                let action = format!("screenshot:delay:{delay}:{mode_arg}");
+                let route = parse_installed_search_invocation(
+                    saved_action("Screenshot action", &action, None),
+                    ActivationSource::Enter,
+                )
+                .expect("the Screenshot command remains explicit in Search")
+                .route;
+                assert_eq!(
+                    route,
+                    InstalledSearchRoute::ScreenshotSchedule(parsed_delay, mode, markup),
+                    "route for {action}"
+                );
+            }
+        }
+        let cancel = parse_installed_search_invocation(
+            saved_action("Cancel screenshot", "screenshot:cancel", None),
+            ActivationSource::Enter,
+        )
+        .unwrap()
+        .route;
+        assert_eq!(cancel, InstalledSearchRoute::ScreenshotCancel);
+
         for action in [
-            "screenshot:region",
-            "screenshot:region_markup",
             "screenshot:window_clip",
             "screenshot:region_clip",
             "screenshot:desktop_clip",
-            "screenshot:delay:3:region",
             "screenshot:delay:3:window_clip",
             "screenshot:delay:5:desktop_clip",
             "screenshot:delay:4:window",

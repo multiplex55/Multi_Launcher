@@ -65,3 +65,9 @@ Candidate `8F5178C6C85B3BA956F3B770403BC695B8CE0E6D3D0FB3CDD3322010C1173C16` pub
 The owned stock launcher exposed `Screenshot desktop` and the `in 3 seconds`, `in 5 seconds` and `in 10 seconds` forms through `ss`. The Desktop-to-Clipboard variants have separate labels and destinations. The reference run inspected the Search controls and exited 0 without activating a capture or writing a PNG.
 
 GPUI candidate `7B61D1F1BB099B68E51C0080525A096CAC009C87E893921BA692D16AB1CAD38B` exposed the same Desktop Editor labels for immediate and all three delays. The exact ten-second search returned both Window and Desktop Editor rows. The fixture exited 0 without starting a capture, writing a PNG, or creating history. Desktop pixel delivery was verified using a synthetic worker source.
+
+## Stock Region Screenshot routes
+
+The owned GPUI fixture exposed Screenshot region and Screenshot region (markup pen) at immediate, 3, 5 and 10 second timings. Both five-second rows appeared with the exact `ss delay 5` query. Search rows were inspected without activation, and the fixture exited 0 with no PNG or history. [Validation](../../../VALIDATION_LOG.md#g18-p113-region-screenshot-editor-routes)
+
+The stock `ss delay 5` results separately exposed Screenshot region, Screenshot region (markup pen), and Screenshot region to clipboard. Search inspection left the Windows Snipping Tool and the shared clipboard untouched.

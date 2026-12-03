@@ -3450,3 +3450,7 @@ GPUI shares the request, deadline, native countdown and worker with egui. It gra
 ### G18 P1.13 Desktop Screenshot Editor routes
 
 The typed GPUI routes admit immediate and delayed Desktop Editor alongside existing Window actions. Immediate capture uses the stock screen source. Delayed Desktop grants only after native countdown hide and verified launcher parking and does not bind a Window target. The native Search rows and fake-pixel delivery passed. Luna Max implemented the source and the parent corrected a countdown-label compile error. There was no escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-desktop-screenshot-editor-routes)
+
+### G18 P1.13 Region Screenshot Editor routes
+
+Immediate and delayed Region now reach the retained Editor with the requested Rectangle or Pen preset. The shared owner checks the capture grant and retires canceled receipts. Region polling honors cancellation and retains the stock clipboard comparison, which cannot identify the image source. Luna Max implemented the batch with no compilation rework or escalation. Weekly allowance measurement was unavailable. Clipboard destinations, the editor-disabled file fallback and isolated live Region selection remain open. [Validation](VALIDATION_LOG.md#g18-p113-region-screenshot-editor-routes)

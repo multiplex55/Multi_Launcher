@@ -1,8 +1,8 @@
 use super::{
     ActivationSource, CommandInvocation, Context, InstalledSearchRoute, NativeWindow, Ordering,
-    RootWindow, Window, capture_foreground_identity, classify_installed_search_command,
-    current_foreground_identity, native_window_is_valid, native_window_is_visible,
-    set_native_window_visible,
+    RestartAdmission, RootVisibility, RootWindow, Window, capture_foreground_identity,
+    classify_installed_search_command, current_foreground_identity, native_window_is_valid,
+    native_window_is_visible, set_native_window_visible,
 };
 use crate::gpui_restart::EffectPermit;
 use multi_launcher::actions::{Action, screenshot::WindowCaptureTarget};
@@ -20,7 +20,7 @@ use multi_launcher::launcher_parking::LauncherParkingTransaction;
 use multi_launcher::universal_actions::RootLauncherPolicy;
 use std::time::Instant;
 
-pub(super) const WAIT: &str = "Wait for the delayed screenshot to finish, or cancel it.";
+pub(super) const WAIT: &str = "Wait for screenshot capture to finish, or cancel it.";
 
 pub(super) fn published_action_supported(action: &Action) -> bool {
     action.args.is_none()
@@ -30,13 +30,13 @@ pub(super) fn published_action_supported(action: &Action) -> bool {
                 matches!(
                     classify_installed_search_command(&command, ActivationSource::Enter),
                     Ok(InstalledSearchRoute::ScreenshotCapture(
-                        ScreenshotMode::Window | ScreenshotMode::Desktop,
-                    )
-                        | InstalledSearchRoute::ScreenshotSchedule(
-                            _,
-                            ScreenshotMode::Window | ScreenshotMode::Desktop,
-                        )
-                        | InstalledSearchRoute::ScreenshotCancel)
+                        ScreenshotMode::Window | ScreenshotMode::Desktop | ScreenshotMode::Region,
+                        _,
+                    ) | InstalledSearchRoute::ScreenshotSchedule(
+                        _,
+                        ScreenshotMode::Window | ScreenshotMode::Desktop | ScreenshotMode::Region,
+                        _,
+                    ) | InstalledSearchRoute::ScreenshotCancel)
                 )
             })
 }
@@ -45,6 +45,7 @@ struct CaptureSession {
     id: ScreenshotRequestId,
     root: NativeWindow,
     revision: u64,
+    park_launcher: bool,
     parking: Option<LauncherParkingTransaction<ScreenshotRequestId>>,
     completion: Option<ScreenshotCaptureCompletion>,
     _permit: EffectPermit,
@@ -81,17 +82,25 @@ impl DelayedScreenshot {
         cancelled || dropped_completion
     }
 
-    fn poll(&mut self, now: Instant) -> Result<(), String> {
+    fn poll(
+        &mut self,
+        now: Instant,
+        root_visibility: &RootVisibility,
+        restart_admission: &RestartAdmission,
+    ) -> Result<(), String> {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
         if let Some(completion) = self.capture.tick(now, &()) {
             session.completion = Some(completion);
         }
-        match self
-            .countdown
-            .poll_native(&(), Some(session.root.identity.hwnd), now)
-        {
+        let countdown_event = if session.park_launcher {
+            self.countdown
+                .poll_native(&(), Some(session.root.identity.hwnd), now)
+        } else {
+            None
+        };
+        match countdown_event {
             Some(CountdownEvent::Cancel(id) | CountdownEvent::NativeClosed(id))
                 if id == session.id =>
             {
@@ -103,7 +112,9 @@ impl DelayedScreenshot {
         }
 
         let Some(snapshot) = self.capture.snapshot() else {
-            if let Some(id) = self.countdown.request_id() {
+            if session.park_launcher
+                && let Some(id) = self.countdown.request_id()
+            {
                 self.countdown.request_close(id, &())?;
             }
             return Ok(());
@@ -113,27 +124,44 @@ impl DelayedScreenshot {
         {
             return Ok(());
         }
-        if session.parking.is_none() && self.countdown.visible_acknowledged(session.id) {
-            session.park()?;
-            self.countdown.request_hide(session.id, &(), now)?;
-        }
-        if !self.countdown.hidden_acknowledged(session.id) {
-            return Ok(());
-        }
+        if session.park_launcher {
+            if session.parking.is_none() && self.countdown.visible_acknowledged(session.id) {
+                session.park()?;
+                self.countdown.request_hide(session.id, &(), now)?;
+            }
+            if !self.countdown.hidden_acknowledged(session.id) {
+                return Ok(());
+            }
 
-        if native_window_is_visible(session.root)?
-            || !session
-                .parking
-                .as_ref()
-                .map(|parking| parking.verify())
-                .transpose()?
-                .unwrap_or(false)
+            if native_window_is_visible(session.root)?
+                || !session
+                    .parking
+                    .as_ref()
+                    .map(|parking| parking.verify())
+                    .transpose()?
+                    .unwrap_or(false)
+            {
+                return Err("Launcher capture-safe parking could not be verified".into());
+            }
+        } else if !root_visibility.is_current(session.revision, true)
+            || restart_admission.is_fenced()
+            || !native_window_is_valid(session.root)
+            || !native_window_is_visible(session.root)?
+            || current_foreground_identity() != Some(session.root.identity)
         {
-            return Err("Launcher capture-safe parking could not be verified".into());
+            return Err(
+                "The owned launcher lost its foreground before Region capture began".into(),
+            );
         }
-        let mut excluded = vec![session.root.identity.hwnd];
-        if let Some(hwnd) = self.countdown.hwnd(session.id) {
-            excluded.push(hwnd);
+        let mut excluded = if session.park_launcher {
+            vec![session.root.identity.hwnd]
+        } else {
+            Vec::new()
+        };
+        if session.park_launcher {
+            if let Some(hwnd) = self.countdown.hwnd(session.id) {
+                excluded.push(hwnd);
+            }
         }
         match snapshot.mode {
             ScreenshotMode::Window => {
@@ -153,17 +181,13 @@ impl DelayedScreenshot {
                     },
                 )?;
             }
-            ScreenshotMode::Desktop => self.capture.grant_presentation_excluding(
-                session.id,
-                now,
-                &(),
-                excluded,
-            )?,
-            ScreenshotMode::Region => {
-                return Err("GPUI does not support delayed region selection".to_owned());
-            }
+            ScreenshotMode::Desktop | ScreenshotMode::Region => self
+                .capture
+                .grant_presentation_excluding(session.id, now, &(), excluded)?,
         }
-        self.countdown.request_close(session.id, &())?;
+        if session.park_launcher {
+            self.countdown.request_close(session.id, &())?;
+        }
         Ok(())
     }
 }
@@ -218,14 +242,50 @@ impl RootWindow {
         &mut self,
         delay: ScreenshotDelay,
         mode: ScreenshotMode,
+        markup: ScreenshotMarkup,
         invocation: CommandInvocation,
         permit: EffectPermit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if !matches!(mode, ScreenshotMode::Window | ScreenshotMode::Desktop) {
-            return Err("GPUI delayed screenshots support Window and Desktop modes only".into());
+        self.start_screenshot_editor_capture(
+            Some(delay),
+            mode,
+            markup,
+            invocation,
+            permit,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn capture_region_screenshot_editor(
+        &mut self,
+        mode: ScreenshotMode,
+        markup: ScreenshotMarkup,
+        invocation: CommandInvocation,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if mode != ScreenshotMode::Region {
+            return Err(
+                "The asynchronous immediate screenshot route is reserved for Region".into(),
+            );
         }
+        self.start_screenshot_editor_capture(None, mode, markup, invocation, permit, window, cx)
+    }
+
+    fn start_screenshot_editor_capture(
+        &mut self,
+        delay: Option<ScreenshotDelay>,
+        mode: ScreenshotMode,
+        markup: ScreenshotMarkup,
+        invocation: CommandInvocation,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         self.ensure_screenshot_editor_enabled()?;
         if self.screenshot_countdown.is_busy() {
             return Err(WAIT.to_owned());
@@ -247,7 +307,7 @@ impl RootWindow {
             || current_foreground_identity() != Some(native.identity)
             || !native_window_is_visible(native)?
         {
-            return Err("Activate the owned launcher window before scheduling a screenshot".into());
+            return Err("Activate the owned launcher window before capturing a screenshot".into());
         }
         let history_query = invocation
             .query_override
@@ -258,30 +318,48 @@ impl RootWindow {
         delayed
             .capture
             .attach_activity_center(self.activity_center.clone());
-        let id = delayed.capture.schedule_for_window_target(
-            delay,
-            mode,
-            ScreenshotDestination::Editor,
-            ScreenshotMarkup::Rectangle,
-            &invocation,
-            &history_query,
-            RootLauncherPolicy::PreserveOrdinaryState,
-            now,
-            &(),
-            None,
-        )?;
+        let id = if let Some(delay) = delay {
+            delayed.capture.schedule_for_window_target(
+                delay,
+                mode,
+                ScreenshotDestination::Editor,
+                markup,
+                &invocation,
+                &history_query,
+                RootLauncherPolicy::PreserveOrdinaryState,
+                now,
+                &(),
+                None,
+            )?
+        } else {
+            delayed.capture.schedule_immediate_for_window_target(
+                mode,
+                ScreenshotDestination::Editor,
+                markup,
+                &invocation,
+                &history_query,
+                RootLauncherPolicy::PreserveOrdinaryState,
+                now,
+                &(),
+                None,
+            )?
+        };
         let snapshot = delayed
             .capture
             .snapshot()
             .ok_or_else(|| "The delayed screenshot request was not retained".to_owned())?;
-        if let Err(error) = delayed.countdown.begin(snapshot, now) {
-            delayed.capture.cancel();
-            return Err(error);
+        let park_launcher = delay.is_some();
+        if park_launcher {
+            if let Err(error) = delayed.countdown.begin(snapshot, now) {
+                delayed.capture.cancel();
+                return Err(error);
+            }
         }
         delayed.session = Some(CaptureSession {
             id,
             root: native,
             revision,
+            park_launcher,
             parking: None,
             completion: None,
             _permit: permit,
@@ -290,7 +368,7 @@ impl RootWindow {
         cx.spawn_in(window, async move |root, cx| {
             loop {
                 if !root
-                    .update_in(cx, |root, _, cx| root.poll_delayed_screenshot(id, cx))
+                    .update_in(cx, |root, _, cx| root.poll_screenshot_capture(id, cx))
                     .unwrap_or(false)
                 {
                     break;
@@ -306,11 +384,11 @@ impl RootWindow {
         if self.screenshot_countdown.cancel() {
             Ok(())
         } else {
-            Err("No delayed screenshot is pending".into())
+            Err("No screenshot capture is pending".into())
         }
     }
 
-    fn poll_delayed_screenshot(&mut self, id: ScreenshotRequestId, cx: &mut Context<Self>) -> bool {
+    fn poll_screenshot_capture(&mut self, id: ScreenshotRequestId, cx: &mut Context<Self>) -> bool {
         let delayed = &mut self.screenshot_countdown;
         let Some(session) = delayed.session.as_ref().filter(|session| session.id == id) else {
             return false;
@@ -322,9 +400,13 @@ impl RootWindow {
         if !current {
             delayed.cancel();
         }
-        if let Err(error) = delayed.poll(Instant::now()) {
+        if let Err(error) = delayed.poll(
+            Instant::now(),
+            &self.root_visibility,
+            &self.restart_admission,
+        ) {
             delayed.cancel();
-            self.launcher_search_error = Some(format!("Delayed screenshot failed: {error}"));
+            self.launcher_search_error = Some(format!("Screenshot capture failed: {error}"));
             cx.notify();
         }
         if delayed.capture.is_busy() || delayed.countdown.is_busy() {
@@ -347,7 +429,7 @@ impl RootWindow {
                 return Ok(());
             };
             self.ensure_screenshot_editor_enabled()?;
-            self.open_captured_screenshot_editor(image, cx)?;
+            self.open_captured_screenshot_editor(image, completion.markup, cx)?;
             let query = completion.history_query;
             multi_launcher::history::append_history(
                 multi_launcher::history::HistoryEntry {

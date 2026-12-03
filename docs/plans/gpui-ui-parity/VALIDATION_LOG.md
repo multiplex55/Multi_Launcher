@@ -1384,3 +1384,9 @@ In the fresh GPUI fixture, native Cancel at ten seconds and typed Cancel during 
 Locked single-job `fast-dev` Nextest run `e7592786-df70-4ec0-b98c-2964a5dbd58f` passed all 29 tests with 10162 skipped. The final shared library, launcher and domain build took 12m 23s and tests took 3.490s. The synthetic Desktop owner test proved deadline alone acquires no pixels, explicit grant needs no Window target, and the worker returns the exact generated RGBA image. Existing Window grants, countdown lifecycle and typed provider routing passed.
 
 The native owned GPUI fixture verified immediate Desktop and all three delay rows through Search. It exited 0 with no PNG or history. No live desktop capture was started. [Search replay](evidence/visual/screenshot/README.md#stock-desktop-screenshot-routes)
+
+## G18 P1.13 Region Screenshot Editor routes
+
+Locked single-job `fast-dev` Nextest run `a2fd2a54-b570-44d0-b0d1-5a68e6b7ed42` passed 34 tests across the library, launcher, and `screenshot_cancel` integration target. It skipped 10057 tests. Compilation took 15m 07s and tests took 3.602s. Coverage included the exact Region route and initial tool, the immediate worker grant, cancellation during image read, late result rejection and adjacent Window, Desktop and countdown behavior. `git diff --check` passed.
+
+The owned Windows fixture used candidate SHA-256 `4AECD99F661EB2927B15E40EEBAD9E18FA885400457CE00EF536717F466B71F7`. It exposed both Region Editor presets immediately and at 3, 5 and 10 seconds. The exact `ss delay 5` query surfaced both presets. The fixture exited 0 with no PNG or history. Search rows were inspected without activation. Native selection and picker Escape wait for an isolated clipboard. [Search replay](evidence/visual/screenshot/README.md#stock-region-screenshot-routes)

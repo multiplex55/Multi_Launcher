@@ -36,7 +36,15 @@ impl ScreenshotWake for () {
     fn wake_after(&self, _: Duration) {}
 }
 
-type CaptureFn = dyn Fn(ScreenshotMode, &[usize], Option<WindowCaptureTarget>) -> Result<Option<RgbaImage>, String>
+type CaptureFn = dyn Fn(
+        ScreenshotMode,
+        &[usize],
+        Option<WindowCaptureTarget>,
+        &AtomicBool,
+    ) -> Result<Option<RgbaImage>, String>
+    + Send
+    + Sync;
+type TestCaptureFn = dyn Fn(ScreenshotMode, &[usize], Option<WindowCaptureTarget>) -> Result<Option<RgbaImage>, String>
     + Send
     + Sync;
 
@@ -146,25 +154,36 @@ impl Default for ScreenshotCaptureOwner {
 
 impl ScreenshotCaptureOwner {
     pub fn new() -> Self {
-        Self::with_capture(Arc::new(|mode, excluded_windows, expected_target| {
-            let mode = match mode {
-                ScreenshotMode::Window => crate::actions::screenshot::Mode::Window,
-                ScreenshotMode::Region => crate::actions::screenshot::Mode::Region,
-                ScreenshotMode::Desktop => crate::actions::screenshot::Mode::Desktop,
-            };
-            match crate::actions::screenshot::capture_raw_for_owned_target(
-                mode,
-                excluded_windows,
-                expected_target,
-            ) {
-                Ok(image) => Ok(Some(image)),
-                Err(error) if crate::actions::screenshot::is_cancel_or_timeout(&error) => Ok(None),
-                Err(error) => Err(error.to_string()),
-            }
+        Self::with_cancellable_capture(Arc::new(
+            |mode, excluded_windows, expected_target, cancelled| {
+                let mode = match mode {
+                    ScreenshotMode::Window => crate::actions::screenshot::Mode::Window,
+                    ScreenshotMode::Region => crate::actions::screenshot::Mode::Region,
+                    ScreenshotMode::Desktop => crate::actions::screenshot::Mode::Desktop,
+                };
+                match crate::actions::screenshot::capture_raw_for_owned_target_cancellable(
+                    mode,
+                    excluded_windows,
+                    expected_target,
+                    cancelled,
+                ) {
+                    Ok(image) => Ok(Some(image)),
+                    Err(error) if crate::actions::screenshot::is_cancel_or_timeout(&error) => {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            },
+        ))
+    }
+
+    fn with_capture(capture: Arc<TestCaptureFn>) -> Self {
+        Self::with_cancellable_capture(Arc::new(move |mode, excluded, target, _cancelled| {
+            capture(mode, excluded, target)
         }))
     }
 
-    fn with_capture(capture: Arc<CaptureFn>) -> Self {
+    fn with_cancellable_capture(capture: Arc<CaptureFn>) -> Self {
         Self {
             generation: 0,
             request: None,
@@ -221,6 +240,59 @@ impl ScreenshotCaptureOwner {
         ctx: &impl ScreenshotWake,
         expected_window_target: Option<WindowCaptureTarget>,
     ) -> Result<ScreenshotRequestId, String> {
+        self.schedule_with_window_target(
+            delay.duration(),
+            mode,
+            destination,
+            markup,
+            invocation,
+            history_query,
+            root_policy,
+            now,
+            ctx,
+            expected_window_target,
+        )
+    }
+
+    pub fn schedule_immediate_for_window_target(
+        &mut self,
+        mode: ScreenshotMode,
+        destination: ScreenshotDestination,
+        markup: ScreenshotMarkup,
+        invocation: &CommandInvocation,
+        history_query: &str,
+        root_policy: RootLauncherPolicy,
+        now: Instant,
+        ctx: &impl ScreenshotWake,
+        expected_window_target: Option<WindowCaptureTarget>,
+    ) -> Result<ScreenshotRequestId, String> {
+        self.schedule_with_window_target(
+            Duration::ZERO,
+            mode,
+            destination,
+            markup,
+            invocation,
+            history_query,
+            root_policy,
+            now,
+            ctx,
+            expected_window_target,
+        )
+    }
+
+    fn schedule_with_window_target(
+        &mut self,
+        delay: Duration,
+        mode: ScreenshotMode,
+        destination: ScreenshotDestination,
+        markup: ScreenshotMarkup,
+        invocation: &CommandInvocation,
+        history_query: &str,
+        root_policy: RootLauncherPolicy,
+        now: Instant,
+        ctx: &impl ScreenshotWake,
+        expected_window_target: Option<WindowCaptureTarget>,
+    ) -> Result<ScreenshotRequestId, String> {
         if self.shutdown {
             return Err("Screenshot capture is shutting down".into());
         }
@@ -228,10 +300,9 @@ impl ScreenshotCaptureOwner {
             return Err("A screenshot capture is already pending".into());
         }
         self.generation = self.generation.wrapping_add(1).max(1);
-        let deadline = now + delay.duration();
+        let deadline = now + delay;
         let scheduled_at_unix_ms = unix_millis();
-        let deadline_unix_ms =
-            scheduled_at_unix_ms.saturating_add(duration_millis(delay.duration()));
+        let deadline_unix_ms = scheduled_at_unix_ms.saturating_add(duration_millis(delay));
         let id = ScreenshotRequestId(self.generation);
         let cancelled = Arc::new(AtomicBool::new(false));
         let activity = self.activity_center.as_ref().and_then(|center| {
@@ -264,7 +335,7 @@ impl ScreenshotCaptureOwner {
             activity,
         });
         self.phase = Some(ScreenshotCapturePhase::Waiting);
-        ctx.wake_after(delay.duration());
+        ctx.wake_after(delay);
         Ok(id)
     }
 
@@ -467,7 +538,12 @@ impl ScreenshotCaptureOwner {
                 let result = if worker_cancelled.load(Ordering::Acquire) {
                     Ok(None)
                 } else {
-                    let result = capture(mode, &excluded_windows, expected_window_target);
+                    let result = capture(
+                        mode,
+                        &excluded_windows,
+                        expected_window_target,
+                        &worker_cancelled,
+                    );
                     if worker_cancelled.load(Ordering::Acquire) {
                         Ok(None)
                     } else {
@@ -599,7 +675,7 @@ impl ScreenshotCaptureOwner {
         &mut self,
         capture: impl Fn(ScreenshotMode) -> Result<Option<RgbaImage>, String> + Send + Sync + 'static,
     ) {
-        self.capture = Arc::new(move |mode, _excluded, _expected| capture(mode));
+        self.capture = Arc::new(move |mode, _excluded, _expected, _cancelled| capture(mode));
     }
 
     #[cfg(test)]
@@ -773,12 +849,11 @@ mod tests {
         let (sent, received) = mpsc::sync_channel(1);
         let expected_pixels = RgbaImage::from_pixel(2, 1, image::Rgba([17, 31, 47, 255]));
         let capture_pixels = expected_pixels.clone();
-        let mut owner = ScreenshotCaptureOwner::with_capture(Arc::new(
-            move |mode, excluded, target| {
+        let mut owner =
+            ScreenshotCaptureOwner::with_capture(Arc::new(move |mode, excluded, target| {
                 sent.send((mode, excluded.to_vec(), target)).unwrap();
                 Ok(Some(capture_pixels.clone()))
-            },
-        ));
+            }));
         let now = Instant::now();
         let mut desktop_invocation = invocation();
         desktop_invocation.command = Command::Screenshot(ScreenshotCommand::Schedule {
@@ -889,6 +964,70 @@ mod tests {
                 .grant_presentation(id, started + Duration::from_secs(5), &ctx)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn screenshot_immediate_region_waits_for_grant_and_retains_pen_markup() {
+        let started = Instant::now();
+        let expected = RgbaImage::from_pixel(1, 1, image::Rgba([7, 8, 9, 255]));
+        let capture_pixels = expected.clone();
+        let (sent, received) = mpsc::sync_channel(1);
+        let mut owner =
+            ScreenshotCaptureOwner::with_capture(Arc::new(move |mode, excluded, target| {
+                sent.send((mode, excluded.to_vec(), target)).unwrap();
+                Ok(Some(capture_pixels.clone()))
+            }));
+        let mut region_invocation = invocation();
+        region_invocation.command = Command::Screenshot(ScreenshotCommand::Capture {
+            mode: ScreenshotMode::Region,
+            destination: ScreenshotDestination::Editor,
+            markup: ScreenshotMarkup::Pen,
+            compatibility: crate::commands::ScreenshotCompatibility::GuiOnly,
+        });
+        region_invocation.original_action.action = "screenshot:region_markup".into();
+
+        let id = owner
+            .schedule_immediate_for_window_target(
+                ScreenshotMode::Region,
+                ScreenshotDestination::Editor,
+                ScreenshotMarkup::Pen,
+                &region_invocation,
+                "region query",
+                RootLauncherPolicy::PreserveOrdinaryState,
+                started,
+                &(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(owner.snapshot().unwrap().deadline, started);
+        assert!(owner.tick(started, &()).is_none());
+        assert_eq!(
+            owner.snapshot().unwrap().phase,
+            ScreenshotCapturePhase::AwaitingPresentation
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "capture needs a current grant"
+        );
+
+        owner
+            .grant_presentation_excluding(id, started, &(), vec![101])
+            .unwrap();
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (ScreenshotMode::Region, vec![101], None),
+        );
+        let timeout = Instant::now() + Duration::from_secs(2);
+        let completion = loop {
+            if let Some(completion) = owner.tick(Instant::now(), &()) {
+                break completion;
+            }
+            assert!(Instant::now() < timeout, "fake Region worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(completion.mode, ScreenshotMode::Region);
+        assert_eq!(completion.markup, ScreenshotMarkup::Pen);
+        assert_eq!(completion.image, Some(expected));
     }
 
     #[test]

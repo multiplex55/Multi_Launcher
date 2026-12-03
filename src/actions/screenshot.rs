@@ -1,6 +1,7 @@
 use chrono::Local;
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::plugins::screenshot::screenshot_dir;
@@ -43,7 +44,10 @@ impl std::fmt::Display for ScreenshotCaptureError {
                 )
             }
             Self::UnexpectedForegroundWindow => {
-                write!(f, "the foreground window does not match the owned capture target")
+                write!(
+                    f,
+                    "the foreground window does not match the owned capture target"
+                )
             }
             Self::ForeignWindowCoversCapture => {
                 write!(f, "a foreign window covers the requested screenshot target")
@@ -76,7 +80,7 @@ pub fn is_cancel_or_timeout(err: &anyhow::Error) -> bool {
 }
 
 pub fn wait_for_new_clipboard_image<F>(
-    mut get_image: F,
+    get_image: F,
     old: Option<ClipboardSnapshot>,
     timeout: Duration,
     poll_interval: Duration,
@@ -84,15 +88,36 @@ pub fn wait_for_new_clipboard_image<F>(
 where
     F: FnMut() -> Option<ClipboardSnapshot>,
 {
+    wait_for_new_clipboard_image_with_cancel(get_image, old, timeout, poll_interval, || false)
+}
+
+pub fn wait_for_new_clipboard_image_with_cancel<F, C>(
+    mut get_image: F,
+    old: Option<ClipboardSnapshot>,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut is_cancelled: C,
+) -> anyhow::Result<ClipboardSnapshot>
+where
+    F: FnMut() -> Option<ClipboardSnapshot>,
+    C: FnMut() -> bool,
+{
     let start = Instant::now();
     loop {
-        if let Some(cur) = get_image()
+        if is_cancelled() {
+            anyhow::bail!(ScreenshotCaptureError::RegionSelectionCancelled);
+        }
+        let current = get_image();
+        if is_cancelled() {
+            anyhow::bail!(ScreenshotCaptureError::RegionSelectionCancelled);
+        }
+        if let Some(cur) = current
             && old.as_ref() != Some(&cur)
         {
             return Ok(cur);
         }
-        if start.elapsed() > timeout {
-            anyhow::bail!(ScreenshotCaptureError::RegionSelectionCancelled);
+        if start.elapsed() >= timeout {
+            anyhow::bail!(ScreenshotCaptureError::RegionSelectionTimedOut);
         }
         std::thread::sleep(poll_interval);
     }
@@ -138,6 +163,31 @@ pub(crate) fn capture_raw_for_owned_target(
     mode: Mode,
     excluded_windows: &[usize],
     expected_target: Option<WindowCaptureTarget>,
+) -> anyhow::Result<image::RgbaImage> {
+    capture_raw_for_owned_target_with_cancel(mode, excluded_windows, expected_target, None)
+}
+
+/// Capture through the owned worker while observing its cancellation signal
+/// during a bounded region-clipboard wait.
+pub(crate) fn capture_raw_for_owned_target_cancellable(
+    mode: Mode,
+    excluded_windows: &[usize],
+    expected_target: Option<WindowCaptureTarget>,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<image::RgbaImage> {
+    capture_raw_for_owned_target_with_cancel(
+        mode,
+        excluded_windows,
+        expected_target,
+        Some(cancelled),
+    )
+}
+
+fn capture_raw_for_owned_target_with_cancel(
+    mode: Mode,
+    excluded_windows: &[usize],
+    expected_target: Option<WindowCaptureTarget>,
+    cancelled: Option<&AtomicBool>,
 ) -> anyhow::Result<image::RgbaImage> {
     if expected_target.is_some() && mode != Mode::Window {
         anyhow::bail!(ScreenshotCaptureError::UnexpectedForegroundWindow);
@@ -194,9 +244,17 @@ pub(crate) fn capture_raw_for_owned_target(
                 bytes: img.bytes.into_owned(),
             });
 
-            let _ = Command::new("explorer").arg("ms-screenclip:").status();
+            if cancelled.is_some_and(|signal| signal.load(Ordering::Acquire)) {
+                anyhow::bail!(ScreenshotCaptureError::RegionSelectionCancelled);
+            }
+            Command::new("explorer")
+                .arg("ms-screenclip:")
+                .spawn()
+                .map_err(|error| {
+                    anyhow::anyhow!("could not launch Windows region selection: {error}")
+                })?;
 
-            let img = wait_for_new_clipboard_image(
+            let img = wait_for_new_clipboard_image_with_cancel(
                 || {
                     cb.get_image().ok().map(|img| ClipboardSnapshot {
                         width: img.width,
@@ -207,6 +265,7 @@ pub(crate) fn capture_raw_for_owned_target(
                 old,
                 REGION_CAPTURE_TIMEOUT,
                 REGION_CAPTURE_POLL_INTERVAL,
+                || cancelled.is_some_and(|signal| signal.load(Ordering::Acquire)),
             )?;
 
             let buf = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes)

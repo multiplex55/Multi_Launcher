@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use multi_launcher::actions::screenshot::{
     ClipboardSnapshot, ScreenshotCaptureError, is_cancel_or_timeout, wait_for_new_clipboard_image,
+    wait_for_new_clipboard_image_with_cancel,
 };
 
 #[test]
@@ -60,4 +61,30 @@ fn wait_for_new_clipboard_image_times_out_quickly_with_cancel_error() {
 
     assert!(is_cancel_or_timeout(&err));
     assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn wait_for_new_clipboard_image_discards_image_after_cancellation() {
+    let cancelled = std::cell::Cell::new(false);
+    let err = wait_for_new_clipboard_image_with_cancel(
+        || {
+            cancelled.set(true);
+            Some(ClipboardSnapshot {
+                width: 1,
+                height: 1,
+                bytes: vec![255, 255, 255, 255],
+            })
+        },
+        None,
+        Duration::from_millis(100),
+        Duration::from_millis(0),
+        || cancelled.get(),
+    )
+    .expect_err("cancellation must win over a clipboard change observed concurrently");
+
+    assert!(is_cancel_or_timeout(&err));
+    assert!(matches!(
+        err.downcast_ref::<ScreenshotCaptureError>(),
+        Some(ScreenshotCaptureError::RegionSelectionCancelled)
+    ));
 }
