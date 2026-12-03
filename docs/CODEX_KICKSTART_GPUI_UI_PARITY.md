@@ -113,7 +113,7 @@ A window that opens is not automatically implemented; an implemented GUI is not 
 
 Keep the linked documents authoritative. At each context or session boundary record the branch, HEAD, working tree, active checkpoint, partial changes, evidence, unrun checks, blockers and next action. Use the mandatory startup and resumption sequence and link it in each continuation record and role handoff.
 
-Apply the [balanced source ownership policy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation). Use one shared heavy build/test process and one native desktop controller. Keep parallel planning and review snapshot-safe.
+Apply the [usage-efficiency-first routing and source ownership policy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation). Use one shared heavy build/test process and one native desktop controller. Keep parallel planning and review snapshot-safe.
 
 ## 9. Handle real blockers and finish correctly
 

@@ -12,16 +12,22 @@ Deliver complete GUI-by-GUI parity with the egui application through official GP
 
 ## Balanced agent allocation
 
+Maximize accepted milestones and verified capabilities per percentage point of weekly Codex allowance. Elapsed time is secondary. Spend more reasoning or compile longer when it improves verified outcomes within that allowance.
+
 At restart, check the installed Codex version, trusted project and user configuration, current custom definitions and effective session overrides. Record any limits that the runtime cannot confirm or that require a client or thread restart. Retire obsolete agents and confirm that earlier source, build and desktop operations have ended. Keep permissions and deliberate Plan mode settings.
 
 | Role | Model | Reasoning | Assignment |
 | --- | --- | --- | --- |
 | Orchestrator and unnamed subagents | `gpt-6.2-sol` | Low | Coordinate priorities, source ownership, Git, evidence and build scheduling |
 | `planner` | `gpt-6.2-sol` | Low | Define bounded batches and identify shared boundaries, dependencies and verification |
-| `implementer` | `gpt-6.2-sol` | Low | Own the critical path, shared infrastructure adoption and integration |
+| `implementer` | `gpt-6-luna` | Max | Implement nontrivial, well-defined milestones |
+| `complex_implementer` | `gpt-6.2-sol` | Low | Own cross-component, architectural, shared-infrastructure or high-risk implementation |
+| `explorer` | `gpt-6-luna` | High | Answer bounded routine repository questions read-only |
 | `bulk_implementer` | `gpt-6-luna` | High | Deliver independent, well-specified migrations, focused tests and documentation |
 | `escalation_implementer` | `gpt-6.2-sol` | Medium | Resolve difficult ownership, persistence, native lifecycle and repeated failures |
 | `reviewer` | `gpt-6.2-sol` | Low | Review bounded, stable diffs and acceptance evidence |
+
+Aim for 60–80% of eligible initial implementation assignments to start on Luna. Route on correctness and risk, and escalate to Sol Medium or supported High when stronger reasoning is likely to avoid repeated rework. Reuse approved handoffs and prior discovery before starting another planner or explorer. Minimize polling and repeated context processing.
 
 Use the default service tier and up to six concurrent subagents, with at most one primary and two bulk implementers working simultaneously when the work is independent. Escalate a bounded planning, implementation or review task when the risk or repeated rework justifies stronger supported reasoning. Give each agent a concise scope, exact ownership, relevant contracts, done criteria and assigned checks. Collect its handoff and retire it when the assignment ends.
 
@@ -118,4 +124,4 @@ The required File Lock report-effects build took 656.3 s with the same 815 fresh
 
 Keep the existing goal, checkpoint, validation, and parity documents current at meaningful boundaries. Distinguish specified, implemented, compilation checked, awaiting grouped verification, automated tests passed, native verification passed, formally accepted, and blocked or deferred. Record the GUI surfaces and working flows delivered, shared infrastructure reused or introduced, expensive shared-library build and launcher-only build counts, corrective builds, compile and link time, test execution time, outstanding native replay and opportunities for the next batch. Keep evidence once in the canonical receipt and link to it. Use the measurements to improve verified functional throughput. Track implementation breadth separately from accepted GUI counts.
 
-Review coherent batches and verify high-risk boundaries immediately. Assess ownership, behavior, safety and regression risk, and distinguish blocking fixes from work for grouped refinement. Reuse earlier discovery and verified evidence. Use elapsed build and verification times, rework, completed checkpoints and available usage receipts to evaluate throughput. Report allowance usage only when measured. Continue resolving foundational defects and delivering related GUI families until the original parity goal is complete or every remaining path has a genuine recorded blocker. Keep testing throughout implementation and require the original functional, safety and final acceptance evidence.
+Review coherent batches and verify high-risk boundaries immediately. Assess ownership, behavior, safety and regression risk, and distinguish blocking fixes from work for grouped refinement. Reuse earlier discovery and verified evidence. Record each assignment’s role, model and effort, accepted capability or milestone outcome, material rework, and any escalation in the existing checkpoint. Compare accepted outcomes per measured percentage point of weekly allowance, and track escalation frequency across checkpoints. Record usage as unavailable when there is no receipt. Use elapsed build and verification times as diagnostic context. Continue resolving foundational defects and delivering related GUI families until the original parity goal is complete or every remaining path has a genuine recorded blocker. Keep testing throughout implementation and require the original functional, safety and final acceptance evidence.

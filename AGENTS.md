@@ -1121,9 +1121,8 @@ Those workflows are appropriate only when explicitly required by the current tas
 
 ## Codex model and speed defaults
 
-The trusted repository uses `gpt-6.2-sol` with medium reasoning for the orchestrator, planner, reviewer, and unnamed subagent defaults. The implementer uses `gpt-6-luna` with max reasoning. The root service tier is `default` (Standard), which its subagents inherit. Explicit Plan mode retains its dedicated high reasoning setting.
+The trusted project uses Sol 6.2 Low for the orchestrator, planner, reviewer, unnamed defaults and complex implementer. Use Luna High for routine implementation and exploration, Luna Max for bounded nontrivial implementation, and Sol Medium or supported High for difficult blockers. The default service tier, six-thread ceiling and explicit Plan mode settings are preserved. Follow the [usage-efficiency-first routing and measurement policy](docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) for GPUI parity.
 
-For a genuinely complex architecture problem, difficult debugging, or a high-risk review, use `gpt-6.2-sol` with high reasoning for the bounded assignment. In an active orchestrator session, select Sol High for that work when the client supports a per-turn override. To escalate a subagent, use the default agent with an explicit Sol High selection and provide the assigned role’s scope, constraints, and required validation in the handoff. A named custom agent file supplies its own model and effort.
 
 Start a fresh thread to use updated root defaults. If resuming an existing thread, check its saved model, reasoning, and speed selections, then spawn fresh subagents. Restart the client if a fresh thread still shows stale configuration. [Configuration precedence](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) · [Custom agent settings](https://learn.chatgpt.com/docs/agent-configuration/subagents#custom-agents)
 

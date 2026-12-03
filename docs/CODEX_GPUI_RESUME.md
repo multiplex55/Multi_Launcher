@@ -1,4 +1,4 @@
-# Resume Existing GPUI Goal — Full Agent Restart and Balanced Execution Strategy
+# Resume Existing GPUI Goal — Full Agent Restart and Usage-Efficiency-First Strategy
 
 For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#december-2-temporary-execution-pause) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria continue across the intentional pause.
 
@@ -248,7 +248,7 @@ Continue the remaining migration after the daily-driver milestone is satisfied.
 
 ---
 
-# 4. Adopt the balanced agent configuration
+# 4. Adopt the usage-efficiency-first agent configuration
 
 Validate and adopt the following intended allocation.
 
@@ -256,7 +256,10 @@ Validate and adopt the following intended allocation.
 |---|---|---|
 | Orchestrator | `gpt-6.2-sol` | `low` |
 | Planner (`planner`) | `gpt-6.2-sol` | `low` |
-| Primary Implementer (`implementer`) | `gpt-6.2-sol` | `low` |
+| Primary Implementer (`implementer`) | `gpt-6-luna` | `max` |
+| Complex Implementer (`complex_implementer`) | `gpt-6.2-sol` | `low` |
+| Routine Explorer (`explorer`) | `gpt-6-luna` | `high` |
+| Unnamed subagent | `gpt-6.2-sol` | `low` |
 | Bulk Implementer (`bulk_implementer`) | `gpt-6-luna` | `high` |
 | Escalation Implementer (`escalation_implementer`) | `gpt-6.2-sol` | `medium` |
 | Reviewer (`reviewer`) | `gpt-6.2-sol` | `low` |
@@ -326,7 +329,7 @@ Keep planning proportional. Do not perform implementation work in advance.
 
 ## 5.3 Primary Implementer
 
-Use Sol Low as the ordinary primary implementation agent.
+Use Luna Max for nontrivial, well-defined milestones. Route complex cross-component, architectural, shared-infrastructure and high-risk assignments to Sol Low via `complex_implementer`. Begin 60–80% of eligible implementation assignments with Luna where correctness permits. Use Luna High exploration for bounded source questions and reuse approved plans.
 
 Assign:
 
@@ -336,7 +339,7 @@ Assign:
 - Shared infrastructure adoption where the pattern is established.
 - Typed commands, checked operations, and ordinary Rust implementation.
 
-Do not force Low reasoning through unusually difficult problems merely to preserve the cheapest nominal allocation.
+Escalate to Sol Medium or supported High when a difficult blocker or regression warrants it. Avoid repeated weak retries.
 
 ## 5.4 Bulk Implementers
 
@@ -607,7 +610,7 @@ Retain earlier native evidence for its demonstrated scope and revalidate affecte
 
 # 11. Persist the revised execution strategy
 
-The balanced agent strategy must survive future sessions, model changes, compaction, and agent restarts.
+The usage-efficiency-first strategy must survive future sessions, model changes, compaction, and agent restarts.
 
 Inspect and reconcile the current instructions in:
 
@@ -620,7 +623,7 @@ Inspect and reconcile the current instructions in:
 - `docs/plans/gpui-ui-parity/DAILY_DRIVER_WINDOWING.md`
 - Applicable planning and tracking documents.
 
-Persist the complete balanced execution policy in:
+Persist the complete usage-efficiency-first execution policy in:
 
 `docs/plans/gpui-ui-parity/EXECUTION_STRATEGY.md`
 
@@ -649,7 +652,7 @@ Ensure the mandatory startup and resumption process requires reading the current
 
 Use the existing documentation protocol. Do not create another competing execution ledger.
 
-Commit configuration and documentation reconciliation as a coherent dedicated checkpoint if not already committed.
+Commit configuration and documentation reconciliation separately.
 
 Do not claim product implementation progress merely because agent configuration or planning documents were updated.
 
@@ -659,11 +662,10 @@ Do not claim product implementation progress merely because agent configuration 
 
 Optimize the remaining development goal for:
 
-1. Accepted implementation progress per hour.
-2. Accepted implementation progress per percentage point of weekly Codex allowance.
-3. Functional correctness and implementation reliability.
-4. Efficient use of local compilation resources.
-5. Minimal unnecessary planning, review, coordination, and context overhead.
+1. Accepted milestones and verified capabilities per percentage point of weekly Codex allowance.
+2. Functional correctness and implementation reliability within the original acceptance scope.
+3. Minimal duplicated planning, review, exploration, coordination, and context processing.
+4. Compilation-aware verification. Track elapsed time as diagnostic context.
 
 Measure practical outcomes where the information is available:
 

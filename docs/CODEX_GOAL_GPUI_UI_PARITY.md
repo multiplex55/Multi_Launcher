@@ -142,7 +142,7 @@ Switching uses a restart. Account for unsaved documents, pending writes, active 
 
 Use the [goal register](plans/gpui-ui-parity/GOAL_REGISTER.md). G00 reconciles source and inventory; G01 resolves major feasibility; G02–G04 establish reusable ownership, selection, and one complete real GUI. G05–G24 cover the actual product. G25 reconciles cross-feature behavior. G26 closes the production acceptance.
 
-Read the next goal and relevant GUI records. The planner creates a checkpoint packet from real source. Each packet names objective, owner, source paths/symbols, requested changes, invariants, dependencies, non-goals, targeted tests, evidence, and an objective exit condition. Hand that packet to one implementer.
+Read the next goal and relevant GUI records. Reuse an approved checkpoint packet where it still applies. Otherwise the planner creates one from real source. Each packet names objective, owner, source paths/symbols, requested changes, invariants, dependencies, non-goals, targeted tests, evidence, and an objective exit condition. Hand that packet to one implementer.
 
 Complete coherent vertical slices: retained state, all controls, domain operations, modes, errors/cancellation, persistence, and interaction verification. Do not spread empty shells across the application to inflate progress.
 
@@ -156,7 +156,7 @@ At first program initialization, create the dedicated branch from the latest saf
 
 All G00–G26 work stays on this one branch. Resume the existing checkout from its preserved state. Use the single branch throughout ordinary implementation. For an authorized upstream merge, integrate master into the feature branch at a clean checkpoint, record both parent revisions and the result, and reconcile evidence only for the affected scope. Retain the historical behavioral baseline.
 
-Follow the [balanced agent allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) and read the current configuration at resumption. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
+Follow the [usage-efficiency-first agent allocation](plans/gpui-ui-parity/EXECUTION_STRATEGY.md#balanced-agent-allocation) and read the current configuration at resumption. The parent coordinates source ownership, records, commits, and best-effort pushes. Keep review snapshot-safe and use one shared heavy build/test process and one live desktop controller.
 
 After each coherent commit, attempt one ordinary non-force push when possible. If it fails, preserve local commits, record the result, and continue. Publishing the migration into master or publishing a release requires separate authorization.
 
