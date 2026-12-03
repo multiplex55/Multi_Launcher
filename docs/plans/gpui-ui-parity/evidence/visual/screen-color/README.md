@@ -7,3 +7,9 @@ The replay inspected Search without activating the frozen screen capture or clip
 ## Stock Color Picker Settings
 
 Settings Search `color picker` found Color picker selected color and moved focus to the swatch. The stock popup exposed U8 R/G/B/A, a saturation/value plane, hue and alpha, and Normal/Additive blending. A palette edit changed live Search from `#285078` to `#7f97ba`. After Cancel the live value remained while `settings.json` kept `[40, 80, 120, 255]`. The owned fixture exited 0. [Stock swatch](egui/settings-srgba.jpg)
+
+## GPUI Color Picker Settings
+
+The matched Settings Search opened the swatch and four exact sRGBA channels. An unsaved red value of 72 reached the native Settings window. Green 100 then returned with it through Dock. Save persisted `[72, 100, 120, 255]` and Search reopened as `#486478`. A Kit palette choice changed live Search to `#f87171`; Cancel preserved that live value and left the saved array intact. [Docked channels](gpui/settings-srgba.jpg) · [Kit popup](gpui/settings-picker.jpg)
+
+The Kit popup uses Palette and HSLA tabs with a hex field. Stock uses a saturation/value plane, hue and alpha bars, numeric mode selection, a copy control, and Normal/Additive blending. The stock-only controls remain open for full visual and behavioral acceptance.

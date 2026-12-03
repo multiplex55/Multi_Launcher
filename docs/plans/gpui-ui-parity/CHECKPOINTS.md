@@ -3478,3 +3478,7 @@ The stock Crop provider now admits Screenshot and Clip. Both frontends use the s
 ### G18 P1.15 GPUI Screen Color Picker
 
 GPUI installs the stock Color Picker provider and loads the saved RGBA default. The native route uses the shared frozen snapshot controller and verified launcher parking. It retains parking through capture cleanup and confirms current visibility and focus before delivering an accepted RGB to Search. Clipboard publication stays behind explicit result activation. Sol 6.2 Low implemented the cross-frontend batch. The orchestrator corrected one parking API access and test imports. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p115-gpui-screen-color-picker)
+
+### G18 P1.15 GPUI Color Picker Settings
+
+The common Settings host exposes the Color Picker swatch and exact sRGBA channels through stock Search. Edits update the installed provider while the scoped writer persists only the canonical color leaf. Cancel leaves the live provider value. Owned Windows verified a dirty draft through native Pop Out and Dock, accepted Save and reopen, and Kit palette Cancel. Luna Max implemented the batch. The orchestrator corrected component API calls, duplicate accessibility IDs, and staged the Kit hex input through its own picker state to respect the Settings transfer policy. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p115-gpui-color-picker-settings)

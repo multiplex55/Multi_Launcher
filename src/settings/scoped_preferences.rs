@@ -1,5 +1,7 @@
 //! Typed sparse edits shared by the Settings frontends.
 use super::*;
+use crate::plugin::Plugin as _;
+use crate::plugins::color_picker::ColorPickerPlugin;
 use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
 use crate::plugins::screenshot::ScreenshotPluginSettings;
@@ -109,6 +111,7 @@ pub enum ScopedSetting {
     MouseGesturesWheelCycleGate,
     MouseGesturesIgnoreTitles,
     ClipboardModifyHideAfterApply,
+    ColorPickerColor,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -237,6 +240,7 @@ impl ScopedSetting {
             Self::StaticPosition => ("static_pos", None),
             Self::StaticSize => ("static_size", None),
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
+            Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -272,6 +276,7 @@ impl ScopedSetting {
             Self::MouseGesturesEnabled => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("enabled")).and_then(serde_json::Value::as_bool).unwrap_or(true)),
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
+            Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -308,6 +313,7 @@ impl ScopedSetting {
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
                 Bool(_),
             ) => true,
+            (Self::ColorPickerColor, Color(_)) => true,
             (Self::MouseGesturesTrailColor, Color(_))
             | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
             | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
@@ -346,6 +352,23 @@ impl ScopedSettingValue {
         serde_json::value::RawValue::from_string(text)
             .map_err(|error| ScopedSettingsError::Store(error.to_string()))
     }
+}
+
+fn effective_color_picker_color(settings: &Settings) -> [u8; 4] {
+    let default = || {
+        ColorPickerPlugin::default()
+            .default_settings()
+            .and_then(|settings| {
+                serde_json::from_value(settings.get("color")?.clone()).ok()
+            })
+            .unwrap_or([255, 0, 0, 255])
+    };
+    settings
+        .plugin_settings
+        .get("color_picker")
+        .and_then(|settings| settings.get("color"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_else(default)
 }
 
 fn effective_mouse_gesture_settings(settings: &Settings) -> Result<MouseGestureSettings, ScopedSettingsError> {
@@ -415,6 +438,26 @@ fn mouse_gestures_objects_inner(root: &RawSettingsObject, strict: bool) -> Resul
         }
     }
     Ok((plugins, mouse))
+}
+
+fn color_picker_objects(
+    root: &RawSettingsObject,
+) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = match root.get("plugin_settings") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?,
+    };
+    let color_picker = match plugins.get("color_picker") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker settings: {error}")))?,
+    };
+    if let Some(value) = color_picker.get("color") {
+        serde_json::from_str::<[u8; 4]>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker RGBA channels: {error}")))?;
+    }
+    Ok((plugins, color_picker))
 }
 
 fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
@@ -1027,15 +1070,18 @@ impl Settings {
         let placement = [ScopedSetting::FollowMouse, ScopedSetting::StaticLocationEnabled, ScopedSetting::StaticPosition, ScopedSetting::StaticSize];
         let grouped = placement.iter().any(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
+        let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
             changes.first().map_or(ScopedSetting::MouseGesturesEnabled, |change| change.field)
         } else if clipboard_group {
             ScopedSetting::ClipboardModifyHideAfterApply
+        } else if color_picker_group {
+            ScopedSetting::ColorPickerColor
         } else if let Some(field) = paste_field {
             field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
@@ -1086,6 +1132,12 @@ impl Settings {
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             clipboard_objects(&root)?;
+        }
+        if color_picker_group && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root = if let Some(root) = &positional_root { root.clone() }
+                else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            color_picker_objects(&root)?;
         }
         if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() }
@@ -1147,6 +1199,13 @@ impl Settings {
                 let (mut plugins, mut clipboard) = clipboard_objects(&root)?;
                 clipboard.insert("hide_launcher_after_apply".into(), change.desired.raw()?);
                 plugins.insert("clipboard_modify".into(), raw_value(&clipboard).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::ColorPickerColor {
+                let (mut plugins, mut color_picker) = color_picker_objects(&root)?;
+                color_picker.insert("color".into(), change.desired.raw()?);
+                plugins.insert("color_picker".into(), raw_value(&color_picker).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -1880,5 +1939,73 @@ mod tests {
         assert_eq!(Settings::with_checked_mouse_gesture_preferences(&path, Some(false), Some(true), || Ok(42)).unwrap(), 42);
         assert!(Settings::with_checked_mouse_gesture_preferences(&path, Some(true), None, || -> Result<(), String> { panic!("stale preferences must not apply") }).is_err());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod color_picker_preferences_tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+        ScopedSettingsError, Settings,
+    };
+
+    #[test]
+    fn color_picker_save_preserves_exact_translucent_srgba_and_sibling_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"color_picker":{"color":[40,80,120,128],"future":{"keep":1}},"sibling":{"keep":true}},"opaque":{"keep":7}}"#,
+        )
+        .unwrap();
+
+        let baseline = Field::ColorPickerColor.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Color([40, 80, 120, 128]));
+        let desired = Value::Color([17, 93, 201, 96]);
+        let acknowledgement = Settings::save_scoped_preferences_checked(
+            &path,
+            &[Change {
+                field: Field::ColorPickerColor,
+                baseline,
+                desired: desired.clone(),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(acknowledgement.values, vec![(Field::ColorPickerColor, desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::ColorPickerColor.value(&saved), desired);
+        assert_eq!(
+            saved.plugin_settings.get("color_picker"),
+            Some(&serde_json::json!({"color":[17,93,201,96],"future":{"keep":1}})),
+        );
+        assert_eq!(
+            saved.plugin_settings.get("sibling"),
+            Some(&serde_json::json!({"keep":true})),
+        );
+    }
+
+    #[test]
+    fn color_picker_save_rejects_a_concurrent_default_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"plugin_settings":{"color_picker":{"color":[40,80,120,128]}}}"#).unwrap();
+        let baseline = Field::ColorPickerColor.value(&Settings::read_current(&path).unwrap());
+        std::fs::write(&path, br#"{"plugin_settings":{"color_picker":{"color":[1,2,3,96]}}}"#).unwrap();
+
+        let result = Settings::save_scoped_preferences_checked(
+            &path,
+            &[Change {
+                field: Field::ColorPickerColor,
+                baseline,
+                desired: Value::Color([17, 93, 201, 96]),
+            }],
+        );
+
+        assert_eq!(result, Err(ScopedSettingsError::Conflict(Field::ColorPickerColor)));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            br#"{"plugin_settings":{"color_picker":{"color":[1,2,3,96]}}}"#,
+        );
     }
 }

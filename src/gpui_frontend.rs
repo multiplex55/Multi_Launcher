@@ -36,6 +36,7 @@ mod file_search_preview;
 mod settings_actions;
 mod settings_omni;
 mod settings_screenshot;
+mod settings_color_picker;
 mod settings_search;
 mod settings_hotkey;
 mod settings_navigation;
@@ -2613,6 +2614,7 @@ struct RootWindow {
     settings_actions: Option<Entity<settings_actions::ActionsSettings>>,
     settings_omni: Option<Entity<settings_omni::SettingsOmni>>,
     settings_screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
+    settings_color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
     app_editor: add_action::AppEditorState,
     omni_search: omni_search::Owner,
     folder_authoring: folder_authoring::State,
@@ -2714,6 +2716,7 @@ struct RootWindow {
     screenshot_auto_save: bool,
     screenshot_save_file: bool,
     screenshot_reconciliation: bool,
+    color_picker_reconciliation: bool,
     clipboard_history: Option<Entity<clipboard_history::ClipboardHistory>>,
     snippets_view: Option<Entity<snippets::SnippetsView>>,
     snippets_popup: Option<utility_mount::UtilityPopup>,
@@ -4093,10 +4096,12 @@ enum RootCloseBlocker {
     SettingsActionsSave,
     SettingsRehost,
     SettingsScreenshotSave,
+    SettingsColorPickerSave,
     ScreenshotCapture,
     ImageCropOperation,
     ColorPick,
     SettingsScreenshotDraft,
+    SettingsColorPickerDraft,
     SettingsOmniSave,
     SettingsOmniDraft,
     LauncherHotkeySave,
@@ -5151,6 +5156,7 @@ struct RestartDrafts {
     settings_hotkey: Option<(Option<String>, String)>,
     settings_omni: Option<(multi_launcher::plugins::omni_search::OmniSearchSettings, multi_launcher::plugins::omni_search::OmniSearchSettings)>,
     settings_screenshot: Option<(multi_launcher::plugins::screenshot::ScreenshotPluginSettings, multi_launcher::plugins::screenshot::ScreenshotPluginSettings)>,
+    settings_color_picker: Option<([u8; 4], [u8; 4])>,
     show_examples: bool,
     file_search_open: bool,
     downloads_triage_open: bool,
@@ -5412,7 +5418,7 @@ fn describe_restart_drafts(drafts: &RestartDrafts) -> String {
     if drafts.hash.algorithm != HashAlgorithm::Sha256 {
         names.push("non-default Hash Generator algorithm");
     }
-    if drafts.settings_search.as_ref().is_some_and(|draft| draft.dirty()) || drafts.settings_hotkey.as_ref().is_some_and(|(baseline, draft)| baseline.as_deref().unwrap_or("") != draft.as_str()) || drafts.settings_omni.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_screenshot.as_ref().is_some_and(|(baseline, draft)| baseline != draft) { names.push("unsaved Settings preference"); }
+    if drafts.settings_search.as_ref().is_some_and(|draft| draft.dirty()) || drafts.settings_hotkey.as_ref().is_some_and(|(baseline, draft)| baseline.as_deref().unwrap_or("") != draft.as_str()) || drafts.settings_omni.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_screenshot.as_ref().is_some_and(|(baseline, draft)| baseline != draft) || drafts.settings_color_picker.is_some() { names.push("unsaved Settings preference"); }
     if drafts.file_search_open {
         names.push("File Search form and results");
     }
@@ -8141,6 +8147,9 @@ impl RootWindow {
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_screenshot::WAIT.to_owned()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
+        if self.color_picker_reconciliation { return Err("Color Picker Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_color_picker::WAIT.to_owned()); }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_actions::WAIT.to_owned()); }
         if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).restart_draft(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.settings_search.as_ref().is_some_and(|view| view.read(cx).restart_draft(cx).dirty()) {
@@ -8625,6 +8634,7 @@ impl RootWindow {
                 settings_hotkey: self.settings_hotkey.as_ref().and_then(|view| view.read(cx).restart_draft(cx)),
                 settings_omni: self.settings_omni.as_ref().and_then(|view| view.read(cx).restart_draft()),
                 settings_screenshot: self.settings_screenshot.as_ref().and_then(|view| view.read(cx).restart_draft()),
+                settings_color_picker: self.settings_color_picker.as_ref().and_then(|view| view.read(cx).restart_draft(cx)),
                 show_examples: self.command_help.show_examples,
                 file_search_open: self.file_search.as_ref().is_some_and(|view| view.read(cx).open),
                 downloads_triage_open: self.downloads_triage_open(cx),
@@ -9825,14 +9835,16 @@ impl RootWindow {
         self.open_settings_hotkey(window, cx);
         self.open_omni_settings(window, cx);
         self.open_settings_screenshot(window, cx);
+        self.open_settings_color_picker(window, cx);
         let root = cx.entity().downgrade();
         let search = self.settings_search.clone();
         let actions = self.settings_actions.clone();
         let hotkey = self.settings_hotkey.clone();
         let omni = self.settings_omni.clone();
         let screenshot = self.settings_screenshot.clone();
+        let color_picker = self.settings_color_picker.clone();
         let settings_host = self.settings_editor.host_owner();
-        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, settings_host, mount, search, actions, hotkey, omni, screenshot, window, cx)));
+        self.settings_navigation = Some(cx.new(|cx| settings_navigation::SettingsNavigation::new(root, settings_host, mount, search, actions, hotkey, omni, screenshot, color_picker, window, cx)));
         self.settings_panel_scroll.set_offset(point(px(0.0), px(0.0)));
         self.raise_floating_workspace_window(settings_editor::FLOATING_KEY, mount, window, cx);
         if let Some(navigation) = self.settings_navigation.clone() {
@@ -10002,6 +10014,9 @@ impl RootWindow {
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_screenshot::WAIT.into()); cx.notify(); return;
         }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy()) {
+            self.settings_editor.status = Some(settings_color_picker::WAIT.into()); cx.notify(); return;
+        }
         if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) {
             self.settings_editor.status = Some(settings_actions::WAIT.into()); cx.notify(); return;
         }
@@ -10061,6 +10076,7 @@ impl RootWindow {
         if let Some(view) = self.settings_actions.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_omni.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_screenshot.take() { view.update(cx, |view, _| view.retire()); }
+        if let Some(view) = self.settings_color_picker.take() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.settings_hotkey.take() { view.update(cx, |view, _| view.retire()); }
         panel_stack::retire(&mut self.panel_stack, Panel::Settings);
         clear_stale_settings_restart_status(&mut self.restart_status, true);
@@ -14219,6 +14235,8 @@ impl RootWindow {
             Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
+            Some(RootCloseBlocker::SettingsColorPickerSave) => { self.restart_status = Some(settings_color_picker::WAIT.to_owned()); }
+            Some(RootCloseBlocker::SettingsColorPickerDraft) => { self.restart_status = Some("Save Color Picker Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsRehost) => { self.restart_status = Some("Wait for the Settings window transition or retirement to finish before quitting.".into()); }
             Some(RootCloseBlocker::LauncherHotkeySave) => { self.restart_status = Some(settings_hotkey::WAIT.to_owned()); }
@@ -14513,6 +14531,8 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsOmniDraft); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsScreenshotSave); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Some(RootCloseBlocker::SettingsScreenshotDraft); }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsColorPickerSave); }
+        if self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::SettingsColorPickerDraft); }
         if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsActionsSave); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LauncherHotkeySave); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::LauncherHotkeyDraft); }
@@ -18599,6 +18619,7 @@ pub(crate) fn run_foundation_window(
                 settings_actions: None,
                 settings_omni: None,
                 settings_screenshot: None,
+                settings_color_picker: None,
                 app_editor: add_action::AppEditorState::new(cx),
                 omni_search: omni_search::Owner::default(),
                 folder_authoring: folder_authoring::State::default(),
@@ -18700,6 +18721,7 @@ pub(crate) fn run_foundation_window(
                 screenshot_auto_save: screenshot_auto_save_for_root,
                 screenshot_save_file: screenshot_save_file_for_root,
                 screenshot_reconciliation: false,
+                color_picker_reconciliation: false,
                 clipboard_history: None,
                 snippets_view: None,
                 snippets_popup: None,
@@ -19344,6 +19366,8 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::SettingsColorPickerSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_color_picker::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::SettingsColorPickerDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Color Picker Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsRehost) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Wait for the Settings window transition or retirement to finish before closing Multi Launcher.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::LauncherHotkeySave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_hotkey::WAIT.to_owned()); cx.notify(); }); false }

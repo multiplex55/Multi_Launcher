@@ -1436,3 +1436,9 @@ Owned GPUI candidate `3F9F5E42FB13B8255EBDEA0E61D2A2206DF35B8C795F0920E96FC0FB4D
 ## G18 P1.15 stock Color Picker Settings
 
 The owned egui fixture found Color picker selected color through Settings Search and opened the sRGBA swatch. Native accessibility exposed the four U8 ranges at 40, 80, 120, and 255. A palette edit changed bare `color` to `#7f97ba`. Cancel kept that live provider value while the canonical color on disk stayed `[40, 80, 120, 255]`. The fixture exited 0. [Stock swatch](evidence/visual/screen-color/README.md#stock-color-picker-settings)
+
+## G18 P1.15 GPUI Color Picker Settings
+
+Locked single-job `fast-dev` Nextest run `198aefa4-6da4-46e5-9edf-a57815706b57` passed all 24 scoped library tests. The final launcher run `c8259156-3770-4941-92e0-594900093bbe` passed all 25 focused navigation, host, and color provider tests. The library build took 4m 26s and the final launcher rebuild took 1m. Exact translucent RGBA, sibling retention and concurrent color edit rejection passed. `git diff --check` passed.
+
+Native replay initially exposed duplicate accessibility IDs in the channel controls and a transfer refusal on the Kit's protected hex input. After both corrections, candidate `BA7CE3C8E9B92EABF2861CC49C9386EA874339373F3C3C343F819A7A015C557F` preserved the edited channels through Pop Out and Dock and saved exact `[72, 100, 120, 255]`. Reopen returned `#486478`. A Kit palette edit changed live Search to `#f87171`; Cancel left that live result while the persisted array stayed `[72, 100, 120, 255]`. Both final fixtures exited 0. The subsequent launcher test rerun removed an unused argument with no behavioral change. [Native evidence](evidence/visual/screen-color/README.md#gpui-color-picker-settings)

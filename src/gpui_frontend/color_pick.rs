@@ -306,6 +306,7 @@ impl RootWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings_color_picker::apply_provider_color;
     use super::{
         ActivationSource, ColorPickOutcome, Command, HashMap, HashSet, InstalledLauncherProviders,
         InstalledSearchRoute, current_provider, parse_action, parse_installed_search_invocation,
@@ -374,6 +375,34 @@ mod tests {
                 Some(&denied)
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_color_change_updates_the_installed_provider_for_bare_color_queries() {
+        let mut providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let rgba = [40, 80, 120, 128];
+        apply_provider_color(&mut providers.color_picker, rgba);
+
+        let mut stock_provider =
+            multi_launcher::plugins::color_picker::ColorPickerPlugin::default();
+        stock_provider.apply_settings(&serde_json::json!({ "color": rgba }));
+        assert_eq!(
+            providers.color_picker.default_settings(),
+            stock_provider.default_settings(),
+            "the GPUI settings path must preserve the stock provider's one-pass sRGBA conversion"
+        );
+
+        let enabled = HashSet::from(["color_picker".to_owned()]);
+        let rows =
+            search_providers::search_routed(providers.plugins(), "color", Some(&enabled), None);
+        assert_eq!(rows.len(), 3, "expected all three bare-color results");
+        assert!(rows.iter().all(|(provider, _)| provider == "color_picker"));
+        let expected = stock_provider.search("color");
+        assert_eq!(
+            rows.iter().map(|(_, action)| action).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>(),
+            "the bare color route must publish the same effective RGB as the installed stock provider"
         );
     }
 

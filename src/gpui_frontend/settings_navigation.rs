@@ -36,6 +36,7 @@ pub(super) enum Target {
     ScreenshotSaveFile,
     ScreenshotUseEditor,
     ScreenshotAutoSave,
+    ColorPickerColor,
 }
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
@@ -71,6 +72,7 @@ impl Target {
             "plugin.screenshot.save_file" => Self::ScreenshotSaveFile,
             "plugin.screenshot.use_editor" => Self::ScreenshotUseEditor,
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
+            "plugin.color_picker.color" => Self::ColorPickerColor,
             _ => return None,
         })
     }
@@ -92,6 +94,7 @@ impl Target {
         match self {
             Self::DashboardEditor => None,
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
+            Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -182,6 +185,7 @@ impl SettingsNavigation {
         hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
         omni: Option<Entity<settings_omni::SettingsOmni>>,
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
+        color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -206,6 +210,7 @@ impl SettingsNavigation {
         }
         if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
             host,
@@ -539,6 +544,9 @@ impl NavigationDelivery {
                 MainSection::Screenshot => root.settings_screenshot.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                MainSection::ColorPicker => root.settings_color_picker.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
             };
             if focused {
                 root.settings_panel_scroll.scroll_to_top_of_item(item);
@@ -579,6 +587,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::ActionsFeedback | MainSection::PasteSequences) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
     }
 }
 
@@ -826,6 +835,19 @@ mod tests {
     }
 
     #[test]
+    fn color_picker_default_search_routes_to_its_plugin_settings_section() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog
+            .search("color picker")
+            .into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.color_picker.color")
+            .expect("the stock Color Picker Settings search entry is registered");
+        assert_eq!(entry.label, "Color picker selected color");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::ColorPickerColor));
+        assert_eq!(Target::ColorPickerColor.main_section(), Some(MainSection::ColorPicker));
+    }
+
+    #[test]
     fn paste_playback_settings_uses_the_stock_typed_section() {
         assert_eq!(Target::from_id(ids::SECTION_PASTE_SEQUENCES), Some(Target::PasteSequences));
         assert_eq!(Target::PasteSequences.main_section(), Some(MainSection::PasteSequences));
@@ -839,6 +861,7 @@ mod tests {
         assert_eq!(target_scroll_item(Target::StaticY), Some(4));
         assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
         assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
+        assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
         assert_eq!(target_scroll_item(Target::DashboardEditor), None);
         assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
     }

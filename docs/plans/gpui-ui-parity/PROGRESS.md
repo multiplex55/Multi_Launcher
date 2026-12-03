@@ -372,3 +372,7 @@ The current stock Crop source uses a resizable internal window for both input ro
 ### Resume at Screen Color Picker Settings
 
 The Screen Color Picker core path and configured Search results are implemented, with matched Windows Search and synthetic capture evidence. Complete the stock sRGBA swatch and channel editor in GPUI Settings. Reuse canonical plugin settings storage, apply the preview value to bare `color` through the existing provider and verify the stock draft/Cancel and persistence semantics. Keep capture and clipboard effects separate. Native pick, Escape, restore and explicit Copy remain open in an isolated session. [Checkpoint](CHECKPOINTS.md#g18-p115-gpui-screen-color-picker) · [Settings criteria](gui/plugin-settings-color-picker.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+### Resume at P1.16 Inline Calculator and conversions
+
+Color Picker Settings verifies exact channels, a dirty native Pop Out/Dock round trip, live Search, scoped Save, reopen and Cancel. The Kit popup uses Palette/HSLA. Preserve the stock-only popup controls and the isolated picker/copy checks in the P1.15 acceptance work. Advance to P1.16 by reconciling the existing GPUI calculator, date arithmetic, base and unit conversion provider routes against stock and the maturity register. Implement the highest missing ordinary workflow first. [Color Settings checkpoint](CHECKPOINTS.md#g18-p115-gpui-color-picker-settings) · [User priorities](USER_PRIORITIES.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
