@@ -12,7 +12,6 @@ use multi_launcher::gui::{
     render_markup_layers,
 };
 use multi_launcher::image_crop::ImageCropRect;
-#[cfg(test)]
 use multi_launcher::image_crop::crop_rgba;
 
 const KEY_PREFIX: &str = "screenshot-editor";
@@ -77,6 +76,21 @@ struct TextDraft {
     color: Color32,
     size: f32,
     _subscription: Subscription,
+}
+
+struct ScreenshotSaveReceipt {
+    mount: MountIdentity,
+    generation: u64,
+    authority: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ScreenshotSaveRequest {
+    receipt: ScreenshotSaveReceipt,
+    source: std::sync::Arc<image::RgbaImage>,
+    layers: Vec<MarkupLayer>,
+    crop_selection: Option<Rect>,
+    default_path: std::path::PathBuf,
+    auto_save: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,10 +181,15 @@ impl ImageTransform {
 pub(super) struct ScreenshotEditor {
     open: bool,
     mount: MountIdentity,
-    source: image::RgbaImage,
+    source: std::sync::Arc<image::RgbaImage>,
     image: Arc<RenderImage>,
     image_width: u32,
     image_height: u32,
+    default_output_path: std::path::PathBuf,
+    auto_save: bool,
+    save_generation: u64,
+    save_pending: bool,
+    save_authority: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     history: MarkupHistory,
     active_markup: Option<ActiveMarkup>,
     active_crop: Option<ActiveCrop>,
@@ -206,6 +225,8 @@ impl ScreenshotEditor {
         image: Arc<RenderImage>,
         image_width: u32,
         image_height: u32,
+        default_output_path: std::path::PathBuf,
+        auto_save: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let zoom_slider = cx.new(|_| {
@@ -274,10 +295,15 @@ impl ScreenshotEditor {
         Self {
             open: true,
             mount,
-            source,
+            source: std::sync::Arc::new(source),
             image,
             image_width,
             image_height,
+            default_output_path,
+            auto_save,
+            save_generation: 0,
+            save_pending: false,
+            save_authority: None,
             history: MarkupHistory::default(),
             active_markup: None,
             active_crop: None,
@@ -317,6 +343,57 @@ impl ScreenshotEditor {
 
     pub(super) fn focus_resize_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.resize.focus(window, cx);
+    }
+
+    fn begin_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ScreenshotSaveRequest> {
+        if !self.open || self.save_pending || !self.commit_text_draft(window, cx) {
+            return None;
+        }
+        let generation = self.save_generation.checked_add(1)?;
+        let authority = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.save_generation = generation;
+        self.save_pending = true;
+        self.save_authority = Some(std::sync::Arc::clone(&authority));
+        let request = ScreenshotSaveRequest {
+            receipt: ScreenshotSaveReceipt {
+                mount: self.mount,
+                generation,
+                authority,
+            },
+            source: std::sync::Arc::clone(&self.source),
+            layers: self.history.layers().to_vec(),
+            crop_selection: self.crop_selection,
+            default_path: self.default_output_path.clone(),
+            auto_save: self.auto_save,
+        };
+        cx.notify();
+        Some(request)
+    }
+
+    fn finish_save(&mut self, generation: u64) -> bool {
+        if !self.open || !self.save_pending || self.save_generation != generation {
+            return false;
+        }
+        if let Some(authority) = self.save_authority.take() {
+            authority.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.save_pending = false;
+        true
+    }
+
+    fn retire(&mut self) {
+        self.open = false;
+        self.active_markup = None;
+        self.text_draft = None;
+        self.active_crop = None;
+        if let Some(authority) = self.save_authority.take() {
+            authority.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.save_pending = false;
     }
 
     fn selected_color(&self) -> Color32 {
@@ -915,7 +992,6 @@ fn image_crop_rect(selection: Rect, image_width: u32, image_height: u32) -> Opti
     })
 }
 
-#[cfg(test)]
 fn compose_and_crop(
     source: &image::RgbaImage,
     layers: &[MarkupLayer],
@@ -928,6 +1004,80 @@ fn compose_and_crop(
     let rect = image_crop_rect(selection, composed.width(), composed.height())
         .ok_or_else(|| "the selected screenshot crop is empty".to_owned())?;
     crop_rgba(&composed, rect).map_err(|error| error.to_string())
+}
+
+fn default_screenshot_output_path(
+    directory: &std::path::Path,
+    timestamp: &str,
+) -> std::path::PathBuf {
+    directory.join(format!("multi_launcher_{timestamp}.png"))
+}
+
+fn normalize_screenshot_png_path(
+    mut path: std::path::PathBuf,
+) -> Result<std::path::PathBuf, String> {
+    if path.file_name().is_none() {
+        return Err("Choose a file name for the PNG screenshot.".to_owned());
+    }
+    match path.extension().and_then(|extension| extension.to_str()) {
+        None => {
+            path.set_extension("png");
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("png") => {}
+        Some(_) => return Err("Screenshot Editor saves PNG files only.".to_owned()),
+    }
+    Ok(path)
+}
+
+fn screenshot_save_destination(
+    auto_save: bool,
+    default_path: std::path::PathBuf,
+    selected_path: Option<std::path::PathBuf>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = (if auto_save {
+        Some(default_path)
+    } else {
+        selected_path
+    }) else {
+        return Ok(None);
+    };
+    normalize_screenshot_png_path(path).map(Some)
+}
+
+fn save_receipt_is_current(
+    editor_open: bool,
+    editor_mount: MountIdentity,
+    receipt_mount: MountIdentity,
+    host_mount_current: bool,
+    save_pending: bool,
+    save_generation: u64,
+    receipt_generation: u64,
+    admission_open: bool,
+    authority_current: bool,
+) -> bool {
+    editor_open
+        && editor_mount == receipt_mount
+        && host_mount_current
+        && save_pending
+        && save_generation == receipt_generation
+        && admission_open
+        && authority_current
+}
+
+fn publish_screenshot_png(
+    image: image::RgbaImage,
+    path: &std::path::Path,
+    is_current: impl Fn() -> bool,
+) -> Result<(), String> {
+    if !is_current() {
+        return Err("Screenshot save was superseded.".to_owned());
+    }
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| format!("Could not encode PNG screenshot: {error}"))?;
+    multi_launcher::common::atomic_file::save_atomic_if(path, encoded.get_ref(), is_current)
+        .map_err(|error| format!("Could not publish PNG screenshot: {error}"))
 }
 
 fn paint_line(window: &mut Window, from: (f32, f32), to: (f32, f32), thickness: f32, color: Hsla) {
@@ -1158,10 +1308,22 @@ impl RootWindow {
                 generation: id,
                 session_epoch: id,
             };
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+            let default_output_path =
+                default_screenshot_output_path(&self.screenshot_output_dir, &timestamp);
             let image = render_shared_preview(&captured, &[])
                 .map_err(|_| "the captured screenshot pixels could not be converted for GPUI")?;
             let editor = cx.new(|cx| {
-                ScreenshotEditor::new(mount, captured, image, image_width, image_height, cx)
+                ScreenshotEditor::new(
+                    mount,
+                    captured,
+                    image,
+                    image_width,
+                    image_height,
+                    default_output_path,
+                    self.screenshot_auto_save,
+                    cx,
+                )
             });
 
             self.screenshot_editor_sequence = id;
@@ -1192,11 +1354,7 @@ impl RootWindow {
         }
 
         let image = Arc::clone(&editor.read(cx).image);
-        editor.update(cx, |editor, _| {
-            editor.open = false;
-            editor.active_markup = None;
-            editor.text_draft = None;
-        });
+        editor.update(cx, |editor, _| editor.retire());
         cx.drop_image(image, Some(window));
         self.screenshot_editors.remove(&id);
         self.floating_workspace.retire(key);
@@ -1204,6 +1362,272 @@ impl RootWindow {
             panel_stack::retire(&mut self.panel_stack, Panel::ScreenshotEditor);
         }
         cx.notify();
+    }
+
+    fn screenshot_save_receipt_is_current(
+        &self,
+        id: u64,
+        receipt: &ScreenshotSaveReceipt,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.screenshot_editors.get(&id) else {
+            return false;
+        };
+        let editor = editor.read(cx);
+        save_receipt_is_current(
+            editor.open,
+            editor.mount,
+            receipt.mount,
+            self.floating_workspace_mount_is_current(
+                FloatingWindowKey::ScreenshotEditor(id),
+                receipt.mount,
+                cx,
+            ),
+            editor.save_pending,
+            editor.save_generation,
+            receipt.generation,
+            !self.restart_admission.is_fenced(),
+            receipt.authority.load(std::sync::atomic::Ordering::Acquire),
+        ) && self
+            .root_window
+            .is_some_and(|root| root.window_id() == window.window_handle().window_id())
+    }
+
+    fn begin_screenshot_save(
+        &mut self,
+        id: u64,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = FloatingWindowKey::ScreenshotEditor(id);
+        let Some(editor) = self.screenshot_editors.get(&id).cloned() else {
+            return;
+        };
+        let Some(native) = self.native_window else {
+            return;
+        };
+        if self.restart_admission.is_fenced()
+            || !editor.read(cx).floating_mount_is_current(mount)
+            || !self.floating_workspace_mount_is_current(key, mount, cx)
+            || self
+                .root_window
+                .is_none_or(|root| root.window_id() != window.window_handle().window_id())
+            || !window.is_window_active()
+            || !native_window_is_valid(native)
+            || current_foreground_identity() != Some(native.identity)
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let Some(request) = editor.update(cx, |editor, cx| editor.begin_save(window, cx)) else {
+            drop(permit);
+            return;
+        };
+
+        if request.auto_save {
+            let path = request.default_path.clone();
+            self.start_screenshot_png_write(id, request, path, permit, window, cx);
+            return;
+        }
+
+        let suggested_name = request
+            .default_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("screenshot.png")
+            .to_owned();
+        let picker = rfd::FileDialog::new()
+            .set_parent(&*window)
+            .add_filter("PNG", &["png"])
+            .set_file_name(&suggested_name);
+        let authority = std::sync::Arc::clone(&request.receipt.authority);
+        let admission = std::sync::Arc::clone(&self.restart_admission);
+        let picker_task = cx.background_executor().spawn(async move {
+            (authority.load(std::sync::atomic::Ordering::Acquire)
+                && !admission.is_fenced()
+                && native_window_is_valid(native)
+                && current_foreground_identity() == Some(native.identity))
+            .then(|| picker.save_file())
+            .flatten()
+        });
+        let root = cx.entity().downgrade();
+        let root_window = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let selected = picker_task.await;
+            let Some(root) = root.upgrade() else {
+                drop(permit);
+                return;
+            };
+            let _ = root_window.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.finish_screenshot_picker(
+                        id,
+                        request,
+                        selected,
+                        permit,
+                        root_window,
+                        window,
+                        cx,
+                    );
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_screenshot_picker(
+        &mut self,
+        id: u64,
+        request: ScreenshotSaveRequest,
+        selected: Option<std::path::PathBuf>,
+        permit: crate::gpui_restart::EffectPermit,
+        root_window: AnyWindowHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if root_window.window_id() != window.window_handle().window_id()
+            || !self.screenshot_save_receipt_is_current(id, &request.receipt, window, cx)
+        {
+            return;
+        }
+        let path = match screenshot_save_destination(
+            request.auto_save,
+            request.default_path.clone(),
+            selected,
+        ) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                self.finish_screenshot_save_state(id, &request.receipt, window, cx);
+                drop(permit);
+                return;
+            }
+            Err(error) => {
+                let default_path = request.default_path.clone();
+                self.complete_screenshot_save(
+                    id,
+                    request.receipt,
+                    default_path,
+                    Err(error),
+                    permit,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        self.start_screenshot_png_write(id, request, path, permit, window, cx);
+    }
+
+    fn start_screenshot_png_write(
+        &mut self,
+        id: u64,
+        request: ScreenshotSaveRequest,
+        path: std::path::PathBuf,
+        permit: crate::gpui_restart::EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.screenshot_save_receipt_is_current(id, &request.receipt, window, cx) {
+            return;
+        }
+        let ScreenshotSaveRequest {
+            receipt,
+            source,
+            layers,
+            crop_selection,
+            ..
+        } = request;
+        let authority = std::sync::Arc::clone(&receipt.authority);
+        let admission = std::sync::Arc::clone(&self.restart_admission);
+        let saved_path = path.clone();
+        let write_task = cx.background_executor().spawn(async move {
+            let is_current =
+                || authority.load(std::sync::atomic::Ordering::Acquire) && !admission.is_fenced();
+            if !is_current() {
+                return Err("Screenshot save was superseded.".to_owned());
+            }
+            let output = compose_and_crop(&source, &layers, crop_selection)?;
+            publish_screenshot_png(output, &path, is_current)
+        });
+        let root = cx.entity().downgrade();
+        let root_window = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let result = write_task.await;
+            let Some(root) = root.upgrade() else {
+                drop(permit);
+                return;
+            };
+            let _ = root_window.update(cx, |_, window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.complete_screenshot_save(
+                        id, receipt, saved_path, result, permit, window, cx,
+                    );
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_screenshot_save_state(
+        &mut self,
+        id: u64,
+        receipt: &ScreenshotSaveReceipt,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.screenshot_save_receipt_is_current(id, receipt, window, cx) {
+            return;
+        }
+        if let Some(editor) = self.screenshot_editors.get(&id) {
+            editor.update(cx, |editor, _| {
+                editor.finish_save(receipt.generation);
+            });
+        }
+        cx.notify();
+    }
+
+    fn complete_screenshot_save(
+        &mut self,
+        id: u64,
+        receipt: ScreenshotSaveReceipt,
+        saved_path: std::path::PathBuf,
+        result: Result<(), String>,
+        permit: crate::gpui_restart::EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.screenshot_save_receipt_is_current(id, &receipt, window, cx) {
+            drop(permit);
+            return;
+        }
+        let (message, is_error) = match result {
+            Ok(()) => (format!("Saved screenshot {}", saved_path.display()), false),
+            Err(error) => (format!("Failed to save screenshot: {error}"), true),
+        };
+        self.finish_screenshot_save_state(id, &receipt, window, cx);
+        let preferences = &self.external_launch_preferences;
+        if preferences.enable_toasts && (!is_error || preferences.show_error_toasts) {
+            self.external_notification(
+                id,
+                receipt.generation as usize,
+                message,
+                is_error,
+                preferences.toast_duration,
+                window,
+                cx,
+            );
+        } else {
+            multi_launcher::toast_log::append_toast_log(&message);
+        }
+        cx.notify();
+        drop(permit);
     }
 }
 
@@ -1242,6 +1666,7 @@ pub(super) fn render_frames(
                 gesture_active,
                 can_undo,
                 can_redo,
+                save_pending,
                 open,
             ) = {
                 let editor = editor.read(cx);
@@ -1273,6 +1698,7 @@ pub(super) fn render_frames(
                     editor.active_markup.is_some() || editor.active_crop.is_some(),
                     !editor.history.layers().is_empty(),
                     editor.history.can_redo(),
+                    editor.save_pending,
                     editor.open,
                 )
             };
@@ -1322,6 +1748,7 @@ pub(super) fn render_frames(
                     gesture_active,
                     can_undo,
                     can_redo,
+                    save_pending,
                     fitted,
                     movement,
                     resize_capture,
@@ -1363,6 +1790,7 @@ struct AttachedFrame {
     gesture_active: bool,
     can_undo: bool,
     can_redo: bool,
+    save_pending: bool,
     fitted: floating_workspace::FittedFloatingRect,
     movement: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
@@ -1501,6 +1929,7 @@ impl AttachedFrame {
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let id = self.id;
+        let mount = self.mount;
         let editor = self.editor.clone();
         let undo_editor = editor.clone();
         let redo_editor = editor.clone();
@@ -1589,6 +2018,20 @@ impl AttachedFrame {
             .items_center()
             .gap_2()
             .p_2()
+            .child(
+                Button::new(format!("{KEY_PREFIX}-{id}-save"))
+                    .label(if self.save_pending {
+                        "Saving…"
+                    } else {
+                        "Save"
+                    })
+                    .accessibility_label("Save Screenshot as PNG")
+                    .disabled(self.save_pending)
+                    .tab_stop(!self.save_pending)
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.begin_screenshot_save(id, mount, window, cx);
+                    })),
+            )
             .child(self.tool_button(ActiveTool::Pen, "Pen", cx))
             .child(self.tool_button(ActiveTool::Arrow, "Arrow", cx))
             .child(self.tool_button(ActiveTool::Rectangle, "Rect", cx))
@@ -2009,11 +2452,12 @@ impl AttachedFrame {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS, Pos2, Rect,
-        bgra_for_render_image, compose_and_crop, crop_selection_from_drag,
-        dimensions_are_admissible, image_crop_rect, point, px, redaction_operation_from_drag,
-        retained_dimensions_are_admissible, size, stock_text_selection, stock_text_value,
-        text_draft_layout,
+        Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS, MountIdentity, Pos2,
+        Rect, bgra_for_render_image, compose_and_crop, crop_selection_from_drag,
+        default_screenshot_output_path, dimensions_are_admissible, image_crop_rect, point,
+        publish_screenshot_png, px, redaction_operation_from_drag,
+        retained_dimensions_are_admissible, save_receipt_is_current, screenshot_save_destination,
+        size, stock_text_selection, stock_text_value, text_draft_layout,
     };
     use eframe::egui::Color32;
     use gpui_kit::RenderImage;
@@ -2161,6 +2605,119 @@ mod tests {
         assert_eq!(output.get_pixel(1, 1).0, [2, 1, 17, 255]);
         assert_eq!(source.dimensions(), (3, 2));
         assert_eq!(source.get_pixel(1, 0).0, [1, 0, 17, 255]);
+    }
+
+    #[test]
+    fn screenshot_save_uses_stock_filename_policy_and_cancel_has_no_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let screenshot_directory = directory.path().join("Screenshots");
+        let default = default_screenshot_output_path(&screenshot_directory, "20261203_123456");
+        assert_eq!(
+            default,
+            screenshot_directory.join("multi_launcher_20261203_123456.png")
+        );
+        assert_eq!(
+            screenshot_save_destination(false, default.clone(), None).unwrap(),
+            None,
+            "canceling the PNG picker must not choose a file destination"
+        );
+        assert!(!default.exists());
+        assert_eq!(
+            screenshot_save_destination(true, default.clone(), None).unwrap(),
+            Some(default)
+        );
+        assert_eq!(
+            screenshot_save_destination(
+                false,
+                std::path::PathBuf::from("unused.png"),
+                Some(std::path::PathBuf::from("chosen")),
+            )
+            .unwrap(),
+            Some(std::path::PathBuf::from("chosen.png"))
+        );
+    }
+
+    #[test]
+    fn screenshot_save_receipt_rejects_closed_replaced_or_fenced_operations() {
+        let mount = MountIdentity {
+            generation: 4,
+            session_epoch: 9,
+        };
+        let other_mount = MountIdentity {
+            generation: 5,
+            session_epoch: 10,
+        };
+        let current = || save_receipt_is_current(true, mount, mount, true, true, 7, 7, true, true);
+        assert!(current());
+        assert!(!save_receipt_is_current(
+            false, mount, mount, true, true, 7, 7, true, true
+        ));
+        assert!(!save_receipt_is_current(
+            true,
+            other_mount,
+            mount,
+            true,
+            true,
+            7,
+            7,
+            true,
+            true
+        ));
+        assert!(!save_receipt_is_current(
+            true, mount, mount, false, true, 7, 7, true, true
+        ));
+        assert!(!save_receipt_is_current(
+            true, mount, mount, true, false, 7, 7, true, true
+        ));
+        assert!(!save_receipt_is_current(
+            true, mount, mount, true, true, 8, 7, true, true
+        ));
+        assert!(!save_receipt_is_current(
+            true, mount, mount, true, true, 7, 7, false, true
+        ));
+        assert!(!save_receipt_is_current(
+            true, mount, mount, true, true, 7, 7, true, false
+        ));
+    }
+
+    #[test]
+    fn screenshot_save_publishes_composed_then_cropped_rgba_pixels_as_png() {
+        let source =
+            image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 17, 255]));
+        let operation = redaction_operation_from_drag(
+            Pos2::new(1.0, 0.0),
+            Pos2::new(2.0, 1.0),
+            3,
+            2,
+            RedactionEffect::solid([255, 0, 0]),
+        )
+        .unwrap();
+        let selection = Rect::from_two_pos(Pos2::new(1.0, 0.0), Pos2::new(3.0, 2.0));
+        let output = compose_and_crop(
+            &source,
+            &[MarkupLayer::Redaction(operation)],
+            Some(selection),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("edited.png");
+
+        publish_screenshot_png(output, &path, || true).unwrap();
+        let reopened = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(reopened.dimensions(), (2, 2));
+        assert_eq!(reopened.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(reopened.get_pixel(1, 1).0, [2, 1, 17, 255]);
+        assert_eq!(source.get_pixel(1, 0).0, [1, 0, 17, 255]);
+    }
+
+    #[test]
+    fn stale_screenshot_png_publication_creates_no_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stale.png");
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+
+        assert!(publish_screenshot_png(image, &path, || false).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

@@ -3430,3 +3430,7 @@ The retained Kit input follows a source-pixel anchor and captures the current co
 ### G18 P1.13 Screenshot viewport and crop
 
 The editor uses stock source-pixel zoom from 0.1× to 4×, scrolls the canvas on both axes under fixed controls, and maps all editing through one transform. Secondary drag retains a non-destructive source-pixel selection, with clipped integer output dimensions. A focused composition fixture verifies that output is cropped after applying markup. The file and clipboard delivery entry points remain open. Luna Max implemented the source; the grouped build passed without corrective compilation or escalation. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-viewport-and-crop)
+
+### G18 P1.13 Screenshot explicit PNG Save
+
+Save chooses the configured timestamped path or an owned PNG picker with cancellation. The worker snapshots the image, layers and crop, composes before applying the exact source-pixel crop, and uses the shared atomic writer. Closed, replaced and restart-fenced operations lose publication authority. Stock Windows Save and picker cancellation passed. GPUI output and authority have focused evidence and still need native replay. Luna Max implemented the Save flow and corrected one compiler error. The parent seeded the existing settings. No escalation was needed and weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-explicit-png-save)

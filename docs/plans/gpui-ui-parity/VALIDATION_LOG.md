@@ -1356,3 +1356,9 @@ The matched owned Windows launcher and capture verified source-positioned entry,
 Locked single-job `fast-dev` Nextest run `9e242824-960f-44c0-a7c8-5a7f7829d8af` passed 41 tests with 969 skipped. Compilation took 2m 01s and tests took 3.342s. Focused cases checked the source-coordinate round trip after zoom/scroll, clipped and truncated crop bounds, and exact output dimensions and pixels after composing markup and then cropping.
 
 The stock editor displayed 2.030× with fixed controls. Candidate `73E3B025678ED81E8F8FD22CDBF35F800BCFB58DD3FF5C5E8FCC966D23AFD703` reached the GPUI exact Search capture by keyboard. The guard reported a foreign window covering the target. The owned fixture exited 0 and emitted no PNGs. Windows replay of GPUI zoom, scrolling, and secondary crop is pending. [Stock reference](evidence/visual/screenshot/README.md)
+
+## G18 P1.13 Screenshot explicit PNG Save
+
+Locked single-job `fast-dev` Nextest run `89901790-a845-4c79-b453-4638421f03c0` passed all 45 tests with 969 skipped. The final build took 1m 59s and tests took 3.745s. The focused PNG round-trip verifies exact cropped RGBA after composition. Other cases cover configured filename policy, cancelled destination, stale authorizations and output suppression. One picker error callback signature was corrected before this run.
+
+Stock Windows replay verified one configured-directory 1530 × 944 PNG with the generated name and a separate Save As cancellation that emitted zero PNGs. GPUI native replay remains under the existing foreign-window coverage gate. [Stock fixture](evidence/visual/screenshot/README.md) · [Native gate](BLOCKERS.md)
