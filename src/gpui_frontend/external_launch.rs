@@ -493,6 +493,61 @@ fn checked_association_with(
     launch(&command.target)
 }
 
+/// An exact stock Folder row and its typed literal association destination.
+#[derive(Clone, Debug)]
+pub(super) struct GuardedFolder {
+    row: Action,
+    command: ExternalCommand,
+    store_path: String,
+}
+
+impl GuardedFolder {
+    pub(super) fn prepare(store_path: &str, row: Action) -> anyhow::Result<Self> {
+        let Some((AssociationKind::Folder, command)) = provider_association_by_name("folders", &row) else {
+            anyhow::bail!("Invalid saved Folder target");
+        };
+        checked_association_with(
+            AssociationKind::Folder, &row, &command, store_path, "", |_| Ok(()),
+        )?;
+        Ok(Self { row, command, store_path: store_path.to_owned() })
+    }
+
+    pub(super) fn run(&self, guard: &OmniGuard, canonical: impl Fn() -> bool) -> anyhow::Result<()> {
+        checked_folder_effect_with(
+            &self.row, &self.command, &self.store_path,
+            || guard.current(), canonical, || guard.effect_current(),
+            |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
+        )
+    }
+}
+
+fn checked_folder_effect_with(
+    row: &Action,
+    command: &ExternalCommand,
+    store_path: &str,
+    current: impl Fn() -> bool,
+    canonical: impl Fn() -> bool,
+    claim: impl Fn() -> bool,
+    launch: impl FnOnce(&str, &mut dyn FnMut() -> bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(current(), "Saved Folder launch is no longer current");
+    checked_association_with(AssociationKind::Folder, row, command, store_path, "", |target| {
+        let mut refused = false;
+        // Called by the platform association immediately before opening the literal path.
+        let result = launch(target, &mut || {
+            let admitted = current()
+                && canonical()
+                && multi_launcher::plugins::folders::folder_search_result_is_current(store_path, row).unwrap_or(false)
+                && std::path::Path::new(target).is_dir()
+                && claim();
+            refused |= !admitted;
+            admitted
+        });
+        anyhow::ensure!(!refused, "Saved Folder launch is no longer current");
+        result
+    })
+}
+
 fn checked_document_association_with(
     action: &Action,
     command: &ExternalCommand,
@@ -1057,17 +1112,18 @@ impl ExternalCommandHost for OmniHost<'_> {
                     multi_launcher::actions::tempfiles::CreateAndOpenOutcome::Published { reason, .. } => anyhow::bail!("Could not open temporary file: {reason:?}"),
                 }
             }
-            OmniTarget::Folder | OmniTarget::Bookmark => {
-                let kind = if matches!(self.target, OmniTarget::Folder) { AssociationKind::Folder } else { AssociationKind::Bookmark };
-                checked_association_with(kind, action, command, multi_launcher::plugins::folders::FOLDERS_FILE,
-                    multi_launcher::plugins::bookmarks::BOOKMARKS_FILE,
+            OmniTarget::Folder => checked_folder_effect_with(
+                action, command, multi_launcher::plugins::folders::FOLDERS_FILE,
+                current, || true, || self.guard.effect_current(),
+                |target, verify| multi_launcher::actions::exec::launch_association_if_current(target, verify),
+            ),
+            OmniTarget::Bookmark => {
+                let path = multi_launcher::plugins::bookmarks::BOOKMARKS_FILE;
+                checked_association_with(AssociationKind::Bookmark, action, command, "", path,
                     |target| multi_launcher::actions::exec::launch_association_if_current(target, || {
-                        current() && match kind {
-                            AssociationKind::Folder => multi_launcher::plugins::folders::folder_search_result_is_current(multi_launcher::plugins::folders::FOLDERS_FILE, action).unwrap_or(false)
-                                && std::path::Path::new(target).is_dir(),
-                            AssociationKind::Bookmark => multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(multi_launcher::plugins::bookmarks::BOOKMARKS_FILE, action).unwrap_or(false),
-                            _ => false,
-                        } && self.guard.effect_current()
+                        current()
+                            && multi_launcher::plugins::bookmarks::bookmark_search_result_is_current(path, action).unwrap_or(false)
+                            && self.guard.effect_current()
                     }))
             }
             OmniTarget::Indexed(authority) => checked_indexed_effect(action, authority, current, || self.guard.effect_current()),
@@ -3790,6 +3846,52 @@ mod tests {
             assert!(provider_association(&origin, &modified).is_none());
             assert!(provider_association(&LauncherResultOrigin::Saved, &action).is_none());
         }
+    }
+
+    #[test]
+    fn guarded_folder_rechecks_lease_canonical_source_and_exact_row_at_effect() {
+        use super::{EffectGate, GuardedFolder, checked_folder_effect_with};
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("folders.json");
+        let target = directory.path().join("Owned Folder");
+        std::fs::create_dir(&target).unwrap();
+        let literal = target.to_str().unwrap();
+        let write = |label: &str| {
+            std::fs::write(&store, serde_json::json!([{ "label": label, "path": literal }]).to_string()).unwrap();
+        };
+        let row = Action { label: "Owned Folder".into(), desc: literal.into(), action: literal.into(), args: None };
+        write(&row.label);
+        let prepared = GuardedFolder::prepare(store.to_str().unwrap(), row).unwrap();
+        let attempts = Cell::new(0);
+
+        for revoke in ["lease", "macro", "folder", "none"] {
+            write(&prepared.row.label);
+            let live = Cell::new(true);
+            let canonical = Cell::new(true);
+            let gate = EffectGate::default();
+            let result = checked_folder_effect_with(
+                &prepared.row, &prepared.command, &prepared.store_path,
+                || live.get(), || canonical.get(), || gate.claim(|| live.get()),
+                |target, verify| {
+                    assert_eq!(target, literal);
+                    match revoke {
+                        "lease" => { live.set(false); gate.revoke_pending(); }
+                        "macro" => canonical.set(false),
+                        "folder" => write("Changed label"),
+                        _ => (),
+                    }
+                    anyhow::ensure!(verify(), "refused before shell effect");
+                    attempts.set(attempts.get() + 1);
+                    anyhow::bail!("fake ShellExecute failure")
+                },
+            );
+            let error = result.unwrap_err().to_string();
+            assert_eq!(gate.is_entered(), revoke == "none");
+            assert_eq!(error, if revoke == "none" { "fake ShellExecute failure" } else { "Saved Folder launch is no longer current" });
+        }
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]

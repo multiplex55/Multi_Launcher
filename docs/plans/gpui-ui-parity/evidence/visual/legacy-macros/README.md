@@ -35,3 +35,11 @@ The Settings file lost `MacroDialog` and both macro files kept SHA-256 `560371B5
 Artifact `55A6EA554E712DB7304CE820D3B0C5E0F03A73494226EC89EFAACC61FBA698F8` showed the named list in stock saved order and narrowed the query to the witness. Selecting the exact inert row acknowledged two steps in order and reported **Macro completed · 2 steps**. The logs recorded about 44 ms between the acknowledgements with a stored 30 ms delay. The file matched the stock SHA-256 `C0B2D63E0AB2FE4446931A903E1B696896B832FEFFCD2B6EAA7DC6CAFAAE5E62`, and the process exited 0. [List](gpui/named-inert-before.jpg) · [Filtered](gpui/named-filter.jpg) · [Completed](gpui/named-inert-after.jpg)
 
 A distinct profile placed an unsupported dialog step after a permitted informational step. GPUI refused the plan at step 2. The log had zero step acknowledgements, and no dialog opened. The file stayed at SHA-256 `8AF3C59E38DE45EF7D50838FADC1ABFF7FCE30F2FF6B376B84A912829CE6B5FC`, and the process exited 0. The current runner accepts only the inert informational action. Ordinary effectful steps remain open. [Refused plan](gpui/named-refusal.jpg)
+
+## Stock named saved Folder step
+
+A disposable stock profile selected a named macro with one inert status step, a stored 30 ms delay and the exact saved **Owned folder replay** row. The log recorded both steps in order and Explorer opened the unique empty fixture directory. Its window address matched the saved literal path. The fixture exited 0, and the macro and folder stores kept SHA-256 `4CCD117C1014C84539111216B42295CD3EB6C92957019CB0DF09EF41A602FECC` and `1BD09DA01C21881171C9B30FE18BFC3AFE3C038CA7BCF6220723A0D548E24711`. [Named result](egui/named-folder-before.jpg) · [Owned Explorer destination](egui/named-folder-destination.jpg)
+
+## GPUI checked final saved Folder
+
+Artifact `4B5312859932FD99DB7200CA7BF7E0149CCC6E5A89FAA2E1F482E772B841427E` ran the same ordered fixture. It acknowledged the inert step then the checked saved Folder step. A new Explorer window opened at the exact saved address, and GPUI reported **Macro completed · 2 steps**. The original Explorer windows stayed open. The disposable process exited 0, and both canonical files matched the stock bytes. [Named result](gpui/named-folder-before.jpg) · [Completion](gpui/named-folder-completed.jpg) · [Owned Explorer destination](gpui/named-folder-destination.jpg)

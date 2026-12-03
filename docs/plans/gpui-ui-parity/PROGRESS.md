@@ -284,3 +284,5 @@ G19 now has retained Mouse Click authoring and checked Legacy Macros toolbar unp
 G19 Legacy Macros now shows stock named Search results and supports checked ordered execution for the inert informational action. Native replay verified successful completion and whole-plan refusal. Ordinary effectful steps remain open. [Checkpoint](CHECKPOINTS.md#g19-checked-named-legacy-macros-search)
 
 G19 MkMacro Action Editor now carries step annotations and error policy through retained hosts. Windows verified stock-identical Save and independent Text and Comment selection, typing, Undo and Cancel. MkMacro remains Stage 2. [Checkpoint](CHECKPOINTS.md#g19-retained-mkmacro-annotations-and-error-policy)
+
+G19 named Legacy Macros can now open the exact saved Folder as a checked final effect. Matched Windows replay confirmed the disposable Explorer address and unchanged canonical stores. Legacy Macros remains Stage 2 pending broader execution. [Checkpoint](CHECKPOINTS.md#g19-checked-named-final-folder-step)
