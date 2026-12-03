@@ -12,6 +12,8 @@ The attached window layer, native host round trips, adoption across applicable t
 
 ### Working host inventory
 
+The required Notes, Calculation Pad and third-tool coexistence scenario now has Windows evidence. Note, Pad and Hash overlapped and moved or resized independently, Search and Dashboard switched underneath them, and Pad Pop Out/Dock preserved its open draft while both other tools stayed attached. Reopening the same note reused its dirty draft while a different note kept its own session. Broader workspace and the four physical P0 checks remain open. [Workspace replay](evidence/visual/floating-workspace/README.md#notes-calculation-pad-and-hash)
+
 This is the source baseline for the rollout. Confirm each host’s child dialogs, supported transitions and native behavior as it is adopted.
 
 | Surface | egui source behavior | Current GPUI and open windowing evidence |
