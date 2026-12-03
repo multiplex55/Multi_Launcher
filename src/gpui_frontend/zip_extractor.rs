@@ -6,13 +6,18 @@ use super::*;
 use super::utility_host::ColdUtilityOrigin;
 use gpui_kit::EntityInputHandler;
 use multi_launcher::archive::{ArchiveCatalog, ArchiveEntryId, EntryKind, SelectionTarget};
-use multi_launcher::archive::extract::{ArchiveExtractSession, ExtractRevision, ExtractSnapshot, suggested_extract_destination};
+use multi_launcher::archive::extract::{
+    ArchiveExtractSession, ExtractAcknowledgement, ExtractPreviewId, ExtractRevision, ExtractSnapshot,
+    suggested_extract_destination,
+};
 use multi_launcher::commands::ZipExtractorCommand;
 use multi_launcher::plugin::Plugin;
+use std::time::Instant;
 
 pub(super) const WAIT: &str = "Wait for ZIP Extractor to finish.";
 const MAX_DESTINATION_BYTES: usize = 128 * 1024;
 const MAX_FILTER_BYTES: usize = 1024;
+const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(120);
 
 pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -104,7 +109,9 @@ pub(super) struct ZipExtractorView {
     session: ArchiveExtractSession,
     permit: Option<EffectPermit>,
     source: Option<PathBuf>,
+    suggestion_source: Option<PathBuf>,
     destination: Option<PathBuf>,
+    acknowledged: Option<ExtractAcknowledgement>,
     inputs: Inputs,
     input_host: WindowId,
     prepared: Option<PreparedInputs>,
@@ -131,7 +138,8 @@ impl ZipExtractorView {
         let mut view = Self {
             open: true, root, native, popout: false, rehosting: false, presentation_error: None, geometry_error: None,
             mount, admission, host, visibility, owner, session: ArchiveExtractSession::new(profile),
-            permit: None, source: None, destination: None, inputs: new_inputs(window, cx, "".into(), "".into()),
+            permit: None, source: None, suggestion_source: None, destination: None, acknowledged: None,
+            inputs: new_inputs(window, cx, "".into(), "".into()),
             input_host: host.window_id(), prepared: None, subscriptions: Vec::new(), focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(), picker: None, picker_attempt: 0, sort_by_name: false,
             rows: CatalogRows::default(), selected_rows: None, catalog_scroll: Default::default(),
@@ -218,6 +226,7 @@ impl ZipExtractorView {
         self.owner.retire();
         self.open = false;
         self.finish_rehost(false);
+        self.acknowledged = None;
         self.session.close();
         self.rows = CatalogRows::default();
         self.selected_rows = None;
@@ -293,7 +302,7 @@ impl ZipExtractorView {
     fn set_destination(&mut self, path: Option<PathBuf>) {
         if self.destination == path { return; }
         match self.session.set_destination(path.clone()) {
-            Ok(()) => { self.destination = path; self.message = None; }
+            Ok(()) => { self.destination = path; self.acknowledged = None; self.message = None; }
             Err(message) => self.message = Some(message.to_owned()),
         }
     }
@@ -309,7 +318,8 @@ impl ZipExtractorView {
         match self.session.open(path.clone()) {
             Ok(()) => {
                 self.message = None;
-                if self.source.as_ref() != Some(&path) {
+                self.acknowledged = None;
+                if self.suggestion_source.as_ref() != Some(&path) {
                     match suggested_extract_destination(&path) {
                         Ok(destination) => self.replace_destination(Some(destination), window, cx),
                         Err(message) => {
@@ -318,6 +328,7 @@ impl ZipExtractorView {
                         }
                     }
                 }
+                self.suggestion_source = Some(path.clone());
                 self.source = Some(path);
                 self.start_poll(permit, cx);
             }
@@ -329,8 +340,50 @@ impl ZipExtractorView {
     fn begin_preview(&mut self, revision: ExtractRevision, cx: &mut Context<Self>) {
         let Some(permit) = self.admission.admit() else { return; };
         match self.session.preview(revision) {
-            Ok(()) => { self.message = None; self.start_poll(permit, cx); }
+            Ok(()) => {
+                self.acknowledged = None;
+                self.message = None;
+                self.start_poll(permit, cx);
+            }
             Err(message) => self.message = Some(message.to_owned()),
+        }
+        cx.notify();
+    }
+
+    fn set_reviewed(&mut self, preview: ExtractPreviewId, reviewed: bool, cx: &mut Context<Self>) {
+        if self.busy() { return; }
+        if reviewed {
+            match self.session.acknowledge(preview) {
+                Ok(acknowledgement) => { self.acknowledged = Some(acknowledgement); self.message = None; }
+                Err(error) => self.message = Some(error.to_owned()),
+            }
+        } else if self.acknowledged.is_some_and(|acknowledgement| acknowledgement.matches(preview)) {
+            self.acknowledged = None;
+        }
+        cx.notify();
+    }
+
+    fn begin_extract(&mut self, preview: ExtractPreviewId, cx: &mut Context<Self>) {
+        if self.busy() { return; }
+        let Some(acknowledged) = self.acknowledged.filter(|ack| ack.matches(preview)) else { return; };
+        let live_destination = self.inputs.destination.read(cx).value();
+        if !self.destination.as_ref().is_some_and(|path| path.to_string_lossy() == live_destination.as_str()) {
+            self.acknowledged = None;
+            self.message = Some("The destination changed. Build and review a new preview.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(permit) = self.admission.admit() else { return; };
+        self.acknowledged = None;
+        match self.session.confirm(acknowledged) {
+            Ok(()) => {
+                self.source = None;
+                self.rows = CatalogRows::default();
+                self.selected_rows = None;
+                self.message = None;
+                self.start_poll(permit, cx);
+            }
+            Err(error) => self.message = Some(error.to_owned()),
         }
         cx.notify();
     }
@@ -339,22 +392,29 @@ impl ZipExtractorView {
         self.permit = Some(permit);
         let weak = cx.weak_entity();
         let root = self.root.clone();
-        cx.spawn(async move |_, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(32)).await;
-            let active = weak.update(cx, |view, cx| {
-                if view.session.poll() { cx.notify(); }
-                if view.session.busy() { return true; }
-                view.permit = None;
-                false
-            }).unwrap_or(false);
-            if !active {
-                let _ = root.update(cx, |root, cx| {
-                    if root.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return; }
-                    if root.launcher_search_error.as_deref() == Some(WAIT) { root.launcher_search_error = None; }
-                    if root.restart_status.as_deref() == Some(WAIT) { root.restart_status = None; }
-                    cx.notify();
-                });
-                break;
+        cx.spawn(async move |_, cx| {
+            let mut last_refresh = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(32)).await;
+                let active = weak.update(cx, |view, cx| {
+                    let changed = view.session.poll();
+                    let busy = view.session.busy();
+                    if changed || (view.open && busy && last_refresh.elapsed() >= PROGRESS_REFRESH_INTERVAL) {
+                        last_refresh = Instant::now();
+                        cx.notify();
+                    }
+                    if !busy { view.permit = None; }
+                    busy
+                }).unwrap_or(false);
+                if !active {
+                    let _ = root.update(cx, |root, cx| {
+                        if root.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return; }
+                        if root.launcher_search_error.as_deref() == Some(WAIT) { root.launcher_search_error = None; }
+                        if root.restart_status.as_deref() == Some(WAIT) { root.restart_status = None; }
+                        cx.notify();
+                    });
+                    break;
+                }
             }
         }).detach();
     }
@@ -476,7 +536,7 @@ mod tests {
     use multi_launcher::archive::SelectionTarget;
     use multi_launcher::archive::extract::{ArchiveExtractSession, suggested_extract_destination};
     use multi_launcher::platform::app_data::AppDataRoot;
-    use std::{fs, io::Write, thread, time::{Duration, Instant}};
+    use std::{fs, io::Write, path::PathBuf, thread, time::{Duration, Instant}};
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
     fn settle(session: &mut ArchiveExtractSession) {
@@ -488,8 +548,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn zip_extract_facade_previews_selected_physical_entries_without_writing() {
+    fn archive_fixture() -> (tempfile::TempDir, PathBuf) {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("sample.zip");
         let mut zip = ZipWriter::new(fs::File::create(&source).unwrap());
@@ -498,6 +557,12 @@ mod tests {
             zip.write_all(text).unwrap();
         }
         zip.finish().unwrap();
+        (fixture, source)
+    }
+
+    #[test]
+    fn zip_extract_facade_previews_selected_physical_entries_without_writing() {
+        let (fixture, source) = archive_fixture();
         let original = fs::read(&source).unwrap();
         let destination = suggested_extract_destination(&source).unwrap();
         let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
@@ -528,5 +593,51 @@ mod tests {
         session.clear_selection(ready.revision).unwrap();
         assert!(session.snapshot().preview.is_none());
         session.close();
+    }
+
+    #[test]
+    fn zip_extract_confirmation_refuses_superseded_review_and_writes_exact_selection() {
+        let (fixture, source) = archive_fixture();
+        let original = fs::read(&source).unwrap();
+        let destination = suggested_extract_destination(&source).unwrap();
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open(source.clone()).unwrap();
+        session.set_destination(Some(destination.clone())).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot();
+        let alpha = catalog.catalog.as_ref().unwrap().entries()[0].id();
+        session.set_selected(catalog.revision, SelectionTarget::Entry(alpha), false).unwrap();
+        let revision = session.snapshot().revision;
+
+        session.preview(revision).unwrap();
+        settle(&mut session);
+        let first_preview = session.snapshot().preview.unwrap().id;
+        let first_review = session.acknowledge(first_preview).unwrap();
+        assert!(!destination.exists(), "reviewing the preview does not write");
+
+        session.preview(revision).unwrap();
+        settle(&mut session);
+        let current_preview = session.snapshot().preview.unwrap().id;
+        assert_ne!(first_preview, current_preview, "even an unchanged draft gets a new plan");
+        assert!(session.acknowledge(first_preview).is_err());
+        assert!(session.confirm(first_review).is_err());
+        assert!(!session.busy());
+        assert!(!destination.exists(), "a stale confirmation does not start the writer");
+
+        let current_review = session.acknowledge(current_preview).unwrap();
+        assert!(!destination.exists());
+        session.confirm(current_review).unwrap();
+        settle(&mut session);
+        let report = session.snapshot().report.unwrap();
+        assert_eq!(report.status, "Extraction completed");
+        assert_eq!(report.published_count, 1);
+        assert_eq!(report.actual_bytes_written, 4);
+        assert_eq!(report.unstarted_count, 0);
+        assert!(report.created_destination_root && report.failure.is_none() && !report.cleanup_failed);
+        assert_eq!(fs::read(destination.join("nested/beta.txt")).unwrap(), b"beta");
+        assert!(!destination.join("alpha.txt").exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert!(session.confirm(current_review).is_err(), "confirmation cannot be replayed");
     }
 }

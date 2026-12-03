@@ -14,3 +14,7 @@ Same candidate and fixture. [Native retained preview](egui/native-preview.jpg) s
 ## GPUI read-only Extract
 
 December 3, 2026, Windows candidate `1827AB47C8411CCC4B2777824E0BFE108B2F2DC871D0D510ECF68C5A104FE876` from the source batch atop `6371cb0d4`. Owned dark profile at the shared 1516 × 937 attached baseline and same display scale. Exact `zip` Search and native picker loaded the same synthetic archive. [Catalog](gpui/extract-catalog.jpg) shows both entries and the proposed destination. [Attached preview](gpui/extract-preview.jpg) and [native preview](gpui/native-preview.jpg) show the full plan with both selected entries while the catalog is filtered to beta. GPUI preview is read-only in this checkpoint. [Validation](../../../VALIDATION_LOG.md#g10-p204-gpui-zip-extract-preview)
+
+## GPUI confirmation and completed output
+
+December 3, 2026, dark disposable Windows profile, candidate `87560C7D1A090EE97CF634C741FE46D97E601EE8630FEB84735233616A194E5D` atop `c3484b6e4`. The [native reviewed preview](gpui/checked-native-preview.jpg) shows the same vacant destination and two-file plan after Pop Out with confirmation enabled. The [attached completed report](gpui/extract-completed.jpg) shows two files and nine actual bytes retained after Dock at the 1516 × 937 launcher baseline. Exact byte verification and the collision replay are recorded in [Validation](../../../VALIDATION_LOG.md#g10-p204-gpui-checked-zip-extraction).

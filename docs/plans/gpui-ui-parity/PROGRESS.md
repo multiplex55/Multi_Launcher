@@ -444,3 +444,7 @@ The stock Extract and Create captures are available, including verified native D
 ### Resume at ZIP checked extraction
 
 GPUI exact `zip` Search, native archive picker, physical selection/filter, read-only preview and retained Pop Out/Dock passed focused tests and owned Windows replay. Next expose the checked extraction action backed by the current shared preview token and explicit acknowledgement. Verify stale decisions, no output before confirmation and exact Deflated output in a vacant disposable destination. Then implement Create through the existing CreationSession. [Checkpoint](CHECKPOINTS.md#g10-p204-gpui-zip-extract-preview)
+
+### Resume at ZIP Create session
+
+GPUI checked Extract is wired through the canonical writer. Owned Windows replay verified stale-review revocation, existing-file rejection, exact two-file Deflated output, and result retention after Dock. Next add Create to the retained ZIP window using the canonical CreationSession. Match stock input and output pickers, per-member path edit/Apply and validation, and preview-backed no-overwrite publication. Verify the supplied 14-byte Create source against the stock one-member archive. Later cover Downloads Triage handoff and active cancellation. [Checkpoint](CHECKPOINTS.md#g10-p204-gpui-checked-zip-extraction)

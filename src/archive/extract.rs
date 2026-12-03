@@ -1,8 +1,9 @@
-//! Read-only UI boundary for the Windows ZIP preparation session.
+//! Checked UI boundary for the Windows ZIP extraction session.
 
 use super::{
-    ArchiveCatalog, ArchiveLimits, ArchiveRevision, ArchiveSelection, ArchiveSession,
-    CapturedOutputPolicy, EntryKind, PlanReport, PlannedOutput, SelectionAddError, SelectionTarget,
+    ArchiveCatalog, ArchiveEntryId, ArchiveLimits, ArchiveRevision, ArchiveSelection, ArchiveSession,
+    ArchiveWritePhase, ArchiveWriteStatus, CapturedOutputPolicy, EntryKind, PlanReport, PlannedOutput,
+    PreviewToken, SelectionAddError, SelectionTarget,
 };
 use crate::platform::app_data::AppDataRoot;
 use std::{path::PathBuf, sync::Arc};
@@ -14,7 +15,22 @@ pub struct ExtractRevision {
     selection: u64,
 }
 
+/// Identity of one exact prepared plan, including repeated previews of the same draft.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExtractPreviewId(PreviewToken);
+
+/// A caller's explicit review of one still-current preview.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExtractAcknowledgement(PreviewToken);
+
+impl ExtractAcknowledgement {
+    pub fn matches(self, preview: ExtractPreviewId) -> bool {
+        self.0 == preview.0
+    }
+}
+
 pub struct ExtractPreview {
+    pub id: ExtractPreviewId,
     pub destination_path: PathBuf,
     pub outputs: Arc<[PlannedOutput]>,
     pub file_count: usize,
@@ -22,6 +38,24 @@ pub struct ExtractPreview {
     pub declared_output_bytes: u64,
     pub captured_policy: CapturedOutputPolicy,
     pub requires_destination_confirmation: bool,
+}
+
+pub struct ExtractProgress {
+    pub phase: &'static str,
+    pub current_entry: Option<ArchiveEntryId>,
+    pub published_count: usize,
+    pub actual_bytes_written: u64,
+}
+
+pub struct ExtractReport {
+    pub status: &'static str,
+    pub published_count: usize,
+    pub unstarted_count: usize,
+    pub actual_bytes_written: u64,
+    pub created_destination_root: bool,
+    pub failure: Option<&'static str>,
+    pub provenance_warning: bool,
+    pub cleanup_failed: bool,
 }
 
 pub struct ExtractSnapshot {
@@ -33,9 +67,12 @@ pub struct ExtractSnapshot {
     pub plan_issues: Option<Arc<PlanReport>>,
     pub phase: &'static str,
     pub failure: Option<&'static str>,
+    pub progress: Option<ExtractProgress>,
+    pub report: Option<ExtractReport>,
 }
 
-/// Retains the engine's draft and preview authority without exposing its writer.
+/// Retains the engine's draft and preview authority. The live writer accepts
+/// only the token carried by an acknowledgement of a still-current preview.
 pub struct ArchiveExtractSession {
     session: ArchiveSession,
 }
@@ -95,6 +132,18 @@ impl ArchiveExtractSession {
         self.session.request_preview().map_err(request_error_label)
     }
 
+    /// Record the review gesture without starting a write.
+    pub fn acknowledge(&self, preview: ExtractPreviewId) -> Result<ExtractAcknowledgement, &'static str> {
+        if self.busy() || !self.session.snapshot().preview.is_some_and(|current| current.token == preview.0) {
+            return Err("The preview changed. Build and review a new preview.");
+        }
+        Ok(ExtractAcknowledgement(preview.0))
+    }
+
+    pub fn confirm(&mut self, acknowledgement: ExtractAcknowledgement) -> Result<(), &'static str> {
+        self.session.confirm(acknowledgement.0).map_err(request_error_label)
+    }
+
     pub fn busy(&self) -> bool { self.session.has_active_worker() }
 
     pub fn poll(&mut self) -> bool { self.session.poll() }
@@ -111,6 +160,7 @@ impl ArchiveExtractSession {
             selection: current.selection,
             has_destination: current.has_destination,
             preview: current.preview.map(|preview| ExtractPreview {
+                id: ExtractPreviewId(preview.token),
                 destination_path: preview.destination_path,
                 outputs: preview.outputs,
                 file_count: preview.file_count,
@@ -122,6 +172,22 @@ impl ArchiveExtractSession {
             plan_issues: current.plan_issues,
             phase: session_phase_label(current.phase),
             failure: current.failure.map(session_failure_label),
+            progress: current.write_progress.map(|progress| ExtractProgress {
+                phase: write_phase_label(progress.phase),
+                current_entry: progress.current_entry,
+                published_count: progress.published_count,
+                actual_bytes_written: progress.actual_bytes_written,
+            }),
+            report: current.write_report.map(|report| ExtractReport {
+                status: write_status_label(report.status),
+                published_count: report.published_entries.len(),
+                unstarted_count: report.unstarted_entries.len(),
+                actual_bytes_written: report.actual_bytes_written,
+                created_destination_root: report.created_destination_root,
+                failure: report.failure.map(|(kind, _)| write_failure_label(kind)),
+                provenance_warning: report.provenance_warning.is_some(),
+                cleanup_failed: report.cleanup_failed,
+            }),
         }
     }
 
@@ -131,6 +197,28 @@ impl ArchiveExtractSession {
             return Err("The archive selection changed. Review the current catalog and destination.");
         }
         Ok(current)
+    }
+}
+
+fn write_phase_label(phase: ArchiveWritePhase) -> &'static str {
+    match phase {
+        ArchiveWritePhase::Queued => "Preparing extraction",
+        ArchiveWritePhase::Validating => "Validating entry",
+        ArchiveWritePhase::Reading => "Reading archive",
+        ArchiveWritePhase::Writing => "Writing entry",
+        ArchiveWritePhase::Flushing => "Flushing output",
+        ArchiveWritePhase::Publishing => "Publishing output",
+        ArchiveWritePhase::Cancelling => "Cancelling extraction",
+        ArchiveWritePhase::Retired => "Finishing extraction",
+    }
+}
+
+pub(crate) fn write_status_label(status: ArchiveWriteStatus) -> &'static str {
+    match status {
+        ArchiveWriteStatus::Completed => "Extraction completed",
+        ArchiveWriteStatus::Cancelled => "Extraction cancelled",
+        ArchiveWriteStatus::Partial => "Extraction partially completed",
+        ArchiveWriteStatus::Failed => "Extraction failed",
     }
 }
 

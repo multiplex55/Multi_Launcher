@@ -96,6 +96,12 @@ impl Render for ZipExtractorView {
         let busy = self.session.busy();
         let locked = self.rehosting || self.picker.is_some();
         let idle_controls_locked = locked || busy;
+        let writing = snapshot.progress.is_some();
+        if self.acknowledged.is_some_and(|acknowledged| {
+            !snapshot.preview.as_ref().is_some_and(|preview| acknowledged.matches(preview.id))
+        }) {
+            self.acknowledged = None;
+        }
         let inputs_here = window.window_handle().window_id() == self.input_host;
         let border = cx.theme().border;
         let revision = snapshot.revision;
@@ -122,7 +128,7 @@ impl Render for ZipExtractorView {
             .child(div().flex().items_center().flex_wrap().gap_1()
                 .child(self.control("zip-destination-choose", "Choose destination…", idle_controls_locked, cx, |view, window, cx| view.choose(Picker::Destination, window, cx)))
                 .when(inputs_here, |row| row.child(div().w(px(360.0)).max_w_full()
-                    .child(Input::new(&self.inputs.destination).aria_label("Destination folder").disabled(locked)))))
+                    .child(Input::new(&self.inputs.destination).aria_label("Destination folder").disabled(locked || writing)))))
             .child(div().border_t_1().border_color(border))
             .when(inputs_here, |body| body.child(div().w(px(280.0)).max_w_full()
                 .child(Input::new(&self.inputs.filter).aria_label("Filter catalog names").disabled(locked))));
@@ -146,6 +152,12 @@ impl Render for ZipExtractorView {
             body = body.child(Label::new(message.clone()));
         }
         if let Some(failure) = snapshot.failure { body = body.child(Label::new(failure)); }
+        if let Some(progress) = &snapshot.progress {
+            let entry = progress.current_entry.map_or_else(String::new, |entry| format!(" · entry {}", entry.ordinal()));
+            body = body.child(Label::new(format!("{}{entry} · {} files published · {} written",
+                progress.phase, progress.published_count, format_bytes(progress.actual_bytes_written)))
+                .id("zip-extract-progress"));
+        }
         if let Some(issues) = &snapshot.plan_issues {
             let mut details = div().id("zip-preview-issues").flex().flex_col().flex_shrink_0().max_h(px(160.0)).overflow_y_scroll()
                 .child(Label::new(format!("Preview found {} issues", issues.issues().len() + issues.omitted_issues())));
@@ -159,6 +171,22 @@ impl Render for ZipExtractorView {
             body = body.child(details);
         }
         if let Some(preview) = &snapshot.preview {
+            let preview_id = preview.id;
+            let reviewed = self.acknowledged.is_some_and(|acknowledged| acknowledged.matches(preview_id));
+            let mount = self.mount.clone();
+            let weak = cx.weak_entity();
+            let acknowledgement_label = "I reviewed this preview and destination";
+            let acknowledge = Checkbox::new("zip-review-preview").accessibility_label(acknowledgement_label)
+                .checked(reviewed).disabled(idle_controls_locked)
+                .child(div().flex().items_center().gap_2().child(CheckboxIndicator::new().checked(reviewed))
+                    .child(Label::new(acknowledgement_label)))
+                .on_change(move |state, _, window, app| {
+                    let _ = weak.update(app, |view, cx| {
+                        if mount.is_current() && mount.matches(&view.mount) && view.current(window, cx) {
+                            view.set_reviewed(preview_id, state == CheckboxState::Checked, cx);
+                        }
+                    });
+                });
             let mut paths = div().id("zip-preview-output").flex().flex_col().flex_shrink_0().max_h(px(150.0)).overflow_y_scroll();
             for (index, output) in preview.outputs.iter().take(24).enumerate() {
                 let suffix = if output.kind() == EntryKind::Directory { "/" } else { "" };
@@ -176,16 +204,33 @@ impl Render for ZipExtractorView {
                     format_bytes(preview.declared_output_bytes), format_bytes(preview.captured_policy.max_actual_entry_output_bytes),
                     format_bytes(preview.captured_policy.max_actual_total_output_bytes))))
                 .when(preview.captured_policy.no_overwrite, |preview| preview.child(Label::new("Existing files are left unchanged.")))
-                .when(preview.requires_destination_confirmation, |preview| preview.child(Label::new("This destination requires explicit confirmation."))));
+                .when(preview.requires_destination_confirmation, |preview| preview.child(Label::new("This destination requires explicit confirmation.")))
+                .child(acknowledge)
+                .child(div().flex().child(self.control("zip-confirm-extract", "Confirm and extract", idle_controls_locked || !reviewed,
+                    cx, move |view, _, cx| view.begin_extract(preview_id, cx)))));
         }
         body = body.child(div().flex().flex_shrink_0().flex_wrap().gap_1().border_t_1().border_color(border).pt_1()
             .child(self.control("zip-preview", "Preview selection", idle_controls_locked || !snapshot.has_destination || snapshot.selection.is_empty(), cx, move |view, _, cx| {
                 if !view.busy() { view.begin_preview(revision, cx); }
             }))
             .child(self.control("zip-cancel", "Cancel operation", locked || !busy, cx, |view, _, cx| {
-                if view.session.busy() { view.session.cancel(); cx.notify(); }
+                if view.session.busy() {
+                    view.acknowledged = None;
+                    view.session.cancel();
+                    cx.notify();
+                }
             }))
             .child(self.control("zip-close", "Close", locked, cx, |view, window, cx| view.close(window, cx))));
+        if let Some(report) = &snapshot.report {
+            body = body.child(div().id("zip-extract-report").flex().flex_col().flex_shrink_0().border_t_1().border_color(border).pt_1()
+                .child(Label::new(report.status).font_semibold())
+                .child(Label::new(format!("{} files published · {} not started · {} actual bytes written",
+                    report.published_count, report.unstarted_count, format_bytes(report.actual_bytes_written))))
+                .when(report.created_destination_root, |report| report.child(Label::new("The selected destination folder was created.")))
+                .when_some(report.failure, |report, failure| report.child(Label::new(failure)))
+                .when(report.provenance_warning, |report| report.child(Label::new("Extraction completed, but its history could not be recorded.")))
+                .when(report.cleanup_failed, |report| report.child(Label::new("An incomplete staging file could not be cleaned up."))));
+        }
         if let (Some(catalog), Some(visible)) = (snapshot.catalog.clone(), catalog_rows) {
             body = body.child(div().flex_shrink_0().child(self.render_catalog(&snapshot, catalog, visible, idle_controls_locked, cx)));
         }

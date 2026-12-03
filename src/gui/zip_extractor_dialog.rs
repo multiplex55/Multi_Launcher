@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use crate::archive::extract::{
     entry_support_label, format_bytes, plan_issue_label, request_error_label, session_failure_label,
-    session_phase_label, suggested_extract_destination, write_failure_label,
+    session_phase_label, suggested_extract_destination, write_failure_label, write_status_label,
 };
 
 use eframe::egui::{self, Id, TextStyle, Vec2, Window};
@@ -2149,15 +2149,6 @@ fn selection_error_label(error: crate::archive::SelectionAddError) -> &'static s
 
 
 
-#[cfg(windows)]
-fn write_status_label(status: crate::archive::ArchiveWriteStatus) -> &'static str {
-    match status {
-        crate::archive::ArchiveWriteStatus::Completed => "Extraction completed",
-        crate::archive::ArchiveWriteStatus::Cancelled => "Extraction cancelled",
-        crate::archive::ArchiveWriteStatus::Partial => "Extraction partially completed",
-        crate::archive::ArchiveWriteStatus::Failed => "Extraction failed",
-    }
-}
 
 
 
