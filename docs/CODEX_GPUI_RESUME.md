@@ -1,6 +1,6 @@
 # Resume Existing GPUI Goal — Full Agent Restart and Usage-Efficiency-First Strategy
 
-For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#december-2-temporary-execution-pause) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria continue across the intentional pause.
+For the next fresh session, start from the latest committed [execution handoff](plans/gpui-ui-parity/PROGRESS.md#p112-regex-tester) and reconcile it with this document's mandatory startup sequence. The goal and all existing acceptance criteria carry forward.
 
 ## Primary instruction
 

@@ -1007,9 +1007,11 @@ struct LauncherMenuBar {
     hash_toolbar_disabled: bool,
     json_pinned: bool,
     xml_pinned: bool,
+    regex_pinned: bool,
     structured_pin_disabled: bool,
     json_pin_focus_handle: FocusHandle,
     xml_pin_focus_handle: FocusHandle,
+    regex_pin_focus_handle: FocusHandle,
 }
 
 impl RenderOnce for LauncherMenuBar {
@@ -1200,6 +1202,9 @@ impl RenderOnce for LauncherMenuBar {
                 Panel::XmlToolkitDialog if self.xml_pinned => {
                     (&self.xml_pin_focus_handle, self.structured_pin_disabled)
                 }
+                Panel::RegexTesterDialog if self.regex_pinned => {
+                    (&self.regex_pin_focus_handle, self.structured_pin_disabled)
+                }
                 _ => return None,
             };
             Some(
@@ -1263,6 +1268,7 @@ impl RenderOnce for LauncherPinnedButton {
             Panel::HashGeneratorDialog => ("pinned-hash-toolbar", true),
             Panel::JsonUtilityDialog => ("pinned-json-toolbar", false),
             Panel::XmlToolkitDialog => ("pinned-xml-toolbar", false),
+            Panel::RegexTesterDialog => ("pinned-regex-toolbar", false),
             _ => return Empty.into_any_element(),
         };
         let root = self.root;
@@ -1277,7 +1283,7 @@ impl RenderOnce for LauncherPinnedButton {
                     Panel::FavDialog => root.pinned_favorites_click(window, cx),
                     Panel::MacroDialog => root.pinned_legacy_macros_click(window, cx),
                     Panel::HashGeneratorDialog => root.pinned_hash_click(window, cx),
-                    Panel::JsonUtilityDialog | Panel::XmlToolkitDialog => {
+                    Panel::JsonUtilityDialog | Panel::XmlToolkitDialog | Panel::RegexTesterDialog => {
                         root.pinned_structured_click(panel, window, cx);
                     }
                     _ => {}
@@ -2609,6 +2615,7 @@ struct RootWindow {
     hash_pin_focus_handle: FocusHandle,
     json_pin_focus_handle: FocusHandle,
     xml_pin_focus_handle: FocusHandle,
+    regex_pin_focus_handle: FocusHandle,
     command_help_owner_focus_handle: FocusHandle,
     command_help_close_focus_handle: FocusHandle,
     command_help_scroll: ScrollHandle,
@@ -15081,9 +15088,11 @@ impl Render for RootWindow {
             hash_toolbar_disabled: self.hash_pin.pending.is_some() || self.structured_pins.busy(),
             json_pinned: self.structured_pins.saved(Panel::JsonUtilityDialog),
             xml_pinned: self.structured_pins.saved(Panel::XmlToolkitDialog),
+            regex_pinned: self.structured_pins.saved(Panel::RegexTesterDialog),
             structured_pin_disabled: self.structured_pins.busy(),
             json_pin_focus_handle: self.json_pin_focus_handle.clone(),
             xml_pin_focus_handle: self.xml_pin_focus_handle.clone(),
+            regex_pin_focus_handle: self.regex_pin_focus_handle.clone(),
         };
         let floating_settings_frame = floating_settings_mount.and_then(|mount| {
             settings_editor::render_attached_frame(self, mount, metrics, palette, cx)
@@ -18286,6 +18295,7 @@ pub(crate) fn run_foundation_window(
             let hash_pin_focus_handle = cx.focus_handle();
             let json_pin_focus_handle = cx.focus_handle();
             let xml_pin_focus_handle = cx.focus_handle();
+            let regex_pin_focus_handle = cx.focus_handle();
             let command_help_owner_focus_handle = cx.focus_handle();
             let command_help_close_focus_handle = cx.focus_handle();
             let quick_help_owner_focus_handle = cx.focus_handle();
@@ -18405,6 +18415,7 @@ pub(crate) fn run_foundation_window(
                 hash_pin_focus_handle,
                 json_pin_focus_handle,
                 xml_pin_focus_handle,
+                regex_pin_focus_handle,
                 command_help_owner_focus_handle,
                 command_help_close_focus_handle,
                 command_help_scroll: ScrollHandle::new(),
@@ -19146,6 +19157,7 @@ pub(crate) fn run_foundation_window(
                             Panel::MacroDialog => root.open_legacy_macros(true, window, cx),
                             Panel::JsonUtilityDialog if root.structured_pins.saved(Panel::JsonUtilityDialog) => root.mount_pinned_json(window, cx),
                             Panel::XmlToolkitDialog if root.structured_pins.saved(Panel::XmlToolkitDialog) => root.mount_pinned_xml(window, cx),
+                            Panel::RegexTesterDialog if root.structured_pins.saved(Panel::RegexTesterDialog) => root.mount_pinned_regex(window, cx),
                             Panel::HashGeneratorDialog if root.hash_pin.is_saved() => {
                                 if let Some(operation) = root.restart_admission.admit() {
                                     if let Err(error) = root.open_hash_generator_with_mount_intent(

@@ -53,3 +53,7 @@ The expandable virtualized tree uses accepted syntax nodes and maps Pattern sele
 ## GPUI scoped Jump
 
 Pattern, editable Test Text, Previous and Next hints focus their controls. A visible Match hint selects and focuses the exact row from the current evaluation. Preset review suspends the parent scope. Focused tests passed. Additional action targets, the inline review hints and matched Windows replay remain pending. [Checkpoint](../CHECKPOINTS.md#g14-d-regex-workspace-jump)
+
+## GPUI saved pin and parser diagnostic
+
+Saved Regex pins restore in the remembered attached or native host with launcher Search focused. Title Close protects the pin. The toolbar unpins through canonical Settings, and native Dock keeps the same editor draft. Invalid patterns expose the full Rust parser message in a scrollable alert near Pattern. Windows replay covered both saved presentations, Close, docked unpin, and exact look-around diagnostics through Dock. Native clipboard and broader secondary workflows still need evidence. [Checkpoint](../CHECKPOINTS.md#g14-p112-saved-regex-pin-and-parser-diagnostic)

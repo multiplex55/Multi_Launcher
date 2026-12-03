@@ -130,7 +130,7 @@ impl HashMountIntent {
 pub(super) fn startup_order(saved: &[Panel]) -> Vec<Panel> {
     let mut order = Vec::new();
     for panel in saved.iter().copied() {
-        if matches!(panel, Panel::FavDialog | Panel::MacroDialog | Panel::HashGeneratorDialog | Panel::JsonUtilityDialog | Panel::XmlToolkitDialog) {
+        if matches!(panel, Panel::FavDialog | Panel::MacroDialog | Panel::HashGeneratorDialog | Panel::JsonUtilityDialog | Panel::XmlToolkitDialog | Panel::RegexTesterDialog) {
             panel_stack::ensure(&mut order, panel);
         }
     }
@@ -294,8 +294,8 @@ mod tests {
 
     #[test]
     fn structured_pins_preserve_saved_order_with_hash_and_favorites() {
-        let saved = [Panel::XmlToolkitDialog, Panel::FavDialog, Panel::JsonUtilityDialog, Panel::HashGeneratorDialog, Panel::XmlToolkitDialog];
-        assert_eq!(startup_order(&saved), vec![Panel::XmlToolkitDialog, Panel::FavDialog, Panel::JsonUtilityDialog, Panel::HashGeneratorDialog]);
+        let saved = [Panel::XmlToolkitDialog, Panel::FavDialog, Panel::JsonUtilityDialog, Panel::RegexTesterDialog, Panel::HashGeneratorDialog, Panel::XmlToolkitDialog];
+        assert_eq!(startup_order(&saved), vec![Panel::XmlToolkitDialog, Panel::FavDialog, Panel::JsonUtilityDialog, Panel::RegexTesterDialog, Panel::HashGeneratorDialog]);
     }
 
     #[test]

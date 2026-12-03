@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct StructuredPins {
     json: bool,
     xml: bool,
+    regex: bool,
     pub pending: Option<PendingUnpin>,
     pub closing: Option<(Panel, u64)>,
     pub error: Option<String>,
@@ -35,6 +36,7 @@ impl StructuredPins {
         Self {
             json: saved.contains(&Panel::JsonUtilityDialog),
             xml: saved.contains(&Panel::XmlToolkitDialog),
+            regex: saved.contains(&Panel::RegexTesterDialog),
             pending: None,
             closing: None,
             error: None,
@@ -50,6 +52,7 @@ impl StructuredPins {
         match panel {
             Panel::JsonUtilityDialog => self.json,
             Panel::XmlToolkitDialog => self.xml,
+            Panel::RegexTesterDialog => self.regex,
             _ => false,
         }
     }
@@ -85,6 +88,7 @@ impl StructuredPins {
                 match panel {
                     Panel::JsonUtilityDialog => self.json = false,
                     Panel::XmlToolkitDialog => self.xml = false,
+                    Panel::RegexTesterDialog => self.regex = false,
                     _ => return None,
                 };
                 Some(true)
@@ -105,7 +109,11 @@ mod tests {
     use super::{Panel, StructuredPins};
     #[test]
     fn failed_unpin_keeps_membership_and_releases_lane() {
-        let mut pins = StructuredPins::new(&[Panel::JsonUtilityDialog, Panel::XmlToolkitDialog]);
+        let mut pins = StructuredPins::new(&[
+            Panel::JsonUtilityDialog,
+            Panel::XmlToolkitDialog,
+            Panel::RegexTesterDialog,
+        ]);
         let owner = MountOwner::default();
         let sequence = pins.begin(Panel::XmlToolkitDialog, owner.attach()).unwrap();
         assert_eq!(
@@ -115,6 +123,7 @@ mod tests {
         assert!(!pins.busy());
         assert!(pins.saved(Panel::JsonUtilityDialog));
         assert!(pins.saved(Panel::XmlToolkitDialog));
+        assert!(pins.saved(Panel::RegexTesterDialog));
         assert!(
             pins.error
                 .as_deref()
@@ -123,7 +132,11 @@ mod tests {
     }
     #[test]
     fn unpin_requires_exact_saved_panel_and_current_mount() {
-        let mut pins = StructuredPins::new(&[Panel::JsonUtilityDialog, Panel::XmlToolkitDialog]);
+        let mut pins = StructuredPins::new(&[
+            Panel::JsonUtilityDialog,
+            Panel::XmlToolkitDialog,
+            Panel::RegexTesterDialog,
+        ]);
         let owner = MountOwner::default();
         let first = owner.attach();
         let seq = pins.begin(Panel::JsonUtilityDialog, first).unwrap();
@@ -139,6 +152,22 @@ mod tests {
         assert!(!pins.saved(Panel::JsonUtilityDialog));
         assert!(pins.pending.is_none());
         assert!(pins.saved(Panel::XmlToolkitDialog));
+        assert!(pins.saved(Panel::RegexTesterDialog));
+    }
+
+    #[test]
+    fn regex_pin_membership_uses_the_same_checked_unpin_lane() {
+        let mut pins = StructuredPins::new(&[Panel::RegexTesterDialog]);
+        let owner = MountOwner::default();
+        let sequence = pins
+            .begin(Panel::RegexTesterDialog, owner.attach())
+            .unwrap();
+        assert_eq!(
+            pins.finish(Panel::RegexTesterDialog, sequence, Ok(())),
+            Some(true)
+        );
+        assert!(!pins.saved(Panel::RegexTesterDialog));
+        assert!(!pins.busy());
     }
 }
 
@@ -222,6 +251,23 @@ impl RootWindow {
                         state.can_rehost(),
                         state.pin_activation_guard().0,
                         state.pin_activation_guard().1,
+                    )
+                }
+                Panel::RegexTesterDialog => {
+                    let Some(view) = self.regex_view.as_ref() else {
+                        return;
+                    };
+                    let state = view.read(cx);
+                    (
+                        state.mount_receipt(),
+                        self.regex_popup.as_ref().map(|p| (p.window, p.native)),
+                        state.open && !state.rehosting,
+                        state.open
+                            && !state.rehosting
+                            && !state.clipboard_pending
+                            && !state.presets.blocks_host(),
+                        state.activation_revision.clone(),
+                        state.activation_revision.load(Ordering::Acquire),
                     )
                 }
                 _ => return,
@@ -313,6 +359,9 @@ impl RootWindow {
                         Panel::XmlToolkitDialog => self.xml_view.clone().is_some_and(|view| {
                             self.raise_attached_xml(&view, window, cx)
                         }),
+                        Panel::RegexTesterDialog => self.regex_view.clone().is_some_and(|view| {
+                            self.raise_attached_regex(&view, window, cx)
+                        }),
                         _ => false,
                     };
                     if exact && mount.is_current() {
@@ -338,6 +387,7 @@ impl RootWindow {
                 let target_window = popup.map(|p| p.0).or(self.root_window);
                 let json = self.json_view.clone();
                 let xml = self.xml_view.clone();
+                let regex = self.regex_view.clone();
                 match panel {
                     Panel::JsonUtilityDialog => {
                         if let Some(view) = &json {
@@ -349,6 +399,14 @@ impl RootWindow {
                     }
                     Panel::XmlToolkitDialog => {
                         if let Some(view) = &xml {
+                            view.update(cx, |view, cx| {
+                                view.rehosting = true;
+                                cx.notify();
+                            });
+                        }
+                    }
+                    Panel::RegexTesterDialog => {
+                        if let Some(view) = &regex {
                             view.update(cx, |view, cx| {
                                 view.rehosting = true;
                                 cx.notify();
@@ -397,6 +455,14 @@ impl RootWindow {
                                         });
                                     }
                                 }
+                                Panel::RegexTesterDialog => {
+                                    if let Some(view) = &regex {
+                                        view.update(cx, |view, cx| {
+                                            view.rehosting = false;
+                                            cx.notify();
+                                        });
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -415,6 +481,13 @@ impl RootWindow {
                                     root.xml_pin_focus_handle.is_focused(window)
                                         || (popup.is_none()
                                             && xml.as_ref().is_some_and(|view| {
+                                                view.read(cx).contains_focus(window, cx)
+                                            }))
+                                }
+                                Panel::RegexTesterDialog => {
+                                    root.regex_pin_focus_handle.is_focused(window)
+                                        || (popup.is_none()
+                                            && regex.as_ref().is_some_and(|view| {
                                                 view.read(cx).contains_focus(window, cx)
                                             }))
                                 }
@@ -470,6 +543,27 @@ impl RootWindow {
                                                 }
                                             }
                                         }
+                                        Panel::RegexTesterDialog => {
+                                            if let Some(view) = regex {
+                                                let result = update_kit_window_content(
+                                                    target,
+                                                    &view,
+                                                    cx,
+                                                    |view, window, cx| {
+                                                        if mount.is_current() {
+                                                            view.rehosting = false;
+                                                            view.close(window, cx);
+                                                        }
+                                                    },
+                                                );
+                                                if result.is_err() {
+                                                    let _ = view.update(cx, |view, cx| {
+                                                        view.rehosting = false;
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        }
                                         _ => {}
                                     }
                                     let _ = owner.update(cx, |root, cx| {
@@ -492,6 +586,14 @@ impl RootWindow {
                                     }
                                     Panel::XmlToolkitDialog => {
                                         if let Some(view) = &xml {
+                                            view.update(cx, |view, cx| {
+                                                view.rehosting = false;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                    Panel::RegexTesterDialog => {
+                                        if let Some(view) = &regex {
                                             view.update(cx, |view, cx| {
                                                 view.rehosting = false;
                                                 cx.notify();
@@ -530,6 +632,7 @@ impl RootWindow {
         let popup = match receipt.panel {
             Panel::JsonUtilityDialog => self.json_popup.as_ref(),
             Panel::XmlToolkitDialog => self.xml_popup.as_ref(),
+            Panel::RegexTesterDialog => self.regex_popup.as_ref(),
             _ => None,
         };
         let valid = self.structured_pins.saved(receipt.panel)

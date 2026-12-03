@@ -421,7 +421,9 @@ impl HostedUtility for super::regex_tester::RegexWorkspace {
         }
         root.floating_workspace.unmount(super::regex_tester::floating::KEY);
     }
-    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn observe(root: &mut RootWindow, id: WindowId, cx: &mut Context<RootWindow>) {
+        root.observe_structured_pin_activation(Panel::RegexTesterDialog, id, cx);
+    }
     fn activation_lost(&mut self, cx: &mut Context<Self>) { self.retire_jump(cx); }
     fn root(&self) -> WeakEntity<RootWindow> {
         self.root.clone()
@@ -481,8 +483,8 @@ impl HostedUtility for super::regex_tester::RegexWorkspace {
     fn shutdown(&mut self, _: &mut Context<Self>) {
         super::regex_tester::RegexWorkspace::shutdown(self);
     }
-    fn pinned(_: &RootWindow) -> bool {
-        false
+    fn pinned(root: &RootWindow) -> bool {
+        root.structured_pins.saved(Panel::RegexTesterDialog)
     }
 }
 impl HostedUtility for super::clipboard_history::ClipboardHistory {

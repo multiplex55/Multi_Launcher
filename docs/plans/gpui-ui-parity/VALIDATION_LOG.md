@@ -1316,3 +1316,9 @@ Final executable SHA-256 `3216ECC805F693CBCC1D0120EBB980569FC0BEE450E98B6ED1EB0D
 Locked Nextest `5b3d21d6-f8db-422e-9c48-cecd6c13f6ee` passed 51 focused cases in 6.267 s after a 1 min 30 s build. The `--bin multi_launcher --test domain` selection covered GPUI Regex modules, floating workspace and the typed-bus contract.
 
 Final executable SHA-256 `0E3D38D17F4CE63F7CBD91817A8940C37739A31204100D46B4F3FC24AC11B4EE` reached the floating workspace through exact Search, matched the stock Unicode results, preserved input selection and Undo in both directions, settled invalid input with stale results removed, and preserved the draft during move, resize and Dashboard restoration. Cold History Load restored the single stock-identical record. The owned native window matched 962 × 712, and all fixtures exited 0. No clipboard operation was exercised. [Replay](evidence/visual/regex-tester/README.md)
+
+## G14 P1.12 saved Regex pin and parser diagnostic
+
+Locked single-job `fast-dev` Nextest on the launcher and domain targets passed 60 tests with 932 skipped. Run `b69fde44-87a9-4e46-bf49-7399b79bbc9a` linked in 2m 07s and ran in 6.547s. Coverage included Regex, floating workspace, structured and Hash pins, and typed bus architecture.
+
+Windows candidate SHA-256 `125FFD6C006D6786A0DBFC6D81D28E18FF2BC9F92F12C3BBEE5A8E8AC6E21246`. At 1516 × 937 for the launcher and 962 × 712 for the native Regex window, disposable settings with both Paste Sequence shortcuts disabled restored each presentation with Search focused. Docked title Close kept the pin and draft, and toolbar unpin removed the frame and persisted an empty pin list. Native title Close kept the exact window, and Dock retired that window and retained the pattern and visible look-around diagnostic in the attached frame. Both GPUI cases exited 0. No shared clipboard operation was exercised. [Captures](evidence/visual/regex-tester/README.md)

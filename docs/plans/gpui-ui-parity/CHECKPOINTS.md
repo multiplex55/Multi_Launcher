@@ -3400,3 +3400,9 @@ Regex now uses an independent 960 × 680 attached frame and the checked native u
 Sol 6.2 Low owned implementation and Sol 6.2 Medium handled the native stack escalation. The first executable passed 51 focused cases but aborted on exact typed open. Its WER dump confirmed the failure under Substitution checkbox rendering below a 442,544-byte workspace body. The corrective build reduced that body to 40,784 bytes and isolated broad Presets and Inspector rendering. Root corrected extracted inspector receipt bindings before the successful rerun. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g14-p112-windows-floating-regex-tester) · [Paired evidence](evidence/visual/regex-tester/README.md)
 
 Regex remains Stage 2. Passive pin startup, precise visible Regex diagnostics, protected native clipboard and broader secondary evidence remain open.
+
+### G14 P1.12 saved Regex pin and parser diagnostic
+
+Regex joins the shared checked Settings unpin lane and restores its saved Dock or Pop Out preference passively. The full Rust diagnostic sits by Pattern in a bounded scroll region with an accessibility alert. Windows verified Search focus on both cold starts, docked title Close protection, toolbar unpin persisted to settings, independent native title Close protection, and native Dock retaining the exact unsupported pattern and diagnostic. Both GPUI fixtures exited 0. Attached toolbar raise from behind a second floating utility remains unverified in Windows.
+
+Luna Max handled the pin integration and the parent integrated the diagnostic. One focused build passed with no escalation or corrective rebuild. Weekly allowance measurement was unavailable. Regex remains Stage 2 pending isolated clipboard and broader secondary evidence. See [validation](VALIDATION_LOG.md#g14-p112-saved-regex-pin-and-parser-diagnostic) and [paired visuals](evidence/visual/regex-tester/README.md).

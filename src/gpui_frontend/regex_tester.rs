@@ -6,6 +6,7 @@ use multi_launcher::regex_tester::{
 };
 use std::time::Instant;
 
+mod diagnostic;
 pub(super) mod floating;
 mod transfer;
 
@@ -515,13 +516,24 @@ impl RegexWorkspace {
         }
     }
     fn request_rehost(&mut self, popout: bool, cx: &mut Context<Self>) {
+        self.request_rehost_with_activation(popout, false, cx);
+    }
+    fn request_rehost_passively(&mut self, popout: bool, cx: &mut Context<Self>) {
+        self.request_rehost_with_activation(popout, true, cx);
+    }
+    fn request_rehost_with_activation(
+        &mut self,
+        popout: bool,
+        passive: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.open || self.rehosting || self.clipboard_pending || self.presets.blocks_host() || self.admission.is_fenced() || self.popout == popout {
             return;
         }
         let source = self.mount.receipt.clone();
         let gesture = self.mount.native.map(|source| hash_dock::Gesture {
             source,
-            foreground_authorized: native_window_is_valid(source)
+            foreground_authorized: !passive && native_window_is_valid(source)
                 && current_foreground_identity() == Some(source.identity),
             visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
         });
@@ -622,7 +634,14 @@ impl RegexWorkspace {
         self.generation = self.generation.wrapping_add(1);
         self.pumping = false;
     }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .root
+            .upgrade()
+            .is_some_and(|root| root.read(cx).structured_pins.saved(Panel::RegexTesterDialog))
+        {
+            return;
+        }
         if self.presets.cancel_confirmation() { self.focus_anchor(window, cx); cx.notify(); return; }
         if !self.open || self.rehosting || self.clipboard_pending || self.presets.busy() {
             return;
@@ -1234,9 +1253,7 @@ impl RegexWorkspace {
         let count = self.session.matches().len();
         let status = match self.session.result() {
             None => "Evaluating…".to_owned(),
-            Some(EvaluationResult::InvalidPattern(error)) => {
-                format!("Invalid pattern: {}", error.message)
-            }
+            Some(EvaluationResult::InvalidPattern(_)) => "Invalid pattern".to_owned(),
             Some(EvaluationResult::Suspended(reason)) => {
                 format!("Evaluation suspended: {reason:?}")
             }
@@ -1310,6 +1327,7 @@ impl RegexWorkspace {
         let info_controls = self.render_info_controls(cx);
         let pattern = self.render_pattern(jump_draft.clone(), cx);
         let flags = self.render_flags(cx);
+        let diagnostic = diagnostic::render(self);
         let editor = self.render_editor(jump_draft.clone(), window, cx);
         let navigation = self.render_navigation(jump_draft, cx);
         div()
@@ -1422,6 +1440,7 @@ impl RegexWorkspace {
             .child(info_controls)
             .child(pattern)
             .child(flags)
+            .children(diagnostic)
             .child(editor)
             .child(navigation)
             .children(self.history.diagnostic.as_ref().map(|message| {
@@ -1452,6 +1471,52 @@ impl RegexWorkspace {
 }
 
 impl RootWindow {
+    pub(super) fn mount_pinned_regex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.regex_view.is_some() {
+            return;
+        }
+        let Some(root_window) = self.root_window else {
+            return;
+        };
+        let root = cx.entity().downgrade();
+        let admission = self.restart_admission.clone();
+        let visibility = self.root_visibility.clone();
+        #[cfg(windows)]
+        let history_path = Some(self.app_data_root.path().join("regex_history.json"));
+        #[cfg(not(windows))]
+        let history_path = None;
+        let native = self.native_window;
+        let view = cx.new(|cx| {
+            RegexWorkspace::new(
+                window,
+                cx,
+                root,
+                admission,
+                visibility,
+                history_path,
+                root_window,
+                native,
+                self.search_jump_mode.fresh(),
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.open = true;
+            view.session.ensure_initial_evaluation(Instant::now());
+            view.pump(cx);
+        });
+        self.regex_view = Some(view.clone());
+        self.sync_regex_workspace_mount(cx);
+        panel_stack::ensure(&mut self.panel_stack, Panel::RegexTesterDialog);
+        let popout = multi_launcher::settings::UtilityToolKey::parse("regex-tester")
+            .ok()
+            .and_then(|key| self.utility_presentations.preference(key))
+            .unwrap_or(RememberedPresentation::Popout)
+            == RememberedPresentation::Popout;
+        if popout {
+            view.update(cx, |view, cx| view.request_rehost_passively(true, cx));
+        }
+    }
+
     pub(super) fn open_regex_tester(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || self
