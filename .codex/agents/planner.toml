@@ -85,8 +85,9 @@ and return control to the orchestrator.
 
 For each milestone, recommend the named implementation role:
 - bulk_implementer for independent, well-specified, repetitive or mechanical work;
-- implementer for shared infrastructure, cross-component behavior, complex or
-  critical-path work;
+- implementer for nontrivial, well-defined milestones with bounded ownership;
+- complex_implementer for architectural, cross-component, shared-infrastructure
+  or high-risk work;
 - escalation_implementer for difficult implementation or debugging that warrants
   Sol Medium reasoning.
 Identify work packages that can run in parallel without overlapping file ownership.
