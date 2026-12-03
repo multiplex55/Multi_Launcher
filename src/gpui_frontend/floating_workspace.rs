@@ -41,6 +41,7 @@ pub(super) enum FloatingWindowKey {
     XmlToolkit,
     RegexTester,
     ScreenshotEditor(u64),
+    ImageCrop,
     PasteSequences,
     MkMacro,
     MkMacroCatalog,

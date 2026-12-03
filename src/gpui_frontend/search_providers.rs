@@ -16,6 +16,23 @@ pub(super) struct MultiManagerBare;
 pub(super) struct TimerBare;
 pub(super) struct CalendarBare;
 struct ScreenshotProvider;
+struct CropFileProvider;
+
+impl multi_launcher::plugin::Plugin for CropFileProvider {
+    fn name(&self) -> &str { "crop" }
+    fn description(&self) -> &str { "Crop an image file (prefix: `crop`)" }
+    fn capabilities(&self) -> &[&str] { &["search"] }
+    fn query_prefixes(&self) -> &[&str] { &["crop"] }
+
+    fn search(&self, query: &str) -> Vec<Action> {
+        use multi_launcher::commands::{Command, CropCommand, parse_action};
+
+        multi_launcher::plugin::Plugin::search(&multi_launcher::plugins::crop::CropPlugin, query)
+            .into_iter()
+            .filter(|action| matches!(parse_action(action), Ok(Command::Crop(CropCommand::Image))))
+            .collect()
+    }
+}
 
 impl multi_launcher::plugin::Plugin for ScreenshotProvider {
     fn name(&self) -> &str { "screenshot" }
@@ -596,6 +613,7 @@ pub(super) struct InstalledLauncherProviders {
     xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
     regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
     screenshot: ScreenshotProvider,
+    image_crop: CropFileProvider,
     timer: TimerBare,
     calendar: CalendarBare,
     todo_view: TodoViewBare,
@@ -778,6 +796,7 @@ impl InstalledLauncherProviders {
             xml_toolkit: multi_launcher::plugins::xml_toolkit::XmlToolkitPlugin,
             regex_tester: multi_launcher::plugins::regex_tester::RegexTesterPlugin,
             screenshot: ScreenshotProvider,
+            image_crop: CropFileProvider,
             timer: TimerBare,
             calendar: CalendarBare,
             todo_view: TodoViewBare,
@@ -836,6 +855,7 @@ impl InstalledLauncherProviders {
             Some(&self.xml_toolkit as &dyn multi_launcher::plugin::Plugin),
             Some(&self.regex_tester as &dyn multi_launcher::plugin::Plugin),
             Some(&self.screenshot as &dyn multi_launcher::plugin::Plugin),
+            Some(&self.image_crop as &dyn multi_launcher::plugin::Plugin),
             Some(&self.timer as &dyn multi_launcher::plugin::Plugin),
             Some(&self.calendar as &dyn multi_launcher::plugin::Plugin),
             Some(&self.todo_view as &dyn multi_launcher::plugin::Plugin),

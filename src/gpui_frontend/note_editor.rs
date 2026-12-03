@@ -2619,6 +2619,7 @@ impl Render for NoteEditor {
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+            | image_crop::KEY
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | floating_workspace::FloatingWindowKey::Favorites
             | paste_sequences::FLOATING_KEY
@@ -3909,6 +3910,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::MouseGestures
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+            | image_crop::KEY
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | floating_workspace::FloatingWindowKey::Favorites
             | paste_sequences::FLOATING_KEY

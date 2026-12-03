@@ -1,0 +1,1279 @@
+use super::*;
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::gui::crop_dialog::{
+    CropSourceContext, CropWriteError, decode_rgba, write_crop,
+};
+use multi_launcher::gui::image_crop_editor::{
+    CropHandle, CropPoint, CropTransform, MAX_CROP_ZOOM, MIN_CROP_ZOOM, display_to_source,
+    move_rect, resize_rect, selection_from_drag, source_to_display,
+};
+use multi_launcher::image_crop::{ImageCropRect, crop_rgba};
+use std::path::{Path, PathBuf};
+
+pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::ImageCrop;
+pub(super) const WAIT: &str = "Finish the Image Crop picker or save before closing Multi Launcher.";
+pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 960.0,
+    height: 680.0,
+};
+pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 440.0,
+    height: 360.0,
+};
+pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 1920.0,
+    height: 1600.0,
+};
+const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp"];
+const HANDLE_SIZE: f32 = 10.0;
+
+#[derive(Clone, Copy)]
+enum SelectionDrag {
+    New {
+        start: CropPoint,
+    },
+    Move {
+        start: CropPoint,
+        original: ImageCropRect,
+    },
+    Resize {
+        handle: CropHandle,
+        original: ImageCropRect,
+    },
+}
+
+impl SelectionDrag {
+    fn selection(self, pointer: CropPoint, dimensions: (u32, u32)) -> ImageCropRect {
+        let (width, height) = dimensions;
+        match self {
+            Self::New { start } => selection_from_drag(start, pointer, width, height),
+            Self::Move { start, original } => move_rect(
+                original,
+                (pointer.x - start.x).round() as i64,
+                (pointer.y - start.y).round() as i64,
+                width,
+                height,
+            ),
+            Self::Resize { handle, original } => {
+                resize_rect(original, handle, pointer, width, height)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    Select {
+        start: Point<Pixels>,
+        action: SelectionDrag,
+        transform: CropTransform,
+        moved: bool,
+    },
+    Pan {
+        start: Point<Pixels>,
+        original: CropPoint,
+    },
+}
+
+impl Drag {
+    fn button(self) -> MouseButton {
+        match self {
+            Self::Select { .. } => MouseButton::Left,
+            Self::Pan { .. } => MouseButton::Middle,
+        }
+    }
+}
+
+struct CropSource {
+    pixels: Arc<image::RgbaImage>,
+    preview: Arc<RenderImage>,
+    context: CropSourceContext,
+    suggested_name: String,
+}
+
+impl CropSource {
+    fn new(context: CropSourceContext, pixels: image::RgbaImage) -> Result<Self, String> {
+        if pixels.width() == 0 || pixels.height() == 0 {
+            return Err("Cannot crop an empty image".into());
+        }
+        let suggested_name = context.suggested_name()?;
+        let preview = screenshot_editor::bgra_for_render_image(&pixels)
+            .ok_or_else(|| "The crop source could not be displayed".to_owned())?;
+        Ok(Self {
+            pixels: Arc::new(pixels),
+            preview: Arc::new(RenderImage::new(vec![image_025::Frame::new(preview)])),
+            context,
+            suggested_name,
+        })
+    }
+}
+
+pub(super) struct ImageCrop {
+    pub(super) mount: MountIdentity,
+    pub(super) focus: FocusHandle,
+    pub(super) resize: FocusHandle,
+    source: CropSource,
+    selection: ImageCropRect,
+    viewport: Option<Bounds<Pixels>>,
+    zoom: Option<f32>,
+    pan: CropPoint,
+    drag: Option<Drag>,
+    confirmation: Option<PathBuf>,
+    error: Option<String>,
+}
+
+impl ImageCrop {
+    fn new(mount: MountIdentity, source: CropSource, cx: &mut Context<RootWindow>) -> Self {
+        let selection = full_selection(source.pixels.dimensions());
+        Self {
+            mount,
+            source,
+            selection,
+            focus: cx.focus_handle(),
+            resize: cx.focus_handle(),
+            viewport: None,
+            zoom: None,
+            pan: CropPoint::default(),
+            drag: None,
+            confirmation: None,
+            error: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.selection = full_selection(self.source.pixels.dimensions());
+        self.zoom = None;
+        self.pan = CropPoint::default();
+        self.drag = None;
+    }
+
+    fn transform(&self, bounds: Bounds<Pixels>) -> CropTransform {
+        let (width, height) = self.source.pixels.dimensions();
+        let zoom = self.zoom.unwrap_or_else(|| {
+            ((bounds.size.width.as_f32() - 24.0) / width as f32)
+                .min((bounds.size.height.as_f32() - 24.0) / height as f32)
+                .clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM)
+        });
+        let horizontal_space = (bounds.size.width.as_f32() - width as f32 * zoom) / 2.0;
+        let vertical_space = (bounds.size.height.as_f32() - height as f32 * zoom) / 2.0;
+        let max_x = (-horizontal_space + 12.0).max(0.0);
+        let max_y = (-vertical_space + 12.0).max(0.0);
+        CropTransform {
+            zoom,
+            origin: CropPoint {
+                x: bounds.origin.x.as_f32() + horizontal_space + self.pan.x.clamp(-max_x, max_x),
+                y: bounds.origin.y.as_f32() + vertical_space + self.pan.y.clamp(-max_y, max_y),
+            },
+        }
+    }
+
+    fn zoom_at(&mut self, bounds: Bounds<Pixels>, pointer: Point<Pixels>, factor: f32) {
+        let previous = self.transform(bounds);
+        let anchor = display_to_source(crop_point(pointer), previous);
+        self.zoom = Some((previous.zoom * factor).clamp(MIN_CROP_ZOOM, MAX_CROP_ZOOM));
+        let next = self.transform(bounds);
+        let shifted = source_to_display(anchor, next);
+        self.pan.x += pointer.x.as_f32() - shifted.x;
+        self.pan.y += pointer.y.as_f32() - shifted.y;
+        self.clamp_pan(bounds);
+    }
+
+    fn clamp_pan(&mut self, bounds: Bounds<Pixels>) {
+        let (width, height) = self.source.pixels.dimensions();
+        let zoom = self.transform(bounds).zoom;
+        let max_x = ((width as f32 * zoom - bounds.size.width.as_f32()) / 2.0 + 12.0).max(0.0);
+        let max_y = ((height as f32 * zoom - bounds.size.height.as_f32()) / 2.0 + 12.0).max(0.0);
+        self.pan.x = self.pan.x.clamp(-max_x, max_x);
+        self.pan.y = self.pan.y.clamp(-max_y, max_y);
+    }
+
+    fn begin_drag(&mut self, pointer: Point<Pixels>, button: MouseButton) -> bool {
+        let Some(bounds) = self.viewport.filter(|bounds| bounds.contains(&pointer)) else {
+            return false;
+        };
+        if self.drag.is_some() {
+            return false;
+        }
+        let transform = self.transform(bounds);
+        self.drag = match button {
+            MouseButton::Middle => Some(Drag::Pan {
+                start: pointer,
+                original: self.pan,
+            }),
+            MouseButton::Left => selection_action(
+                crop_point(pointer),
+                self.selection,
+                self.source.pixels.dimensions(),
+                transform,
+            )
+            .map(|action| Drag::Select {
+                start: pointer,
+                action,
+                transform,
+                moved: false,
+            }),
+            _ => None,
+        };
+        self.drag.is_some()
+    }
+
+    fn update_drag(&mut self, pointer: Point<Pixels>, button: MouseButton, finished: bool) -> bool {
+        let Some(drag) = self.drag.filter(|drag| drag.button() == button) else {
+            return false;
+        };
+        if finished {
+            self.drag = None;
+        }
+        match drag {
+            Drag::Select {
+                start,
+                action,
+                transform,
+                moved,
+            } if moved || start != pointer => {
+                self.selection = action.selection(
+                    display_to_source(crop_point(pointer), transform),
+                    self.source.pixels.dimensions(),
+                );
+                if !finished {
+                    self.drag = Some(Drag::Select {
+                        start,
+                        action,
+                        transform,
+                        moved: true,
+                    });
+                }
+            }
+            Drag::Pan { start, original } => {
+                self.pan = CropPoint {
+                    x: original.x + (pointer.x - start.x).as_f32(),
+                    y: original.y + (pointer.y - start.y).as_f32(),
+                };
+                if let Some(bounds) = self.viewport {
+                    self.clamp_pan(bounds);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+fn full_selection((width, height): (u32, u32)) -> ImageCropRect {
+    ImageCropRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+}
+
+fn crop_point(point: Point<Pixels>) -> CropPoint {
+    CropPoint {
+        x: point.x.as_f32(),
+        y: point.y.as_f32(),
+    }
+}
+
+fn display_bounds(rect: ImageCropRect, transform: CropTransform) -> Bounds<Pixels> {
+    let origin = source_to_display(
+        CropPoint {
+            x: rect.x as f32,
+            y: rect.y as f32,
+        },
+        transform,
+    );
+    Bounds::new(
+        point(px(origin.x), px(origin.y)),
+        size(
+            px(rect.width as f32 * transform.zoom),
+            px(rect.height as f32 * transform.zoom),
+        ),
+    )
+}
+
+fn handles(bounds: Bounds<Pixels>) -> [(CropHandle, Point<Pixels>); 8] {
+    let center = bounds.center();
+    let left = bounds.origin.x;
+    let right = bounds.origin.x + bounds.size.width;
+    let top = bounds.origin.y;
+    let bottom = bounds.origin.y + bounds.size.height;
+    [
+        (CropHandle::TopLeft, point(left, top)),
+        (CropHandle::TopRight, point(right, top)),
+        (CropHandle::BottomLeft, point(left, bottom)),
+        (CropHandle::BottomRight, point(right, bottom)),
+        (CropHandle::Top, point(center.x, top)),
+        (CropHandle::Bottom, point(center.x, bottom)),
+        (CropHandle::Left, point(left, center.y)),
+        (CropHandle::Right, point(right, center.y)),
+    ]
+}
+
+fn selection_action(
+    pointer: CropPoint,
+    selection: ImageCropRect,
+    dimensions: (u32, u32),
+    transform: CropTransform,
+) -> Option<SelectionDrag> {
+    let screen = display_bounds(selection, transform);
+    let pointer_px = point(px(pointer.x), px(pointer.y));
+    let nearest_handle = handles(screen)
+        .into_iter()
+        .filter_map(|(handle, center)| {
+            let dx = (center.x - pointer_px.x).as_f32();
+            let dy = (center.y - pointer_px.y).as_f32();
+            (dx.abs() <= HANDLE_SIZE && dy.abs() <= HANDLE_SIZE)
+                .then_some((handle, dx * dx + dy * dy))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b));
+    if let Some((handle, _)) = nearest_handle {
+        return Some(SelectionDrag::Resize {
+            handle,
+            original: selection,
+        });
+    }
+    let start = display_to_source(pointer, transform);
+    if screen.contains(&pointer_px) {
+        return Some(SelectionDrag::Move {
+            start,
+            original: selection,
+        });
+    }
+    display_bounds(full_selection(dimensions), transform)
+        .contains(&pointer_px)
+        .then_some(SelectionDrag::New { start })
+}
+
+#[derive(Clone, Copy)]
+struct PickerOwner {
+    host: AnyWindowHandle,
+    native: NativeWindow,
+    visibility_revision: u64,
+}
+
+impl PickerOwner {
+    fn current(self, root: &RootWindow, window: &Window) -> bool {
+        root.root_window.map(|handle| handle.window_id()) == Some(self.host.window_id())
+            && window.window_handle().window_id() == self.host.window_id()
+            && root.native_window == Some(self.native)
+            && !root.restart_admission.is_fenced()
+            && json_utility::native_host_current(
+                &root.root_visibility,
+                self.visibility_revision,
+                Some(self.native),
+                false,
+            )
+    }
+}
+
+impl RootWindow {
+    fn finish_crop_operation(&mut self) {
+        self.image_crop_busy = false;
+        if self.restart_status.as_deref() == Some(WAIT) {
+            self.restart_status = None;
+        }
+    }
+
+    fn crop_picker_owner(&self, window: &mut Window, cx: &mut App) -> Option<PickerOwner> {
+        if window.has_active_dialog(cx) || !self.floating_workspace_host_is_current() {
+            return None;
+        }
+        let native = checked_active_dialog_owner(window).ok().flatten()?;
+        let owner = PickerOwner {
+            host: window.window_handle(),
+            native,
+            visibility_revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        };
+        owner.current(self, window).then_some(owner)
+    }
+
+    pub(super) fn pick_file_to_crop(
+        &mut self,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.image_crop_busy
+            || self
+                .image_crop
+                .as_ref()
+                .is_some_and(|crop| crop.confirmation.is_some())
+        {
+            return Err("Finish the current Image Crop operation first.".into());
+        }
+        let owner = self
+            .crop_picker_owner(window, cx)
+            .ok_or_else(|| "Activate the launcher before choosing an image to crop.".to_owned())?;
+        let picker = rfd::FileDialog::new()
+            .set_parent(&*window)
+            .set_title("Choose an image to crop")
+            .add_filter("PNG, JPEG, or BMP image", EXTENSIONS);
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        self.image_crop_busy = true;
+        if let Some(crop) = self.image_crop.as_mut() {
+            crop.drag = None;
+        }
+        let task = cx.background_executor().spawn(async move {
+            if admission.is_fenced()
+                || current_foreground_identity() != Some(owner.native.identity)
+                || !json_utility::native_host_current(
+                    &visibility,
+                    owner.visibility_revision,
+                    Some(owner.native),
+                    false,
+                )
+            {
+                return None;
+            }
+            let source_path = picker.pick_file()?;
+            Some(decode_rgba(&source_path).and_then(|pixels| {
+                CropSource::new(CropSourceContext::ExistingFile { source_path }, pixels)
+            }))
+        });
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = owner.host.update(cx, |_, window, app| {
+                let _ = weak.update(app, |root, cx| {
+                    root.finish_crop_operation();
+                    if owner.current(root, window) {
+                        match result {
+                            Some(Ok(source)) => root.mount_image_crop(source, window, cx),
+                            Some(Err(error)) => {
+                                if let Some(crop) = root.image_crop.as_mut() {
+                                    crop.error = Some(error);
+                                } else {
+                                    root.launcher_search_error = Some(error);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+        Ok(())
+    }
+
+    fn mount_image_crop(
+        &mut self,
+        source: CropSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(previous) = self.image_crop.take() {
+            cx.drop_image(previous.source.preview, Some(window));
+        }
+        self.image_crop_sequence = self.image_crop_sequence.wrapping_add(1).max(1);
+        let mount = MountIdentity {
+            generation: self.image_crop_sequence,
+            session_epoch: self.image_crop_sequence,
+        };
+        let crop = ImageCrop::new(mount, source, cx);
+        crop.focus.focus(window, cx);
+        self.image_crop = Some(crop);
+        self.floating_workspace.mount(KEY, mount);
+        panel_stack::ensure(&mut self.panel_stack, Panel::CropDialog);
+    }
+
+    fn retire_image_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(crop) = self.image_crop.take() {
+            cx.drop_image(crop.source.preview, Some(window));
+            self.floating_workspace.retire(KEY);
+            panel_stack::retire(&mut self.panel_stack, Panel::CropDialog);
+            self.focus_focused_floating_window(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn crop_gesture_current(
+        &self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        !self.image_crop_busy
+            && !window.has_active_dialog(cx)
+            && self.floating_workspace_host_is_current()
+            && self.floating_workspace_mount_is_current(KEY, mount, cx)
+    }
+
+    fn dismiss_crop(&mut self, mount: MountIdentity, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.crop_gesture_current(mount, window, cx) {
+            return;
+        }
+        if let Some(crop) = self.image_crop.as_mut() {
+            if crop.confirmation.take().is_some() {
+                cx.notify();
+                return;
+            }
+        }
+        self.retire_image_crop(window, cx);
+    }
+
+    fn choose_crop_destination(
+        &mut self,
+        mount: MountIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.crop_gesture_current(mount, window, cx) {
+            return;
+        }
+        let Some(crop) = self
+            .image_crop
+            .as_ref()
+            .filter(|crop| crop.confirmation.is_none())
+        else {
+            return;
+        };
+        let Some(owner) = self.crop_picker_owner(window, cx) else {
+            return;
+        };
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let picker = rfd::FileDialog::new()
+            .set_parent(&*window)
+            .set_title("Save Crop As")
+            .set_directory(crop.source.context.default_directory())
+            .set_file_name(&crop.source.suggested_name)
+            .add_filter("PNG, JPEG, or BMP image", EXTENSIONS);
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        self.image_crop_busy = true;
+        if let Some(crop) = self.image_crop.as_mut() {
+            crop.drag = None;
+        }
+        let task = cx.background_executor().spawn(async move {
+            if admission.is_fenced()
+                || current_foreground_identity() != Some(owner.native.identity)
+                || !json_utility::native_host_current(
+                    &visibility,
+                    owner.visibility_revision,
+                    Some(owner.native),
+                    false,
+                )
+            {
+                return None;
+            }
+            picker.save_file()
+        });
+        cx.spawn(async move |weak, cx| {
+            let selected = task.await;
+            let _ = owner.host.update(cx, |_, window, app| {
+                let _ = weak.update(app, |root, cx| {
+                    root.finish_crop_operation();
+                    if owner.current(root, window)
+                        && root.floating_workspace_mount_is_current(KEY, mount, cx)
+                        && let Some(path) = selected
+                    {
+                        root.save_crop(mount, path, false, permit, window, cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_crop(
+        &mut self,
+        mount: MountIdentity,
+        path: PathBuf,
+        overwrite: bool,
+        permit: EffectPermit,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(crop) = self.image_crop.as_mut().filter(|crop| crop.mount == mount) else {
+            return;
+        };
+        let source = crop.source.pixels.clone();
+        let selection = crop.selection;
+        crop.drag = None;
+        crop.error = None;
+        crop.confirmation = None;
+        self.image_crop_busy = true;
+        let admission = self.restart_admission.clone();
+        let task = cx.background_executor().spawn(async move {
+            let output = crop_rgba(&source, selection)
+                .map_err(|error| CropWriteError::Failed(error.to_string()))?;
+            if admission.is_fenced() {
+                return Err(CropWriteError::Failed("Image Crop is closing.".into()));
+            }
+            write_crop(&path, &output, overwrite)
+        });
+        let host = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let _permit = permit;
+            let result = task.await;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = weak.update(app, |root, cx| {
+                    root.finish_crop_operation();
+                    if let Some(crop) = root.image_crop.as_mut().filter(|crop| crop.mount == mount)
+                    {
+                        match result {
+                            Ok(()) => root.retire_image_crop(window, cx),
+                            Err(CropWriteError::Collision(path)) => crop.confirmation = Some(path),
+                            Err(CropWriteError::Failed(error)) => crop.error = Some(error),
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_crop(
+        &mut self,
+        mount: MountIdentity,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.crop_gesture_current(mount, window, cx)
+            || self
+                .image_crop
+                .as_ref()
+                .and_then(|crop| crop.confirmation.as_deref())
+                != Some(path)
+        {
+            return;
+        }
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        self.save_crop(mount, path.to_path_buf(), true, permit, window, cx);
+    }
+}
+
+fn paint_selection(window: &mut Window, image: Bounds<Pixels>, selection: Bounds<Pixels>) {
+    let left = selection.origin.x;
+    let right = left + selection.size.width;
+    let top = selection.origin.y;
+    let bottom = top + selection.size.height;
+    let image_right = image.origin.x + image.size.width;
+    let image_bottom = image.origin.y + image.size.height;
+    let dim = rgba(0x00000088);
+    for (origin, size) in [
+        (image.origin, size(image.size.width, top - image.origin.y)),
+        (
+            point(image.origin.x, bottom),
+            size(image.size.width, image_bottom - bottom),
+        ),
+        (
+            point(image.origin.x, top),
+            size(left - image.origin.x, selection.size.height),
+        ),
+        (
+            point(right, top),
+            size(image_right - right, selection.size.height),
+        ),
+    ] {
+        if size.width > px(0.0) && size.height > px(0.0) {
+            window.paint_quad(fill(Bounds::new(origin, size), dim));
+        }
+    }
+    let line = px(1.0);
+    let stroke = rgb(0xf6f8fa);
+    for (origin, size) in [
+        (point(left, top), size(selection.size.width, line)),
+        (point(left, bottom - line), size(selection.size.width, line)),
+        (point(left, top), size(line, selection.size.height)),
+        (point(right - line, top), size(line, selection.size.height)),
+    ] {
+        window.paint_quad(fill(Bounds::new(origin, size), stroke));
+    }
+    for (_, center) in handles(selection) {
+        let half = px(HANDLE_SIZE / 2.0);
+        let outline = point(center.x - half, center.y - half);
+        window.paint_quad(fill(
+            Bounds::new(outline, size(px(HANDLE_SIZE), px(HANDLE_SIZE))),
+            rgb(0x24282d),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                outline + point(line, line),
+                size(px(HANDLE_SIZE) - line * 2.0, px(HANDLE_SIZE) - line * 2.0),
+            ),
+            stroke,
+        ));
+    }
+}
+
+fn render_viewport(mount: MountIdentity, cx: &mut Context<RootWindow>) -> impl IntoElement {
+    let root = cx.weak_entity();
+    let draw_root = root.clone();
+    let paint = canvas(
+        move |bounds, _, app| {
+            root.update(app, |root, _| {
+                let crop = root
+                    .image_crop
+                    .as_mut()
+                    .filter(|crop| crop.mount == mount)?;
+                if crop.viewport.is_some_and(|previous| previous != bounds) {
+                    crop.drag = None;
+                }
+                crop.viewport = Some(bounds);
+                let transform = crop.transform(bounds);
+                Some((
+                    display_bounds(full_selection(crop.source.pixels.dimensions()), transform),
+                    display_bounds(crop.selection, transform),
+                    crop.source.preview.clone(),
+                ))
+            })
+            .ok()
+            .flatten()
+        },
+        move |bounds, draw, window, _| {
+            let move_root = draw_root.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                if phase == DispatchPhase::Capture
+                    && let Some(button) = event.pressed_button
+                {
+                    let _ = move_root.update(app, |root, cx| {
+                        update_pointer(root, mount, event.position, button, false, window, cx);
+                    });
+                }
+            });
+            let up_root = draw_root.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                if phase == DispatchPhase::Capture {
+                    let _ = up_root.update(app, |root, cx| {
+                        update_pointer(root, mount, event.position, event.button, true, window, cx);
+                    });
+                }
+            });
+            if let Some((image_bounds, selection, preview)) = draw {
+                if let Err(error) =
+                    window.paint_image(bounds, image_bounds, Corners::default(), preview, 0, false)
+                {
+                    tracing::warn!(%error, "could not paint Image Crop source");
+                }
+                paint_selection(window, image_bounds, selection);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    let mut viewport = div()
+        .id("image-crop-canvas")
+        .role(Role::Group)
+        .aria_label("Crop selection canvas")
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .cursor(CursorStyle::Crosshair)
+        .bg(rgb(0x191b20))
+        .child(paint)
+        .on_scroll(cx.listener(move |root, event: &ScrollEvent, window, cx| {
+            if !root.crop_gesture_current(mount, window, cx) {
+                return;
+            }
+            let Some(crop) = root
+                .image_crop
+                .as_mut()
+                .filter(|crop| crop.confirmation.is_none() && crop.drag.is_none())
+            else {
+                return;
+            };
+            let Some(bounds) = crop.viewport else {
+                return;
+            };
+            let steps = event.delta.pixel_delta(px(40.0)).y.as_f32() / 40.0;
+            crop.zoom_at(
+                bounds,
+                event.position,
+                1.15_f32.powf(steps.clamp(-8.0, 8.0)),
+            );
+            cx.notify();
+            cx.stop_propagation();
+        }));
+    for button in [MouseButton::Left, MouseButton::Middle] {
+        viewport = viewport.on_mouse_down(
+            button,
+            cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                if !root.crop_gesture_current(mount, window, cx) {
+                    return;
+                }
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+                if let Some(crop) = root
+                    .image_crop
+                    .as_mut()
+                    .filter(|crop| crop.confirmation.is_none())
+                    && crop.begin_drag(event.position, button)
+                {
+                    crop.focus.focus(window, cx);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }),
+        );
+    }
+    viewport
+}
+
+fn update_pointer(
+    root: &mut RootWindow,
+    mount: MountIdentity,
+    pointer: Point<Pixels>,
+    button: MouseButton,
+    finished: bool,
+    window: &mut Window,
+    cx: &mut Context<RootWindow>,
+) {
+    let current = root.crop_gesture_current(mount, window, cx)
+        && root.floating_workspace.focused_window() == Some(KEY);
+    let Some(crop) = root
+        .image_crop
+        .as_mut()
+        .filter(|crop| crop.mount == mount && crop.drag.is_some())
+    else {
+        return;
+    };
+    if !current || crop.confirmation.is_some() {
+        crop.drag = None;
+    } else if crop.update_drag(pointer, button, finished) {
+        cx.notify();
+    }
+}
+
+pub(super) fn render_frame(
+    root: &RootWindow,
+    cx: &Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let crop = root.image_crop.as_ref()?;
+    Some(
+        AttachedCropFrame {
+            root: cx.weak_entity(),
+            mount: crop.mount,
+            metrics,
+            palette,
+        }
+        .into_any_element(),
+    )
+}
+
+#[derive(IntoElement)]
+struct AttachedCropFrame {
+    root: WeakEntity<RootWindow>,
+    mount: MountIdentity,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+}
+
+impl RenderOnce for AttachedCropFrame {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.root
+            .update(app, |root, cx| {
+                if root.floating_workspace_mount_is_current(KEY, self.mount, cx) {
+                    build_frame(root, cx, self.metrics, self.palette)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Empty.into_any_element())
+    }
+}
+
+#[inline(never)]
+fn build_frame(
+    root: &mut RootWindow,
+    cx: &mut Context<RootWindow>,
+    metrics: multi_launcher::gui::theme::ThemeMetrics,
+    palette: multi_launcher::gui::theme::SemanticPalette,
+) -> Option<AnyElement> {
+    let crop = root.image_crop.as_ref()?;
+    let mount = crop.mount;
+    let busy = root.image_crop_busy;
+    let focus = crop.focus.clone();
+    let resize_focus = crop.resize.clone();
+    let available = root
+        .root_body_viewport
+        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
+    let fitted = root
+        .floating_workspace
+        .fitted_rect(KEY, DEFAULT_SIZE, available)?;
+    let movement = root
+        .floating_workspace
+        .reserve_capture(KEY, mount, PointerKind::Move)?;
+    let resize = root
+        .floating_workspace
+        .reserve_capture(KEY, mount, PointerKind::Resize)?;
+    let title = div()
+        .flex()
+        .items_center()
+        .h(px(36.0))
+        .flex_shrink_0()
+        .px_2()
+        .child(floating_workspace::pointer_region(
+            div()
+                .id("image-crop-title-drag")
+                .flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .child(Label::new("Image Crop").text_size(px(metrics.heading_text_size))),
+            movement,
+            fitted,
+            cx,
+        ))
+        .child(
+            Button::new("image-crop-close")
+                .label("×")
+                .accessibility_label("Close Image Crop")
+                .tab_stop(true)
+                .disabled(busy)
+                .on_click(
+                    cx.listener(move |root, _, window, cx| root.dismiss_crop(mount, window, cx)),
+                ),
+        );
+    let (width, height) = crop.source.pixels.dimensions();
+    let selection = crop.selection;
+    let source = crop
+        .source
+        .context
+        .source_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Screenshot".to_owned());
+    let metadata = div()
+        .id("image-crop-details")
+        .flex_shrink_0()
+        .max_h(px(74.0))
+        .overflow_y_scroll()
+        .text_size(px(metrics.body_text_size))
+        .child(div().child(format!("Source: {source}")))
+        .child(div().child(format!(
+            "Image: {width} × {height} px · Selection: {}, {} · {} × {} px",
+            selection.x, selection.y, selection.width, selection.height,
+        )))
+        .child(div().child("Left drag creates, moves or resizes · Middle drag pans · Wheel zooms"));
+    let footer =
+        if let Some(path) = crop.confirmation.clone() {
+            let target = format!("Replace {}?", path.display());
+            div()
+                .id("image-crop-confirmation")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Label::new("Confirm crop overwrite"))
+                .child(
+                    div()
+                        .id("image-crop-overwrite-destination")
+                        .max_h(px(54.0))
+                        .overflow_y_scroll()
+                        .child(target),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("image-crop-confirm-overwrite")
+                                .label("Overwrite")
+                                .tab_stop(true)
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.confirm_crop(mount, &path, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("image-crop-cancel-overwrite")
+                                .label("Cancel")
+                                .tab_stop(true)
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.dismiss_crop(mount, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let overwrite = crop.source.context.source_path().map(Path::to_path_buf);
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .pr(px(16.0))
+                .child(
+                    Button::new("image-crop-reset")
+                        .label("Reset")
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if root.crop_gesture_current(mount, window, cx)
+                                && let Some(crop) = root
+                                    .image_crop
+                                    .as_mut()
+                                    .filter(|crop| crop.confirmation.is_none())
+                            {
+                                crop.reset();
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("image-crop-select-all")
+                        .label("Select Full Image")
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if root.crop_gesture_current(mount, window, cx)
+                                && let Some(crop) = root
+                                    .image_crop
+                                    .as_mut()
+                                    .filter(|crop| crop.confirmation.is_none())
+                            {
+                                crop.selection = full_selection(crop.source.pixels.dimensions());
+                                crop.drag = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("image-crop-save-as")
+                        .label("Save As")
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            root.choose_crop_destination(mount, window, cx)
+                        })),
+                )
+                .when_some(overwrite, |footer, path| {
+                    footer.child(
+                        Button::new("image-crop-overwrite-current")
+                            .label("Overwrite Current")
+                            .tab_stop(true)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |root, _, window, cx| {
+                                if root.crop_gesture_current(mount, window, cx)
+                                    && let Some(crop) = root
+                                        .image_crop
+                                        .as_mut()
+                                        .filter(|crop| crop.confirmation.is_none())
+                                    && crop.source.context.source_path() == Some(path.as_path())
+                                {
+                                    crop.drag = None;
+                                    crop.confirmation = Some(path.clone());
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("image-crop-cancel")
+                        .label("Cancel")
+                        .tab_stop(true)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            root.dismiss_crop(mount, window, cx)
+                        })),
+                )
+                .into_any_element()
+        };
+    let error = crop.error.clone();
+    let resize_grip = div()
+        .id("image-crop-resize")
+        .absolute()
+        .bottom_0()
+        .right_0()
+        .size(px(20.0))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .role(Role::Button)
+        .aria_label("Resize Image Crop")
+        .track_focus(&resize_focus)
+        .tab_index(0)
+        .child(Label::new("↘"))
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.modifiers == Modifiers::default()
+                && root.resize_floating_workspace_by_key(
+                    KEY,
+                    mount,
+                    event.keystroke.key.as_str(),
+                    window,
+                    cx,
+                )
+            {
+                cx.stop_propagation();
+            }
+        }));
+    let body = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .px_3()
+        .pb_3()
+        .gap_2()
+        .child(metadata)
+        .child(render_viewport(mount, cx))
+        .when_some(error, |body, error| {
+            body.child(
+                div()
+                    .id("image-crop-error")
+                    .max_h(px(54.0))
+                    .overflow_y_scroll()
+                    .child(error),
+            )
+        })
+        .child(footer)
+        .child(floating_workspace::pointer_region(
+            resize_grip,
+            resize,
+            fitted,
+            cx,
+        ));
+    Some(
+        floating_workspace::floating_frame(
+            "image-crop-frame".into(),
+            "Image Crop",
+            fitted,
+            appearance::to_hsla(palette.panel_surface),
+            appearance::to_hsla(palette.control_border),
+            metrics.corner_radius,
+            title,
+            body,
+        )
+        .track_focus(&focus)
+        .capture_action(
+            cx.listener(move |root, _: &gpui_kit::base::input::Escape, window, cx| {
+                if focus.contains_focused(window, cx)
+                    && root.crop_gesture_current(mount, window, cx)
+                {
+                    root.dismiss_crop(mount, window, cx);
+                    cx.stop_propagation();
+                }
+            }),
+        )
+        .capture_any_mouse_down(cx.listener(|root, _, _, cx| root.capture_root_pointer_down(cx)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _, window, cx| {
+                root.raise_floating_utility_preserving_child_focus(KEY, mount, window, cx);
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<FloatingWorkspacePointerPayload>, _, cx| {
+                let payload = event.drag(cx).clone();
+                root.update_floating_workspace_pointer_drag(
+                    KEY,
+                    &payload,
+                    event.event.position,
+                    cx,
+                );
+            },
+        ))
+        .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ActivationSource, CropPoint, CropTransform, ImageCropRect, InstalledSearchRoute,
+        full_selection, parse_installed_search_invocation, selection_action, source_to_display,
+    };
+
+    #[test]
+    fn stock_file_queries_route_to_the_installed_crop_picker() {
+        use crate::gpui_frontend::search_providers::{InstalledLauncherProviders, search_routed};
+        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = std::collections::HashSet::from(["crop".to_owned()]);
+        for query in ["crop", "crop image", "crop file"] {
+            let actions = search_routed(providers.plugins(), query, Some(&enabled), None);
+            let [(provider, action)] = actions.as_slice() else {
+                panic!("unexpected crop results for {query}");
+            };
+            assert_eq!(provider, "crop");
+            let installed =
+                parse_installed_search_invocation(action.clone(), ActivationSource::Enter)
+                    .expect("stock Crop Image dispatches to the picker");
+            assert_eq!(installed.route, InstalledSearchRoute::CropImage);
+        }
+        assert!(
+            search_routed(providers.plugins(), "crop screenshot", Some(&enabled), None).is_empty()
+        );
+    }
+
+    #[test]
+    fn handles_and_new_selection_use_source_pixels_at_non_default_zoom() {
+        let dimensions = (96, 72);
+        let full = full_selection(dimensions);
+        let transform = CropTransform {
+            origin: CropPoint { x: 18.0, y: 32.0 },
+            zoom: 3.0,
+        };
+        let action = selection_action(
+            source_to_display(CropPoint { x: 96.0, y: 72.0 }, transform),
+            full,
+            dimensions,
+            transform,
+        )
+        .unwrap();
+        let result = action.selection(CropPoint { x: 30.0, y: 20.0 }, dimensions);
+        assert_eq!(result, full_selection((30, 20)));
+
+        let action = selection_action(
+            source_to_display(CropPoint { x: 46.0, y: 30.0 }, transform),
+            result,
+            dimensions,
+            transform,
+        )
+        .unwrap();
+        assert_eq!(
+            action.selection(CropPoint { x: 41.0, y: 27.0 }, dimensions),
+            ImageCropRect {
+                x: 41,
+                y: 27,
+                width: 5,
+                height: 3
+            },
+        );
+    }
+
+    #[test]
+    fn moving_a_selection_clamps_without_changing_its_width_or_height() {
+        let selection = ImageCropRect {
+            x: 10,
+            y: 20,
+            width: 20,
+            height: 15,
+        };
+        let transform = CropTransform {
+            origin: CropPoint::default(),
+            zoom: 2.0,
+        };
+        let action = selection_action(
+            source_to_display(CropPoint { x: 20.0, y: 27.0 }, transform),
+            selection,
+            (96, 72),
+            transform,
+        )
+        .unwrap();
+        assert_eq!(
+            action.selection(CropPoint { x: 120.0, y: -8.0 }, (96, 72)),
+            ImageCropRect {
+                x: 76,
+                y: 0,
+                ..selection
+            },
+        );
+    }
+}

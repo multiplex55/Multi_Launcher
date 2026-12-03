@@ -1349,7 +1349,7 @@ fn retained_dimensions_are_admissible(existing_pixels: u64, width: u32, height: 
         })
 }
 
-fn bgra_for_render_image(rgba: &image::RgbaImage) -> Option<image_025::RgbaImage> {
+pub(super) fn bgra_for_render_image(rgba: &image::RgbaImage) -> Option<image_025::RgbaImage> {
     let mut bgra = rgba.clone().into_raw();
     for pixel in bgra.chunks_exact_mut(4) {
         pixel.swap(0, 2);

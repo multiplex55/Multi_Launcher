@@ -11,7 +11,7 @@ use crate::gui::theme::widgets::{ButtonEmphasis, with_button_emphasis};
 use eframe::egui;
 use image::{DynamicImage, ImageFormat, RgbImage, Rgba, RgbaImage};
 use rfd::FileDialog;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +21,17 @@ pub enum CropSourceContext {
 }
 
 impl CropSourceContext {
+    pub fn suggested_name(&self) -> Result<String, String> {
+        match self {
+            Self::ExistingFile { source_path } => Ok(cropped_destination_path(source_path)?
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("cropped.png")
+                .to_owned()),
+            Self::Screenshot { .. } => Ok(screenshot_filename()),
+        }
+    }
+
     pub fn source_path(&self) -> Option<&Path> {
         match self {
             Self::ExistingFile { source_path } => Some(source_path),
@@ -196,7 +207,18 @@ pub fn write_crop(
             parent.display()
         )));
     }
-    std::fs::write(destination, bytes).map_err(|error| {
+    let result = if allow_overwrite {
+        std::fs::write(destination, bytes)
+    } else {
+        match std::fs::File::create_new(destination) {
+            Ok(mut file) => file.write_all(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CropWriteError::Collision(destination.to_path_buf()));
+            }
+            Err(error) => Err(error),
+        }
+    };
+    result.map_err(|error| {
         CropWriteError::Failed(format!("Failed to save {}: {error}", destination.display()))
     })
 }
@@ -222,16 +244,7 @@ pub struct CropDialogState {
 impl CropDialogState {
     pub fn open(&mut self, context: CropSourceContext, image: RgbaImage) -> Result<(), String> {
         let canvas = CropCanvas::from_image(image).map_err(|error| error.to_string())?;
-        let suggested_name = match &context {
-            CropSourceContext::ExistingFile { source_path } => {
-                cropped_destination_path(source_path)?
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("cropped.png")
-                    .to_owned()
-            }
-            CropSourceContext::Screenshot { .. } => screenshot_filename(),
-        };
+        let suggested_name = context.suggested_name()?;
         self.open = true;
         self.suggested_name = suggested_name;
         self.canvas = Some(canvas);

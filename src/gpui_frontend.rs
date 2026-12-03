@@ -64,6 +64,7 @@ mod json_utility;
 mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
+mod image_crop;
 mod screenshot_countdown;
 mod regex_substitution;
 mod regex_cases;
@@ -1974,6 +1975,7 @@ enum InstalledSearchRoute {
     ),
     ScreenshotCancel,
     ScreenshotUnavailable,
+    CropImage,
     ClipboardHistory,
     ClipboardModify(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload),
     FavoritesBrowse,
@@ -2052,6 +2054,7 @@ fn classify_installed_search_command(
         Command::Screenshot(multi_launcher::commands::ScreenshotCommand::CancelDelayed) =>
             Ok(InstalledSearchRoute::ScreenshotCancel),
         Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
+        Command::Crop(multi_launcher::commands::CropCommand::Image) => Ok(InstalledSearchRoute::CropImage),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
@@ -2688,6 +2691,9 @@ struct RootWindow {
     xml_view: Option<Entity<xml_utility::XmlWorkspace>>,
     regex_view: Option<Entity<regex_tester::RegexWorkspace>>,
     screenshot_editors: HashMap<u64, Entity<screenshot_editor::ScreenshotEditor>>,
+    image_crop: Option<image_crop::ImageCrop>,
+    image_crop_sequence: u64,
+    image_crop_busy: bool,
     screenshot_editor_sequence: u64,
     screenshot_countdown: screenshot_countdown::DelayedScreenshot,
     screenshot_history_limit: usize,
@@ -4076,6 +4082,7 @@ enum RootCloseBlocker {
     SettingsRehost,
     SettingsScreenshotSave,
     ScreenshotCapture,
+    ImageCropOperation,
     SettingsScreenshotDraft,
     SettingsOmniSave,
     SettingsOmniDraft,
@@ -5871,6 +5878,7 @@ impl RootWindow {
                     .regex_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
                     .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                image_crop::KEY => self.image_crop.as_ref().is_some_and(|crop| crop.mount == mount),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
@@ -6236,6 +6244,11 @@ impl RootWindow {
                     }
                 }
                 floating_workspace::FloatingWindowKey::ScreenshotEditor(_) => {}
+                image_crop::KEY => {
+                    if let Some(crop) = &self.image_crop {
+                        crop.focus.focus(window, cx);
+                    }
+                }
                 floating_workspace::FloatingWindowKey::TimerFinished => {}
                 floating_workspace::FloatingWindowKey::HashGenerator => return,
             }
@@ -6277,6 +6290,7 @@ impl RootWindow {
                 | xml_utility::KEY
                 | regex_tester::floating::KEY
                 | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+                | image_crop::KEY
                 | mkmacro::CATALOG_KEY
                 | mkmacro::EDITOR_KEY
                 | file_search_preview::FLOATING_KEY
@@ -6444,6 +6458,7 @@ impl RootWindow {
                 }
             }
             floating_workspace::FloatingWindowKey::ScreenshotEditor(_) => {}
+            image_crop::KEY => {}
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             _ => return,
         }
@@ -6726,6 +6741,14 @@ impl RootWindow {
                     }
                 }
             }
+            image_crop::KEY => {
+                if let Some(crop) = &self.image_crop {
+                    match payload.capture.kind {
+                        floating_workspace::PointerKind::Move => crop.focus.focus(window, cx),
+                        floating_workspace::PointerKind::Resize => crop.resize.focus(window, cx),
+                    }
+                }
+            }
             floating_workspace::FloatingWindowKey::TimerFinished => {}
             floating_workspace::FloatingWindowKey::HashGenerator => return,
         }
@@ -6954,6 +6977,11 @@ impl RootWindow {
                 screenshot_editor::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, screenshot_editor::DEFAULT_SIZE),
             )),
+            image_crop::KEY => Some((
+                image_crop::MIN_SIZE,
+                image_crop::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, image_crop::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
@@ -7058,6 +7086,7 @@ impl RootWindow {
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
                 .screenshot_editors.get(&id).is_some_and(|view| view.read(cx).resize_is_focused(window)),
+            image_crop::KEY => self.image_crop.as_ref().is_some_and(|crop| crop.resize.is_focused(window)),
             floating_workspace::FloatingWindowKey::TimerFinished => false,
             floating_workspace::FloatingWindowKey::HashGenerator => false,
         };
@@ -7226,6 +7255,7 @@ impl RootWindow {
             | xml_utility::KEY
             | regex_tester::floating::KEY
             | floating_workspace::FloatingWindowKey::ScreenshotEditor(_)
+            | image_crop::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
@@ -7381,6 +7411,11 @@ impl RootWindow {
                 }
             }
             Some(floating_workspace::FloatingWindowKey::ScreenshotEditor(_)) => {}
+            Some(image_crop::KEY) => {
+                if let Some(crop) = &self.image_crop {
+                    crop.focus.focus(window, cx);
+                }
+            }
             Some(floating_workspace::FloatingWindowKey::TimerFinished) => {}
             None => {
                 self.query.focus_handle(cx).focus(window, cx);
@@ -11907,6 +11942,9 @@ impl RootWindow {
                         .to_owned(),
                 );
             }
+            InstalledSearchRoute::CropImage => {
+                self.launcher_search_error = self.pick_file_to_crop(operation, window, cx).err();
+            }
             InstalledSearchRoute::ClipboardHistory => { drop(operation); self.open_clipboard_history(window, cx); }
             InstalledSearchRoute::ClipboardModify(section) => { drop(operation); self.open_clipboard_modify(section, window, cx); }
             InstalledSearchRoute::FavoritesBrowse => {
@@ -14140,6 +14178,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniSave) => { self.restart_status = Some(settings_omni::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
+            Some(RootCloseBlocker::ImageCropOperation) => { self.restart_status = Some(image_crop::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
@@ -14410,6 +14449,7 @@ impl RootWindow {
         cx: &App,
     ) -> Option<RootCloseBlocker> {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
+        if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
@@ -15248,6 +15288,7 @@ impl Render for RootWindow {
         let floating_xml = xml_utility::render_frame(self, cx, metrics, palette);
         let floating_regex = regex_tester::floating::render_frame(self, cx, metrics, palette);
         let floating_screenshot_frames = screenshot_editor::render_frames(self, cx, metrics, palette);
+        let mut floating_crop_frame = image_crop::render_frame(self, cx, metrics, palette);
         let floating_mkmacro_catalog = mkmacro::children::render_frame(self, mkmacro::CATALOG_KEY, cx, metrics, palette);
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
@@ -15903,6 +15944,8 @@ impl Render for RootWindow {
             } else if let floating_workspace::FloatingWindowKey::ScreenshotEditor(id) = key
                 && let Some(frame) = floating_screenshot_frames.remove(&id)
             {
+                workspace = workspace.child(frame);
+            } else if key == image_crop::KEY && let Some(frame) = floating_crop_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::CATALOG_KEY && let Some(frame) = floating_mkmacro_catalog.take() {
                 workspace = workspace.child(frame);
@@ -18601,6 +18644,9 @@ pub(crate) fn run_foundation_window(
                 xml_view: None,
                 regex_view: None,
                 screenshot_editors: HashMap::new(),
+                image_crop: None,
+                image_crop_sequence: 0,
+                image_crop_busy: false,
                 screenshot_editor_sequence: 0,
                 screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
                 screenshot_history_limit: screenshot_history_limit_for_root,
@@ -19249,6 +19295,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_omni::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }

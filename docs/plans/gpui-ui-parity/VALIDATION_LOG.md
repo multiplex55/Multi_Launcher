@@ -1406,3 +1406,9 @@ Owned GPUI candidate `748E9B8A0EF01B5B284CC100D028ADF808B3081EDAFAB64D6DEC725AC1
 ## G18 P1.14 stock file Crop and Save As
 
 Owned egui candidate `748E9B8A0EF01B5B284CC100D028ADF808B3081EDAFAB64D6DEC725AC1FE8B24` opened the stock Crop Image file picker and admitted the exact synthetic 96 × 72 PNG. It exposed the source, zoom, crop actions and the default filename. Native Save As to a distinct path closed the editor, and an independent comparison verified every RGBA pixel. The source hash was unchanged and the process exited 0. [Stock evidence](evidence/visual/image-crop/README.md)
+
+## G18 P1.14 GPUI file Crop
+
+Locked single-job `fast-dev` Nextest run `36ec6dee-800c-4e30-8fc1-5add31bb267d` passed 23 selected Crop cases across the library and launcher. The initial native candidate exposed a startup stack overflow. A separate Crop render component fixed startup at the standard stack size, and the next native replay exposed an unregistered Search provider. The final launcher rerun `9e6d969e-f4df-4209-8ff5-9f7d4ca31555` passed all three GPUI Crop cases, including an installed-provider test. The final incremental build took 2m 15s. `git diff --check` passed.
+
+Owned GPUI SHA-256 `00A11EC4B2DF1FAE871B257B5786E23CB851F5101B20365D2B240CFFDDD3E6AC` loaded the stock fixture, resized from the right handle, opened and canceled overwrite confirmation, and saved the retained 75 × 72 selection using the suggested name. All 5,400 RGBA pixels matched source rectangle (0, 0, 75, 72), the source hash stayed unchanged, the editor closed on success, and the fixture exited 0. Successful replacement, native middle-button pan, and the Screenshot source and native hosting transitions remain open. [Matched evidence](evidence/visual/image-crop/README.md#gpui-file-crop)
