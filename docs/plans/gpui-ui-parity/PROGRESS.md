@@ -440,3 +440,7 @@ Duplicate Finder's compact roots are visible and removable alongside completed r
 ### Resume at ZIP Extract session and Search route
 
 The stock Extract and Create captures are available, including verified native Deflated extraction after review and exact Create output. The sample sibling is vacant again for GPUI. Current GPUI has no ZIP result. Start with the narrow archive-session API boundary and exact installed `zip` Search action. Build the retained Extract shell and real read-only catalog/preview against the same two-entry fixture before enabling any writes. Preserve the original preview token, explicit acknowledgement, no-overwrite and native window requirements. Then complete Create through the existing creation session. [Checkpoint](CHECKPOINTS.md#g10-p204-zip-stock-reference-and-gpui-probe) · [Captures](evidence/visual/zip-extractor/README.md)
+
+### Resume at ZIP checked extraction
+
+GPUI exact `zip` Search, native archive picker, physical selection/filter, read-only preview and retained Pop Out/Dock passed focused tests and owned Windows replay. Next expose the checked extraction action backed by the current shared preview token and explicit acknowledgement. Verify stale decisions, no output before confirmation and exact Deflated output in a vacant disposable destination. Then implement Create through the existing CreationSession. [Checkpoint](CHECKPOINTS.md#g10-p204-gpui-zip-extract-preview)

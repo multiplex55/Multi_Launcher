@@ -2636,6 +2636,8 @@ impl Render for NoteEditor {
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => 0,
+            #[cfg(windows)]
+            zip_extractor::FLOATING_KEY => 0,
         };
         let mut panel = div()
             .id(SharedString::from(format!("note-editor-pane-{floating_suffix}")))
@@ -3930,6 +3932,8 @@ impl RootWindow {
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
             | floating_workspace::FloatingWindowKey::TimerFinished => None,
+            #[cfg(windows)]
+            zip_extractor::FLOATING_KEY => None,
         };
         if let Some(source) = quick_parent.as_ref() {
             let existing = view.read(cx);

@@ -1,0 +1,219 @@
+use super::*;
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::ActiveTheme as _;
+use multi_launcher::archive::extract::{entry_support_label, format_bytes, plan_issue_label};
+
+impl ZipExtractorView {
+    fn row_selection(&mut self, snapshot: &ExtractSnapshot) -> (&Arc<HashSet<ArchiveEntryId>>, &Arc<HashSet<ArchiveEntryId>>) {
+        let selection = self.selected_rows.get_or_insert_with(|| selected_rows(snapshot));
+        if selection.revision != snapshot.revision {
+            *selection = selected_rows(snapshot);
+        }
+        (&selection.entries, &selection.folders)
+    }
+
+    fn control<F>(&self, id: &'static str, label: &'static str, disabled: bool, cx: &mut Context<Self>, run: F) -> Button
+    where F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static {
+        let mount = self.mount.clone();
+        Button::new(id).label(label).small().disabled(disabled)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount) && view.current(window, cx) {
+                    run(view, window, cx);
+                }
+            }))
+    }
+
+    fn render_catalog(
+        &mut self,
+        snapshot: &ExtractSnapshot,
+        catalog: Arc<ArchiveCatalog>,
+        visible: Arc<Vec<usize>>,
+        disabled: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (entries, folders) = self.row_selection(snapshot);
+        let entries = entries.clone();
+        let folders = folders.clone();
+        let mount = self.mount.clone();
+        let view = cx.weak_entity();
+        let revision = snapshot.revision;
+        gpui_kit::uniform_list("zip-catalog-rows", visible.len(), move |range, _, _| {
+            range.filter_map(|index| {
+                let entry = catalog.entries().get(*visible.get(index)?)?;
+                let id = entry.id();
+                let ordinal = id.ordinal();
+                let target = if entry.kind() == EntryKind::Directory && !entries.contains(&id) {
+                    SelectionTarget::FolderSubtree(id)
+                } else {
+                    SelectionTarget::Entry(id)
+                };
+                let selected = match target {
+                    SelectionTarget::Entry(id) => entries.contains(&id),
+                    SelectionTarget::FolderSubtree(id) => folders.contains(&id),
+                };
+                let name = SharedString::from(entry.name().display_lossy().into_owned());
+                let weak = view.clone();
+                let mount = mount.clone();
+                let checkbox = Checkbox::new(("zip-entry-choice", ordinal)).checked(selected).disabled(disabled)
+                    .accessibility_label(SharedString::from(format!("Select archive entry {name}")))
+                    .child(div().flex().min_w(px(0.0)).gap_2().items_center()
+                        .child(CheckboxIndicator::new().checked(selected))
+                        .child(Label::new(name).id(("zip-entry-name", ordinal)).truncate()))
+                    .on_change(move |state, _, window, app| {
+                        let _ = weak.update(app, |view, cx| {
+                            if !mount.is_current() || !mount.matches(&view.mount) || view.picker.is_some()
+                                || view.session.busy() || !view.current(window, cx) { return; }
+                            view.message = view.session.set_selected(revision, target, state == CheckboxState::Checked)
+                                .err().map(str::to_owned);
+                            cx.notify();
+                        });
+                    });
+                Some(div().id(("zip-entry", ordinal)).h(px(30.0)).w_full().flex().items_center().gap_2()
+                    .child(div().flex().flex_1().min_w(px(0.0)).child(checkbox))
+                    .child(Label::new(format!("{} bytes", entry.uncompressed_size())).flex_shrink_0())
+                    .child(Label::new(entry_support_label(entry)).truncate().max_w(px(260.0)))
+                    .into_any_element())
+            }).collect::<Vec<_>>()
+        }).track_scroll(&self.catalog_scroll).w_full().h(px(250.0)).into_any_element()
+    }
+}
+
+fn selected_rows(snapshot: &ExtractSnapshot) -> SelectedRows {
+    let mut entries = HashSet::new();
+    let mut folders = HashSet::new();
+    for target in snapshot.selection.iter() {
+        match *target {
+            SelectionTarget::Entry(id) => { entries.insert(id); }
+            SelectionTarget::FolderSubtree(id) => { folders.insert(id); }
+        }
+    }
+    SelectedRows { revision: snapshot.revision, entries: Arc::new(entries), folders: Arc::new(folders) }
+}
+
+impl Render for ZipExtractorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.session.snapshot();
+        let busy = self.session.busy();
+        let locked = self.rehosting || self.picker.is_some();
+        let idle_controls_locked = locked || busy;
+        let inputs_here = window.window_handle().window_id() == self.input_host;
+        let border = cx.theme().border;
+        let revision = snapshot.revision;
+        let mut body = div().id("zip-content").flex().flex_col().flex_1().min_h(px(0.0))
+            .gap_1().overflow_y_scroll().track_scroll(&self.body_scroll)
+            .child(Label::new("Choose a ZIP archive, select entries, and review the destination before extraction."))
+            .child(div().flex().items_center().flex_wrap().gap_1()
+                .child(self.control("zip-choose", "Choose ZIP…", idle_controls_locked, cx, |view, window, cx| view.choose(Picker::Archive, window, cx)))
+                .when_some(self.source.as_ref(), |row, source| row.child(Label::new(source.display().to_string()).truncate().max_w(px(460.0))))
+                .child(self.control("zip-reload", "Load / Reload selected ZIP", idle_controls_locked || self.source.is_none(), cx, |view, window, cx| {
+                    if !view.busy() && let Some(path) = view.source.clone() { view.begin_open(path, window, cx); }
+                })))
+            .child(div().flex().gap_1()
+                .child(self.control("zip-select-all", "Select All", idle_controls_locked || snapshot.catalog.is_none(), cx, move |view, _, cx| {
+                    if view.busy() { return; }
+                    view.message = view.session.select_all(revision).err().map(str::to_owned);
+                    cx.notify();
+                }))
+                .child(self.control("zip-clear-selection", "Clear Selection", idle_controls_locked || snapshot.selection.is_empty(), cx, move |view, _, cx| {
+                    if view.busy() { return; }
+                    view.message = view.session.clear_selection(revision).err().map(str::to_owned);
+                    cx.notify();
+                })))
+            .child(div().flex().items_center().flex_wrap().gap_1()
+                .child(self.control("zip-destination-choose", "Choose destination…", idle_controls_locked, cx, |view, window, cx| view.choose(Picker::Destination, window, cx)))
+                .when(inputs_here, |row| row.child(div().w(px(360.0)).max_w_full()
+                    .child(Input::new(&self.inputs.destination).aria_label("Destination folder").disabled(locked)))))
+            .child(div().border_t_1().border_color(border))
+            .when(inputs_here, |body| body.child(div().w(px(280.0)).max_w_full()
+                .child(Input::new(&self.inputs.filter).aria_label("Filter catalog names").disabled(locked))));
+        let catalog_rows = snapshot.catalog.as_ref().map(|catalog| {
+            let input = self.inputs.filter.read(cx).value();
+            let budget = input.as_str().floor_char_boundary(MAX_FILTER_BYTES.min(input.len()));
+            self.rows.update(catalog, &input.as_str()[..budget], self.sort_by_name)
+        });
+        let sort_label = if self.sort_by_name { "Sort: name" } else { "Sort: archive order" };
+        if let (Some(catalog), Some(rows)) = (&snapshot.catalog, &catalog_rows) {
+            body = body.child(div().flex().items_center().flex_wrap().gap_2()
+                .child(Label::new(format!("{} catalog entries · {} visible · {} selected", catalog.entries().len(), rows.len(), snapshot.selection.len())))
+                .child(self.control("zip-sort", sort_label, locked, cx, |view, _, cx| {
+                    view.sort_by_name = !view.sort_by_name;
+                    view.catalog_scroll.scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                    cx.notify();
+                })));
+        }
+        body = body.child(Label::new(snapshot.phase));
+        for message in [&self.message, &self.presentation_error, &self.geometry_error].into_iter().flatten() {
+            body = body.child(Label::new(message.clone()));
+        }
+        if let Some(failure) = snapshot.failure { body = body.child(Label::new(failure)); }
+        if let Some(issues) = &snapshot.plan_issues {
+            let mut details = div().id("zip-preview-issues").flex().flex_col().flex_shrink_0().max_h(px(160.0)).overflow_y_scroll()
+                .child(Label::new(format!("Preview found {} issues", issues.issues().len() + issues.omitted_issues())));
+            for (index, issue) in issues.issues().iter().enumerate() {
+                let target = issue.entry.map_or_else(|| "Selection".to_owned(), |entry| format!("Entry {}", entry.ordinal()));
+                details = details.child(Label::new(format!("{target}: {}", plan_issue_label(issue.reason))).id(("zip-preview-issue", index)));
+            }
+            if issues.is_truncated() {
+                details = details.child(Label::new(format!("{} additional issues omitted", issues.omitted_issues())));
+            }
+            body = body.child(details);
+        }
+        if let Some(preview) = &snapshot.preview {
+            let mut paths = div().id("zip-preview-output").flex().flex_col().flex_shrink_0().max_h(px(150.0)).overflow_y_scroll();
+            for (index, output) in preview.outputs.iter().take(24).enumerate() {
+                let suffix = if output.kind() == EntryKind::Directory { "/" } else { "" };
+                paths = paths.child(Label::new(format!("{}{suffix}", output.path().as_str())).id(("zip-output", index)));
+            }
+            if preview.outputs.len() > 24 {
+                paths = paths.child(Label::new(format!("{} more planned outputs", preview.outputs.len() - 24)));
+            }
+            body = body.child(div().flex().flex_col().flex_shrink_0().border_t_1().border_color(border).pt_1()
+                .child(Label::new("Preview").font_semibold())
+                .child(Label::new(format!("{} outputs: {} files, {} folders", preview.outputs.len(), preview.file_count, preview.directory_count)))
+                .child(Label::new(format!("Destination: {}", preview.destination_path.display())))
+                .child(paths)
+                .child(Label::new(format!("Declared output: {} · actual limits: {} per file, {} total",
+                    format_bytes(preview.declared_output_bytes), format_bytes(preview.captured_policy.max_actual_entry_output_bytes),
+                    format_bytes(preview.captured_policy.max_actual_total_output_bytes))))
+                .when(preview.captured_policy.no_overwrite, |preview| preview.child(Label::new("Existing files are left unchanged.")))
+                .when(preview.requires_destination_confirmation, |preview| preview.child(Label::new("This destination requires explicit confirmation."))));
+        }
+        body = body.child(div().flex().flex_shrink_0().flex_wrap().gap_1().border_t_1().border_color(border).pt_1()
+            .child(self.control("zip-preview", "Preview selection", idle_controls_locked || !snapshot.has_destination || snapshot.selection.is_empty(), cx, move |view, _, cx| {
+                if !view.busy() { view.begin_preview(revision, cx); }
+            }))
+            .child(self.control("zip-cancel", "Cancel operation", locked || !busy, cx, |view, _, cx| {
+                if view.session.busy() { view.session.cancel(); cx.notify(); }
+            }))
+            .child(self.control("zip-close", "Close", locked, cx, |view, window, cx| view.close(window, cx))));
+        if let (Some(catalog), Some(visible)) = (snapshot.catalog.clone(), catalog_rows) {
+            body = body.child(div().flex_shrink_0().child(self.render_catalog(&snapshot, catalog, visible, idle_controls_locked, cx)));
+        }
+        let mount = self.mount.clone();
+        div().id("zip-extractor-pane").role(Role::Group).aria_label("ZIP Extractor").key_context("ZipExtractorPane")
+            .track_focus(&self.focus).size_full().flex().flex_col().min_h(px(0.0)).min_w(px(0.0)).gap_2().p_2()
+            .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if !window.default_prevented() && mount.is_current() && mount.matches(&view.mount)
+                    && event.keystroke.key == "w" && event.keystroke.modifiers == (Modifiers { control: true, ..Modifiers::default() })
+                    && view.owns_focus(window, cx) && view.current(window, cx)
+                {
+                    if !event.is_held { view.close(window, cx); }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
+                if !view.owns_focus(window, cx) { return; }
+                let latched = view.root.update(cx, |root, _| {
+                    let was = root.pane_escape_latched;
+                    root.pane_escape_latched = true;
+                    was
+                }).unwrap_or(true);
+                if !latched { view.handle_escape(window, cx, false); }
+                cx.stop_propagation();
+            }))
+            .child(div().flex().flex_shrink_0().child(self.control("zip-rehost", if self.popout { "Dock" } else { "Pop Out" },
+                locked, cx, |view, window, cx| view.request_rehost(window, cx))))
+            .child(body)
+    }
+}

@@ -16,3 +16,5 @@ G10 owns `zip-extractor`. The built-in `zip_extractor` plugin matches `zip` and 
 ## Matched Windows reference
 
 Stock native picker and read-only preview showed both Deflated entries and the explicit acknowledgement gate. Create showed a staged 14-byte member with editable archive path and disabled Create ZIP. GPUI Search with the ZIP plugin enabled exposed no command. Route and retain the shared Extract session first, and then reuse CreationSession for Create. [Visual evidence](../evidence/visual/zip-extractor/README.md)
+
+GPUI now opens a retained Extract window from exact `zip` Search and uses the shared session for real catalog and read-only preview. Native replay kept the selected entries, filter, destination and plan through Pop Out and Dock. The GPUI write action, Create and Downloads Triage handoff remain open. [Validation](../VALIDATION_LOG.md#g10-p204-gpui-zip-extract-preview)

@@ -621,6 +621,8 @@ pub(super) struct InstalledLauncherProviders {
     legacy_macros: LegacyMacroProvider,
     folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
     duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
+    #[cfg(windows)]
+    zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
     quick_notes: QuickNotesBare,
     multi_manager: MultiManagerBare,
     #[cfg(windows)]
@@ -815,6 +817,8 @@ impl InstalledLauncherProviders {
             ),
             folder_size: multi_launcher::plugins::folder_size::FolderSizePlugin,
             duplicate_finder: multi_launcher::plugins::duplicate_finder::DuplicateFinderPlugin,
+            #[cfg(windows)]
+            zip_extractor: multi_launcher::plugins::zip_extractor::ZipExtractorPlugin,
             quick_notes,
             multi_manager: MultiManagerBare,
             #[cfg(windows)]
@@ -869,6 +873,8 @@ impl InstalledLauncherProviders {
             Some(&self.legacy_macros as &dyn multi_launcher::plugin::Plugin),
             Some(&self.folder_size as &dyn multi_launcher::plugin::Plugin),
             Some(&self.duplicate_finder as &dyn multi_launcher::plugin::Plugin),
+            #[cfg(windows)]
+            Some(&self.zip_extractor as &dyn multi_launcher::plugin::Plugin),
             Some(&self.quick_notes as &dyn multi_launcher::plugin::Plugin),
             Some(&self.multi_manager as &dyn multi_launcher::plugin::Plugin),
             #[cfg(windows)]
@@ -1377,6 +1383,24 @@ mod tests {
         let disabled = HashMap::from([("duplicate_finder".to_owned(), Vec::new())]);
         assert!(super::search_routed(providers.plugins(), "dff", Some(&enabled), Some(&disabled)).is_empty());
         assert_eq!(providers.plugins().find(|plugin| plugin.name() == "duplicate_finder").unwrap().commands()[0].action, "query:dff");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_zip_extractor_provider_obeys_exact_query_and_capabilities() {
+        let providers = super::InstalledLauncherProviders::test_without_persisted_providers();
+        let enabled = HashSet::from(["zip_extractor".to_owned()]);
+        let rows = super::search_routed(providers.plugins(), " ZIP ", Some(&enabled), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "zip_extractor");
+        assert!(super::super::zip_extractor::current_provider("zip", &rows[0].1, Some(&enabled), None));
+        let mut forged = rows[0].1.clone();
+        forged.args = Some("from.zip".into());
+        assert!(!super::super::zip_extractor::current_provider("zip", &forged, Some(&enabled), None));
+        assert!(super::search_routed(providers.plugins(), "zip path.zip", Some(&enabled), None).is_empty());
+        assert!(super::search_routed(providers.plugins(), "zip", Some(&HashSet::new()), None).is_empty());
+        let disabled = HashMap::from([("zip_extractor".to_owned(), Vec::new())]);
+        assert!(super::search_routed(providers.plugins(), "zip", Some(&enabled), Some(&disabled)).is_empty());
     }
 
     #[cfg(windows)]

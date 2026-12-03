@@ -28,6 +28,8 @@ pub(super) enum UtilityKind {
     FolderSize,
     FileLock,
     DuplicateFinder,
+    #[cfg(windows)]
+    ZipExtractor,
 }
 
 pub(super) struct UtilityPopup {

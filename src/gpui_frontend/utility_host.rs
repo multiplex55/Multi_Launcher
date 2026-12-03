@@ -1260,6 +1260,91 @@ impl HostedUtility for super::duplicate_finder::DuplicateFinderView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+#[cfg(windows)]
+impl HostedUtility for super::zip_extractor::ZipExtractorView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::ZipExtractor;
+    const PANEL: Option<Panel> = Some(Panel::ZipExtractorDialog);
+    const KEY: &'static str = "zip-extractor";
+    const TITLE: &'static str = "ZIP Extractor";
+    const INITIAL: (f32, f32) = (900.0, 620.0);
+    const MINIMUM: (f32, f32) = (520.0, 340.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.zip_extractor_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.zip_extractor_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.zip_extractor_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.zip_extractor_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) { if let Some(view) = root.zip_extractor_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(zip_extractor::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_zip_extractor_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(zip_extractor::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
+            && root.sync_zip_extractor_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(zip_extractor::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_zip_extractor_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(zip_extractor::FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn close_blocked(&self, _: &App) -> bool { self.host_close_blocked() }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.finish_rehost(value); }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        if !source.is_current() || !self.mount.matches(source) || self.host_close_blocked_for_transfer() {
+            return Err("ZIP Extractor cannot change windows right now.".to_owned());
+        }
+        Ok(Some(source.generation()))
+    }
+    fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_editor_transfer(window, cx)
+    }
+    fn commit_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_editor_transfer(cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.prepare_editor_transfer(window, cx)?;
+        self.commit_editor_transfer(cx)?;
+        Ok(true)
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owns_focus(window, cx) { self.focus_host(window, cx); }
+    }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_host(window, cx); }
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::quick_notes::QuickNotesView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::QuickNotes;
     const PANEL: Option<Panel> = Some(Panel::NotesDialog);
@@ -1970,7 +2055,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2289,6 +2374,8 @@ fn retiring_utilities(
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
+        #[cfg(windows)]
+        utility_mount::UtilityKind::ZipExtractor => &mut root.zip_extractor_retiring,
         utility_mount::UtilityKind::Xml => &mut root.xml_retiring,
         utility_mount::UtilityKind::Json => &mut root.json_retiring,
         utility_mount::UtilityKind::Regex => &mut root.regex_retiring,
@@ -2527,6 +2614,9 @@ impl RootWindow {
                 if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("duplicate-finder").ok() == Some(key) {
                 if let Some(view) = self.duplicate_finder_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
+            } else if UtilityToolKey::parse("zip-extractor").ok() == Some(key) {
+                #[cfg(windows)]
+                if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("folder-size").ok() == Some(key) {
                 if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("file-search").ok() == Some(key) {
@@ -2601,6 +2691,10 @@ impl RootWindow {
     pub(super) fn reveal_duplicate_finder_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup::<duplicate_finder::DuplicateFinderView>(window, cx);
     }
+    #[cfg(windows)]
+    pub(super) fn reveal_zip_extractor_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<zip_extractor::ZipExtractorView>(window, cx);
+    }
 
     fn utility_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool, cx: &mut Context<Self>) -> bool {
         if self.root_window.is_none_or(|window| window.window_id() != host.window_id()) || self.restart_admission.is_fenced() { return false; }
@@ -2649,9 +2743,17 @@ impl RootWindow {
     }
 
     pub(super) fn drain_duplicate_finder_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::duplicate_finder::DuplicateFinderView>(cx, detach); }
+    #[cfg(windows)]
+    pub(super) fn drain_zip_extractor_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::zip_extractor::ZipExtractorView>(cx, detach); }
     pub(super) fn start_duplicate_finder_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::duplicate_finder::DuplicateFinderView>(popout, gesture, source, None, None, cx); }
+    #[cfg(windows)]
+    pub(super) fn start_zip_extractor_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::zip_extractor::ZipExtractorView>(popout, gesture, source, None, None, cx); }
     pub(super) fn start_duplicate_finder_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::duplicate_finder::DuplicateFinderView>(true, None, source, None, Some(origin), cx);
+    }
+    #[cfg(windows)]
+    pub(super) fn start_zip_extractor_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::zip_extractor::ZipExtractorView>(true, None, source, None, Some(origin), cx);
     }
     pub(super) fn drain_folder_size_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::folder_size::FolderSizeView>(cx, detach); }
     pub(super) fn start_folder_size_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::folder_size::FolderSizeView>(popout, gesture, source, None, None, cx); }

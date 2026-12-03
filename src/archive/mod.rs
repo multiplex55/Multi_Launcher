@@ -8,6 +8,8 @@ mod catalog;
 pub(crate) mod crc32;
 #[cfg(windows)]
 mod creation;
+#[cfg(windows)]
+pub mod extract;
 mod model;
 #[cfg(windows)]
 mod native;

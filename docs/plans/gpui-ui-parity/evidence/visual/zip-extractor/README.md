@@ -10,3 +10,7 @@ GUI ID ZIP Extractor (P2.04). December 3, 2026, Windows dark disposable profiles
 ## Stock native preview and guarded writes
 
 Same candidate and fixture. [Native retained preview](egui/native-preview.jpg) shows the exact entries and acknowledgement at 902 × 653 physical pixels. After acknowledgement, native extraction wrote both exact payloads. [Validated Create draft](egui/create-validated.jpg) shows the chosen vacant output and enabled Create ZIP. The resulting archive contained the exact single member. [Validation](../../../VALIDATION_LOG.md#stock-zip-guarded-writes-and-native-preview)
+
+## GPUI read-only Extract
+
+December 3, 2026, Windows candidate `1827AB47C8411CCC4B2777824E0BFE108B2F2DC871D0D510ECF68C5A104FE876` from the source batch atop `6371cb0d4`. Owned dark profile at the shared 1516 × 937 attached baseline and same display scale. Exact `zip` Search and native picker loaded the same synthetic archive. [Catalog](gpui/extract-catalog.jpg) shows both entries and the proposed destination. [Attached preview](gpui/extract-preview.jpg) and [native preview](gpui/native-preview.jpg) show the full plan with both selected entries while the catalog is filtered to beta. GPUI preview is read-only in this checkpoint. [Validation](../../../VALIDATION_LOG.md#g10-p204-gpui-zip-extract-preview)

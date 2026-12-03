@@ -1,0 +1,532 @@
+//! Retained Windows ZIP catalog and extraction preview.
+mod floating;
+mod layout;
+pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
+use super::*;
+use super::utility_host::ColdUtilityOrigin;
+use gpui_kit::EntityInputHandler;
+use multi_launcher::archive::{ArchiveCatalog, ArchiveEntryId, EntryKind, SelectionTarget};
+use multi_launcher::archive::extract::{ArchiveExtractSession, ExtractRevision, ExtractSnapshot, suggested_extract_destination};
+use multi_launcher::commands::ZipExtractorCommand;
+use multi_launcher::plugin::Plugin;
+
+pub(super) const WAIT: &str = "Wait for ZIP Extractor to finish.";
+const MAX_DESTINATION_BYTES: usize = 128 * 1024;
+const MAX_FILTER_BYTES: usize = 1024;
+
+pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
+    capabilities: Option<&HashMap<String, Vec<String>>>) -> bool {
+    matches!(parse_action(action), Ok(Command::ZipExtractor(ZipExtractorCommand::Open)))
+        && action.args.is_none()
+        && search_providers::search_routed(
+            [&multi_launcher::plugins::zip_extractor::ZipExtractorPlugin as &dyn Plugin], query, enabled, capabilities,
+        ).into_iter().any(|(name, row)| name == "zip_extractor" && row == *action)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Picker { Archive, Destination }
+
+struct Inputs {
+    filter: Entity<InputState>,
+    destination: Entity<InputState>,
+}
+
+struct PreparedInputs {
+    inputs: Inputs,
+    filter: InputTransferReceipt,
+    destination: InputTransferReceipt,
+}
+
+fn new_inputs(window: &mut Window, cx: &mut Context<ZipExtractorView>, filter: SharedString, destination: SharedString) -> Inputs {
+    Inputs {
+        filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filter catalog names").default_value(filter)),
+        destination: cx.new(|cx| InputState::new(window, cx).placeholder("Destination folder").default_value(destination)),
+    }
+}
+
+#[derive(Default)]
+struct CatalogRows {
+    catalog: Option<Arc<ArchiveCatalog>>,
+    filter: String,
+    by_name: bool,
+    visible: Arc<Vec<usize>>,
+}
+
+impl CatalogRows {
+    fn update(&mut self, catalog: &Arc<ArchiveCatalog>, filter: &str, by_name: bool) -> Arc<Vec<usize>> {
+        if self.catalog.as_ref().is_some_and(|old| Arc::ptr_eq(old, catalog))
+            && self.filter == filter && self.by_name == by_name
+        {
+            return self.visible.clone();
+        }
+        let search = filter.trim().to_lowercase();
+        let mut visible = Vec::new();
+        let entries = catalog.entries();
+        if by_name {
+            let mut matching: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+                let name = entry.name().display_lossy().to_lowercase();
+                name.contains(&search).then_some((name, index))
+            }).collect();
+            matching.sort_unstable();
+            visible.extend(matching.into_iter().map(|(_, index)| index));
+        } else {
+            visible.extend(entries.iter().enumerate().filter_map(|(index, entry)| {
+                (search.is_empty() || entry.name().display_lossy().to_lowercase().contains(&search)).then_some(index)
+            }));
+        }
+        self.catalog = Some(catalog.clone());
+        self.filter = filter.to_owned();
+        self.by_name = by_name;
+        self.visible = Arc::new(visible);
+        self.visible.clone()
+    }
+}
+
+struct SelectedRows {
+    revision: ExtractRevision,
+    entries: Arc<HashSet<ArchiveEntryId>>,
+    folders: Arc<HashSet<ArchiveEntryId>>,
+}
+
+pub(super) struct ZipExtractorView {
+    pub(super) open: bool,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) presentation_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) admission: Arc<RestartAdmission>,
+    host: AnyWindowHandle,
+    visibility: RootVisibility,
+    owner: utility_mount::MountOwner,
+    session: ArchiveExtractSession,
+    permit: Option<EffectPermit>,
+    source: Option<PathBuf>,
+    destination: Option<PathBuf>,
+    inputs: Inputs,
+    input_host: WindowId,
+    prepared: Option<PreparedInputs>,
+    subscriptions: Vec<Subscription>,
+    focus: FocusHandle,
+    resize_focus: FocusHandle,
+    picker: Option<Picker>,
+    picker_attempt: u64,
+    sort_by_name: bool,
+    rows: CatalogRows,
+    selected_rows: Option<SelectedRows>,
+    catalog_scroll: gpui_kit::UniformListScrollHandle,
+    body_scroll: ScrollHandle,
+    message: Option<String>,
+}
+
+impl ZipExtractorView {
+    fn new(window: &mut Window, cx: &mut Context<Self>, root: WeakEntity<RootWindow>,
+        native: Option<NativeWindow>, visibility: RootVisibility, admission: Arc<RestartAdmission>,
+        profile: multi_launcher::platform::app_data::AppDataRoot) -> Self {
+        let owner = utility_mount::MountOwner::default();
+        let mount = owner.attach();
+        let host = window.window_handle();
+        let mut view = Self {
+            open: true, root, native, popout: false, rehosting: false, presentation_error: None, geometry_error: None,
+            mount, admission, host, visibility, owner, session: ArchiveExtractSession::new(profile),
+            permit: None, source: None, destination: None, inputs: new_inputs(window, cx, "".into(), "".into()),
+            input_host: host.window_id(), prepared: None, subscriptions: Vec::new(), focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(), picker: None, picker_attempt: 0, sort_by_name: false,
+            rows: CatalogRows::default(), selected_rows: None, catalog_scroll: Default::default(),
+            body_scroll: ScrollHandle::new(), message: None,
+        };
+        view.subscribe_inputs(cx);
+        view
+    }
+
+    fn subscribe_inputs(&mut self, cx: &mut Context<Self>) {
+        self.subscriptions = vec![
+            cx.subscribe(&self.inputs.filter, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) { cx.notify(); }
+            }),
+            cx.subscribe(&self.inputs.destination, |this, _, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) || this.rehosting || !this.open { return; }
+                let text = this.inputs.destination.read(cx).value();
+                if this.destination.as_ref().is_some_and(|path| path.to_string_lossy() == text.as_str()) { return; }
+                if text.len() > MAX_DESTINATION_BYTES {
+                    this.set_destination(None);
+                    this.message = Some("The destination folder path is too long.".to_owned());
+                } else {
+                    let path = (!text.trim().is_empty()).then(|| PathBuf::from(text.as_str()));
+                    this.set_destination(path);
+                }
+                cx.notify();
+            }),
+        ];
+    }
+
+    pub(super) fn host_close_blocked(&self) -> bool { self.rehosting || self.picker.is_some() }
+    pub(super) fn host_close_blocked_for_transfer(&self) -> bool { !self.open || self.picker.is_some() || self.admission.is_fenced() }
+    pub(super) fn busy(&self) -> bool { self.picker.is_some() || self.session.busy() }
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
+    }
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+    }
+    pub(super) fn prepare_editor_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let inputs = new_inputs(window, cx, self.inputs.filter.read(cx).value(), self.inputs.destination.read(cx).value());
+        let filter = self.inputs.filter.read(cx).preflight_transfer_to(inputs.filter.read(cx)).map_err(transfer_error)?;
+        let destination = self.inputs.destination.read(cx).preflight_transfer_to(inputs.destination.read(cx)).map_err(transfer_error)?;
+        self.prepared = Some(PreparedInputs { inputs, filter, destination });
+        Ok(())
+    }
+    pub(super) fn commit_editor_transfer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let prepared = self.prepared.take().ok_or_else(|| "The ZIP Extractor input transfer was superseded.".to_owned())?;
+        let filter = self.inputs.filter.read(cx).validate_transfer_to(prepared.inputs.filter.read(cx), prepared.filter).map_err(transfer_error)?;
+        let destination = self.inputs.destination.read(cx).validate_transfer_to(prepared.inputs.destination.read(cx), prepared.destination).map_err(transfer_error)?;
+        self.inputs.filter.update(cx, |source, cx| prepared.inputs.filter.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, filter, cx))).map_err(transfer_error)?;
+        self.inputs.destination.update(cx, |source, cx| prepared.inputs.destination.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, destination, cx))).map_err(transfer_error)?;
+        self.inputs = prepared.inputs;
+        self.input_host = self.host.window_id();
+        self.subscribe_inputs(cx);
+        Ok(())
+    }
+    pub(super) fn finish_rehost(&mut self, value: bool) {
+        self.rehosting = value;
+        if !value { self.prepared = None; }
+    }
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_mounted_in(window.window_handle().window_id(), self.popout) { self.focus.focus(window, cx); }
+    }
+    pub(super) fn focus_dock_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus_host(window, cx);
+        self.focus.is_focused(window)
+    }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open && (self.focus.contains_focused(window, cx) || (!self.popout && self.resize_focus.is_focused(window)))
+    }
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.is_mounted_in(window.window_handle().window_id(), self.popout) && !self.rehosting
+            && !self.admission.is_fenced() && window.is_window_active() && !window.has_active_dialog(cx)
+            && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)
+                && json_utility::native_host_current(&self.visibility, self.visibility.request_revision.load(Ordering::Acquire), Some(native), self.popout))
+            && (self.popout || self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
+    }
+    pub(super) fn shutdown(&mut self) {
+        self.owner.retire();
+        self.open = false;
+        self.finish_rehost(false);
+        self.session.close();
+        self.rows = CatalogRows::default();
+        self.selected_rows = None;
+    }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_close_blocked_for_transfer() || !self.current(window, cx) { return; }
+        let composing = [&self.inputs.filter, &self.inputs.destination].iter().any(|input| {
+            input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
+        });
+        if composing {
+            self.presentation_error = Some("Finish entering text before changing windows.".to_owned());
+            cx.notify();
+            return;
+        }
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source, foreground_authorized: true,
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+        });
+        let target = !self.popout;
+        let receipt = self.mount.clone();
+        let root = self.root.clone();
+        self.rehosting = true;
+        self.presentation_error = None;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_zip_extractor_rehost(target, gesture, receipt, cx));
+        }).detach();
+        cx.notify();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) || self.picker.is_some() { return; }
+        if self.popout {
+            let _ = self.root.update(cx, |root, cx| root.drain_zip_extractor_geometry(cx, true));
+            self.shutdown();
+            window.remove_window();
+            return;
+        }
+        let owned_focus = self.owns_focus(window, cx);
+        let focus = self.focus.clone();
+        let resize_focus = self.resize_focus.clone();
+        let root = self.root.clone();
+        let id = cx.entity_id();
+        let native = self.native;
+        let revision = self.visibility.request_revision.load(Ordering::Acquire);
+        self.shutdown();
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
+            let retired = root.zip_extractor_view.as_ref().is_some_and(|view| view.entity_id() == id && !view.read(cx).open);
+            if retired {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                panel_stack::retire(&mut root.panel_stack, Panel::ZipExtractorDialog);
+            }
+            if owned_focus && retired && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
+                && native.is_some_and(|native| root.native_window == Some(native) && current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
+                && window.is_window_active() && !window.has_active_dialog(cx) && root.action_sheet.is_none()
+                && root.context_favorite_popup.is_none() && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
+                && window.focused(cx).is_none_or(|current| focus.contains(&current, window) || current == resize_focus)
+            {
+                root.focus_focused_floating_window(window, cx);
+            }
+            cx.notify();
+        }); });
+        cx.notify();
+    }
+
+    pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
+        if !self.owns_focus(window, cx) || !self.current(window, cx) { return false; }
+        if !held { self.close(window, cx); }
+        true
+    }
+
+    fn set_destination(&mut self, path: Option<PathBuf>) {
+        if self.destination == path { return; }
+        match self.session.set_destination(path.clone()) {
+            Ok(()) => { self.destination = path; self.message = None; }
+            Err(message) => self.message = Some(message.to_owned()),
+        }
+    }
+
+    fn replace_destination(&mut self, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_destination(path);
+        let text = self.destination.as_ref().map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        self.inputs.destination.update(cx, |input, cx| input.set_value(text, window, cx));
+    }
+
+    fn begin_open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(permit) = self.admission.admit() else { return; };
+        match self.session.open(path.clone()) {
+            Ok(()) => {
+                self.message = None;
+                if self.source.as_ref() != Some(&path) {
+                    match suggested_extract_destination(&path) {
+                        Ok(destination) => self.replace_destination(Some(destination), window, cx),
+                        Err(message) => {
+                            self.replace_destination(None, window, cx);
+                            self.message = Some(message.to_owned());
+                        }
+                    }
+                }
+                self.source = Some(path);
+                self.start_poll(permit, cx);
+            }
+            Err(message) => self.message = Some(message.to_owned()),
+        }
+        cx.notify();
+    }
+
+    fn begin_preview(&mut self, revision: ExtractRevision, cx: &mut Context<Self>) {
+        let Some(permit) = self.admission.admit() else { return; };
+        match self.session.preview(revision) {
+            Ok(()) => { self.message = None; self.start_poll(permit, cx); }
+            Err(message) => self.message = Some(message.to_owned()),
+        }
+        cx.notify();
+    }
+
+    fn start_poll(&mut self, permit: EffectPermit, cx: &mut Context<Self>) {
+        self.permit = Some(permit);
+        let weak = cx.weak_entity();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(32)).await;
+            let active = weak.update(cx, |view, cx| {
+                if view.session.poll() { cx.notify(); }
+                if view.session.busy() { return true; }
+                view.permit = None;
+                false
+            }).unwrap_or(false);
+            if !active {
+                let _ = root.update(cx, |root, cx| {
+                    if root.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return; }
+                    if root.launcher_search_error.as_deref() == Some(WAIT) { root.launcher_search_error = None; }
+                    if root.restart_status.as_deref() == Some(WAIT) { root.restart_status = None; }
+                    cx.notify();
+                });
+                break;
+            }
+        }).detach();
+    }
+
+    fn choose(&mut self, kind: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() || self.session.busy() || !self.current(window, cx) { return; }
+        let Some(native) = checked_active_dialog_owner(window).ok().flatten().filter(|native| Some(*native) == self.native) else {
+            self.message = Some("Activate ZIP Extractor before opening a picker.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(permit) = self.admission.admit() else { return; };
+        self.picker_attempt = self.picker_attempt.wrapping_add(1);
+        let attempt = self.picker_attempt;
+        self.picker = Some(kind);
+        let snapshot = self.session.snapshot().revision;
+        let destination = self.inputs.destination.read(cx).value();
+        let host = self.host;
+        let popout = self.popout;
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let visibility = self.visibility.clone();
+        let admission = self.admission.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let picker = rfd::FileDialog::new().set_parent(&*window);
+        let task = cx.background_executor().spawn(async move {
+            if !worker_mount.is_current() || admission.is_fenced() || current_foreground_identity() != Some(native.identity)
+                || !json_utility::native_host_current(&visibility, revision, Some(native), popout) { return None; }
+            match kind {
+                Picker::Archive => picker.add_filter("ZIP archives", &["zip"]).pick_file(),
+                Picker::Destination => picker.pick_folder(),
+            }
+        });
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let selected = task.await;
+            let Some(view) = weak.upgrade() else { return; };
+            let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if view.picker_attempt != attempt || view.picker != Some(kind) { return; }
+                view.picker = None;
+                if mount.is_current() && mount.matches(&view.mount) && view.native == Some(native)
+                    && json_utility::native_host_current(&view.visibility, revision, Some(native), popout)
+                    && view.session.snapshot().revision == snapshot
+                    && view.inputs.destination.read(cx).value() == destination
+                    && view.current(window, cx) && let Some(path) = selected
+                {
+                    match kind {
+                        Picker::Archive => view.begin_open(path, window, cx),
+                        Picker::Destination => view.replace_destination(Some(path), window, cx),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+}
+
+fn transfer_error(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => "Finish entering text before changing windows.",
+        _ => "The ZIP Extractor input changed during the window move. Try again.",
+    }.to_owned()
+}
+
+impl RootWindow {
+    pub(super) fn open_zip_extractor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            || !self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { return; }
+        if self.zip_extractor_popup.is_some() {
+            self.reveal_zip_extractor_popup(window, cx);
+            return;
+        }
+        if self.zip_extractor_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
+            || self.zip_extractor_view.as_ref().is_some_and(|view| !view.read(cx).open && view.read(cx).busy())
+        {
+            self.launcher_search_error = Some(WAIT.into());
+            cx.notify();
+            return;
+        }
+        if self.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).open) {
+            self.raise_zip_extractor_workspace(window, cx);
+            cx.notify();
+            return;
+        }
+        let root = cx.weak_entity();
+        let native = self.native_window;
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
+        let profile = self.app_data_root.clone();
+        let view = cx.new(|cx| ZipExtractorView::new(window, cx, root, native, visibility, admission, profile));
+        self.zip_extractor_view = Some(view.clone());
+        self.query_history.reset();
+        self.raise_zip_extractor_workspace(window, cx);
+        let key = multi_launcher::settings::UtilityToolKey::parse("zip-extractor").ok();
+        if key.and_then(|key| self.utility_presentations.preference(key)) == Some(multi_launcher::settings::RememberedPresentation::Popout)
+            && let Some(native) = native
+        {
+            let (mount, focus) = view.update(cx, |view, cx| {
+                view.rehosting = true;
+                view.focus.focus(window, cx);
+                (view.mount.clone(), view.focus.clone())
+            });
+            let origin = ColdUtilityOrigin { host: window.window_handle(), native, focus,
+                revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
+            let root = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| root.start_zip_extractor_cold_rehost(mount, origin, cx));
+            }).detach();
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use multi_launcher::archive::SelectionTarget;
+    use multi_launcher::archive::extract::{ArchiveExtractSession, suggested_extract_destination};
+    use multi_launcher::platform::app_data::AppDataRoot;
+    use std::{fs, io::Write, thread, time::{Duration, Instant}};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    fn settle(session: &mut ArchiveExtractSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.busy() {
+            assert!(Instant::now() < deadline, "ZIP preparation worker did not retire");
+            session.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn zip_extract_facade_previews_selected_physical_entries_without_writing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("sample.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&source).unwrap());
+        for (path, text) in [("alpha.txt", b"alpha".as_slice()), ("nested/beta.txt", b"beta".as_slice())] {
+            zip.start_file(path, SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).unwrap();
+            zip.write_all(text).unwrap();
+        }
+        zip.finish().unwrap();
+        let original = fs::read(&source).unwrap();
+        let destination = suggested_extract_destination(&source).unwrap();
+        let profile = AppDataRoot::from_settings_path(fixture.path().join("settings.json")).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        let idle = session.snapshot();
+        assert!(idle.catalog.is_none() && idle.preview.is_none());
+        session.open(source.clone()).unwrap();
+        session.set_destination(Some(destination.clone())).unwrap();
+        settle(&mut session);
+        let catalog = session.snapshot();
+        let entries = catalog.catalog.as_ref().unwrap().entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(catalog.selection.len(), 2);
+        assert!(session.preview(idle.revision).is_err());
+        session.set_selected(catalog.revision, SelectionTarget::Entry(entries[0].id()), false).unwrap();
+        assert!(session.preview(catalog.revision).is_err());
+        session.preview(session.snapshot().revision).unwrap();
+        settle(&mut session);
+        let ready = session.snapshot();
+        let preview = ready.preview.expect("read-only plan");
+        assert_eq!(preview.destination_path, destination);
+        assert_eq!((preview.file_count, preview.directory_count), (1, 1));
+        assert_eq!(preview.declared_output_bytes, 4);
+        assert!(preview.outputs.iter().any(|output| output.path().as_str() == "nested/beta.txt"));
+        assert!(preview.captured_policy.no_overwrite && preview.requires_destination_confirmation);
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        session.clear_selection(ready.revision).unwrap();
+        assert!(session.snapshot().preview.is_none());
+        session.close();
+    }
+}
