@@ -135,7 +135,7 @@ mod windows_picker {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+        GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
         HWND_TOPMOST, IDC_CROSS, IsWindow, KillTimer, LoadCursorW, MSG, RegisterClassW,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
         SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
@@ -461,6 +461,10 @@ mod windows_picker {
                     Ok(true)
                 }
                 WM_LBUTTONDOWN if state.input_enabled => {
+                    if unsafe { GetForegroundWindow() } != hwnd {
+                        state.finish(ColorPickOutcome::Cancelled);
+                        return Ok(true);
+                    }
                     let point = state.pointer()?;
                     if let Some(outcome) = state.picker.accept(point) {
                         state.finish(outcome);
@@ -488,7 +492,9 @@ mod windows_picker {
                     Ok(true)
                 }
                 WM_TIMER => {
-                    if state.cancel.load(Ordering::Acquire) {
+                    if state.cancel.load(Ordering::Acquire)
+                        || (state.input_enabled && unsafe { GetForegroundWindow() } != hwnd)
+                    {
                         state.finish(ColorPickOutcome::Cancelled);
                     } else if !state.geometry_unchanged() {
                         state.finish(ColorPickOutcome::Failed(

@@ -1426,3 +1426,9 @@ Owned Windows candidate `DFBA3CF869EF5746D6DE72DDF13BC29253CE4F30D0696B565B95729
 ## G18 P1.15 stock Screen Color Search
 
 With a disposable egui profile seeded to RGBA `[40, 80, 120, 255]`, the stock `color` query offered `#285078`, `rgb(40, 80, 120)`, and `hsl(210, 50%, 31%)`. The exact `color pick` query exposed Pick Screen Color. Search inspection did not activate the frozen desktop acquisition or any clipboard effect. [Color Picker criteria](gui/screen-color-picker.md)
+
+## G18 P1.15 GPUI Screen Color Picker
+
+Locked single-job `fast-dev` Nextest run `cd04641a-69ed-4478-a22a-ba719358183d` passed 30 focused tests in 4.877s after 12m 27s compilation. Coverage includes frozen signed RGB and magnifier, delayed parking verification, cancellation and stale results, capture retirement, restoration and retry in the stock lifecycle, and the installed GPUI provider and guarded query publication. `git diff --check` passed.
+
+Owned GPUI candidate `3F9F5E42FB13B8255EBDEA0E61D2A2206DF35B8C795F0920E96FC0FB4D98D2C6` displayed the same three rows as stock for configured `color` and typed `color #285078`. `color pick` exposed Pick Screen Color. The fixture exited 0 without starting snapshot acquisition or writing to the clipboard. Live overlay, sampling and native restoration are still open. [Matched Search](evidence/visual/screen-color/README.md)

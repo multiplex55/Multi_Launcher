@@ -78,6 +78,7 @@ pub struct ColorPickController {
     next_id: u64,
     session: Option<Session>,
     completed: Option<ColorPickEvent>,
+    retired_captures: Vec<CaptureWorker>,
     capture: Arc<dyn ScreenCaptureBackend>,
     native: Arc<dyn NativePickerFactory>,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -107,6 +108,7 @@ impl ColorPickController {
             next_id: 0,
             session: None,
             completed: None,
+            retired_captures: Vec::new(),
             capture,
             native,
             repaint,
@@ -118,6 +120,12 @@ impl ColorPickController {
     }
     pub fn is_active(&self) -> bool {
         self.session.is_some() || self.completed.is_some()
+    }
+
+    /// A frontend keeping its launcher out of the capture area can retain
+    /// parking until a cancelled or expired capture has actually stopped.
+    pub fn capture_cleanup_pending(&self) -> bool {
+        self.retired_captures.iter().any(|worker| !worker.thread.is_finished())
     }
 
     /// Repeated activation does not create another capture or native owner.
@@ -216,6 +224,12 @@ impl ColorPickController {
 
     fn finish(&mut self, outcome: ColorPickOutcome) {
         if let Some(session) = self.session.take() {
+            if let Phase::Capture(worker) = session.phase
+                && !worker.thread.is_finished()
+            {
+                worker.cancel.store(true, Ordering::Release);
+                self.retired_captures.push(worker);
+            }
             self.completed = Some(ColorPickEvent::Finished {
                 session: session.id,
                 outcome,
@@ -240,6 +254,7 @@ impl ColorPickController {
 
     /// Polling never waits for an unfinished native/capture thread.
     pub fn poll(&mut self, now: Instant) -> Vec<ColorPickEvent> {
+        self.retired_captures.retain(|worker| !worker.thread.is_finished());
         if let Some(event) = self.completed.take() {
             return vec![event];
         }
@@ -713,6 +728,7 @@ mod tests {
                     }]
                 ));
             }
+            assert!(controller.capture_cleanup_pending());
             assert!(!controller.is_active());
             assert_eq!(native.count.load(Ordering::Acquire), 0);
             controller.capture = Arc::new(Capture {

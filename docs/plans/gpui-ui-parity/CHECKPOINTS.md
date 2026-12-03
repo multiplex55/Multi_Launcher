@@ -3474,3 +3474,7 @@ The installed Crop Search provider admits the stock file aliases. The owned pick
 ### G18 P1.14 GPUI Screenshot-to-Crop
 
 The stock Crop provider now admits Screenshot and Clip. Both frontends use the same native rectangle worker and signed capture validation. GPUI holds the current visibility and cancellation receipt through overlay cleanup and background capture before replacing the retained editor. No Screenshot history or clipboard effect is part of this route. Sol 6.2 Low implemented the batch and the orchestrator corrected the installed Search publication and reran the launcher tests. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p114-gpui-screenshot-to-crop)
+
+### G18 P1.15 GPUI Screen Color Picker
+
+GPUI installs the stock Color Picker provider and loads the saved RGBA default. The native route uses the shared frozen snapshot controller and verified launcher parking. It retains parking through capture cleanup and confirms current visibility and focus before delivering an accepted RGB to Search. Clipboard publication stays behind explicit result activation. Sol 6.2 Low implemented the cross-frontend batch. The orchestrator corrected one parking API access and test imports. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p115-gpui-screen-color-picker)

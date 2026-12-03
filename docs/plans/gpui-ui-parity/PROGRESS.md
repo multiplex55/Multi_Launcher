@@ -368,3 +368,7 @@ Screenshot and Clip is wired through the shared signed rectangle worker. Owned W
 ### Resume at P1.15 Screen Color Picker
 
 The current stock Crop source uses a resizable internal window for both input routes and has no separate native mode. The windowing contract requires matching the corresponding stock presentations, so the prior Crop Pop Out and Dock follow-up is removed from the active sequence. Crop remains open for successful native rectangle acquisition, selector Escape and middle-button pan. P1.15 now starts with the stock native color picker, checked launcher parking and restoration, and equivalent typed Hex, RGB and HSL results. [Crop checkpoint](CHECKPOINTS.md#g18-p114-gpui-screenshot-to-crop) · [Windowing contract](DAILY_DRIVER_WINDOWING.md) · [Color Picker criteria](gui/screen-color-picker.md)
+
+### Resume at Screen Color Picker Settings
+
+The Screen Color Picker core path and configured Search results are implemented, with matched Windows Search and synthetic capture evidence. Complete the stock sRGBA swatch and channel editor in GPUI Settings. Reuse canonical plugin settings storage, apply the preview value to bare `color` through the existing provider and verify the stock draft/Cancel and persistence semantics. Keep capture and clipboard effects separate. Native pick, Escape, restore and explicit Copy remain open in an isolated session. [Checkpoint](CHECKPOINTS.md#g18-p115-gpui-screen-color-picker) · [Settings criteria](gui/plugin-settings-color-picker.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)

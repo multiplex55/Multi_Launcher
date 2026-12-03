@@ -4773,6 +4773,7 @@ fn main() -> anyhow::Result<()> {
             ),
             actions: actions_vec,
             calculator_settings: settings.plugin_settings.get("calculator").cloned(),
+            color_picker_settings: settings.plugin_settings.get("color_picker").cloned(),
             omni_settings: settings.plugin_settings.get("omni_search").cloned(),
             note_settings: settings.note.clone(),
             note_panel_default_size: settings.note_panel_default_size,

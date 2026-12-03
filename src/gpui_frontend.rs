@@ -65,6 +65,7 @@ mod xml_utility;
 mod regex_tester;
 mod screenshot_editor;
 mod image_crop;
+mod color_pick;
 mod screenshot_countdown;
 mod regex_substitution;
 mod regex_cases;
@@ -251,6 +252,7 @@ pub(crate) struct LauncherSearchStartup {
     pub index_config: multi_launcher::indexer::coordinator::IndexConfig,
     pub branding: launcher_header::Branding,
     pub calculator_settings: Option<serde_json::Value>,
+    pub color_picker_settings: Option<serde_json::Value>,
     pub omni_settings: Option<serde_json::Value>,
     pub note_settings: multi_launcher::settings::NoteSettings,
     pub note_panel_default_size: (f32, f32),
@@ -406,9 +408,12 @@ impl LauncherSearchCatalog {
         let actions = supported_saved_search_actions(canonical_saved.to_vec(), &startup.verified_folders);
         let saved_count = actions.len();
         #[cfg(not(test))]
-        let providers = InstalledLauncherProviders::new(enabled_plugins);
+        let mut providers = InstalledLauncherProviders::new(enabled_plugins);
         #[cfg(test)]
-        let providers = InstalledLauncherProviders::test_without_persisted_providers();
+        let mut providers = InstalledLauncherProviders::test_without_persisted_providers();
+        if let Some(settings) = startup.color_picker_settings.as_ref() {
+            multi_launcher::plugin::Plugin::apply_settings(&mut providers.color_picker, settings);
+        }
         providers.omni.configure(startup.omni_settings.as_ref());
         // Installed command labels and completion fallbacks follow plugin
         // enablement. Search capability gates provider rows at query time.
@@ -1977,6 +1982,7 @@ enum InstalledSearchRoute {
     ScreenshotUnavailable,
     CropImage,
     CropScreenshot,
+    ColorPick,
     ClipboardHistory,
     ClipboardModify(multi_launcher::clipboard_modify::actions::ClipboardModifySectionPayload),
     FavoritesBrowse,
@@ -2057,6 +2063,7 @@ fn classify_installed_search_command(
         Command::Screenshot(_) => Ok(InstalledSearchRoute::ScreenshotUnavailable),
         Command::Crop(multi_launcher::commands::CropCommand::Image) => Ok(InstalledSearchRoute::CropImage),
         Command::Crop(multi_launcher::commands::CropCommand::Screenshot) => Ok(InstalledSearchRoute::CropScreenshot),
+        Command::ColorPick(multi_launcher::commands::ColorPickCommand::Pick) => Ok(InstalledSearchRoute::ColorPick),
         Command::JsonUtility(multi_launcher::commands::JsonUtilityCommand::Open { intent }) => Ok(InstalledSearchRoute::JsonUtility(*intent)),
         Command::XmlToolkit(multi_launcher::commands::XmlToolkitCommand::Open) => Ok(InstalledSearchRoute::XmlUtility),
         Command::Storage(StorageCommand::FavoriteDialog(label)) => {
@@ -2698,6 +2705,7 @@ struct RootWindow {
     image_crop_busy: bool,
     image_crop_screenshot_picker: multi_launcher::gui::crop_screenshot::CropScreenshotPicker,
     image_crop_screenshot: Option<Arc<AtomicBool>>,
+    color_pick: color_pick::ColorPick,
     screenshot_editor_sequence: u64,
     screenshot_countdown: screenshot_countdown::DelayedScreenshot,
     screenshot_history_limit: usize,
@@ -4087,6 +4095,7 @@ enum RootCloseBlocker {
     SettingsScreenshotSave,
     ScreenshotCapture,
     ImageCropOperation,
+    ColorPick,
     SettingsScreenshotDraft,
     SettingsOmniSave,
     SettingsOmniDraft,
@@ -8128,6 +8137,7 @@ impl RootWindow {
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_omni::WAIT.to_owned()); }
         if self.settings_omni.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
         if self.screenshot_countdown.is_busy() { return Err(screenshot_countdown::WAIT.to_owned()); }
+        if self.color_pick.is_busy() { return Err(color_pick::WAIT.to_owned()); }
         if self.screenshot_reconciliation { return Err("Screenshot Settings need reconciliation. Cancel Settings, close Multi Launcher, then manually relaunch from the canonical Settings file.".into()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(settings_screenshot::WAIT.to_owned()); }
         if self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).dirty()) { return Err(SETTINGS_DIRTY_RESTART_STATUS.to_owned()); }
@@ -10228,6 +10238,8 @@ impl RootWindow {
                     date_search::classify(provider, action).is_some()
                 } else if provider == "base_convert" {
                     base_convert_search::classify(provider, action).is_some()
+                } else if provider == "color_picker" {
+                    color_pick::current_provider(&self.search_catalog.providers.color_picker, &query, action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 } else if provider == "unit_convert" {
                     unit_convert_search::classify(provider, action).is_some()
                 } else if provider == "clipboard_modify" {
@@ -11578,6 +11590,20 @@ impl RootWindow {
                 return;
             }
         }
+        if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "color_picker") {
+            if !color_pick::current_provider(
+                &self.search_catalog.providers.color_picker,
+                &query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref(),
+            ) {
+                return;
+            }
+            if let Ok(Command::Clipboard(multi_launcher::commands::ClipboardCommand::SetText { text })) =
+                parse_action(&result.action)
+            {
+                self.start_copy_launch(result.action, text, query, source, window, cx);
+                return;
+            }
+        }
         if let LauncherResultOrigin::Provider(name) = &result.origin {
             if let Some(route) = date_search::classify(name, &result.action) {
                 if !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), name)
@@ -11952,6 +11978,9 @@ impl RootWindow {
             }
             InstalledSearchRoute::CropScreenshot => {
                 self.launcher_search_error = self.pick_screenshot_to_crop(operation, window, cx).err();
+            }
+            InstalledSearchRoute::ColorPick => {
+                self.launcher_search_error = self.begin_color_pick(operation, window, cx).err();
             }
             InstalledSearchRoute::ClipboardHistory => { drop(operation); self.open_clipboard_history(window, cx); }
             InstalledSearchRoute::ClipboardModify(section) => { drop(operation); self.open_clipboard_modify(section, window, cx); }
@@ -14187,6 +14216,7 @@ impl RootWindow {
             Some(RootCloseBlocker::SettingsOmniDraft) => { self.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::ScreenshotCapture) => { let _ = self.cancel_delayed_screenshot_editor(); self.restart_status = Some(screenshot_countdown::WAIT.to_owned()); }
             Some(RootCloseBlocker::ImageCropOperation) => { self.cancel_screenshot_crop(); self.restart_status = Some(image_crop::WAIT.to_owned()); }
+            Some(RootCloseBlocker::ColorPick) => { self.color_pick.cancel(); self.restart_status = Some(color_pick::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotSave) => { self.restart_status = Some(settings_screenshot::WAIT.to_owned()); }
             Some(RootCloseBlocker::SettingsScreenshotDraft) => { self.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); }
             Some(RootCloseBlocker::SettingsActionsSave) => { self.restart_status = Some(settings_actions::WAIT.to_owned()); }
@@ -14458,6 +14488,7 @@ impl RootWindow {
     ) -> Option<RootCloseBlocker> {
         if self.screenshot_countdown.is_busy() { return Some(RootCloseBlocker::ScreenshotCapture); }
         if self.image_crop_busy { return Some(RootCloseBlocker::ImageCropOperation); }
+        if self.color_pick.is_busy() { return Some(RootCloseBlocker::ColorPick); }
         if self.timer_busy.load(Ordering::Acquire) { return Some(RootCloseBlocker::TimerOperation); }
         if self.timer_view.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).recovery_pending())
             || self.timer_retiring.iter().any(|window| window.native_window.is_none())
@@ -15529,6 +15560,9 @@ impl Render for RootWindow {
                     )
                 {
                     root.close_command_help(window, cx, true);
+                    cx.stop_propagation();
+                } else if root.color_pick.is_busy() {
+                    root.color_pick.cancel();
                     cx.stop_propagation();
                 } else if root.screenshot_countdown.is_busy() {
                     let _ = root.cancel_delayed_screenshot_editor();
@@ -18657,6 +18691,7 @@ pub(crate) fn run_foundation_window(
                 image_crop_busy: false,
                 image_crop_screenshot_picker: Default::default(),
                 image_crop_screenshot: None,
+                color_pick: color_pick::ColorPick::default(),
                 screenshot_editor_sequence: 0,
                 screenshot_countdown: screenshot_countdown::DelayedScreenshot::default(),
                 screenshot_history_limit: screenshot_history_limit_for_root,
@@ -19306,6 +19341,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::SettingsOmniDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Omni Search or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ScreenshotCapture) => { let _ = root_for_window_close.update(app, |root, cx| { let _ = root.cancel_delayed_screenshot_editor(); root.restart_status = Some(screenshot_countdown::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::ImageCropOperation) => { let _ = root_for_window_close.update(app, |root, cx| { root.cancel_screenshot_crop(); root.restart_status = Some(image_crop::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::ColorPick) => { let _ = root_for_window_close.update(app, |root, cx| { root.color_pick.cancel(); root.restart_status = Some(color_pick::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_screenshot::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsScreenshotDraft) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some("Save Screenshot Settings or cancel Settings before closing.".into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::SettingsActionsSave) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(settings_actions::WAIT.to_owned()); cx.notify(); }); false }
@@ -21884,6 +21920,7 @@ mod tests {
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 actions,
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -22896,6 +22933,7 @@ mod tests {
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 actions: Vec::new(),
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -22946,6 +22984,7 @@ mod tests {
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 actions: Vec::new(),
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -23153,6 +23192,7 @@ mod tests {
                 verified_folders: Vec::new(),
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
             calculator_settings: None,
+            color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -23373,6 +23413,7 @@ mod tests {
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 actions: Vec::new(),
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -23432,6 +23473,7 @@ mod tests {
                 verified_folders: Vec::new(),
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -24168,6 +24210,7 @@ mod tests {
                 verified_folders: Vec::new(),
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
                 calculator_settings: None,
+                color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),
@@ -24249,6 +24292,7 @@ mod tests {
                 verified_folders: Vec::new(),
                 index_config: multi_launcher::indexer::coordinator::IndexConfig::new(Vec::new(), None),
             calculator_settings: None,
+            color_picker_settings: None,
                 omni_settings: None,
                 note_settings: multi_launcher::settings::NoteSettings::default(),
                 note_panel_default_size: multi_launcher::settings::default_note_panel_size(),

@@ -416,6 +416,9 @@ impl RootWindow {
         if self.screenshot_countdown.is_busy() {
             return Err(screenshot_countdown::WAIT.into());
         }
+        if self.color_pick.is_busy() {
+            return Err(color_pick::WAIT.into());
+        }
         if multi_launcher::hotkey::launcher_invocation::exclusive_owners() != 0 {
             return Err("Finish the current screen selection or macro operation first.".into());
         }
