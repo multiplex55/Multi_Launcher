@@ -49,6 +49,7 @@ pub(super) enum FloatingWindowKey {
     FileSearch,
     FolderSize,
     FileLock,
+    DuplicateFinder,
     FilePreview,
     TimerFinished,
 }

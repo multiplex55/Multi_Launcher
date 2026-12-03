@@ -1,5 +1,10 @@
 //! Retained read-only Duplicate Finder over the shared scanner and report.
+use gpui_kit::component::ActiveTheme as _;
+mod floating;
+pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 use super::*;
+use super::utility_host::ColdUtilityOrigin;
+use gpui_kit::EntityInputHandler;
 use multi_launcher::duplicate_finder::{DuplicateFinder, DuplicateFinderReport, DuplicateFinderRow,
     DuplicateFinderSessionError, DuplicateFinderStatus, MAX_ROOTS, MAX_ROOT_PATH_BYTES, encoded_root_path_bytes};
 use multi_launcher::plugin::Plugin;
@@ -30,18 +35,25 @@ fn receipt_current(mount: &utility_mount::MountReceipt, issued: u64, current: u6
 
 pub(super) struct DuplicateFinderView {
     pub(super) open: bool,
-    root: WeakEntity<RootWindow>,
+    pub(super) root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
-    native: Option<NativeWindow>,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) presentation_error: Option<String>,
+    pub(super) geometry_error: Option<String>,
     visibility: RootVisibility,
-    admission: Arc<RestartAdmission>,
+    pub(super) admission: Arc<RestartAdmission>,
     owner: utility_mount::MountOwner,
-    mount: utility_mount::MountReceipt,
+    pub(super) mount: utility_mount::MountReceipt,
     session: DuplicateFinder,
     wake: Arc<HashWakeSignal>,
     permit: Option<EffectPermit>,
     editor: Entity<InputState>,
+    editor_host: WindowId,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
+    prepared_editor: Option<(Entity<InputState>, InputTransferReceipt)>,
     roots: Vec<PathBuf>,
     roots_revision: u64,
     picker: bool,
@@ -49,6 +61,7 @@ pub(super) struct DuplicateFinderView {
     reopening: bool,
     report: Option<Arc<DuplicateFinderReport>>,
     scroll: gpui_kit::UniformListScrollHandle,
+    body_scroll: ScrollHandle,
     message: Option<String>,
 }
 impl DuplicateFinderView {
@@ -83,41 +96,154 @@ impl DuplicateFinderView {
             }
         }).detach();
         Self { open: true, root, host: window.window_handle(), native, visibility, admission, owner, mount,
-            session, wake, permit: None, editor: cx.new(|cx| InputState::new(window, cx).placeholder("Folder path")),
-            focus: cx.focus_handle(), roots: Vec::new(), roots_revision: 0, picker: false, picker_attempt: 0, reopening: false,
-            report: None, scroll: gpui_kit::UniformListScrollHandle::default(), message: None }
+            session, wake, permit: None, editor_host: window.window_handle().window_id(), editor: cx.new(|cx| InputState::new(window, cx).placeholder("Folder path")),
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), prepared_editor: None,
+            popout: false, rehosting: false, presentation_error: None, geometry_error: None, roots: Vec::new(), roots_revision: 0, picker: false, picker_attempt: 0, reopening: false,
+            report: None, scroll: gpui_kit::UniformListScrollHandle::default(), body_scroll: ScrollHandle::new(), message: None }
     }
     pub(super) fn busy(&self) -> bool { self.picker || self.reopening || self.session.view().busy() }
-    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool { self.open && self.focus.contains_focused(window, cx) }
-    pub(super) fn shutdown(&mut self) {
-        self.owner.retire(); self.picker_attempt = self.picker_attempt.wrapping_add(1);
-        self.open = false; self.reopening = false; self.report = None; self.session.close();
+    pub(super) fn host_close_blocked(&self) -> bool {
+        self.picker || self.rehosting
     }
+
+    pub(super) fn host_close_blocked_for_transfer(&self) -> bool {
+        self.picker || !self.open || self.admission.is_fenced()
+    }
+
+    pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.mount.is_current() && self.host.window_id() == id
+    }
+
+    pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
+        self.mount = self.owner.attach();
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        self.resize_focus = cx.focus_handle();
+    }
+
+    pub(super) fn prepare_editor_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let value = self.editor.read(cx).value();
+        let destination = cx.new(|cx| InputState::new(window, cx).placeholder("Folder path").default_value(value));
+        let receipt = self.editor.read(cx).preflight_transfer_to(destination.read(cx))
+            .map_err(|error| format!("Could not move the folder path input: {error:?}"))?;
+        self.prepared_editor = Some((destination, receipt));
+        Ok(())
+    }
+
+    pub(super) fn commit_editor_transfer(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let (destination, receipt) = self.prepared_editor.take()
+            .ok_or_else(|| "The folder path input transfer was superseded.".to_owned())?;
+        let receipt = self.editor.read(cx).validate_transfer_to(destination.read(cx), receipt)
+            .map_err(|error| format!("Could not move the folder path input: {error:?}"))?;
+        self.editor.update(cx, |source, cx| {
+            destination.update(cx, |target, cx| target.apply_prevalidated_transfer_from(source, receipt, cx))
+        }).map_err(|error| format!("Could not move the folder path input: {error:?}"))?;
+        self.editor = destination;
+        self.editor_host = self.host.window_id();
+        Ok(())
+    }
+
+    pub(super) fn finish_rehost(&mut self, value: bool) {
+        self.rehosting = value;
+        if !value {
+            self.prepared_editor = None;
+        }
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_mounted_in(window.window_handle().window_id(), self.popout) {
+            if self.rehosting {
+                self.focus.focus(window, cx);
+            } else {
+                self.editor.focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn focus_dock_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus_host(window, cx);
+        self.focus.is_focused(window)
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open && (self.focus.contains_focused(window, cx) || (!self.popout && self.resize_focus.is_focused(window)))
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.owner.retire();
+        self.picker_attempt = self.picker_attempt.wrapping_add(1);
+        self.open = false;
+        self.reopening = false;
+        self.report = None;
+        self.finish_rehost(false);
+        self.session.close();
+    }
+
     fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.open && self.mount.is_current() && !self.admission.is_fenced()
+        self.open && !self.rehosting && self.mount.is_current() && !self.admission.is_fenced()
             && self.host.window_id() == window.window_handle().window_id() && window.is_window_active() && !window.has_active_dialog(cx)
             && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)
-                && json_utility::native_host_current(&self.visibility, self.visibility.request_revision.load(Ordering::Acquire), Some(native), false))
-            && self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+                && json_utility::native_host_current(&self.visibility, self.visibility.request_revision.load(Ordering::Acquire), Some(native), self.popout))
+            && (self.popout || self.root.upgrade().is_some_and(|root| root.read(cx).external_owner_is_current(window.focused(cx).as_ref(), window, cx)))
     }
+
+    fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_close_blocked_for_transfer() || !self.current(window, cx) { return; }
+        if self.editor.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+            self.presentation_error = Some("Finish entering the folder path before changing windows.".to_owned());
+            cx.notify();
+            return;
+        }
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+        });
+        let target = !self.popout;
+        let source = self.mount.clone();
+        let root = self.root.clone();
+        self.rehosting = true;
+        self.presentation_error = None;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| root.start_duplicate_finder_rehost(target, gesture, source, cx));
+        }).detach();
+        cx.notify();
+    }
+
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker { self.message = Some(WAIT.into()); cx.notify(); return; }
         if !self.current(window, cx) { return; }
-        let owns = self.owns_focus(window, cx); let focus = self.focus.clone();
-        let root = self.root.clone(); let owner = cx.entity_id(); let native = self.native;
+        if self.popout {
+            let _ = self.root.update(cx, |root, cx| root.drain_duplicate_finder_geometry(cx, true));
+            self.shutdown();
+            window.remove_window();
+            return;
+        }
+        let owns = self.owns_focus(window, cx);
+        let focus = self.focus.clone();
+        let resize_focus = self.resize_focus.clone();
+        let root = self.root.clone();
+        let owner = cx.entity_id();
+        let native = self.native;
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.shutdown();
-        if owns { window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
-            let valid = root.duplicate_finder_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
+            let retired = root.duplicate_finder_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open);
+            if retired {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                panel_stack::retire(&mut root.panel_stack, Panel::DuplicateFinderDialog);
+            }
+            let valid = owns && retired
                 && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                 && native.is_some_and(|native| root.native_window == Some(native) && current_foreground_identity() == Some(native.identity)
                     && json_utility::native_host_current(&root.root_visibility, revision, Some(native), false))
                 && window.is_window_active() && !window.has_active_dialog(cx) && root.action_sheet.is_none()
                 && root.context_favorite_popup.is_none() && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                && window.focused(cx).is_none_or(|current| focus.contains(&current, window));
-            if valid { root.query.focus_handle(cx).focus(window, cx); root.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
+                && window.focused(cx).is_none_or(|current| focus.contains(&current, window) || current == resize_focus);
+            if valid { root.focus_focused_floating_window(window, cx); }
             cx.notify();
-        }); }); }
+        }); });
         cx.notify();
     }
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
@@ -135,10 +261,11 @@ impl DuplicateFinderView {
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker || !self.current(window, cx) { return; }
         let Some(native) = checked_active_dialog_owner(window).ok().flatten().filter(|owner| Some(*owner) == self.native) else {
-            self.message = Some("Activate the launcher before choosing a folder.".into()); cx.notify(); return;
+            self.message = Some("Activate Duplicate Finder before choosing a folder.".into()); cx.notify(); return;
         };
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
-        if !json_utility::native_host_current(&self.visibility, revision, Some(native), false) { return; }
+        let popout = self.popout;
+        if !json_utility::native_host_current(&self.visibility, revision, Some(native), popout) { return; }
         let Some(permit) = self.admission.admit() else { return; };
         self.picker_attempt = self.picker_attempt.wrapping_add(1).max(1); let attempt = self.picker_attempt;
         let roots_revision = self.roots_revision; let editor = self.editor.read(cx).value().to_string();
@@ -148,7 +275,7 @@ impl DuplicateFinderView {
         self.picker = true; self.message = None;
         let task = cx.background_executor().spawn(async move {
             if !worker_mount.is_current() || admission.is_fenced() || current_foreground_identity() != Some(native.identity)
-                || !json_utility::native_host_current(&visibility, revision, Some(native), false) { return None; }
+                || !json_utility::native_host_current(&visibility, revision, Some(native), popout) { return None; }
             Some(picker.pick_folder())
         });
         let weak = cx.entity().downgrade(); let host = self.host;
@@ -161,14 +288,14 @@ impl DuplicateFinderView {
                 if view.message.as_deref() == Some(WAIT) { view.message = None; }
                 let current = receipt_current(&mount, attempt, view.picker_attempt, view.open && !view.admission.is_fenced(),
                     view.host.window_id() == window.window_handle().window_id() && view.native == Some(native)
-                    && json_utility::native_host_current(&view.visibility, revision, Some(native), false))
+                    && json_utility::native_host_current(&view.visibility, revision, Some(native), popout))
                     && view.roots_revision == roots_revision && view.editor.read(cx).value().as_str() == editor;
                 if current && let Some(path) = selected { view.add(path, window, cx); }
                 if !view.busy() {
                     let root = view.root.clone();
                     cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| {
                         if root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return; }
-                            if root.launcher_search_error.as_deref() == Some(WAIT) { root.launcher_search_error = None; }
+                        if root.launcher_search_error.as_deref() == Some(WAIT) { root.launcher_search_error = None; }
                         if root.restart_status.as_deref() == Some(WAIT) { root.restart_status = None; }
                         cx.notify();
                     }); }).detach();
@@ -183,7 +310,7 @@ impl Drop for DuplicateFinderView {
     fn drop(&mut self) { self.session.close(); self.wake.close(); }
 }
 impl Render for DuplicateFinderView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.session.view();
         if self.report.as_ref().is_none_or(|report| !state.matches_report(report)) {
             self.report = Some(Arc::new(state.report()));
@@ -193,7 +320,7 @@ impl Render for DuplicateFinderView {
         let draft = self.editor.read(cx).value().to_string(); let mount = self.mount.clone();
         let picker_attempt = self.picker_attempt;
         let shortcut_mount = mount.clone();
-        let mut panel = div().id("duplicate-finder-pane").key_context("DuplicateFinderPane").track_focus(&self.focus)
+        let panel = div().id("duplicate-finder-pane").key_context("DuplicateFinderPane").track_focus(&self.focus)
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                 if !window.default_prevented() && shortcut_mount.is_current() && shortcut_mount.matches(&view.mount)
                     && event.keystroke.key == "w" && event.keystroke.modifiers == (Modifiers { control: true, ..Modifiers::default() })
@@ -209,23 +336,34 @@ impl Render for DuplicateFinderView {
                     if !latched { view.handle_escape(window, cx, false); }
                     cx.stop_propagation();
                 }
-            })).flex().flex_col().gap_2().w_full().p_3()
-            .child(Label::new("Duplicate Finder"))
+            })).flex().flex_col().gap_2().size_full().min_h(px(0.0)).min_w(px(0.0)).p_2()
+            .child(div().flex().flex_shrink_0().child(
+                Button::new("dff-presentation").label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(self.picker || self.rehosting)
+                    .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                        if mount.is_current() && mount.matches(&view.mount) { view.request_rehost(window, cx); }
+                    }) }),
+            ));
+        let mut body = div().id("dff-content").flex().flex_col().flex_1().min_h(px(0.0))
+            .gap_1().overflow_y_scroll().track_scroll(&self.body_scroll)
             .child(Label::new("Choose one or more folders. Duplicate discovery runs only after Start."))
-            .child(Input::new(&self.editor).aria_label("Folder path").disabled(self.picker))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(Button::new("dff-choose").label("Choose folder").disabled(self.picker)
+            .child(div().flex().flex_wrap().items_center().gap_1()
+                .when(self.editor_host == window.window_handle().window_id(), |bar| bar.child(div().w(px(360.0)).max_w_full()
+                    .child(Input::new(&self.editor).aria_label("Folder path").disabled(self.picker || self.rehosting))))
+                .child(Button::new("dff-choose").label("Choose Folder…").disabled(self.picker || self.rehosting)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
                     }) }))
-                .child(Button::new("dff-add").label("Add root").disabled(self.picker)
+                .child(Button::new("dff-add").label("Add Root").disabled(self.picker || self.rehosting)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.roots_revision == revision && !view.picker
                             && view.editor.read(cx).value().as_str() == draft && view.current(window, cx) {
                             view.add(PathBuf::from(draft.trim()), window, cx);
                         }
-                    }) }))
-                .child(Button::new("dff-start").label("Start scan").disabled(self.picker || self.reopening || state.closed() || state.busy() || self.roots.is_empty())
+                    }) })));
+        let border = cx.theme().border;
+        let footer = div().flex().flex_shrink_0().flex_wrap().gap_1().border_t_1().border_color(border).pt_1().pr_5()
+                .child(Button::new("dff-start").label("Start Scan").disabled(self.picker || self.rehosting || self.reopening || state.closed() || state.busy() || self.roots.is_empty())
                     .on_click({ let mount = mount.clone(); let roots = self.roots.clone(); cx.listener(move |view, _, window, cx| {
                         if !mount.is_current() || !mount.matches(&view.mount) || view.picker || view.reopening || view.session.view().closed() || view.roots_revision != revision
                             || view.roots != roots || view.session.view().generation() != generation || view.session.view().busy() || !view.current(window, cx) { return; }
@@ -236,21 +374,23 @@ impl Render for DuplicateFinderView {
                         }
                         cx.notify();
                     }) }))
-                .child(Button::new("dff-cancel").label("Cancel scan").disabled(!state.busy())
+                .child(Button::new("dff-cancel").label("Cancel Scan").disabled(self.rehosting || !state.busy())
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.session.view().generation() == generation
                             && view.current(window, cx) { let _ = view.session.cancel(); cx.notify(); }
                     }) }))
-                .child(Button::new("dff-close").label("Close").on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                .child(Button::new("dff-close").label("Close").disabled(self.rehosting).on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.close(window, cx); }
-                }) })));
-        if let Some(message) = &self.message { panel = panel.child(Label::new(message.clone())); }
-        if self.roots.is_empty() { panel = panel.child(Label::new("No roots selected.")); }
+                }) }));
+        for message in [&self.message, &self.presentation_error, &self.geometry_error].into_iter().flatten() {
+            body = body.child(Label::new(message.clone()));
+        }
+        if self.roots.is_empty() { body = body.child(Label::new("No roots selected.")); }
         let mut root_list = div().id("dff-roots").flex().flex_col().max_h(px(120.0)).overflow_y_scroll();
         for (index, path) in self.roots.iter().enumerate() {
             let path = path.clone(); let issued = mount.clone();
             root_list = root_list.child(div().flex().gap_2().child(Label::new(path.display().to_string()).id(SharedString::from(format!("dff-root-label-{index}"))))
-                .child(Button::new(SharedString::from(format!("dff-remove-{index}"))).label("Remove")
+                .child(Button::new(SharedString::from(format!("dff-remove-{index}"))).label("Remove").disabled(self.rehosting || self.picker)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if issued.is_current() && issued.matches(&view.mount) && view.roots_revision == revision
                             && view.roots.get(index) == Some(&path) && !view.picker && view.current(window, cx) {
@@ -258,7 +398,7 @@ impl Render for DuplicateFinderView {
                         }
                     }))));
         }
-        panel = panel.child(root_list);
+        body = body.child(root_list).child(div().border_t_1().border_color(border));
         let status = if self.reopening { "Waiting for the previous scan to retire…" } else { match state.status() {
             DuplicateFinderStatus::Idle => "Ready. Select folders, then start a scan.",
             DuplicateFinderStatus::Scanning => "Scanning…",
@@ -268,19 +408,25 @@ impl Render for DuplicateFinderView {
             DuplicateFinderStatus::Failed => "Scan failed.",
             DuplicateFinderStatus::Closed => "Duplicate Finder closed.",
         }};
-        panel = panel.child(Label::new(status));
+        let totals = report.totals();
+        if matches!(state.status(), DuplicateFinderStatus::Complete | DuplicateFinderStatus::Partial | DuplicateFinderStatus::Cancelled) {
+            body = body.child(Label::new(format!("{status} · {} verified groups · {} distinct files · {} logical duplicate bytes (not recoverable disk space) · {} identity-unverified matches",
+                totals.verified_groups, totals.verified_files, totals.logical_duplicate_bytes, totals.identity_unverified_matches)));
+        } else {
+            body = body.child(Label::new(status));
+        }
         if let Some(progress) = state.progress() {
-            panel = panel.child(Label::new(format!("{} · roots {}/{} · {} directories · {} files",
+            body = body.child(Label::new(format!("{} · roots {}/{} · {} directories · {} files",
                 progress.stage, progress.roots_completed, progress.roots_total, progress.directories_scanned, progress.files_seen)));
             if let (Some(done), Some(total), Some(bytes)) = (progress.files_completed, progress.files_total, progress.bytes_processed) {
-                panel = panel.child(Label::new(format!("Content verification · {done}/{total} files · {bytes} bytes read")));
+                body = body.child(Label::new(format!("Content verification · {done}/{total} files · {bytes} bytes read")));
             }
         }
-        let totals = report.totals(); let counts = report.counts();
-        panel = panel.child(Label::new(format!("{} verified groups · {} distinct files · {} logical duplicate bytes (not recoverable disk space) · {} identity-unverified matches",
-            totals.verified_groups, totals.verified_files, totals.logical_duplicate_bytes, totals.identity_unverified_matches)))
-            .child(Label::new(format!("{} files · {} directories scanned · {} inaccessible · {} excluded",
+        let counts = report.counts();
+        if counts.files_seen + counts.directories_scanned + counts.inaccessible + counts.reparse_excluded + counts.cloud_excluded != 0 {
+            body = body.child(Label::new(format!("{} files · {} directories scanned · {} inaccessible · {} excluded",
                 counts.files_seen, counts.directories_scanned, counts.inaccessible, counts.reparse_excluded + counts.cloud_excluded)));
+        }
         let mut diagnostics = div().id("dff-diagnostics").flex().flex_col().max_h(px(120.0)).overflow_y_scroll();
         for (index, (path, status)) in report.roots().enumerate() {
             diagnostics = diagnostics.child(Label::new(format!("{} · {status}", path.display())).id(SharedString::from(format!("dff-report-root-{index}"))));
@@ -290,22 +436,42 @@ impl Render for DuplicateFinderView {
                 .id(SharedString::from(format!("dff-diagnostic-{index}"))));
         }
         if report.diagnostics_truncated() { diagnostics = diagnostics.child(Label::new("Additional diagnostics were omitted.").id("dff-diagnostics-truncated")); }
-        panel = panel.child(diagnostics);
-        if report.truncated() { panel = panel.child(Label::new("The visible result list reached its display limit; scan totals remain unchanged.")); }
-        let row_report = report.clone();
-        let list = gpui_kit::uniform_list("dff-results", report.len(), move |range, _, _| {
-            range.filter_map(|index| {
-                let text = match row_report.row(index)? {
-                    DuplicateFinderRow::VerifiedGroup { bytes, files, duplicate_bytes } => format!("Verified duplicate group · {bytes} bytes each · {files} distinct files · {duplicate_bytes} logical duplicate bytes"),
-                    DuplicateFinderRow::VerifiedFile { path, bytes } => format!("{} · {bytes} bytes", path.display()),
-                    DuplicateFinderRow::UnverifiedGroup { bytes } => format!("Content match with unverified identity · {bytes} bytes each · not included in verified totals"),
-                    DuplicateFinderRow::UnverifiedKnownFile { path, bytes } => format!("{} · {bytes} bytes · identity-unverified match", path.display()),
-                    DuplicateFinderRow::UnverifiedPath { path, bytes } => format!("{} · {bytes} bytes · identity unavailable", path.display()),
-                };
-                Some(div().h(px(30.0)).w_full().child(Label::new(text).id(SharedString::from(format!("dff-result-label-{index}"))).whitespace_nowrap().flex_shrink_0()).overflow_x_scrollbar().id(SharedString::from(format!("dff-result-{index}"))).into_any_element())
-            }).collect::<Vec<_>>()
-        }).track_scroll(&self.scroll).h(px(280.0)).w_full();
-        panel.child(list)
+        body = body.child(diagnostics);
+        if report.truncated() { body = body.child(Label::new("The visible result list reached its display limit; scan totals remain unchanged.")); }
+        if report.len() != 0 {
+            let row_report = report.clone();
+            let list = gpui_kit::uniform_list("dff-results", report.len(), move |range, _, _| {
+                range.filter_map(|index| {
+                    let (text, detail) = match row_report.row(index)? {
+                        DuplicateFinderRow::VerifiedGroup { bytes, files, duplicate_bytes } => (
+                            format!("Verified duplicate group · {bytes} bytes each · {files} distinct files"),
+                            Some(format!("{duplicate_bytes} logical duplicate bytes")),
+                        ),
+                        DuplicateFinderRow::VerifiedFile { path, bytes } => (path.display().to_string(), Some(format!("{bytes} bytes"))),
+                        DuplicateFinderRow::UnverifiedGroup { bytes } => (
+                            format!("Content match with unverified identity · {bytes} bytes each"),
+                            Some("Excluded from verified totals".to_owned()),
+                        ),
+                        DuplicateFinderRow::UnverifiedKnownFile { path, bytes } => (
+                            path.display().to_string(), Some(format!("{bytes} bytes · identity-unverified match")),
+                        ),
+                        DuplicateFinderRow::UnverifiedPath { path, bytes } => (
+                            path.display().to_string(), Some(format!("{bytes} bytes · identity unavailable")),
+                        ),
+                    };
+                    Some(div().id(SharedString::from(format!("dff-result-{index}")))
+                        .h(px(28.0)).w_full().flex().items_center().gap_2().px_1()
+                        .overflow_x_scrollbar()
+                        .child(Label::new(text).id(SharedString::from(format!("dff-result-label-{index}"))).whitespace_nowrap().flex_shrink_0())
+                        .when_some(detail, |row, detail| row.child(Label::new(detail)
+                            .id(SharedString::from(format!("dff-result-detail-{index}")))
+                            .whitespace_nowrap().flex_shrink_0().ml_auto()))
+                        .into_any_element())
+                }).collect::<Vec<_>>()
+            }).track_scroll(&self.scroll).h(px(280.0)).w_full();
+            body = body.child(div().flex_shrink_0().border_t_1().border_color(border).pt_2().child(list));
+        }
+        panel.child(body).child(footer)
     }
 }
 
@@ -314,35 +480,77 @@ impl RootWindow {
         if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active()
             || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
             || !self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { return; }
+        if self.duplicate_finder_popup.is_some() {
+            self.reveal_duplicate_finder_popup(window, cx);
+            return;
+        }
+        if self.duplicate_finder_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid)) {
+            self.launcher_search_error = Some(WAIT.into());
+            cx.notify();
+            return;
+        }
         let view = if let Some(existing) = &self.duplicate_finder_view {
             let existing = existing.clone();
-            if !existing.read(cx).open {
-                let reopened = existing.update(cx, |view, _| view.session.reopen());
-                if let Err(error) = &reopened && !matches!(error, DuplicateFinderSessionError::WorkerRetiring) {
-                    self.launcher_search_error = Some(format!("Could not reopen Duplicate Finder: {error}")); cx.notify(); return;
-                }
-                existing.update(cx, |view, _| {
-                    view.open = true; view.mount = view.owner.attach();
-                    view.reopening = matches!(reopened, Err(DuplicateFinderSessionError::WorkerRetiring));
-                });
+            if existing.read(cx).rehosting { return; }
+            if existing.read(cx).open {
+                self.raise_duplicate_finder_workspace(window, cx);
+                cx.notify();
+                return;
             }
+            let reopened = existing.update(cx, |view, _| view.session.reopen());
+            if let Err(error) = &reopened && !matches!(error, DuplicateFinderSessionError::WorkerRetiring) {
+                self.launcher_search_error = Some(format!("Could not reopen Duplicate Finder: {error}"));
+                cx.notify();
+                return;
+            }
+            existing.update(cx, |view, cx| {
+                let host = window.window_handle();
+                if view.editor_host != host.window_id() {
+                    view.editor = {
+                        let value = view.editor.read(cx).value();
+                        cx.new(|cx| InputState::new(window, cx).placeholder("Folder path").default_value(value))
+                    };
+                    view.editor_host = host.window_id();
+                }
+                view.replace_mount(host, self.native_window, cx);
+                view.open = true;
+                view.popout = false;
+                view.reopening = matches!(reopened, Err(DuplicateFinderSessionError::WorkerRetiring));
+            });
             existing
         } else {
-            let root = cx.entity().downgrade(); let native = self.native_window; let visibility = self.root_visibility.clone();
-            let admission = self.restart_admission.clone(); let activity = self.activity_center.clone();
+            let root = cx.entity().downgrade();
+            let native = self.native_window;
+            let visibility = self.root_visibility.clone();
+            let admission = self.restart_admission.clone();
+            let activity = self.activity_center.clone();
             let view = cx.new(|cx| DuplicateFinderView::new(window, cx, root, native, visibility, admission, activity));
-            self.duplicate_finder_view = Some(view.clone()); view
+            self.duplicate_finder_view = Some(view.clone());
+            view
         };
-        view.update(cx, |view, cx| view.editor.focus_handle(cx).focus(window, cx));
-        self.query_history.reset(); self.reveal_duplicate_finder(window, cx); cx.notify();
-    }
-    fn reveal_duplicate_finder(&self, window: &Window, cx: &App) {
-        let id = window.window_handle().window_id();
-        let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open);
-        let lock = self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(id, cx)
-            + usize::from(history) + usize::from(fill) + usize::from(lock));
+        self.query_history.reset();
+        self.raise_duplicate_finder_workspace(window, cx);
+        let key = multi_launcher::settings::UtilityToolKey::parse("duplicate-finder").ok();
+        if key.and_then(|key| self.utility_presentations.preference(key)) == Some(multi_launcher::settings::RememberedPresentation::Popout)
+            && let Some(native) = self.native_window
+        {
+            let (mount, focus) = view.update(cx, |view, cx| {
+                view.rehosting = true;
+                view.focus.focus(window, cx);
+                (view.mount.clone(), view.focus.clone())
+            });
+            let origin = ColdUtilityOrigin {
+                host: window.window_handle(),
+                native,
+                focus,
+                revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            };
+            let root = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| root.start_duplicate_finder_cold_rehost(mount, origin, cx));
+            }).detach();
+        }
+        cx.notify();
     }
 }
 

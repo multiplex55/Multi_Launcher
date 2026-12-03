@@ -27,6 +27,7 @@ pub(super) enum UtilityKind {
     FileSearch,
     FolderSize,
     FileLock,
+    DuplicateFinder,
 }
 
 pub(super) struct UtilityPopup {

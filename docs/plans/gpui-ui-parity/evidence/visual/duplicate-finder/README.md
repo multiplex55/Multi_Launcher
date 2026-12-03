@@ -10,3 +10,7 @@ GUI ID Duplicate Finder, P2.03. December 3, 2026, Windows dark disposable profil
 | Native retained report | [Pop Out, 1042 × 732](egui/native-verified-group.jpg) | Pending |
 
 Stock groups root entry horizontally and keeps Start Scan, Cancel and Close in a footer. Its results offer Copy Paths and member Open/Reveal. GPUI exposes the verified text report inline with scan actions at the top. [Validation](../../../VALIDATION_LOG.md#g10-p203-duplicate-finder-matched-baseline)
+
+## GPUI retained windowing
+
+December 3, 2026, GPUI Windows candidate `C1CD6B7776E80399CCFA263F13C976FEBE38CA2B6E07A8A00A10FFD5A66C5AE7` built atop `fc9d59fc1`, dark disposable profile, equivalent scale and 1516 × 937 attached launcher. The same `dff` route and three-file fixture produced the verified group. The [attached report](gpui/floating-verified-group.jpg) and [native report](gpui/native-verified-group.jpg) both show the completed group, root and unsubmitted path draft. GPUI now preserves the stock root toolbar and scan footer organization. Checked result controls remain pending. [Validation](../../../VALIDATION_LOG.md#g10-p203-duplicate-finder-retained-windowing)

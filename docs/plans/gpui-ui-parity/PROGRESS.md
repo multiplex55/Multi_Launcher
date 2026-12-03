@@ -424,3 +424,7 @@ File Lock now has the structured stock-style process report and verified attache
 ### Resume at Duplicate Finder retained windowing
 
 Stock and GPUI matched the expected read-only verified group; the stock native round trip kept both members and totals. GPUI still uses the launcher inline pane and exposes no result actions. First migrate the attached surface to the floating workspace and wire retained native Pop Out/Dock, matching the stock root toolbar, result region and scan footer. Then implement checked member Open/Reveal and group Copy Paths. [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-matched-baseline) · [Stock and GPUI captures](evidence/visual/duplicate-finder/README.md)
+
+### Resume at Duplicate Finder checked report actions
+
+Duplicate Finder now floats, pops out and docks with the same report and draft. The Windows replay verified remembered native presentation on reopen and unchanged fixture hashes. Continue with stock checked member Open/Reveal and group Copy Paths. Preserve exact alias and publication receipts, address the focus-role warning, and verify pointer geometry and active-scan rehost. [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-retained-windowing)

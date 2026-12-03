@@ -1704,6 +1704,7 @@ fn floating_owner_has_focus(
         file_search::FLOATING_KEY => root.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         folder_size::FLOATING_KEY => root.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_lock::FLOATING_KEY => root.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        duplicate_finder::FLOATING_KEY => root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => root.mkmacro_child(key, cx).is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         legacy_macros::KEY => root.legacy_macros.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         json_utility::KEY => root.json_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

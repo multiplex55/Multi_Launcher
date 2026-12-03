@@ -3,20 +3,13 @@ mod actions;
 mod floating;
 pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 use super::*;
+use super::utility_host::ColdUtilityOrigin;
 use gpui_kit::base::Selectable;
 use multi_launcher::file_lock::{FileLockSession, FileLockSessionStatus};
 use multi_launcher::plugin::Plugin;
 use std::path::PathBuf;
 
 pub(super) const WAIT: &str = "Wait for the File Lock inspection to finish.";
-
-#[derive(Clone)]
-pub(super) struct ColdOrigin {
-    pub(super) host: AnyWindowHandle,
-    pub(super) native: NativeWindow,
-    pub(super) focus: FocusHandle,
-    pub(super) revision: u64,
-}
 
 pub(super) fn current_provider(query: &str, action: &Action, enabled: Option<&HashSet<String>>,
     capabilities: Option<&HashMap<String, Vec<String>>>) -> bool {
@@ -152,7 +145,7 @@ impl FileLockView {
         self.rehosting = true; let mount = self.mount.clone(); let root = self.root.clone();
         cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_file_lock_rehost(target, gesture, mount, cx)); }).detach(); cx.notify();
     }
-    fn request_cold_rehost(&mut self, origin: ColdOrigin, cx: &mut Context<Self>) {
+    fn request_cold_rehost(&mut self, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
         if self.action_pending || !rehost_allowed(self.open, self.rehosting, self.picker, self.admission.is_fenced(), self.popout, true, &self.mount) { return; }
         self.rehosting = true; let mount = self.mount.clone(); let root = self.root.clone();
         cx.spawn(async move |_, cx| { let _ = root.update(cx, |root, cx| root.start_file_lock_cold_rehost(mount, origin, cx)); }).detach();
@@ -475,57 +468,12 @@ impl RootWindow {
             self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
                 == multi_launcher::settings::RememberedPresentation::Popout);
         if prefers_popup && let Some(native) = native {
-            let origin = ColdOrigin { host: window.window_handle(), native, focus: view.read(cx).choose_focus.clone(),
+            let origin = ColdUtilityOrigin { host: window.window_handle(), native, focus: view.read(cx).choose_focus.clone(),
                 revision: self.root_visibility.request_revision.load(Ordering::Acquire) };
             let weak = view.downgrade();
             cx.spawn(async move |_, cx| { let _ = weak.update(cx, |view, cx| view.request_cold_rehost(origin, cx)); }).detach();
         }
         cx.notify();
-    }
-    fn file_lock_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool, cx: &mut Context<Self>) -> bool {
-        if self.root_window.is_none_or(|window| window.window_id() != host.window_id()) || self.restart_admission.is_fenced() { return false; }
-        host.update(cx, |_, window, app| (!require_active || window.is_window_active()) && !window.has_active_dialog(app)
-            && window.focused(app).as_ref() == Some(focus)
-            && self.external_owner_is_current(Some(focus), window, app)).unwrap_or(false)
-    }
-    pub(super) fn file_lock_cold_origin_current(&self, origin: &ColdOrigin, cx: &mut Context<Self>) -> bool {
-        self.native_window == Some(origin.native)
-            && current_foreground_identity() == Some(origin.native.identity)
-            && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.file_lock_reveal_origin_current(&origin.focus, origin.host, true, cx)
-    }
-    pub(super) fn file_lock_cold_origin_retained(&self, origin: &ColdOrigin, cx: &mut Context<Self>) -> bool {
-        self.native_window == Some(origin.native)
-            && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
-            && self.file_lock_reveal_origin_current(&origin.focus, origin.host, false, cx)
-    }
-    fn reveal_file_lock_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(popup), Some(view), Some(source)) = (&self.file_lock_popup, &self.file_lock_view, self.native_window) else { return; };
-        let Some(native) = popup.native else { return; };
-        if view.read(cx).rehosting || !view.read(cx).is_mounted_in(popup.window.window_id(), true)
-            || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(source.identity) { return; }
-        let Some(permit) = self.restart_admission.admit() else { return; };
-        let Some(focus) = window.focused(cx) else { return; }; let origin_host = window.window_handle();
-        let host = popup.window; let view = view.clone(); let mount = view.read(cx).mount.clone();
-        let worker_mount = mount.clone(); let visibility = self.root_visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire); let admission = self.restart_admission.clone();
-        let root = cx.entity().downgrade(); let guard = Arc::new(AtomicU64::new(1));
-        cx.spawn(async move |_, cx| {
-            let _permit = permit;
-            let current = root.update(cx, |root, cx| root.file_lock_reveal_origin_current(&focus, origin_host, true, cx)).unwrap_or(false);
-            if !current || current_foreground_identity() != Some(source.identity) { return; }
-            let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
-                worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false));
-            if !accepted || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(native.identity)
-                || !mount.is_current() || !json_utility::native_host_current(&visibility, revision, Some(source), false) { return; }
-            let current = root.update(cx, |root, cx| root.file_lock_popup.as_ref().is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
-                && root.file_lock_view.as_ref().is_some_and(|v| v.entity_id() == view.entity_id()) && !root.restart_admission.is_fenced()
-                && view.read(cx).is_mounted_in(host.window_id(), true) && root.file_lock_reveal_origin_current(&focus, origin_host, false, cx)).unwrap_or(false);
-            if current { let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
-                if mount.is_current() && view.is_mounted_in(window.window_handle().window_id(), true)
-                    && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) { view.focus_host(window, cx); cx.notify(); }
-            }); }
-        }).detach();
     }
 }
 

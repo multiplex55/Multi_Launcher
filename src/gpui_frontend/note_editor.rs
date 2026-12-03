@@ -2626,6 +2626,7 @@ impl Render for NoteEditor {
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
             | file_lock::FLOATING_KEY
+            | duplicate_finder::FLOATING_KEY
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY
@@ -3919,6 +3920,7 @@ impl RootWindow {
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
             | file_lock::FLOATING_KEY
+            | duplicate_finder::FLOATING_KEY
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY

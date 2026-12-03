@@ -2811,7 +2811,9 @@ struct RootWindow {
     timer_finished: timer_finished::State,
     note_open_epoch: Arc<AtomicU64>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
+    duplicate_finder_popup: Option<utility_mount::UtilityPopup>,
     file_lock_retiring: Vec<RetiringHashWindow>,
+    duplicate_finder_retiring: Vec<RetiringHashWindow>,
     folder_size_popup: Option<utility_mount::UtilityPopup>,
     folder_size_retiring: Vec<RetiringHashWindow>,
     paste_sequences_popup: Option<utility_mount::UtilityPopup>,
@@ -3765,6 +3767,17 @@ fn intercept_root_pane_escape(
                 && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
     }) {
         let view = state.file_lock_view.clone();
+        return view.is_some_and(|view| view.update(cx, |view, cx| {
+            if !view.is_mounted_in(window.window_handle().window_id(), true) { return false; }
+            view.handle_escape(window, cx, receipt.held)
+        }));
+    }
+    if duplicate_finder && state.duplicate_finder_popup.as_ref().is_some_and(|popup| {
+        popup.window.window_id() == window.window_handle().window_id()
+            && popup.native.is_some_and(|native| native.identity.hwnd == receipt.hwnd
+                && native_window_is_valid(native) && current_foreground_identity() == Some(native.identity))
+    }) {
+        let view = state.duplicate_finder_view.clone();
         return view.is_some_and(|view| view.update(cx, |view, cx| {
             if !view.is_mounted_in(window.window_handle().window_id(), true) { return false; }
             view.handle_escape(window, cx, receipt.held)
@@ -5894,6 +5907,8 @@ impl RootWindow {
                     .folder_size_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_lock::FLOATING_KEY => self
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                duplicate_finder::FLOATING_KEY => self
+                    .duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 mkmacro::FLOATING_KEY => self
                     .mkmacro.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 legacy_macros::KEY => self
@@ -6241,6 +6256,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                duplicate_finder::FLOATING_KEY => {
+                    if let Some(view) = &self.duplicate_finder_view {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 mkmacro::FLOATING_KEY => {
                     if let Some(view) = &self.mkmacro {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6324,6 +6344,7 @@ impl RootWindow {
                 | file_search::FLOATING_KEY
                 | folder_size::FLOATING_KEY
                 | file_lock::FLOATING_KEY
+                | duplicate_finder::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
                 | legacy_macros::KEY
                 | json_utility::KEY
@@ -6454,6 +6475,11 @@ impl RootWindow {
             }
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            duplicate_finder::FLOATING_KEY => {
+                if let Some(view) = &self.duplicate_finder_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6754,6 +6780,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            duplicate_finder::FLOATING_KEY => {
+                if let Some(view) = &self.duplicate_finder_view {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             mkmacro::FLOATING_KEY => {
                 if let Some(view) = &self.mkmacro {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -7008,6 +7039,11 @@ impl RootWindow {
                 file_lock::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, file_lock::DEFAULT_SIZE),
             )),
+            duplicate_finder::FLOATING_KEY => Some((
+                duplicate_finder::MIN_SIZE,
+                duplicate_finder::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, duplicate_finder::DEFAULT_SIZE),
+            )),
             mkmacro::FLOATING_KEY => Some((
                 mkmacro::MIN_SIZE,
                 mkmacro::MAX_SIZE,
@@ -7143,6 +7179,8 @@ impl RootWindow {
                 .folder_size_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_lock::FLOATING_KEY => self
                 .file_lock_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            duplicate_finder::FLOATING_KEY => self
+                .duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             mkmacro::FLOATING_KEY => self
                 .mkmacro.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             legacy_macros::KEY => self
@@ -7196,6 +7234,7 @@ impl RootWindow {
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
                 file_lock::FLOATING_KEY => self.save_file_lock_attached_size(preferred, cx),
+                duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(preferred, cx),
                 mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(preferred, cx),
                 legacy_macros::KEY => self.save_legacy_macros_attached_size(preferred, cx),
                 json_utility::KEY => self.save_json_attached_size(preferred, cx),
@@ -7279,6 +7318,7 @@ impl RootWindow {
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
                         file_lock::FLOATING_KEY => self.save_file_lock_attached_size(size, cx),
+                        duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(size, cx),
                         mkmacro::FLOATING_KEY => self.save_mkmacro_attached_size(size, cx),
                         legacy_macros::KEY => self.save_legacy_macros_attached_size(size, cx),
                         json_utility::KEY => self.save_json_attached_size(size, cx),
@@ -7329,6 +7369,7 @@ impl RootWindow {
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
             | file_lock::FLOATING_KEY
+            | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
             | legacy_macros::KEY
             | json_utility::KEY
@@ -7462,6 +7503,11 @@ impl RootWindow {
             }
             Some(file_lock::FLOATING_KEY) => {
                 if let Some(view) = &self.file_lock_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(duplicate_finder::FLOATING_KEY) => {
+                if let Some(view) = &self.duplicate_finder_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -7914,7 +7960,7 @@ impl RootWindow {
     }
 
     fn poll_utility_size_writer(&mut self, cx: &mut Context<Self>) -> bool {
-        let (pending, poll_error, write_failure, acknowledged, json_failure, json_acknowledged, xml_failure, xml_acknowledged, regex_failure, regex_acknowledged, clipboard_failure, clipboard_acknowledged, modify_failure, modify_acknowledged, snippets_failure, snippets_acknowledged, search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged) = {
+        let (pending, poll_error, write_failure, acknowledged, json_failure, json_acknowledged, xml_failure, xml_acknowledged, regex_failure, regex_acknowledged, clipboard_failure, clipboard_acknowledged, modify_failure, modify_acknowledged, snippets_failure, snippets_acknowledged, search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged) = {
             let mut store = self
                 .utility_size_store
                 .lock()
@@ -7938,6 +7984,8 @@ impl RootWindow {
             let preview_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == preview_key));
             let lock_key = UtilityToolKey::parse("file-lock").ok();
             let lock_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == lock_key));
+            let duplicate_key = UtilityToolKey::parse("duplicate-finder").ok();
+            let duplicate_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == duplicate_key));
             let folder_key = UtilityToolKey::parse("folder-size").ok();
             let folder_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == folder_key));
             let search_key = UtilityToolKey::parse("file-search").ok();
@@ -7945,6 +7993,7 @@ impl RootWindow {
             let failures = store.take_new_write_failures();
             let preview_failure = failures.iter().find(|failure| Some(failure.key) == preview_key).map(|failure| failure.message.clone());
             let lock_failure = failures.iter().find(|failure| Some(failure.key) == lock_key).map(|failure| failure.message.clone());
+            let duplicate_failure = failures.iter().find(|failure| Some(failure.key) == duplicate_key).map(|failure| failure.message.clone());
             let folder_failure = failures.iter().find(|failure| Some(failure.key) == folder_key).map(|failure| failure.message.clone());
             let search_failure = failures.iter().find(|failure| Some(failure.key) == search_key).map(|failure| failure.message.clone());
             let snippets_failure = failures.iter().find(|failure| Some(failure.key) == snippets_key).map(|failure| failure.message.clone());
@@ -7971,7 +8020,7 @@ impl RootWindow {
                 modify_acknowledged,
                 snippets_failure,
                 snippets_acknowledged,
-                search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged,
+                search_failure, search_acknowledged, preview_failure, preview_acknowledged, folder_failure, folder_acknowledged, lock_failure, lock_acknowledged, duplicate_failure, duplicate_acknowledged,
             )
         };
         if let Some(error) = poll_error {
@@ -8008,6 +8057,9 @@ impl RootWindow {
         else if search_acknowledged { self.set_file_search_size_error(None, cx); }
         if lock_failure.is_some() || lock_acknowledged {
             if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, cx| { view.geometry_error = lock_failure; cx.notify(); }); }
+        }
+        if duplicate_failure.is_some() || duplicate_acknowledged {
+            if let Some(view) = self.duplicate_finder_view.clone() { view.update(cx, |view, cx| { view.geometry_error = duplicate_failure; cx.notify(); }); }
         }
         if folder_failure.is_some() || folder_acknowledged {
             if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, cx| { view.geometry_error = folder_failure; cx.notify(); }); }
@@ -8284,6 +8336,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
+        self.drain_duplicate_finder_geometry(cx, false);
         self.drain_file_preview_geometry(cx, false);
         self.drain_clipboard_native_geometry(cx, false);
         self.drain_clipboard_modify_geometry(cx, false);
@@ -8340,6 +8393,11 @@ impl RootWindow {
             let status = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
             if status.pending_revision.is_some() { self.start_utility_size_ack_poll(cx); return Err("The File Lock window geometry is still being saved.".to_owned()); }
             if let Some((_, error)) = status.failure { return Err(format!("The File Lock window geometry could not be saved: {error}")); }
+        }
+        if let Ok(key) = UtilityToolKey::parse("duplicate-finder") {
+            let status = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
+            if status.pending_revision.is_some() { self.start_utility_size_ack_poll(cx); return Err("The Duplicate Finder window geometry is still being saved.".to_owned()); }
+            if let Some((_, error)) = status.failure { return Err(format!("The Duplicate Finder window geometry could not be saved: {error}")); }
         }
         if let Ok(key) = UtilityToolKey::parse("folder-size") {
             let status = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
@@ -8525,6 +8583,14 @@ impl RootWindow {
             child_windows.push(popup.window);
             if let Some(native) = popup.native { native_windows.push(native); }
             else if cfg!(windows) { return Err("The File Lock window has no checked native handle.".to_owned()); }
+        }
+        if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("Duplicate Finder is changing presentation.".to_owned()); }
+        self.duplicate_finder_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.duplicate_finder_retiring.is_empty() { return Err("A previous Duplicate Finder window has not retired.".to_owned()); }
+        if let Some(popup) = &self.duplicate_finder_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The Duplicate Finder window has no checked native handle.".to_owned()); }
         }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("Folder Size is changing presentation.".to_owned()); }
         self.folder_size_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
@@ -9002,6 +9068,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        self.drain_duplicate_finder_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
         if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
@@ -14399,7 +14466,9 @@ impl RootWindow {
             || !self.timer_retiring.is_empty()
             || self.xml_view.is_some()
             || self.file_lock_popup.is_some()
+            || self.duplicate_finder_popup.is_some()
             || !self.file_lock_retiring.is_empty()
+            || !self.duplicate_finder_retiring.is_empty()
             || self.folder_size_popup.is_some()
             || !self.folder_size_retiring.is_empty()
             || self.paste_sequences_popup.is_some()
@@ -14466,6 +14535,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        self.drain_duplicate_finder_geometry(cx, true);
         self.drain_file_preview_geometry(cx, true);
         self.paste_playback.retire(&self.invocation);
         if let Some(view) = &self.paste_sequences { view.update(cx, |view, cx| view.shutdown(cx)); }
@@ -14540,8 +14610,11 @@ impl RootWindow {
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.folder_size_view { view.update(cx, |view, _| view.shutdown()); }
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
+        retiring_search.extend(std::mem::take(&mut self.duplicate_finder_retiring));
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.file_lock_view { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = &self.duplicate_finder_view { view.update(cx, |view, _| view.shutdown()); }
         let mut retiring_regex = std::mem::take(&mut self.regex_retiring);
         if let Some(popup) = self.regex_popup.take() { retiring_regex.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         let retiring = self.xml_popup.take().map(|popup| RetiringHashWindow { window: popup.window, native_window: popup.native });
@@ -14620,7 +14693,7 @@ impl RootWindow {
         if self.settings_actions.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::SettingsActionsSave); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::LauncherHotkeySave); }
         if self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).dirty(cx)) { return Some(RootCloseBlocker::LauncherHotkeyDraft); }
-        if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Some(RootCloseBlocker::DuplicateFinder); }
+        if self.duplicate_finder_retiring.iter().any(|window| window.native_window.is_none()) || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::DuplicateFinder); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx))
             || self.quick_notes_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
         {
@@ -15427,6 +15500,7 @@ impl Render for RootWindow {
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
         let mut floating_file_lock = file_lock::render_current_frame(self, cx, metrics, palette);
+        let mut floating_duplicate_finder = duplicate_finder::render_current_frame(self, cx, metrics, palette);
         let floating_mkmacro_frame = mkmacro::render_current_frame(self, cx, metrics, palette);
         let floating_legacy_macros = legacy_macros::render_frame(self, cx, metrics, palette);
         let floating_json = json_utility::render_frame(self, cx, metrics, palette);
@@ -15854,9 +15928,6 @@ impl Render for RootWindow {
         if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.duplicate_finder_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.todo_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15887,6 +15958,7 @@ impl Render for RootWindow {
             || floating_file_search_frame.is_some()
             || floating_folder_size.is_some()
             || floating_file_lock.is_some()
+            || floating_duplicate_finder.is_some()
             || floating_mkmacro_frame.is_some()
             || floating_legacy_macros.is_some()
             || floating_json.is_some()
@@ -16076,6 +16148,8 @@ impl Render for RootWindow {
             } else if key == folder_size::FLOATING_KEY && let Some(frame) = floating_folder_size.take() {
                 workspace = workspace.child(frame);
             } else if key == file_lock::FLOATING_KEY && let Some(frame) = floating_file_lock.take() {
+                workspace = workspace.child(frame);
+            } else if key == duplicate_finder::FLOATING_KEY && let Some(frame) = floating_duplicate_finder.take() {
                 workspace = workspace.child(frame);
             } else if key == mkmacro::FLOATING_KEY
                 && let Some(frame) = floating_mkmacro_frame.take()
@@ -17601,6 +17675,10 @@ impl RootWindow {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
             }),
+            utility_mount::UtilityKind::DuplicateFinder => self.duplicate_finder_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::FolderSize => self.folder_size_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -18523,6 +18601,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_child_geometry(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
+                    root.drain_duplicate_finder_geometry(cx, true);
                     root.drain_file_preview_geometry(cx, true);
                     root.paste_playback.retire(&root.invocation);
                     if let Some(view) = root.paste_sequences.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
@@ -18895,7 +18974,9 @@ pub(crate) fn run_foundation_window(
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
                 file_lock_popup: None,
+                duplicate_finder_popup: None,
                 file_lock_retiring: Vec::new(),
+                duplicate_finder_retiring: Vec::new(),
                 folder_size_popup: None,
                 folder_size_retiring: Vec::new(),
                 paste_sequences_popup: None,
@@ -19622,6 +19703,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_child_geometry(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
+                        root.drain_duplicate_finder_geometry(cx, false);
                         root.drain_file_preview_geometry(cx, false);
                         root.drain_clipboard_native_geometry(cx, false);
                         root.drain_clipboard_modify_geometry(cx, false);
@@ -20199,6 +20281,7 @@ pub(crate) fn run_foundation_window(
                                 };
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
+                                let duplicate_finder_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DuplicateFinder).and_then(|_| root.duplicate_finder_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
                                 let paste_sequences_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::PasteSequences)
                                     .map(|(receipt, _)| receipt);
@@ -20255,7 +20338,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && duplicate_finder_view.is_none() && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if paste_settings_requested {
                                     let focus = root.query.focus_handle(cx);
                                     focus.focus(window, cx);
@@ -20392,6 +20475,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = file_lock_view {
                                     root.raise_file_lock_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });
+                                } else if let Some(view) = duplicate_finder_view {
+                                    root.raise_duplicate_finder_workspace(window, cx);
+                                    utility_focus_delivered = view.update(cx, |tool, cx| tool.focus_dock_destination(window, cx));
                                 } else if let Some(view) = folder_size_view {
                                     root.raise_folder_size_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });

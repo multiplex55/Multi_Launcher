@@ -114,6 +114,15 @@ impl ShellGeometry {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ColdUtilityOrigin {
+    pub(super) host: AnyWindowHandle,
+    pub(super) native: NativeWindow,
+    pub(super) focus: FocusHandle,
+    pub(super) revision: u64,
+}
+
+
 trait HostedUtility: Render + Sized + 'static {
     const KIND: utility_mount::UtilityKind;
     const PANEL: Option<Panel>;
@@ -1167,6 +1176,90 @@ impl HostedUtility for super::file_lock::FileLockView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::duplicate_finder::DuplicateFinderView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DuplicateFinder;
+    const PANEL: Option<Panel> = Some(Panel::DuplicateFinderDialog);
+    const KEY: &'static str = "duplicate-finder";
+    const TITLE: &'static str = "Duplicate Finder";
+    const INITIAL: (f32, f32) = (1040.0, 700.0);
+    const MINIMUM: (f32, f32) = (520.0, 340.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.duplicate_finder_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.duplicate_finder_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.duplicate_finder_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.duplicate_finder_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) { if let Some(view) = root.duplicate_finder_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(duplicate_finder::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_duplicate_finder_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(duplicate_finder::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
+            && root.sync_duplicate_finder_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(duplicate_finder::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_duplicate_finder_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.duplicate_finder_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(duplicate_finder::FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn close_blocked(&self, _: &App) -> bool { self.host_close_blocked() }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.is_mounted_in(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.finish_rehost(value); }
+    fn set_error(&mut self, value: Option<String>) { self.presentation_error = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        if !source.is_current() || !self.mount.matches(source) || self.host_close_blocked_for_transfer() {
+            return Err("Duplicate Finder cannot change windows right now.".to_owned());
+        }
+        Ok(Some(source.generation()))
+    }
+    fn prepare_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_editor_transfer(window, cx)
+    }
+    fn commit_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_editor_transfer(cx)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, _: Option<u64>, _: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.prepare_editor_transfer(window, cx)?;
+        self.commit_editor_transfer(cx)?;
+        Ok(true)
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.owns_focus(window, cx) { self.focus_host(window, cx); }
+    }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_host(window, cx); }
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::quick_notes::QuickNotesView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::QuickNotes;
     const PANEL: Option<Panel> = Some(Panel::NotesDialog);
@@ -1877,7 +1970,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2195,6 +2288,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
+        utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         utility_mount::UtilityKind::Xml => &mut root.xml_retiring,
         utility_mount::UtilityKind::Json => &mut root.json_retiring,
         utility_mount::UtilityKind::Regex => &mut root.regex_retiring,
@@ -2431,6 +2525,8 @@ impl RootWindow {
                 if let Some(view) = self.file_search.clone() { view.update(cx, |view, cx| view.report_preview_presentation_error(error, cx)); }
             } else if UtilityToolKey::parse("file-lock").ok() == Some(key) {
                 if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
+            } else if UtilityToolKey::parse("duplicate-finder").ok() == Some(key) {
+                if let Some(view) = self.duplicate_finder_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("folder-size").ok() == Some(key) {
                 if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, cx| { view.presentation_error = Some(error); cx.notify(); }); }
             } else if UtilityToolKey::parse("file-search").ok() == Some(key) {
@@ -2494,8 +2590,68 @@ impl RootWindow {
     }
     pub(super) fn drain_file_lock_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_lock::FileLockView>(cx, detach); }
     pub(super) fn start_file_lock_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::file_lock::FileLockView>(popout, gesture, source, None, None, cx); }
-    pub(super) fn start_file_lock_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: super::file_lock::ColdOrigin, cx: &mut Context<Self>) {
+    pub(super) fn start_file_lock_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<super::file_lock::FileLockView>(true, None, source, None, Some(origin), cx);
+    }
+
+    pub(super) fn reveal_file_lock_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<file_lock::FileLockView>(window, cx);
+    }
+
+    pub(super) fn reveal_duplicate_finder_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<duplicate_finder::DuplicateFinderView>(window, cx);
+    }
+
+    fn utility_reveal_origin_current(&self, focus: &FocusHandle, host: AnyWindowHandle, require_active: bool, cx: &mut Context<Self>) -> bool {
+        if self.root_window.is_none_or(|window| window.window_id() != host.window_id()) || self.restart_admission.is_fenced() { return false; }
+        host.update(cx, |_, window, app| (!require_active || window.is_window_active()) && !window.has_active_dialog(app)
+            && window.focused(app).as_ref() == Some(focus)
+            && self.external_owner_is_current(Some(focus), window, app)).unwrap_or(false)
+    }
+    fn cold_utility_origin_current(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.native_window == Some(origin.native)
+            && current_foreground_identity() == Some(origin.native.identity)
+            && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, true, cx)
+    }
+    fn cold_utility_origin_retained(&self, origin: &ColdUtilityOrigin, cx: &mut Context<Self>) -> bool {
+        self.native_window == Some(origin.native)
+            && json_utility::native_host_current(&self.root_visibility, origin.revision, Some(origin.native), false)
+            && self.utility_reveal_origin_current(&origin.focus, origin.host, false, cx)
+    }
+    fn reveal_hosted_popup<T: HostedUtility>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(popup), Some(view), Some(source)) = (T::popup(self), T::workspace(self), self.native_window) else { return; };
+        let Some(native) = popup.native else { return; };
+        if view.read(cx).rehosting() || !view.read(cx).mounted(popup.window.window_id(), true)
+            || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(source.identity) { return; }
+        let Some(permit) = self.restart_admission.admit() else { return; };
+        let Some(focus) = window.focused(cx) else { return; }; let origin_host = window.window_handle();
+        let host = popup.window; let mount = view.read(cx).receipt();
+        let worker_mount = mount.clone(); let visibility = self.root_visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire); let admission = self.restart_admission.clone();
+        let root = cx.entity().downgrade(); let guard = Arc::new(AtomicU64::new(1));
+        cx.spawn(async move |_, cx| {
+            let _permit = permit;
+            let current = root.update(cx, |root, cx| root.utility_reveal_origin_current(&focus, origin_host, true, cx)).unwrap_or(false);
+            if !current || current_foreground_identity() != Some(source.identity) { return; }
+            let accepted = activate_for_secondary_window_if(&guard, 1, native, Some(source.identity), &||
+                worker_mount.is_current() && !admission.is_fenced() && json_utility::native_host_current(&visibility, revision, Some(source), false));
+            if !accepted || !checked_hash_popup_visible(native) || current_foreground_identity() != Some(native.identity)
+                || !mount.is_current() || !json_utility::native_host_current(&visibility, revision, Some(source), false) { return; }
+            let current = root.update(cx, |root, cx| T::popup(root).is_some_and(|popup| popup.window.window_id() == host.window_id() && popup.native == Some(native))
+                && T::workspace(root).as_ref().is_some_and(|v| v.entity_id() == view.entity_id()) && !root.restart_admission.is_fenced()
+                && view.read(cx).mounted(host.window_id(), true) && root.utility_reveal_origin_current(&focus, origin_host, false, cx)).unwrap_or(false);
+            if current { let _ = update_kit_window_content(host, &view, cx, |view, window, cx| {
+                if mount.is_current() && view.mounted(window.window_handle().window_id(), true)
+                    && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) { view.focus(window, cx); cx.notify(); }
+            }); }
+        }).detach();
+    }
+
+    pub(super) fn drain_duplicate_finder_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::duplicate_finder::DuplicateFinderView>(cx, detach); }
+    pub(super) fn start_duplicate_finder_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::duplicate_finder::DuplicateFinderView>(popout, gesture, source, None, None, cx); }
+    pub(super) fn start_duplicate_finder_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<super::duplicate_finder::DuplicateFinderView>(true, None, source, None, Some(origin), cx);
     }
     pub(super) fn drain_folder_size_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::folder_size::FolderSizeView>(cx, detach); }
     pub(super) fn start_folder_size_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::folder_size::FolderSizeView>(popout, gesture, source, None, None, cx); }
@@ -3073,7 +3229,7 @@ impl RootWindow {
         gesture: Option<hash_dock::Gesture>,
         source: utility_mount::MountReceipt,
         inherited: Option<(super::file_search_handoff::FileSearchOrigin, EffectPermit)>,
-        cold_lock: Option<super::file_lock::ColdOrigin>,
+        cold_origin: Option<ColdUtilityOrigin>,
         cx: &mut Context<Self>,
     ) {
         let Some(workspace) = T::workspace(self) else {
@@ -3098,7 +3254,7 @@ impl RootWindow {
                 return;
             }
         };
-        if let Some(origin) = cold_lock.as_ref() && !self.file_lock_cold_origin_current(origin, cx) {
+        if let Some(origin) = cold_origin.as_ref() && !self.cold_utility_origin_current(origin, cx) {
             workspace.update(cx, |view, cx| {
                 T::cancel_editor_transfer(view, transfer_ticket, &source);
                 T::set_rehosting(view, false, cx);
@@ -3154,9 +3310,9 @@ impl RootWindow {
             let _permit = permit;
             let transfer_ticket = transfer_ticket;
             let inherited = inherited;
-            let cold_lock = cold_lock;
-            if let Some(origin) = cold_lock.as_ref()
-                && !root.update(cx, |root, cx| root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false) {
+            let cold_origin = cold_origin;
+            if let Some(origin) = cold_origin.as_ref()
+                && !root.update(cx, |root, cx| root.cold_utility_origin_current(origin, cx)).unwrap_or(false) {
                 let _ = workspace.update(cx, |view, cx| {
                     if source.is_current() {
                         T::cancel_editor_transfer(view, transfer_ticket, &source);
@@ -3455,8 +3611,8 @@ impl RootWindow {
                 let mut native_popup_error = None;
                 let inherited_ready = inherited.as_ref().is_none_or(|(origin, _)| root.update(cx, |root, cx|
                     root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false));
-                let cold_ready = cold_lock.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
-                    root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false));
+                let cold_ready = cold_origin.as_ref().is_none_or(|origin| root.update(cx, |root, cx|
+                    root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
                 if installed && transfer_ready && inherited_ready && cold_ready && hosted_source_current(&root, &workspace, activation_source, cx) {
                     if let Some(native) = native {
                         if mounted_receipt.is_current() && native_window_is_valid(native) {
@@ -3472,8 +3628,8 @@ impl RootWindow {
                             };
                             let authorized = if let Some((origin, _)) = inherited.as_ref() {
                                 root.update(cx, |root, cx| root.file_search_origin_current(origin, origin.native.identity, cx)).unwrap_or(false)
-                            } else if let Some(origin) = cold_lock.as_ref() {
-                                root.update(cx, |root, cx| root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false)
+                            } else if let Some(origin) = cold_origin.as_ref() {
+                                root.update(cx, |root, cx| root.cold_utility_origin_current(origin, cx)).unwrap_or(false)
                             } else { gesture.is_some_and(|gesture| {
                                 gesture.foreground_authorized
                                     && super::json_utility::native_host_current(
@@ -3486,7 +3642,7 @@ impl RootWindow {
                                         == Some(gesture.source.identity)
                             }) };
                             if displayed && authorized && mounted_receipt.is_current() && hosted_source_current(&root, &workspace, activation_source, cx) {
-                                if inherited.is_some() || cold_lock.is_some() || requires_activation {
+                                if inherited.is_some() || cold_origin.is_some() || requires_activation {
                                     let activation = activate_native_window(native);
                                     displayed = activation.is_ok() && current_foreground_identity() == Some(native.identity);
                                     if !displayed && requires_checked_native_host(T::KIND) {
@@ -3494,13 +3650,13 @@ impl RootWindow {
                                         native_popup_error = Some(format!("Could not activate {}: {reason}.", T::TITLE));
                                     }
                                 } else { let _ = activate_native_window(native); }
-                            } else if inherited.is_some() || cold_lock.is_some() || requires_activation {
+                            } else if inherited.is_some() || cold_origin.is_some() || requires_activation {
                                 if displayed && requires_checked_native_host(T::KIND) {
                                     native_popup_error = Some(format!("The launcher no longer owns the {} Pop Out request.", T::TITLE));
                                 }
                                 displayed = false;
                             }
-                            if displayed && mounted_receipt.is_current() && inherited.is_none() && cold_lock.is_none() {
+                            if displayed && mounted_receipt.is_current() && inherited.is_none() && cold_origin.is_none() {
                                 let _ = update_kit_window_content(
                                     window,
                                     &workspace,
@@ -3526,12 +3682,12 @@ impl RootWindow {
                         root.commit_file_search_handoff(origin, workspace.entity_id(), window.window_id(), cx)
                     }).unwrap_or(false));
                 }
-                if displayed && let Some(origin) = cold_lock.as_ref() {
+                if displayed && let Some(origin) = cold_origin.as_ref() {
                     displayed = native.is_some_and(|native| current_foreground_identity() == Some(native.identity)
                         && root.update(cx, |root, cx| {
                             mounted_receipt.is_current()
                                 && T::popup(root).is_some_and(|popup| popup.window.window_id() == window.window_id() && popup.native == Some(native))
-                                && root.file_lock_cold_origin_retained(origin, cx)
+                                && root.cold_utility_origin_retained(origin, cx)
                         }).unwrap_or(false));
                 }
                 if displayed {
@@ -3595,17 +3751,17 @@ impl RootWindow {
                             if mounted_receipt.is_current()
                                 && view.mounted(window.window_handle().window_id(), true)
                             {
-                                if (inherited.is_some() || cold_lock.is_some()) && native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+                                if (inherited.is_some() || cold_origin.is_some()) && native.is_some_and(|native| current_foreground_identity() == Some(native.identity))
                                     && !window.has_active_dialog(cx) {
                                     view.focus(window, cx);
-                                } else if inherited.is_none() && cold_lock.is_none() {
+                                } else if inherited.is_none() && cold_origin.is_none() {
                                     view.after_popout(window, cx);
                                 }
                             }
                         });
                 } else {
-                    let cold_restore = cold_lock.as_ref().is_some_and(|origin| root.update(cx, |root, cx|
-                        root.file_lock_cold_origin_current(origin, cx)).unwrap_or(false));
+                    let cold_restore = cold_origin.as_ref().is_some_and(|origin| root.update(cx, |root, cx|
+                        root.cold_utility_origin_current(origin, cx)).unwrap_or(false));
                     let _ = root.update(cx, |root, _| {
                         if T::popup(root)
                             .is_some_and(|popup| popup.window.window_id() == window.window_id())
@@ -3646,7 +3802,7 @@ impl RootWindow {
                                     })
                                 {
                                     view.focus(window, cx);
-                                } else if cold_restore && cold_lock.as_ref().is_some_and(|origin| origin.focus.is_focused(window))
+                                } else if cold_restore && cold_origin.as_ref().is_some_and(|origin| origin.focus.is_focused(window))
                                     && window.is_window_active() && !window.has_active_dialog(cx)
                                     && root_native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) {
                                     view.focus(window, cx);
