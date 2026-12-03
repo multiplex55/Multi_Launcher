@@ -1432,3 +1432,7 @@ With a disposable egui profile seeded to RGBA `[40, 80, 120, 255]`, the stock `c
 Locked single-job `fast-dev` Nextest run `cd04641a-69ed-4478-a22a-ba719358183d` passed 30 focused tests in 4.877s after 12m 27s compilation. Coverage includes frozen signed RGB and magnifier, delayed parking verification, cancellation and stale results, capture retirement, restoration and retry in the stock lifecycle, and the installed GPUI provider and guarded query publication. `git diff --check` passed.
 
 Owned GPUI candidate `3F9F5E42FB13B8255EBDEA0E61D2A2206DF35B8C795F0920E96FC0FB4D98D2C6` displayed the same three rows as stock for configured `color` and typed `color #285078`. `color pick` exposed Pick Screen Color. The fixture exited 0 without starting snapshot acquisition or writing to the clipboard. Live overlay, sampling and native restoration are still open. [Matched Search](evidence/visual/screen-color/README.md)
+
+## G18 P1.15 stock Color Picker Settings
+
+The owned egui fixture found Color picker selected color through Settings Search and opened the sRGBA swatch. Native accessibility exposed the four U8 ranges at 40, 80, 120, and 255. A palette edit changed bare `color` to `#7f97ba`. Cancel kept that live provider value while the canonical color on disk stayed `[40, 80, 120, 255]`. The fixture exited 0. [Stock swatch](evidence/visual/screen-color/README.md#stock-color-picker-settings)
