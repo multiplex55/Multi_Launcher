@@ -140,3 +140,21 @@ The disposable 1516 × 937 stock fixture opened the saved Fixed 750 ms Delay ste
 The matched GPUI Delay fixture saved the stock label, two-line Comment, Blue accent, enabled Bookmark and Retry defaults at the exact stock SHA-256. Artifact `8315346E4C6B1A501BEE28E010CA25CEC9F9B8A60F3720440775AF981AA038DC` cold-reopened the canonical step and showed its visible checked Bookmark and all saved values. A separate toggle and Cancel retained the same file. Both frontends exited 0. [Editor](gpui/step-annotations-draft.jpg) · [Saved row](gpui/step-annotations-saved.jpg)
 
 In a separate Text fixture, the two-line Comment selection survived Pop Out and a keyboard key replaced it immediately while the Unicode Text payload stayed intact. Undo restored Comment. The independently selected Text payload survived Dock and direct typing replaced it while Comment stayed intact. Undo restored Text and Cancel kept the canonical file at SHA-256 `7FB87C261FE28F44130F5F285023E65B2BE797ADBE1CC46B69CC4C89622DCFD3`. The fixture exited 0. No action was run. [Native Comment](gpui/step-annotations-comment-native.jpg) · [Native Text](gpui/step-annotations-text-native.jpg) · [Docked Text](gpui/step-annotations-text-docked.jpg)
+
+## Stock macro Identity and folder assignment
+
+The stock 1516 × 937 fixture showed three saved folder headings followed by Unfiled. Expanded Identity put Name, two-line Description, Enabled and Folder in order. The folder chooser offered Unfiled first and retained the saved folder order. Moving **Inert Delay fixture** from First to Destination kept the exact macro selected. Its compact summary showed **Folder: Destination fixture folder**. Filtering by lowercase `árbol` matched the Unicode Description and hid the unmatched groups. [Folder choices](egui/identity-folder-choices.jpg) · [Expanded Identity](egui/identity-expanded.jpg) · [Compact summary](egui/identity-compact.jpg) · [Filtered groups](egui/identity-filtered.jpg)
+
+Save wrote the exact two-line Description `Árbol λ` and `Second identity line`, with folder ID 62. The other macro stayed unfiled, all three folders retained their IDs and order, and the fixture exited 0. The canonical file SHA-256 was `60BC1FF1D4A5C392D200B1A0C6C235440C26825BE6F91776A6C4C26F71715A73`.
+
+## GPUI macro Identity and folder assignment
+
+Artifact `17A52E0000EA54781E57BE717A2468B0F5D018F2DE0E21A0F568979D7188C1D0` showed saved folders in order, including the empty folder, above Unfiled. The compact Folder dropdown kept Unfiled first and the same saved folder order. Assignment retained the selected macro, and the lower-case Description filter narrowed to the destination group. [Folder choices](gpui/identity-folder-choices.jpg) · [Expanded Identity](gpui/identity-expanded.jpg) · [Compact summary](gpui/identity-compact.jpg) · [Filtered groups](gpui/identity-filtered.jpg)
+
+The Unicode multiline Description selection transferred through Pop Out and Dock. Direct keyboard replacement and Undo worked after each move. Save matched stock SHA-256 `60BC1FF1D4A5C392D200B1A0C6C235440C26825BE6F91776A6C4C26F71715A73`. Cold reopen returned the selected macro with its saved Description and folder. A different unsaved Description triggered the manager close decision and Discard kept the same file. Both frontends exited 0. No macro was run. [Native Description](gpui/identity-description-native.jpg) · [Docked edit](gpui/identity-description-docked.jpg) · [Discard](gpui/identity-discard.jpg)
+
+## Stock ordinary step row commands
+
+The stock table showed exact context actions for a flat three-step Delay macro. Duplicate selected a new copy of Middle delay. Alt+Up moved that copy above the original. Exact context Delete removed First delay without a dialog. The unrelated bookmarked Witness delay stayed last. [Row menu](egui/step-row-context.jpg) · [Moved copy](egui/step-row-copy-moved.jpg) · [Final draft](egui/step-row-final-draft.jpg)
+
+The saved IDs were 55, 53 and 54 in that order. The separate macro and witness annotation stayed intact. The canonical file SHA-256 was `F1CFE978E05295C13421F402DB7E3EA4742FFBDE57A949E5C5EA6FA3533DC397`, and the fixture exited 0. No step was run.

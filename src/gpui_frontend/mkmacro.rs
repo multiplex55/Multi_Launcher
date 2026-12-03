@@ -1,6 +1,6 @@
 use super::*;
 use gpui_kit::base::Selectable;
-use gpui_kit::base::input::InputTransferReceipt;
+use gpui_kit::base::input::{InputTransferReceipt, TextareaTransferReceipt};
 use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::mkmacro::{
     MAX_DELAY_MS, MkAction, MkDelayMode, MkDelayPayload, MkMacro, MkMacroAuthoringBaseline,
@@ -85,6 +85,106 @@ const FILTER: usize = 0;
 const NAME: usize = 1;
 type FieldPair = (Entity<InputState>, InputTransferReceipt);
 
+#[derive(Clone)]
+struct DescriptionReceipt {
+    macro_id: u64,
+    epoch: Arc<()>,
+}
+
+impl DescriptionReceipt {
+    fn is_current(&self, selected: Option<u64>, epoch: &Arc<()>) -> bool {
+        selected == Some(self.macro_id) && Arc::ptr_eq(&self.epoch, epoch)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ManagerFocus {
+    Input(usize),
+    Description,
+}
+
+fn folder_choices(document: &MkMacroDocument) -> Vec<(Option<u64>, String)> {
+    std::iter::once((None, "Unfiled".to_owned()))
+        .chain(
+            document
+                .folders
+                .iter()
+                .map(|folder| (Some(folder.id), folder.name.clone())),
+        )
+        .collect()
+}
+
+fn folder_groups(document: &MkMacroDocument) -> Vec<(Option<u64>, String)> {
+    document
+        .folders
+        .iter()
+        .map(|folder| (Some(folder.id), folder.name.clone()))
+        .chain(std::iter::once((None, "Unfiled".to_owned())))
+        .collect()
+}
+
+fn macro_belongs_to_folder(
+    document: &MkMacroDocument,
+    item: &MkMacro,
+    folder_id: Option<u64>,
+) -> bool {
+    match folder_id {
+        Some(folder_id) => item.folder_id == Some(folder_id),
+        None => {
+            item.folder_id.is_none()
+                || item
+                    .folder_id
+                    .is_some_and(|id| !document.folders.iter().any(|folder| folder.id == id))
+        }
+    }
+}
+
+fn macro_matches_query(item: &MkMacro, query: &str) -> bool {
+    query.is_empty()
+        || item.name.to_lowercase().contains(query)
+        || item.description.to_lowercase().contains(query)
+}
+
+fn displayed_folder_name(document: &MkMacroDocument, item: &MkMacro) -> String {
+    item.folder_id
+        .and_then(|id| {
+            document
+                .folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .map(|folder| folder.name.clone())
+        })
+        .unwrap_or_else(|| "Unfiled".into())
+}
+
+fn displayed_folder_id(document: &MkMacroDocument, item: &MkMacro) -> Option<u64> {
+    item.folder_id
+        .filter(|id| document.folders.iter().any(|folder| folder.id == *id))
+}
+
+fn assign_macro_folder(
+    document: &mut MkMacroDocument,
+    macro_id: u64,
+    folder_id: Option<u64>,
+) -> bool {
+    if folder_id.is_some_and(|id| !document.folders.iter().any(|folder| folder.id == id)) {
+        return false;
+    }
+    let Some(item) = document.macros.iter_mut().find(|item| item.id == macro_id) else {
+        return false;
+    };
+    item.folder_id = folder_id;
+    true
+}
+
+fn assign_macro_description(document: &mut MkMacroDocument, macro_id: u64, value: &str) -> bool {
+    let Some(item) = document.macros.iter_mut().find(|item| item.id == macro_id) else {
+        return false;
+    };
+    item.description = value.to_owned();
+    true
+}
+
 struct RefreshReceipt {
     epoch: Arc<()>,
     publication: Arc<MkMacroDocument>,
@@ -98,7 +198,12 @@ impl RefreshReceipt {
 
 struct Transfer {
     source: utility_mount::MountReceipt,
-    prepared: Option<(utility_mount::MountReceipt, Vec<FieldPair>)>,
+    prepared: Option<(
+        utility_mount::MountReceipt,
+        Vec<FieldPair>,
+        Entity<TextareaState>,
+        TextareaTransferReceipt,
+    )>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,8 +239,11 @@ pub(super) struct Manager {
     baseline: Option<MkMacroAuthoringBaseline>,
     observed: Option<Arc<MkMacroDocument>>,
     refresh_epoch: Arc<()>,
+    description_epoch: Arc<()>,
     draft: MkMacroDocument,
     selected: Option<u64>,
+    description: Entity<TextareaState>,
+    description_subscription: Option<Subscription>,
     show_sections: bool,
     child: Child,
     close_prompt: bool,
@@ -156,7 +264,7 @@ pub(super) struct Manager {
     subscriptions: Vec<Subscription>,
     focus: FocusHandle,
     resize: FocusHandle,
-    prior_focus: Option<usize>,
+    prior_focus: Option<ManagerFocus>,
     transfer: Option<Transfer>,
     list_scroll: ScrollHandle,
     property_scroll: ScrollHandle,
@@ -171,6 +279,7 @@ impl Manager {
         cx: &mut Context<Self>,
     ) -> Self {
         let owner = utility_mount::MountOwner::default();
+        let description = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10));
         let mut view = Self {
             root,
             admission,
@@ -188,8 +297,11 @@ impl Manager {
             baseline: None,
             observed: None,
             refresh_epoch: Arc::new(()),
+            description_epoch: Arc::new(()),
             draft: MkMacroDocument::default(),
             selected: None,
+            description,
+            description_subscription: None,
             show_sections: false,
             child: Child::None,
             close_prompt: false,
@@ -236,6 +348,42 @@ impl Manager {
                 })
             })
             .collect();
+        self.watch_description(cx);
+    }
+
+    fn watch_description(&mut self, cx: &mut Context<Self>) {
+        self.description_subscription = None;
+        let Some(macro_id) = self.selected else {
+            return;
+        };
+        let receipt = DescriptionReceipt {
+            macro_id,
+            epoch: self.description_epoch.clone(),
+        };
+        self.description_subscription =
+            Some(cx.observe(&self.description, move |view, field, cx| {
+                if view.description.entity_id() != field.entity_id()
+                    || !receipt.is_current(view.selected, &view.description_epoch)
+                    || !view.authoring_unblocked()
+                {
+                    return;
+                }
+                let description = field.read(cx).value().to_string();
+                if assign_macro_description(&mut view.draft, receipt.macro_id, &description) {
+                    cx.notify();
+                }
+            }));
+    }
+
+    fn sync_description_draft(&mut self, cx: &App) {
+        if !self.authoring_unblocked() {
+            return;
+        }
+        let Some(macro_id) = self.selected else {
+            return;
+        };
+        let description = self.description.read(cx).value().to_string();
+        let _ = assign_macro_description(&mut self.draft, macro_id, &description);
     }
 
     pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
@@ -249,8 +397,11 @@ impl Manager {
             && self.mounted(window.window_handle().window_id(), self.popout)
     }
 
-    pub(super) fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self, cx: &App) -> bool {
         self.has_pending_numeric_text()
+            || self.selected().is_some_and(|item| {
+                item.description != self.description.read(cx).value().to_string()
+            })
             || self
                 .baseline
                 .as_ref()
@@ -264,7 +415,7 @@ impl Manager {
     pub(super) fn blocks_root_close(&self, cx: &App) -> bool {
         self.open
             && (self.busy()
-                || self.dirty()
+                || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
                 || self.delete_confirmation.is_some()
                 || matches!(self.child, Child::Editor { .. }))
@@ -294,11 +445,19 @@ impl Manager {
             self.prior_focus = None;
         }
         self.selected = selected;
+        self.description_epoch = Arc::new(());
+        self.watch_description(cx);
         let name = self
             .selected()
             .map(|item| item.name.clone())
             .unwrap_or_default();
+        let description = self
+            .selected()
+            .map(|item| item.description.clone())
+            .unwrap_or_default();
         self.fields[NAME].update(cx, |field, cx| field.set_value(name, window, cx));
+        self.description
+            .update(cx, |field, cx| field.set_value(description, window, cx));
         cx.notify();
     }
 
@@ -307,9 +466,16 @@ impl Manager {
             self.focus.focus(window, cx);
             return;
         }
-        if let Some(index) = self.prior_focus.take() {
-            if let Some(field) = self.manager_inputs().get(index) {
-                field.focus_handle(cx).focus(window, cx);
+        if let Some(focus) = self.prior_focus.take() {
+            match focus {
+                ManagerFocus::Input(index) => {
+                    if let Some(field) = self.manager_inputs().get(index) {
+                        field.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                ManagerFocus::Description => {
+                    self.description.focus_handle(cx).focus(window, cx);
+                }
             }
         } else if !self.focus_is_exact(window, cx) {
             self.focus.focus(window, cx);
@@ -324,6 +490,7 @@ impl Manager {
                 .iter()
                 .chain(self.step_rows.values().flat_map(|row| row.fields.iter()))
                 .any(|field| field.focus_handle(cx).is_focused(window))
+            || self.description.focus_handle(cx).is_focused(window)
     }
 
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
@@ -351,7 +518,7 @@ impl Manager {
         {
             return false;
         }
-        if self.dirty()
+        if self.dirty(cx)
             || self.preserves_numeric_text(cx)
             || matches!(self.child, Child::Editor { .. })
         {
@@ -523,7 +690,7 @@ impl Manager {
                     view.observed = Some(receipt.publication);
                     match fresh {
                         Ok(fresh)
-                            if !view.dirty()
+                            if !view.dirty(cx)
                                 && !view.preserves_numeric_text(cx)
                                 && view.child == Child::None
                                 && view.delete_confirmation.is_none()
@@ -534,7 +701,7 @@ impl Manager {
                             view.baseline = Some(fresh);
                         }
                         Ok(_)
-                            if view.dirty()
+                            if view.dirty(cx)
                                 || view.preserves_numeric_text(cx)
                                 || view.child != Child::None
                                 || view.delete_confirmation.is_some() =>
@@ -562,6 +729,7 @@ impl Manager {
         if self.busy() || self.fenced() {
             return;
         }
+        self.sync_description_draft(cx);
         if !self.rows_valid(cx) {
             self.status = Some("Correct the invalid step settings before saving.".into());
             cx.notify();
@@ -622,7 +790,7 @@ impl Manager {
             });
             if committed && closing {
                 let _ = update_kit_window_content(host, &entity, cx, |view, window, cx| {
-                    if view.live(&mount, window) && !view.busy() && !view.dirty() {
+                    if view.live(&mount, window) && !view.busy() && !view.dirty(cx) {
                         view.finish_close(window, cx);
                     }
                 });
@@ -797,11 +965,15 @@ impl Manager {
             cx.notify();
             return;
         }
-        self.prior_focus = self
-            .manager_inputs()
-            .iter()
-            .position(|field| field.focus_handle(cx).is_focused(window))
-            .or(self.prior_focus);
+        self.prior_focus = if self.description.focus_handle(cx).is_focused(window) {
+            Some(ManagerFocus::Description)
+        } else {
+            self.manager_inputs()
+                .iter()
+                .position(|field| field.focus_handle(cx).is_focused(window))
+                .map(ManagerFocus::Input)
+                .or(self.prior_focus)
+        };
         let target = !self.popout;
         let source = self.mount.clone();
         self.rehosting = true;
@@ -923,8 +1095,24 @@ impl Manager {
                 .map_err(|_| "Could not prepare the macro editor inputs.".to_owned())?;
             prepared.push((target, receipt));
         }
+        let description = self.description.read(cx).value().to_string();
+        let description_target = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 10)
+                .default_value(description)
+        });
+        let description_receipt = self
+            .description
+            .read(cx)
+            .preflight_transfer_to(description_target.read(cx))
+            .map_err(|_| "Could not prepare the macro description for transfer.".to_owned())?;
         if let Some(transfer) = self.transfer.as_mut() {
-            transfer.prepared = Some((destination.clone(), prepared));
+            transfer.prepared = Some((
+                destination.clone(),
+                prepared,
+                description_target,
+                description_receipt,
+            ));
         }
         Ok(())
     }
@@ -954,7 +1142,7 @@ impl Manager {
         if !self.transfer_current(ticket, source, destination, window) {
             return Err("The macro editor destination changed.".into());
         }
-        let (prepared_for, prepared) = self
+        let (prepared_for, prepared, description_target, description_receipt) = self
             .transfer
             .as_mut()
             .and_then(|transfer| transfer.prepared.take())
@@ -974,6 +1162,11 @@ impl Manager {
                 .map_err(|_| "The macro editor inputs changed before the move.".to_owned())?;
             checked.push((source, target, receipt));
         }
+        let description_receipt = self
+            .description
+            .read(cx)
+            .validate_transfer_to(description_target.read(cx), description_receipt)
+            .map_err(|_| "The macro description changed before the move.".to_owned())?;
         let mut adopted = Vec::new();
         for (source, target, receipt) in checked {
             source
@@ -985,6 +1178,14 @@ impl Manager {
                 .map_err(|_| "Could not transfer the macro editor inputs.".to_owned())?;
             adopted.push(target);
         }
+        self.description
+            .update(cx, |source, cx| {
+                description_target.update(cx, |target, cx| {
+                    target.apply_prevalidated_transfer_from(source, description_receipt, cx)
+                })
+            })
+            .map_err(|_| "Could not transfer the macro description.".to_owned())?;
+        self.description = description_target;
         self.adopt_row_inputs(adopted.into_iter(), cx);
         self.transfer = None;
         self.field_host = window.window_handle().window_id();
@@ -1081,18 +1282,19 @@ impl Manager {
             .min_h(px(0.))
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll);
-        for (folder, title) in std::iter::once((None, "Unfiled")).chain(
-            self.draft
-                .folders
+        for (folder, title) in folder_groups(&self.draft) {
+            let rows = self
+                .draft
+                .macros
                 .iter()
-                .map(|folder| (Some(folder.id), folder.name.as_str())),
-        ) {
-            let rows = self.draft.macros.iter().filter(|item| {
-                item.folder_id == folder
-                    && (query.is_empty()
-                        || item.name.to_lowercase().contains(&query)
-                        || item.description.to_lowercase().contains(&query))
-            });
+                .filter(|item| {
+                    macro_belongs_to_folder(&self.draft, item, folder)
+                        && macro_matches_query(item, &query)
+                })
+                .collect::<Vec<_>>();
+            if !query.is_empty() && rows.is_empty() {
+                continue;
+            }
             let mut group = div()
                 .id(match folder {
                     Some(id) => ElementId::from(("mkmacro-folder", id)),
@@ -1102,7 +1304,7 @@ impl Manager {
                 .flex_col()
                 .items_start()
                 .gap_1()
-                .child(Label::new(title.to_owned()).id("mkmacro-folder-title"));
+                .child(Label::new(title.clone()).id("mkmacro-folder-title"));
             for item in rows {
                 let id = item.id;
                 group = group.child(
@@ -1113,6 +1315,7 @@ impl Manager {
                         cx,
                         move |view, window, cx| {
                             if !view.preserves_numeric_text(cx) {
+                                view.sync_description_draft(cx);
                                 view.select(Some(id), window, cx);
                             }
                         },
@@ -1141,6 +1344,7 @@ impl Manager {
                     if view.preserves_numeric_text(cx) {
                         return;
                     }
+                    view.sync_description_draft(cx);
                     let id = add_macro(&mut view.draft);
                     view.select(id, window, cx);
                     view.show_sections = true;
@@ -1406,7 +1610,20 @@ impl Manager {
                             ),
                         ),
                 )
+                .child(Label::new("Description").id("mkmacro-description-label"))
+                .child(
+                    div()
+                        .id("mkmacro-description-field")
+                        .w_full()
+                        .min_h(px(54.))
+                        .child(
+                            Textarea::new(&self.description)
+                                .aria_label("Description")
+                                .disabled(locked),
+                        ),
+                )
                 .child(self.enabled_control(item.id, item.enabled, locked, cx))
+                .child(self.folder_assignment(item.id, item.folder_id, locked, cx))
                 .into_any_element()
         } else {
             div()
@@ -1419,8 +1636,83 @@ impl Manager {
                     Label::new(if item.enabled { "Enabled" } else { "Disabled" })
                         .id("mkmacro-summary-enabled"),
                 )
+                .children(displayed_folder_id(&self.draft, item).map(|_| {
+                    Label::new(format!(
+                        "Folder: {}",
+                        displayed_folder_name(&self.draft, item)
+                    ))
+                    .id("mkmacro-summary-folder")
+                }))
                 .into_any_element()
         }
+    }
+
+    #[inline(never)]
+    fn folder_assignment(
+        &self,
+        macro_id: u64,
+        current_folder: Option<u64>,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let effective_current = self
+            .selected()
+            .filter(|item| item.id == macro_id)
+            .map(|item| displayed_folder_id(&self.draft, item))
+            .unwrap_or(
+                current_folder
+                    .filter(|id| self.draft.folders.iter().any(|folder| folder.id == *id)),
+            );
+        let mount = self.mount.clone();
+        let owner = cx.weak_entity();
+        let choices = folder_choices(&self.draft);
+        let caption = choices
+            .iter()
+            .find_map(|(folder, name)| (*folder == effective_current).then(|| name.clone()))
+            .unwrap_or_else(|| "Unfiled".into());
+        div()
+            .id("mkmacro-folder-assignment")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Folder").id("mkmacro-folder-assignment-label"))
+            .child(
+                Button::new("mkmacro-folder-selector")
+                    .label(caption)
+                    .small()
+                    .disabled(locked)
+                    .tab_stop(!locked)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (folder_id, name) in &choices {
+                            let folder_id = *folder_id;
+                            let owner = owner.clone();
+                            let mount = mount.clone();
+                            let name = name.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name)
+                                    .checked(effective_current == folder_id)
+                                    .on_click(move |_, window, app| {
+                                        let _ = owner.update(app, |view, cx| {
+                                            if view.live(&mount, window)
+                                                && view.authoring_unblocked()
+                                                && view.selected == Some(macro_id)
+                                                && assign_macro_folder(
+                                                    &mut view.draft,
+                                                    macro_id,
+                                                    folder_id,
+                                                )
+                                            {
+                                                view.status = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .into_any_element()
     }
 
     #[inline(never)]
@@ -1596,7 +1888,7 @@ impl Manager {
             .child(self.button(
                 "mkmacro-save",
                 "Save",
-                scoped || self.baseline.is_none() || !self.dirty() || !self.rows_valid(cx),
+                scoped || self.baseline.is_none() || !self.dirty(cx) || !self.rows_valid(cx),
                 cx,
                 |view, _, cx| view.save(false, cx),
             ))
@@ -1655,13 +1947,16 @@ impl Render for Manager {
                 .size_full()
                 .into_any_element();
         }
-        if !self.rehosting
-            && let Some(index) = self
+        if !self.rehosting {
+            if self.description.focus_handle(cx).is_focused(window) {
+                self.prior_focus = Some(ManagerFocus::Description);
+            } else if let Some(index) = self
                 .manager_inputs()
                 .iter()
                 .position(|field| field.focus_handle(cx).is_focused(window))
-        {
-            self.prior_focus = Some(index);
+            {
+                self.prior_focus = Some(ManagerFocus::Input(index));
+            }
         }
         self.sync_step_rows(window, cx);
         let notice = self
@@ -1669,7 +1964,7 @@ impl Render for Manager {
             .as_deref()
             .or(self.presentation_error.as_deref())
             .or(self.geometry_error.as_deref())
-            .or(self.dirty().then_some("Unsaved changes"))
+            .or(self.dirty(cx).then_some("Unsaved changes"))
             .or((self.baseline.is_none() && self.busy()).then_some("Loading macro document…"))
             .map(str::to_owned);
         let mount = self.mount.clone();
@@ -1875,9 +2170,12 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        Child, MkDelayMode, MkDelayPayload, MkMacroDocument, RefreshReceipt, add_macro,
-        current_provider, opener, update_delay,
+        Child, DescriptionReceipt, MkAction, MkDelayMode, MkDelayPayload, MkMacroDocument, MkStep,
+        RefreshReceipt, add_macro, assign_macro_description, assign_macro_folder, current_provider,
+        displayed_folder_name, folder_choices, folder_groups, macro_belongs_to_folder,
+        macro_matches_query, opener, update_delay,
     };
+    use multi_launcher::mkmacro::MkMacroFolder;
     use std::sync::Arc;
 
     #[test]
@@ -1906,6 +2204,112 @@ mod tests {
         assert!(refresh.is_current(&epoch, &published));
         assert!(!refresh.is_current(&Arc::new(()), &published));
         assert!(!refresh.is_current(&epoch, &Arc::new(published.as_ref().clone())));
+    }
+
+    #[test]
+    fn mkmacro_description_receipt_rejects_replacement_selection_and_preserves_exact_text() {
+        let mut document = MkMacroDocument::default();
+        let first = add_macro(&mut document).unwrap();
+        let replacement = add_macro(&mut document).unwrap();
+        let epoch = Arc::new(());
+        let receipt = DescriptionReceipt {
+            macro_id: first,
+            epoch: epoch.clone(),
+        };
+        assert!(receipt.is_current(Some(first), &epoch));
+        assert!(!receipt.is_current(Some(replacement), &Arc::new(())));
+
+        let text = "Árbol λ\nSecond identity line";
+        assert!(assign_macro_description(&mut document, first, text));
+        assert_eq!(document.macros[0].description, text);
+        assert!(document.macros[1].description.is_empty());
+    }
+
+    #[test]
+    fn mkmacro_folder_choices_assignment_and_sidebar_grouping_preserve_stock_order() {
+        let mut document = MkMacroDocument::default();
+        document.folders = vec![
+            MkMacroFolder {
+                id: 61,
+                name: "First".into(),
+            },
+            MkMacroFolder {
+                id: 62,
+                name: "Destination fixture folder".into(),
+            },
+            MkMacroFolder {
+                id: 63,
+                name: "Empty".into(),
+            },
+        ];
+        let selected = add_macro(&mut document).unwrap();
+        let witness = add_macro(&mut document).unwrap();
+        let dangling = add_macro(&mut document).unwrap();
+        document.macros[0].name = "Identity fixture".into();
+        document.macros[0].description = "Árbol λ\nSecond identity line".into();
+        document.macros[0].steps.push(MkStep {
+            id: 8,
+            enabled: true,
+            breakpoint: false,
+            repeat: 2,
+            delay_after_ms: 25,
+            on_error: Default::default(),
+            metadata: Default::default(),
+            action: MkAction::Delay(MkDelayPayload::default()),
+        });
+        document.macros[1].name = "Witness".into();
+        document.macros[2].name = "Dangling membership".into();
+        document.macros[2].folder_id = Some(999);
+
+        let choices = folder_choices(&document);
+        assert_eq!(
+            choices.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [None, Some(61), Some(62), Some(63)]
+        );
+        let groups = folder_groups(&document);
+        assert_eq!(
+            groups.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [Some(61), Some(62), Some(63), None]
+        );
+        assert!(!macro_belongs_to_folder(
+            &document,
+            &document.macros[0],
+            Some(62)
+        ));
+        assert!(assign_macro_folder(&mut document, selected, Some(62)));
+        assert!(macro_belongs_to_folder(
+            &document,
+            &document.macros[0],
+            Some(62)
+        ));
+        assert!(macro_belongs_to_folder(
+            &document,
+            &document.macros[1],
+            None
+        ));
+        assert!(macro_belongs_to_folder(
+            &document,
+            &document.macros[2],
+            None
+        ));
+        assert_eq!(
+            displayed_folder_name(&document, &document.macros[2]),
+            "Unfiled"
+        );
+        assert_eq!(document.macros[0].steps[0].repeat, 2);
+        assert_eq!(
+            document.macros[0].description,
+            "Árbol λ\nSecond identity line"
+        );
+        assert_eq!(document.macros[1].id, witness);
+        assert_eq!(document.macros[2].id, dangling);
+        assert!(macro_matches_query(&document.macros[0], "árbol"));
+        assert!(!macro_matches_query(
+            &document.macros[0],
+            "Destination fixture folder"
+        ));
+        assert!(!assign_macro_folder(&mut document, selected, Some(999)));
+        assert!(!assign_macro_folder(&mut document, u64::MAX, Some(62)));
     }
 
     #[test]

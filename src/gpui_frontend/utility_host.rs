@@ -840,7 +840,7 @@ impl HostedUtility for super::mkmacro::Manager {
         Ok(true)
     }
     fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { self.cancel_transfer(ticket, source); }
-    fn close_blocked(&self, _: &App) -> bool { self.busy() || self.dirty() }
+    fn close_blocked(&self, cx: &App) -> bool { self.busy() || self.dirty(cx) }
     fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
         root.mkmacro_popup.as_ref().is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
             && root.mkmacro.as_ref().is_some_and(|view| view.read(cx).mounted(id, true))

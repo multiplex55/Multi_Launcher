@@ -54,6 +54,7 @@ impl Manager {
         if self.preserves_numeric_text(cx) {
             return;
         }
+        self.sync_description_draft(cx);
         let Some(id) = self.selected.filter(|_| self.authoring_unblocked()) else {
             return;
         };

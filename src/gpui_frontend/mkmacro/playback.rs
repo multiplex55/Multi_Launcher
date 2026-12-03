@@ -188,6 +188,7 @@ impl Manager {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        self.sync_description_draft(cx);
         let kind = match PreparedExplicitRun::required_kind(&self.draft, id) {
             Ok(kind) => kind,
             Err(error) => { self.status = Some(error.to_string()); cx.notify(); return; }
@@ -223,7 +224,7 @@ impl Manager {
             }
             Some(receipt)
         } else { None };
-        let dirty = self.dirty();
+        let dirty = self.dirty(cx);
         let Some(baseline) = self.baseline.take() else {
             return;
         };
