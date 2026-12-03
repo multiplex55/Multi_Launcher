@@ -303,6 +303,15 @@ impl multi_launcher::plugin::Plugin for CalculatorMetadata {
     }
 }
 
+impl CalculatorMetadata {
+    pub(super) fn apply_save_on_enter(&mut self, enabled: bool) {
+        multi_launcher::plugin::Plugin::apply_settings(
+            &mut self.0,
+            &serde_json::json!({"save_on_enter": enabled}),
+        );
+    }
+}
+
 #[cfg(windows)]
 struct WindowsMetadata;
 #[cfg(windows)]
@@ -639,6 +648,10 @@ impl Drop for InstalledLauncherProviders {
 }
 
 impl InstalledLauncherProviders {
+    pub(super) fn apply_calculator_save_on_enter(&mut self, enabled: bool) {
+        self.calculator.apply_save_on_enter(enabled);
+    }
+
     pub(super) fn install_legacy_macro_source(&mut self, path: &std::path::Path) {
         if let Some(path) = path.to_str() {
             self.legacy_macros.source = Some(multi_launcher::plugins::macros::MacrosPlugin::new_for_path(path));

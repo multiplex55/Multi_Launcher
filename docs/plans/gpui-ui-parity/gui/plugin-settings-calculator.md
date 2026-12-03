@@ -8,4 +8,4 @@ G15 owns `plugin-settings-calculator` in the common Settings host. Feature effec
 
 Select `calc_pad_is_an_exact_opener_and_inline_calculator_behavior_is_preserved` and `missing_initializes_but_malformed_rejects_mutations_unchanged`. Use a synthetic history store.
 
-Native and GPUI remain pending.
+The common Settings Search target reveals Save on Enter in both frontends. GPUI applies edits live, preserves the draft through native Settings Pop Out and Dock, and persists the canonical boolean only through Save. Windows verified search-time history when off and deferred history after Cancel, Save and reopen when on. The separate Calculation Pad route remained available. [Matched evidence](../evidence/visual/inline-calculator/README.md)

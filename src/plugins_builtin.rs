@@ -190,7 +190,13 @@ impl Plugin for CalculatorPlugin {
     fn settings_ui(&mut self, ui: &mut egui::Ui, value: &mut serde_json::Value) {
         let mut cfg: CalculatorPluginSettings =
             serde_json::from_value(value.clone()).unwrap_or_default();
-        ui.checkbox(&mut cfg.save_on_enter, "Save on Enter");
+        let response = ui.checkbox(&mut cfg.save_on_enter, "Save on Enter");
+        crate::settings_editor::render::observe_scoped_settings_navigation_response(
+            ui,
+            &response,
+            "plugin.calculator.save_on_enter",
+            crate::gui::jump_mode::TargetKind::Checkbox,
+        );
         match serde_json::to_value(&cfg) {
             Ok(v) => *value = v,
             Err(e) => tracing::error!("failed to serialize calculator settings: {e}"),

@@ -3482,3 +3482,7 @@ GPUI installs the stock Color Picker provider and loads the saved RGBA default. 
 ### G18 P1.15 GPUI Color Picker Settings
 
 The common Settings host exposes the Color Picker swatch and exact sRGBA channels through stock Search. Edits update the installed provider while the scoped writer persists only the canonical color leaf. Cancel leaves the live provider value. Owned Windows verified a dirty draft through native Pop Out and Dock, accepted Save and reopen, and Kit palette Cancel. Luna Max implemented the batch. The orchestrator corrected component API calls, duplicate accessibility IDs, and staged the Kit hex input through its own picker state to respect the Settings transfer policy. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p115-gpui-color-picker-settings)
+
+### G05 G15 P1.16 Inline Calculator Save on Enter
+
+The shared Settings catalog reveals the Calculator checkbox in both frontends. GPUI applies live mode changes through the Calculator owner and rejects old in-flight publication. The scoped writer preserves sibling settings. Windows verified a checked draft through Pop Out and Dock, Cancel preserving live deferred behavior, Save and reopen, and the independent Calculation Pad and ordinary conversion entries. Luna High implemented the batch. The orchestrator corrected checkbox and retained entity API calls. Tests were corrected for JSON sibling semantics and idempotent boolean acknowledgement. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g05-g15-p116-inline-calculator-save-on-enter)

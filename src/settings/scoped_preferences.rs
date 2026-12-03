@@ -112,6 +112,7 @@ pub enum ScopedSetting {
     MouseGesturesIgnoreTitles,
     ClipboardModifyHideAfterApply,
     ColorPickerColor,
+    CalculatorSaveOnEnter,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -241,6 +242,7 @@ impl ScopedSetting {
             Self::StaticSize => ("static_size", None),
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
+            Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -277,6 +279,7 @@ impl ScopedSetting {
             Self::MouseGesturesPracticeMode => Bool(settings.plugin_settings.get("mouse_gestures").and_then(|value| value.get("practice_mode")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
+            Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -307,7 +310,8 @@ impl ScopedSetting {
                 | Self::GridEnabled
                 | Self::GridRespectCapability
                 | Self::PasteSequencesEscapeCancelEnabled
-                | Self::PasteSequencesKeepDialogVisible,
+                | Self::PasteSequencesKeepDialogVisible
+                | Self::CalculatorSaveOnEnter,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -458,6 +462,26 @@ fn color_picker_objects(
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid Color Picker RGBA channels: {error}")))?;
     }
     Ok((plugins, color_picker))
+}
+
+fn calculator_objects(
+    root: &RawSettingsObject,
+) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
+    let plugins = match root.get("plugin_settings") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid plugin_settings: {error}")))?,
+    };
+    let calculator = match plugins.get("calculator") {
+        None => RawSettingsObject::new(),
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator settings: {error}")))?,
+    };
+    if let Some(value) = calculator.get("save_on_enter") {
+        serde_json::from_str::<bool>(value.get())
+            .map_err(|error| ScopedSettingsError::Store(format!("Invalid Calculator save_on_enter: {error}")))?;
+    }
+    Ok((plugins, calculator))
 }
 
 fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, RawSettingsObject), ScopedSettingsError> {
@@ -1071,9 +1095,10 @@ impl Settings {
         let grouped = placement.iter().any(|field| seen.contains(field));
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
+        let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1082,6 +1107,8 @@ impl Settings {
             ScopedSetting::ClipboardModifyHideAfterApply
         } else if color_picker_group {
             ScopedSetting::ColorPickerColor
+        } else if calculator_group {
+            ScopedSetting::CalculatorSaveOnEnter
         } else if let Some(field) = paste_field {
             field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
@@ -1138,6 +1165,12 @@ impl Settings {
                 else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
             color_picker_objects(&root)?;
+        }
+        if calculator_group && !bytes.iter().all(u8::is_ascii_whitespace) {
+            let root = if let Some(root) = &positional_root { root.clone() }
+                else { super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))? };
+            calculator_objects(&root)?;
         }
         if mouse_group && !bytes.iter().all(u8::is_ascii_whitespace) {
             let root: RawSettingsObject = if let Some(root) = &positional_root { root.clone() }
@@ -1206,6 +1239,13 @@ impl Settings {
                 let (mut plugins, mut color_picker) = color_picker_objects(&root)?;
                 color_picker.insert("color".into(), change.desired.raw()?);
                 plugins.insert("color_picker".into(), raw_value(&color_picker).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
+                continue;
+            }
+            if change.field == ScopedSetting::CalculatorSaveOnEnter {
+                let (mut plugins, mut calculator) = calculator_objects(&root)?;
+                calculator.insert("save_on_enter".into(), change.desired.raw()?);
+                plugins.insert("calculator".into(), raw_value(&calculator).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 root.insert("plugin_settings".into(), raw_value(&plugins).map_err(|error| ScopedSettingsError::Store(error.to_string()))?);
                 continue;
             }
@@ -2007,5 +2047,57 @@ mod color_picker_preferences_tests {
             std::fs::read(&path).unwrap(),
             br#"{"plugin_settings":{"color_picker":{"color":[1,2,3,96]}}}"#,
         );
+    }
+}
+
+#[cfg(test)]
+mod calculator_preferences_tests {
+    use super::{
+        ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
+        Settings,
+    };
+
+    #[test]
+    fn calculator_save_on_enter_is_sparse_checked_and_preserves_siblings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"plugin_settings":{"calculator":{"future":{"keep":1}},"sibling":{"keep":true}},"opaque":{"keep":7}}"#,
+        ).unwrap();
+        let baseline = Field::CalculatorSaveOnEnter.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Bool(false));
+        let desired = Value::Bool(true);
+        let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field: Field::CalculatorSaveOnEnter, baseline, desired: desired.clone(),
+        }]).unwrap();
+        assert_eq!(acknowledgement.values, vec![(Field::CalculatorSaveOnEnter, desired.clone())]);
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(Field::CalculatorSaveOnEnter.value(&saved), desired);
+        assert_eq!(saved.plugin_settings.get("calculator"), Some(&serde_json::json!({"save_on_enter":true,"future":{"keep":1}})));
+        assert_eq!(saved.plugin_settings.get("sibling"), Some(&serde_json::json!({"keep":true})));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw.get("opaque"), Some(&serde_json::json!({"keep":7})));
+    }
+
+    #[test]
+    fn calculator_save_on_enter_rejects_malformed_and_accepts_idempotent_save_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let change = |baseline, desired| Change {
+            field: Field::CalculatorSaveOnEnter, baseline, desired,
+        };
+        std::fs::write(&path, br#"{"plugin_settings":{"calculator":{"save_on_enter":false,"future":1}}}"#).unwrap();
+        let baseline = Field::CalculatorSaveOnEnter.value(&Settings::read_current(&path).unwrap());
+        let malformed = br#"{"plugin_settings":{"calculator":{"save_on_enter":"yes","future":1}}}"#;
+        std::fs::write(&path, malformed).unwrap();
+        assert!(Settings::save_scoped_preferences_checked(&path, &[change(baseline.clone(), Value::Bool(true))]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+
+        std::fs::write(&path, br#"{"plugin_settings":{"calculator":{"save_on_enter":true}}}"#).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let acknowledgement = Settings::save_scoped_preferences_checked(&path, &[change(Value::Bool(false), Value::Bool(true))]).unwrap();
+        assert!(!acknowledgement.persisted);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

@@ -1657,6 +1657,14 @@ const SEEDS: &[Seed] = &[
         &["picker color", "RGBA"]
     ),
     seed!(
+        "plugin.calculator.save_on_enter",
+        BuiltinPlugin("calculator"),
+        S::Plugin,
+        "Save inline calculations on Enter",
+        "Record an inline Calculator result in history when Enter runs it.",
+        &["save on enter", "calculator history", "inline calculator"]
+    ),
+    seed!(
         "plugin.diff.wrap_text",
         BuiltinPlugin("diff"),
         S::Plugin,
@@ -2698,6 +2706,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         let expected_builtin_owners = [
             "browser_tabs",
+            "calculator",
             "clipboard",
             "clipboard_modify",
             "color_picker",
@@ -2724,6 +2733,7 @@ mod tests {
         let catalog = SettingsCatalog::default();
         let expected_ids = [
             "plugin.browser_tabs.recalculate_each_query",
+            "plugin.calculator.save_on_enter",
             "plugin.clipboard.max_entries",
             "plugin.clipboard_modify.hide_after_apply",
             "plugin.clipboard_modify.dialog_width",
@@ -2974,6 +2984,7 @@ mod tests {
         // already routed through the same renderer.
         let inline_response_ids = [
             "plugin.browser_tabs.recalculate_each_query",
+            "plugin.calculator.save_on_enter",
             "plugin.clipboard.max_entries",
             "plugin.clipboard_modify.hide_after_apply",
             "plugin.clipboard_modify.dialog_width",

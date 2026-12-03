@@ -2638,6 +2638,7 @@ impl RootWindow {
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy())
     }
 
     pub(super) fn install_settings_transfer_controls(

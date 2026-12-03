@@ -37,6 +37,7 @@ pub(super) enum Target {
     ScreenshotUseEditor,
     ScreenshotAutoSave,
     ColorPickerColor,
+    CalculatorSaveOnEnter,
 }
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
@@ -73,6 +74,7 @@ impl Target {
             "plugin.screenshot.use_editor" => Self::ScreenshotUseEditor,
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
+            "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
             _ => return None,
         })
     }
@@ -95,6 +97,7 @@ impl Target {
             Self::DashboardEditor => None,
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
+            Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -186,6 +189,7 @@ impl SettingsNavigation {
         omni: Option<Entity<settings_omni::SettingsOmni>>,
         screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
+        calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -211,6 +215,7 @@ impl SettingsNavigation {
         if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         if let Some(color_picker) = color_picker { watchers.push(cx.observe(&color_picker, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(calculator) = calculator { watchers.push(cx.observe(&calculator, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
             host,
@@ -547,6 +552,9 @@ impl NavigationDelivery {
                 MainSection::ColorPicker => root.settings_color_picker.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
+                MainSection::Calculator => root.settings_calculator.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(window, cx))
+                }),
             };
             if focused {
                 root.settings_panel_scroll.scroll_to_top_of_item(item);
@@ -588,6 +596,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Calculator) => root.settings_calculator.as_ref().is_some_and(|view| view.read(cx).can_focus()),
     }
 }
 
@@ -848,6 +857,16 @@ mod tests {
     }
 
     #[test]
+    fn calculator_save_on_enter_routes_stock_settings_search_to_its_mounted_control() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog.search("calculator save on enter").into_iter()
+            .find(|entry| entry.id.as_str() == "plugin.calculator.save_on_enter")
+            .expect("the stock Calculator Settings search entry is registered");
+        assert_eq!(Target::from_id(entry.id.as_str()), Some(Target::CalculatorSaveOnEnter));
+        assert_eq!(Target::CalculatorSaveOnEnter.main_section(), Some(MainSection::Calculator));
+    }
+
+    #[test]
     fn paste_playback_settings_uses_the_stock_typed_section() {
         assert_eq!(Target::from_id(ids::SECTION_PASTE_SEQUENCES), Some(Target::PasteSequences));
         assert_eq!(Target::PasteSequences.main_section(), Some(MainSection::PasteSequences));
@@ -862,6 +881,7 @@ mod tests {
         assert_eq!(target_scroll_item(Target::PreserveCommand), Some(6));
         assert_eq!(target_scroll_item(Target::OmniCategories), Some(7));
         assert_eq!(target_scroll_item(Target::ColorPickerColor), Some(9));
+        assert_eq!(target_scroll_item(Target::CalculatorSaveOnEnter), Some(10));
         assert_eq!(target_scroll_item(Target::DashboardEditor), None);
         assert_eq!(MainSection::ActionsFeedback.scroll_item(|section| section != MainSection::Hotkeys), Some(5));
     }

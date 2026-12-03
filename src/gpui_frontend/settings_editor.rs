@@ -218,10 +218,11 @@ pub(super) enum MainSection {
     Omni,
     Screenshot,
     ColorPicker,
+    Calculator,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 8] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker];
+    pub(super) const ORDER: [Self; 9] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker, Self::Calculator];
 
     fn index(self) -> usize {
         self as usize
@@ -237,6 +238,7 @@ impl MainSection {
             Self::Omni => "Omni Search",
             Self::Screenshot => "Screenshot",
             Self::ColorPicker => "Color Picker",
+            Self::Calculator => "Calculator",
         }
     }
 
@@ -248,7 +250,7 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker => Stock::Plugins,
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator => Stock::Plugins,
         }.default_open()
     }
 
@@ -432,6 +434,7 @@ impl RootWindow {
             MainSection::Omni => self.settings_omni.is_some(),
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
+            MainSection::Calculator => self.settings_calculator.is_some(),
         }
     }
 
@@ -646,7 +649,8 @@ impl RootWindow {
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
             || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
-            || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy());
+            || self.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_calculator.as_ref().is_some_and(|view| view.read(cx).busy());
         let visible = !transitioning;
         let section_focus = self.settings_editor.section_focus
             .get_or_insert_with(|| std::array::from_fn(|_| cx.focus_handle())).clone();
@@ -669,6 +673,7 @@ impl RootWindow {
             omni: visible.then(|| self.settings_omni.clone()).flatten(),
             screenshot: visible.then(|| self.settings_screenshot.clone()).flatten(),
             color_picker: visible.then(|| self.settings_color_picker.clone()).flatten(),
+            calculator: visible.then(|| self.settings_calculator.clone()).flatten(),
             busy,
             status: if transitioning {
                 self.settings_editor.status.clone().or_else(|| Some("Moving Settings to the selected window…".to_owned()))
@@ -729,6 +734,7 @@ pub(super) struct SettingsEditorPanel {
     pub omni: Option<Entity<settings_omni::SettingsOmni>>,
     pub screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
     pub color_picker: Option<Entity<settings_color_picker::ColorPickerSettings>>,
+    pub calculator: Option<Entity<settings_calculator::CalculatorSettings>>,
     pub hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
     disclosure: SettingsDisclosure,
     playback_reveal: Option<PlaybackSectionReveal>,
@@ -839,6 +845,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.omni.map(IntoElement::into_any_element),
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
+            self.calculator.map(IntoElement::into_any_element),
         ];
         let sections = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
             let body = body?;
