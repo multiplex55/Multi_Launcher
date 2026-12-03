@@ -11,3 +11,7 @@ G10 owns `duplicate-finder`. The built-in `duplicate_finder` plugin matches `dff
 | DUPLICATE-05 | Preserve one session through Dock/Pop Out, saved presentation and geometry, hidden-root work and pinned close ownership. Retained passes, current epoch, host and target generation gate interactions. Close or discarded rendering cannot replay an action. |
 
 `G10-EGUI-DUPLICATE-VERIFIED-GROUP` records the stock launcher and the three-file read-only fixture. It exposed one verified group, two four-byte identical files and four logical duplicate bytes. A native popout opened. Retained result content still needs a native check. The GPUI docked draft, worker status and exact virtualized report have focused evidence. Pair both frontends at 1516 × 937 with two identical four-byte files and the same-size different file, then confirm the files remain byte-exact. Remembered presentation, result actions and live GUI lifecycle checks remain open. [Focused Duplicate Finder evidence](../CHECKPOINTS.md#g10-docked-read-only-duplicate-finder)
+
+## Matched Windows capture
+
+Both frontends reached one verified group (two identical 4-byte files, four logical duplicate bytes) from an explicit scan of the same three-file fixture. Both left fixture contents unchanged. Stock maintained the completed report through Pop Out and Dock. GPUI currently has an inline report with no native presentation or result actions. Build the floating and retained native host first, then wire the stock checked member and group actions. [Visual evidence](../evidence/visual/duplicate-finder/README.md)

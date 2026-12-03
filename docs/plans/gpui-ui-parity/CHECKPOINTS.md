@@ -3530,3 +3530,7 @@ Next reconcile the stock structured PID/start/executable display and compact act
 ## G10 P2.02 File Lock structured report and keyboard
 
 The report now uses a selectable PID/name row and separate wrapping start time, FILETIME and executable lines. It explains the limits of Windows’ reported use. Parent implemented and validated the scoped change. Weekly allowance measurement unavailable. Native move, resize, keyboard selection, and Refresh after release passed. Native Copy snapshot remains pending an isolated clipboard. Continue P2.03 Duplicate Finder under the existing priorities. [Validation](VALIDATION_LOG.md#g10-p202-file-lock-structured-report-and-keyboard)
+
+## G10 P2.03 Duplicate Finder matched baseline
+
+Matched native screenshots confirmed explicit-scanning parity and exposed the stock floating/dockable layout and report action gaps. Parent verified the baseline on the existing candidate. Weekly allowance measurement unavailable. Next establish attached floating and retained Pop Out/Dock before checked member Open/Reveal and group Copy Paths, reproducing stock root toolbar, report panels and footer. The GPUI view has an inline mount and retained scanner but no HostedUtility registration. Reuse the shared host and checked receipt architecture. Keep the scanner and authoritative report projection. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-matched-baseline)

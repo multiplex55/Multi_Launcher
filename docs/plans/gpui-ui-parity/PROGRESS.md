@@ -420,3 +420,7 @@ File Lock now opens above File Search and the attached inspection works with the
 ### Resume at P2.03 Duplicate Finder
 
 File Lock now has the structured stock-style process report and verified attached move/resize, keyboard selection and same-report Refresh after the holder releases. Native snapshot Copy remains tracked with the isolated clipboard dependency. Begin Duplicate Finder with a matched stock and GPUI disposable duplicate set. Confirm idle prefill, explicit scan, grouping, checked actions and attached/native presentation before changing the current implementation. [File Lock checkpoint](CHECKPOINTS.md#g10-p202-file-lock-structured-report-and-keyboard) · [User priorities](USER_PRIORITIES.md)
+
+### Resume at Duplicate Finder retained windowing
+
+Stock and GPUI matched the expected read-only verified group; the stock native round trip kept both members and totals. GPUI still uses the launcher inline pane and exposes no result actions. First migrate the attached surface to the floating workspace and wire retained native Pop Out/Dock, matching the stock root toolbar, result region and scan footer. Then implement checked member Open/Reveal and group Copy Paths. [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-matched-baseline) · [Stock and GPUI captures](evidence/visual/duplicate-finder/README.md)
