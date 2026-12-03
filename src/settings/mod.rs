@@ -22,6 +22,8 @@ pub use store::{
     LauncherHotkeySnapshot, PlaybackChordSnapshot,
     OmniPreferencesSnapshot, OmniPreferencesAcknowledgement, OmniCommittedUnverified,
     ScopedSetting, ScopedSettingChange, ScopedSettingValue, ScopedSettingsAcknowledgement, ScopedSettingsError,
+    ScreenshotPreference, ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError,
+    ScreenshotPreferencesSnapshot,
     SearchCapabilityError, SearchCapabilitySaveAcknowledgement, SearchCapabilitySaveRequest,
     SearchCapabilitySnapshot, provider_capability_enabled, provider_search_capability_enabled,
     SettingsBooleanPreference, SettingsBooleanSaveAcknowledgement, SettingsBooleanSaveError,

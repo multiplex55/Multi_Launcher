@@ -32,6 +32,10 @@ pub(super) enum Target {
     StaticY,
     StaticWidth,
     StaticHeight,
+    ScreenshotDirectory,
+    ScreenshotSaveFile,
+    ScreenshotUseEditor,
+    ScreenshotAutoSave,
 }
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
@@ -63,6 +67,10 @@ impl Target {
             "launcher.static_y" => Self::StaticY,
             "launcher.static_width" => Self::StaticWidth,
             "launcher.static_height" => Self::StaticHeight,
+            "plugin.screenshot.directory" => Self::ScreenshotDirectory,
+            "plugin.screenshot.save_file" => Self::ScreenshotSaveFile,
+            "plugin.screenshot.use_editor" => Self::ScreenshotUseEditor,
+            "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             _ => return None,
         })
     }
@@ -83,6 +91,7 @@ impl Target {
     pub(super) fn main_section(self) -> Option<MainSection> {
         match self {
             Self::DashboardEditor => None,
+            Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -172,6 +181,7 @@ impl SettingsNavigation {
         actions: Option<Entity<settings_actions::ActionsSettings>>,
         hotkey: Option<Entity<settings_hotkey::SettingsHotkey>>,
         omni: Option<Entity<settings_omni::SettingsOmni>>,
+        screenshot: Option<Entity<settings_screenshot::ScreenshotSettings>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -195,6 +205,7 @@ impl SettingsNavigation {
             watchers.push(cx.observe(&hotkey, |_: &mut Self, _, cx| cx.notify()));
         }
         if let Some(omni) = omni { watchers.push(cx.observe(&omni, |_: &mut Self, _, cx| cx.notify())); }
+        if let Some(screenshot) = screenshot { watchers.push(cx.observe(&screenshot, |_: &mut Self, _, cx| cx.notify())); }
         Self {
             root,
             host,
@@ -525,6 +536,9 @@ impl NavigationDelivery {
                 MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(window, cx))
                 }),
+                MainSection::Screenshot => root.settings_screenshot.as_ref().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
+                }),
             };
             if focused {
                 root.settings_panel_scroll.scroll_to_top_of_item(item);
@@ -564,6 +578,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ActionsFeedback | MainSection::PasteSequences) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
+        Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
     }
 }
 
@@ -789,6 +804,25 @@ mod tests {
     fn real_catalog_routes_launcher_hotkey_control() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
         assert!(catalog.search("launcher hotkey").iter().any(|entry| Target::from_id(entry.id.as_str()) == Some(Target::LauncherHotkey)));
+    }
+
+    #[test]
+    fn screenshot_settings_fields_route_to_the_screenshot_panel() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let targets = [
+            ("plugin.screenshot.directory", Target::ScreenshotDirectory),
+            ("plugin.screenshot.save_file", Target::ScreenshotSaveFile),
+            ("plugin.screenshot.use_editor", Target::ScreenshotUseEditor),
+            ("plugin.screenshot.auto_save", Target::ScreenshotAutoSave),
+        ];
+        for (id, target) in targets {
+            assert_eq!(Target::from_id(id), Some(target));
+            assert_eq!(target.main_section(), Some(MainSection::Screenshot));
+            assert!(catalog
+                .search("screenshot")
+                .iter()
+                .any(|entry| entry.id.as_str() == id));
+        }
     }
 
     #[test]

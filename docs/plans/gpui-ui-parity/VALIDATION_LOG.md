@@ -1366,3 +1366,9 @@ Stock Windows replay verified one configured-directory 1530 × 944 PNG with the 
 ## G18 P1.13 Screenshot explicit Copy
 
 Locked single-job `fast-dev` Nextest run `83a17305-cafd-426a-98f5-970e7ddad0fd` passed all 47 tests with 969 skipped. The final build took 2m 22s and tests took 5.210s. Fake clipboard cases check one byte-exact RGBA publication, optional PNG ordering and denial after stale authority, composition failure or clipboard failure. A single PNG test was reported as passing with a leak warning in the grouped run. It passed without the warning in the cached exact-filter rerun `ca87b826-91ed-4894-94e5-b453c4a25e51`. The shared Windows clipboard was untouched. Native Copy and optional picker replay remain pending. [Native gates](BLOCKERS.md)
+
+## G18 P1.13 Screenshot Settings
+
+Locked single-job `fast-dev` Nextest run `c4eca029-aa92-4f7d-8df2-5c0cf5950498` passed 65 tests with 955 skipped. The final incremental build took 1m 09s and the tests 7.442s. The group covers sparse Screenshot saving, compatibility with incomplete and stale mirrors, conflict rejection, settings navigation and host transfer inventory, plus the existing screenshot tests.
+
+The native candidate `63F612350959F667AF34E60BAA23EC066FE6C22C546BCA26033A07B3981E7447` passed Search focus, owned Select Folder cancellation, draft discard, live Save and stock egui reopen. A separate GPUI run carried an unsaved exact directory through Settings Pop Out and Dock, then Cancel preserved all saved settings on disk. All owned fixture processes exited 0 and emitted no PNGs. The final test-only rerun used source with two no-op reference drops removed after native replay. Native viewport and clipboard effects retain their earlier acceptance gates. [Paired evidence](evidence/visual/screenshot/README.md#gpui-screenshot-settings)

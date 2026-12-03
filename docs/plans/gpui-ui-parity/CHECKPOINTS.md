@@ -3438,3 +3438,7 @@ Save chooses the configured timestamped path or an owned PNG picker with cancell
 ### G18 P1.13 Screenshot explicit Copy
 
 Copy shares the editor output lane with Save and rechecks the current mount, native foreground and restart authority before touching the clipboard. The optional PNG uses the accepted Copy snapshot and the same checked Save picker and atomic writer. Follow-up cancellation and PNG failure are independent of clipboard success. Luna Max implemented the flow. The parent seeded the stock setting and corrected one compiler error at the authority callback. No escalation was needed and weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-explicit-copy)
+
+### G18 P1.13 Screenshot Settings
+
+The Screenshot section provides the typed directory, owned Browse, save-on-copy, editor and auto-save preferences. Its checked sparse writer projects accepted fields into canonical Settings and the applicable legacy mirror, preserving unowned data, and applies the acknowledged values live. Windows verified saved values in egui and unsaved draft retention through native Settings Pop Out and Dock. Luna Max implemented the Settings surface and shared seam. The grouped compilation corrected module exports, one dialog borrow and one catalog assertion. No model escalation occurred and weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-settings)

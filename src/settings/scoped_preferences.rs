@@ -2,8 +2,72 @@
 use super::*;
 use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
+use crate::plugins::screenshot::ScreenshotPluginSettings;
 use crate::settings::ClipboardModifyPluginSettings;
 use std::collections::HashSet;
+use std::io::Write;
+
+const SCREENSHOT_KEYS: [&str; 4] = [
+    "screenshot_dir",
+    "screenshot_save_file",
+    "screenshot_use_editor",
+    "screenshot_auto_save",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenshotPreference {
+    Directory,
+    SaveFileOnCopy,
+    UseEditor,
+    AutoSave,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenshotPreferencesError {
+    Cancelled,
+    Conflict(ScreenshotPreference),
+    Store(String),
+    CommittedUnverified(String),
+}
+
+impl std::fmt::Display for ScreenshotPreferencesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Screenshot Settings save was canceled"),
+            Self::Conflict(field) => {
+                write!(f, "Screenshot {field:?} changed since Settings was opened")
+            }
+            Self::Store(message) => f.write_str(message),
+            Self::CommittedUnverified(message) => write!(
+                f,
+                "Screenshot Settings were written but could not be verified; reload before retrying: {message}"
+            ),
+        }
+    }
+}
+impl std::error::Error for ScreenshotPreferencesError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScreenshotMirrorShape {
+    Missing,
+    Object([Option<String>; SCREENSHOT_KEYS.len()]),
+    Other(String),
+}
+
+/// A canonical Screenshot Settings draft baseline plus the legacy plugin leaves
+/// that the stock Settings editor still projects back into those canonical fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotPreferencesSnapshot {
+    pub values: ScreenshotPluginSettings,
+    canonical_directory: Option<String>,
+    mirror: ScreenshotMirrorShape,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotPreferencesAcknowledgement {
+    pub snapshot: ScreenshotPreferencesSnapshot,
+    pub persisted: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScopedSetting {
@@ -368,6 +432,477 @@ fn clipboard_objects(root: &RawSettingsObject) -> Result<(RawSettingsObject, Raw
             .map_err(|error| ScopedSettingsError::Store(format!("Invalid clipboard settings: {error}")))?;
     }
     Ok((plugins, clipboard))
+}
+
+fn screenshot_error(message: impl ToString) -> ScreenshotPreferencesError {
+    ScreenshotPreferencesError::Store(message.to_string())
+}
+
+fn screenshot_optional_source(path: &Path) -> Result<Option<Vec<u8>>, ScreenshotPreferencesError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(screenshot_error(error)),
+    }
+}
+
+fn screenshot_root_object(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<
+    (
+        Settings,
+        RawSettingsObject,
+        bool,
+        Vec<Box<serde_json::value::RawValue>>,
+        Vec<(String, Box<serde_json::value::RawValue>)>,
+    ),
+    ScreenshotPreferencesError,
+> {
+    let source = bytes.unwrap_or_default();
+    let settings = parse_effective_settings(path, source).map_err(screenshot_error)?;
+    let positional = is_positional_settings(source);
+    let (root, slots, fields) = if positional {
+        let slots = serde_json::from_slice::<Vec<Box<serde_json::value::RawValue>>>(source)
+            .map_err(screenshot_error)?;
+        let fields =
+            super::omni_preferences::ordered_fields(&settings).map_err(screenshot_error)?;
+        let root = positional_settings_object(&slots, &fields);
+        (root, slots, fields)
+    } else if source.iter().all(u8::is_ascii_whitespace) {
+        (RawSettingsObject::new(), Vec::new(), Vec::new())
+    } else {
+        let root = serde_json::from_slice::<RawSettingsObject>(source).map_err(screenshot_error)?;
+        (root, Vec::new(), Vec::new())
+    };
+    Ok((settings, root, positional, slots, fields))
+}
+
+fn screenshot_mirror(
+    root: &RawSettingsObject,
+) -> Result<ScreenshotMirrorShape, ScreenshotPreferencesError> {
+    let plugins = match root.get("plugin_settings") {
+        Some(value) => super::omni_preferences::unique_object(value.get())
+            .map_err(|error| screenshot_error(format!("Invalid plugin_settings: {error}")))?,
+        None => RawSettingsObject::new(),
+    };
+    let Some(value) = plugins.get("screenshot") else {
+        return Ok(ScreenshotMirrorShape::Missing);
+    };
+    if !value.get().trim_start().starts_with('{') {
+        return Ok(ScreenshotMirrorShape::Other(value.get().to_owned()));
+    }
+    let object = super::omni_preferences::unique_object(value.get()).map_err(|error| {
+        screenshot_error(format!("Invalid Screenshot plugin settings: {error}"))
+    })?;
+    let leaves = std::array::from_fn(|index| {
+        object
+            .get(SCREENSHOT_KEYS[index])
+            .map(|value| value.get().to_owned())
+    });
+    Ok(ScreenshotMirrorShape::Object(leaves))
+}
+
+fn screenshot_field_value(
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> serde_json::Value {
+    match field {
+        ScreenshotPreference::Directory => serde_json::Value::String(values.screenshot_dir.clone()),
+        ScreenshotPreference::SaveFileOnCopy => {
+            serde_json::Value::Bool(values.screenshot_save_file)
+        }
+        ScreenshotPreference::UseEditor => serde_json::Value::Bool(values.screenshot_use_editor),
+        ScreenshotPreference::AutoSave => serde_json::Value::Bool(values.screenshot_auto_save),
+    }
+}
+
+fn screenshot_fields_changed(
+    baseline: &ScreenshotPluginSettings,
+    desired: &ScreenshotPluginSettings,
+) -> Vec<ScreenshotPreference> {
+    [
+        ScreenshotPreference::Directory,
+        ScreenshotPreference::SaveFileOnCopy,
+        ScreenshotPreference::UseEditor,
+        ScreenshotPreference::AutoSave,
+    ]
+    .into_iter()
+    .filter(|field| {
+        screenshot_field_value(baseline, *field) != screenshot_field_value(desired, *field)
+    })
+    .collect()
+}
+
+fn screenshot_field_key(field: ScreenshotPreference) -> &'static str {
+    match field {
+        ScreenshotPreference::Directory => "screenshot_dir",
+        ScreenshotPreference::SaveFileOnCopy => "screenshot_save_file",
+        ScreenshotPreference::UseEditor => "screenshot_use_editor",
+        ScreenshotPreference::AutoSave => "screenshot_auto_save",
+    }
+}
+
+fn screenshot_mirror_leaf(
+    mirror: &ScreenshotMirrorShape,
+    field: ScreenshotPreference,
+) -> Option<&str> {
+    let ScreenshotMirrorShape::Object(leaves) = mirror else {
+        return None;
+    };
+    let index = match field {
+        ScreenshotPreference::Directory => 0,
+        ScreenshotPreference::SaveFileOnCopy => 1,
+        ScreenshotPreference::UseEditor => 2,
+        ScreenshotPreference::AutoSave => 3,
+    };
+    leaves[index].as_deref()
+}
+
+fn screenshot_mirror_projected_values(
+    mirror: &ScreenshotMirrorShape,
+    changed: &[ScreenshotPreference],
+    desired: &ScreenshotPluginSettings,
+) -> Option<ScreenshotPluginSettings> {
+    let mut object = RawSettingsObject::new();
+    for field in [
+        ScreenshotPreference::Directory,
+        ScreenshotPreference::SaveFileOnCopy,
+        ScreenshotPreference::UseEditor,
+        ScreenshotPreference::AutoSave,
+    ] {
+        let raw = if changed.contains(&field) {
+            screenshot_raw_value(desired, field).ok()?
+        } else {
+            serde_json::value::RawValue::from_string(
+                screenshot_mirror_leaf(mirror, field)?.to_owned(),
+            )
+            .ok()?
+        };
+        object.insert(screenshot_field_key(field).to_owned(), raw);
+    }
+    let bytes = serde_json::to_vec(&object).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn screenshot_raw_value(
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> Result<Box<serde_json::value::RawValue>, ScreenshotPreferencesError> {
+    let value = screenshot_field_value(values, field);
+    serde_json::value::to_raw_value(&value).map_err(screenshot_error)
+}
+
+fn screenshot_set_canonical(
+    root: &mut RawSettingsObject,
+    values: &ScreenshotPluginSettings,
+    field: ScreenshotPreference,
+) -> Result<(), ScreenshotPreferencesError> {
+    let value = match field {
+        ScreenshotPreference::Directory if values.screenshot_dir.trim().is_empty() => {
+            serde_json::Value::Null
+        }
+        _ => screenshot_field_value(values, field),
+    };
+    root.insert(
+        screenshot_field_key(field).to_owned(),
+        serde_json::value::to_raw_value(&value).map_err(screenshot_error)?,
+    );
+    Ok(())
+}
+
+fn screenshot_snapshot_from_parts(
+    settings: Settings,
+    root: &RawSettingsObject,
+) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+    let mirror = screenshot_mirror(root)?;
+    Ok(ScreenshotPreferencesSnapshot {
+        values: ScreenshotPluginSettings {
+            screenshot_dir: settings.screenshot_dir.clone().unwrap_or_default(),
+            screenshot_save_file: settings.screenshot_save_file,
+            screenshot_use_editor: settings.screenshot_use_editor,
+            screenshot_auto_save: settings.screenshot_auto_save,
+        },
+        canonical_directory: settings.screenshot_dir,
+        mirror,
+    })
+}
+
+fn screenshot_canonical_field_matches(
+    actual: &ScreenshotPreferencesSnapshot,
+    baseline: &ScreenshotPreferencesSnapshot,
+    field: ScreenshotPreference,
+) -> bool {
+    match field {
+        ScreenshotPreference::Directory => {
+            actual.canonical_directory == baseline.canonical_directory
+        }
+        _ => {
+            screenshot_field_value(&actual.values, field)
+                == screenshot_field_value(&baseline.values, field)
+        }
+    }
+}
+
+fn screenshot_snapshot_from_bytes(
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+    let (settings, root, _, _, _) = screenshot_root_object(path, bytes)?;
+    screenshot_snapshot_from_parts(settings, &root)
+}
+
+impl Settings {
+    /// Read Screenshot's canonical fields and the legacy plugin leaves that
+    /// the stock Settings editor projects back into them.
+    pub fn screenshot_preferences_snapshot(
+        path: impl AsRef<Path>,
+    ) -> Result<ScreenshotPreferencesSnapshot, ScreenshotPreferencesError> {
+        let path = path.as_ref();
+        let _transaction = transaction_guard();
+        let bytes = screenshot_optional_source(path)?;
+        screenshot_snapshot_from_bytes(path, bytes.as_deref())
+    }
+
+    pub fn save_screenshot_preferences_checked(
+        path: impl AsRef<Path>,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        Self::save_screenshot_preferences_inner(path.as_ref(), baseline, desired, None)
+    }
+
+    pub(crate) fn save_screenshot_preferences_cancellable(
+        path: &Path,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+        token: &SettingsBooleanSaveToken,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        if !token.mark_waiting_for_settings() {
+            return Err(ScreenshotPreferencesError::Cancelled);
+        }
+        Self::save_screenshot_preferences_inner(path, baseline, desired, Some(token))
+    }
+
+    fn save_screenshot_preferences_inner(
+        path: &Path,
+        baseline: &ScreenshotPreferencesSnapshot,
+        desired: &ScreenshotPluginSettings,
+        token: Option<&SettingsBooleanSaveToken>,
+    ) -> Result<ScreenshotPreferencesAcknowledgement, ScreenshotPreferencesError> {
+        let _transaction = transaction_guard();
+        if token.is_some_and(SettingsBooleanSaveToken::is_canceled) {
+            return Err(ScreenshotPreferencesError::Cancelled);
+        }
+        let original = screenshot_optional_source(path)?;
+        let (settings, root, positional, mut slots, fields) =
+            screenshot_root_object(path, original.as_deref())?;
+        let actual = screenshot_snapshot_from_parts(settings.clone(), &root)?;
+
+        let mut normalized = desired.clone();
+        if normalized.screenshot_dir != baseline.values.screenshot_dir
+            && normalized.screenshot_dir.trim().is_empty()
+        {
+            normalized.screenshot_dir.clear();
+        }
+        let changed = screenshot_fields_changed(&baseline.values, &normalized);
+        if changed.is_empty() {
+            if screenshot_optional_source(path)? != original {
+                return Err(screenshot_error(
+                    "Settings changed while reading Screenshot preferences; reload and retry",
+                ));
+            }
+            return Ok(ScreenshotPreferencesAcknowledgement {
+                snapshot: actual,
+                persisted: false,
+            });
+        }
+        if matches!(baseline.mirror, ScreenshotMirrorShape::Other(_))
+            || matches!(actual.mirror, ScreenshotMirrorShape::Other(_))
+        {
+            return Err(screenshot_error(
+                "Screenshot plugin settings are not a JSON object; repair the Screenshot entry before saving",
+            ));
+        }
+
+        let mut mirror_write = changed.clone();
+        if let Some(projected) =
+            screenshot_mirror_projected_values(&baseline.mirror, &changed, &normalized)
+        {
+            for field in [
+                ScreenshotPreference::Directory,
+                ScreenshotPreference::SaveFileOnCopy,
+                ScreenshotPreference::UseEditor,
+                ScreenshotPreference::AutoSave,
+            ] {
+                if screenshot_field_value(&projected, field)
+                    != screenshot_field_value(&normalized, field)
+                    && !mirror_write.contains(&field)
+                {
+                    mirror_write.push(field);
+                }
+            }
+        }
+
+        for field in &mirror_write {
+            if !screenshot_canonical_field_matches(&actual, baseline, *field)
+                || screenshot_mirror_leaf(&actual.mirror, *field)
+                    != screenshot_mirror_leaf(&baseline.mirror, *field)
+            {
+                return Err(ScreenshotPreferencesError::Conflict(*field));
+            }
+        }
+
+        let mut root = if positional {
+            root
+        } else if original
+            .as_ref()
+            .is_none_or(|bytes| bytes.iter().all(u8::is_ascii_whitespace))
+        {
+            RawSettingsObject::new()
+        } else {
+            let text = std::str::from_utf8(original.as_deref().unwrap_or_default())
+                .map_err(screenshot_error)?;
+            super::omni_preferences::unique_object(text)
+                .map_err(|error| screenshot_error(format!("Invalid Settings object: {error}")))?
+        };
+
+        let mut plugins = match root.get("plugin_settings") {
+            Some(value) => super::omni_preferences::unique_object(value.get())
+                .map_err(|error| screenshot_error(format!("Invalid plugin_settings: {error}")))?,
+            None => RawSettingsObject::new(),
+        };
+        let mut screenshot = match plugins.get("screenshot") {
+            Some(value) if value.get().trim_start().starts_with('{') => {
+                super::omni_preferences::unique_object(value.get()).map_err(|error| {
+                    screenshot_error(format!("Invalid Screenshot plugin settings: {error}"))
+                })?
+            }
+            Some(_) => {
+                return Err(screenshot_error(
+                    "Screenshot plugin settings are not a JSON object; repair the Screenshot entry before saving",
+                ));
+            }
+            None => RawSettingsObject::new(),
+        };
+
+        for field in &mirror_write {
+            screenshot.insert(
+                screenshot_field_key(*field).to_owned(),
+                screenshot_raw_value(&normalized, *field)?,
+            );
+        }
+        plugins.insert(
+            "screenshot".into(),
+            super::raw_value(&screenshot).map_err(screenshot_error)?,
+        );
+        root.insert(
+            "plugin_settings".into(),
+            super::raw_value(&plugins).map_err(screenshot_error)?,
+        );
+
+        for field in &changed {
+            screenshot_set_canonical(&mut root, &normalized, *field)?;
+        }
+
+        let candidate = if positional {
+            for key in changed
+                .iter()
+                .map(|field| screenshot_field_key(*field))
+                .chain(std::iter::once("plugin_settings"))
+            {
+                let Some(index) = fields.iter().position(|(name, _)| name == key) else {
+                    return Err(screenshot_error(format!(
+                        "Settings schema has no {key} field"
+                    )));
+                };
+                while slots.len() <= index {
+                    slots.push(fields[slots.len()].1.clone());
+                }
+                if let Some(value) = root.get(key) {
+                    slots[index] = value.clone();
+                }
+            }
+            serde_json::to_vec(&slots).map_err(screenshot_error)?
+        } else {
+            serde_json::to_vec(&root).map_err(screenshot_error)?
+        };
+        let next = screenshot_snapshot_from_bytes(path, Some(&candidate))?;
+        if next.values != normalized {
+            return Err(screenshot_error(
+                "Screenshot Settings verification did not match the requested values",
+            ));
+        }
+
+        let claimed = std::cell::Cell::new(false);
+        let changed_while_saving = std::cell::Cell::new(false);
+        let cancelled = std::cell::Cell::new(false);
+        let current = || {
+            if screenshot_optional_source(path).ok().as_ref() != Some(&original) {
+                changed_while_saving.set(true);
+                return false;
+            }
+            if !claimed.get() && token.is_some_and(|token| !token.begin_irrevocable_commit()) {
+                cancelled.set(true);
+                return false;
+            }
+            claimed.set(true);
+            true
+        };
+        if original.is_some() {
+            let result = crate::common::atomic_file::save_atomic_if(path, &candidate, current);
+            if cancelled.get() {
+                return Err(ScreenshotPreferencesError::Cancelled);
+            }
+            if changed_while_saving.get() {
+                return Err(screenshot_error(
+                    "Settings changed while saving Screenshot preferences; reload and retry",
+                ));
+            }
+            result.map_err(screenshot_error)?;
+        } else {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(screenshot_error)?;
+            staged.write_all(&candidate).map_err(screenshot_error)?;
+            staged.flush().map_err(screenshot_error)?;
+            staged.as_file().sync_all().map_err(screenshot_error)?;
+            if !current() {
+                if cancelled.get() {
+                    return Err(ScreenshotPreferencesError::Cancelled);
+                }
+                return Err(screenshot_error(
+                    "Settings changed while saving Screenshot preferences; reload and retry",
+                ));
+            }
+            staged
+                .persist_noclobber(path)
+                .map_err(|error| screenshot_error(error.error))?;
+        }
+        let verified = (|| {
+            let bytes = screenshot_optional_source(path)?
+                .ok_or_else(|| screenshot_error("Settings disappeared after Screenshot save"))?;
+            if bytes != candidate {
+                return Err(screenshot_error("Settings changed after Screenshot save"));
+            }
+            let readback = screenshot_snapshot_from_bytes(path, Some(&bytes))?;
+            if readback != next {
+                return Err(screenshot_error(
+                    "Screenshot Settings readback differs from the committed values",
+                ));
+            }
+            Ok(readback)
+        })()
+        .map_err(|error: ScreenshotPreferencesError| {
+            ScreenshotPreferencesError::CommittedUnverified(error.to_string())
+        })?;
+        Ok(ScreenshotPreferencesAcknowledgement {
+            snapshot: verified,
+            persisted: true,
+        })
+    }
 }
 
 impl Settings {

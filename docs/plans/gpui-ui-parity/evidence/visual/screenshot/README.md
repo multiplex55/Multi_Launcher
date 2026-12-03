@@ -18,6 +18,8 @@ The stock Zoom control displayed the capture at 2.030× while the toolbar remain
 
 The stock Save replays used candidate `73E3B025678ED81E8F8FD22CDBF35F800BCFB58DD3FF5C5E8FCC966D23AFD703`. With Screenshot auto-save enabled and its directory set to the disposable fixture, an explicit Save wrote exactly one 1530 × 944 PNG with the stock `multi_launcher_YYYYMMDD_HHMMSS.png` name. Close and exit added no files. In the separate picker profile, Escape cancelled Save As and left zero PNGs. Both fixtures exited 0. The clipboard route was untouched.
 
+The same stock candidate located the Screenshot save directory in Plugin Settings through Settings Search for `screenshot`. The section grouped the directory, Browse, save-on-copy, editor and auto-save controls. Browse opened the owned Select Folder dialog. Escape kept the synthetic `FixtureScreenshots` draft, and Settings Cancel discarded it. The fixture exited 0 and produced zero PNGs. [Stock settings](egui/settings.jpg)
+
 ## GPUI active-window preview
 
 Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53F2F` used the same visible launcher bounds and output settings. Search `ss` offered the active-window editor entry. The protected route refused capture while the controller's two full-display cursor overlay windows were above the fixture. After raising only the disposable launcher above those windows and invoking the exact Search result through UI Automation, the attached frame displayed the owned launcher at the source's 1530 × 944 capture dimensions. That source includes the earlier refusal message. Close retired the frame, the fixture emitted zero PNG files, and the launcher exited 0.
@@ -41,3 +43,11 @@ Candidate SHA-256 `F33BFD551CBE374B29D23A6546C3CD16003F02C8C9DB1751783F5C112B2D6
 Candidate SHA-256 `C846C4549B444EF48348A70B034DA0EA05F06C0967A59D708A347C668257E726` placed a retained editor over the owned capture. Direct input of `Text 42!` showed `Text 42` and Enter committed it in the image. Ctrl+Z cleared a fresh draft without removing committed markup, Escape discarded that draft, and switching to Rectangle committed a separate `Next` draft. Text Size moved from 18 to 36 and retained 36 on Marker. Close yielded zero PNGs and the isolated launcher exited 0.
 
 [Draft](gpui/text-draft.jpg) · [Enter commit](gpui/text-committed.jpg) · [Tool-switch commit](gpui/text-tool-switch-commit.jpg)
+
+## GPUI Screenshot Settings
+
+Windows replay used candidate `63F612350959F667AF34E60BAA23EC066FE6C22C546BCA26033A07B3981E7447`, the matched launcher size, and a synthetic directory. Settings Search focused the directory in the Screenshot section. Cancel in the owned Select Folder dialog preserved the edited draft, and section Discard restored the saved directory. Section Save persisted all four fields and applied the editor-disable choice without a restart. Stock egui loaded the same profile and displayed the GPUI-saved settings.
+
+An unsaved directory retained its exact value through native Settings Pop Out and Dock. Common Settings Cancel left the prior four values on disk. The owned fixtures exited 0 with no PNG effects.
+
+[GPUI settings](gpui/settings.jpg) · [Stock reopened after GPUI Save](egui/settings-after-gpui-save.jpg)

@@ -212,6 +212,7 @@ pub(super) struct ScreenshotEditor {
     image_height: u32,
     default_output_path: std::path::PathBuf,
     auto_save: bool,
+    save_file_on_copy: bool,
     output_generation: u64,
     output_pending: Option<ScreenshotOutputKind>,
     output_authority: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -252,6 +253,7 @@ impl ScreenshotEditor {
         image_height: u32,
         default_output_path: std::path::PathBuf,
         auto_save: bool,
+        save_file_on_copy: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let zoom_slider = cx.new(|_| {
@@ -326,6 +328,7 @@ impl ScreenshotEditor {
             image_height,
             default_output_path,
             auto_save,
+            save_file_on_copy,
             output_generation: 0,
             output_pending: None,
             output_authority: None,
@@ -413,7 +416,6 @@ impl ScreenshotEditor {
 
     fn begin_copy(
         &mut self,
-        save_file: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ScreenshotCopyRequest> {
@@ -425,7 +427,7 @@ impl ScreenshotEditor {
             crop_selection: self.crop_selection,
             default_path: self.default_output_path.clone(),
             auto_save: self.auto_save,
-            save_file,
+            save_file: self.save_file_on_copy,
         })
     }
 
@@ -1353,6 +1355,9 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.screenshot_reconciliation {
+            return Err("Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before capturing a screenshot.".to_owned());
+        }
         if !self.screenshot_editor_enabled {
             return Err(
                 "Screenshot Editor is disabled in settings; GPUI does not support this screenshot destination yet".to_owned(),
@@ -1435,6 +1440,7 @@ impl RootWindow {
                     image_height,
                     default_output_path,
                     self.screenshot_auto_save,
+                    self.screenshot_save_file,
                     cx,
                 )
             });
@@ -1529,6 +1535,18 @@ impl RootWindow {
         let Some(editor) = self.screenshot_editors.get(&id).cloned() else {
             return;
         };
+        if self.screenshot_reconciliation {
+            let generation = editor.read(cx).output_generation;
+            self.notify_screenshot_output(
+                id,
+                generation,
+                "Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before saving.".to_owned(),
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
         let Some(native) = self.native_window else {
             return;
         };
@@ -1641,6 +1659,18 @@ impl RootWindow {
         let Some(editor) = self.screenshot_editors.get(&id).cloned() else {
             return;
         };
+        if self.screenshot_reconciliation {
+            let generation = editor.read(cx).output_generation;
+            self.notify_screenshot_output(
+                id,
+                generation,
+                "Screenshot Settings need reconciliation; close Multi Launcher and manually relaunch from the canonical Settings file before copying.".to_owned(),
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
         let Some(native) = self.native_window else {
             return;
         };
@@ -1660,9 +1690,8 @@ impl RootWindow {
         let Some(permit) = self.restart_admission.admit() else {
             return;
         };
-        let save_file = self.screenshot_save_file;
         let Some(request) =
-            editor.update(cx, |editor, cx| editor.begin_copy(save_file, window, cx))
+            editor.update(cx, |editor, cx| editor.begin_copy(window, cx))
         else {
             drop(permit);
             return;

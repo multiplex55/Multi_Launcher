@@ -22,7 +22,7 @@ pub fn screenshot_dir() -> PathBuf {
         .join("MultiLauncher_Screenshots")
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 pub struct ScreenshotPluginSettings {
     pub screenshot_dir: String,
     pub screenshot_save_file: bool,

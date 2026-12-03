@@ -1185,6 +1185,80 @@ impl SettingsSaveWorkerRegistry {
         Ok((receiver, token))
     }
 
+    pub fn begin_screenshot_preferences_read(
+        &self,
+        settings_path: String,
+    ) -> Result<
+        Receiver<
+            Result<
+                crate::settings::ScreenshotPreferencesSnapshot,
+                crate::settings::ScreenshotPreferencesError,
+            >,
+        >,
+        String,
+    > {
+        let (sender, receiver) = mpsc::channel();
+        self.spawn(move || {
+            let result = Settings::screenshot_preferences_snapshot(&settings_path);
+            let _ = sender.send(result);
+        })
+        .map_err(|error| format!("could not start the Screenshot Settings reader: {error}"))?;
+        Ok(receiver)
+    }
+
+    pub fn begin_screenshot_preferences_save(
+        &self,
+        settings_path: String,
+        baseline: crate::settings::ScreenshotPreferencesSnapshot,
+        desired: crate::plugins::screenshot::ScreenshotPluginSettings,
+    ) -> Result<
+        (
+            Receiver<
+                Result<
+                    crate::settings::ScreenshotPreferencesAcknowledgement,
+                    crate::settings::ScreenshotPreferencesError,
+                >,
+            >,
+            SettingsBooleanSaveToken,
+        ),
+        String,
+    > {
+        let token = self.reserve_preference_token()?;
+        let (sender, receiver) = mpsc::channel();
+        let registry = self.clone();
+        let worker_token = token.clone();
+        if let Err(error) = self.spawn(move || {
+            let result = Settings::save_screenshot_preferences_cancellable(
+                std::path::Path::new(&settings_path),
+                &baseline,
+                &desired,
+                &worker_token,
+            );
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|error| {
+                    !matches!(
+                        error,
+                        crate::settings::ScreenshotPreferencesError::Cancelled
+                    )
+                })
+                .map(ToString::to_string);
+            registry.complete_preference_token(worker_token.id(), failure);
+            let _ = sender.send(result);
+        }) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .boolean_preference_pending
+                .remove(&token.id());
+            return Err(format!(
+                "could not start the Screenshot Settings writer: {error}"
+            ));
+        }
+        Ok((receiver, token))
+    }
+
     /// Read a Boolean preference on a registered Settings worker.
     /// The caller owns the typed receipt and keeps any admission it needs
     /// until this receiver settles.

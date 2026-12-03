@@ -504,7 +504,7 @@ impl State {
                         slots_match(controls.iter().map(|control| control.slot).collect())
                     })
                     && pending.prepared.as_ref().is_some_and(|pairs| {
-                        pairs.len() == 11
+                        pairs.len() == 12
                             && slots_match(pairs.iter().map(|pair| pair.slot).collect())
                     })
             })
@@ -746,6 +746,7 @@ pub(super) enum InputSlot {
     Search(u8),
     ActionsDuration,
     LauncherHotkey,
+    ScreenshotDirectory,
 }
 
 #[derive(Clone)]
@@ -759,8 +760,8 @@ fn preserve_readonly_policy(
     destination: &mut [InputControl],
     source: &[(InputSlot, bool)],
 ) -> bool {
-    if destination.len() != 11
-        || source.len() != 11
+    if destination.len() != 12
+        || source.len() != 12
         || !destination.iter().map(|control| control.slot).eq(source.iter().map(|(slot, _)| *slot))
     {
         return false;
@@ -785,7 +786,7 @@ pub(super) struct ValidatedInputPair {
     transfer: ValidatedInputTransfer,
 }
 
-pub(super) fn expected_slots() -> [InputSlot; 11] {
+pub(super) fn expected_slots() -> [InputSlot; 12] {
     [
         InputSlot::Navigation,
         InputSlot::Search(0),
@@ -798,6 +799,7 @@ pub(super) fn expected_slots() -> [InputSlot; 11] {
         InputSlot::Search(7),
         InputSlot::ActionsDuration,
         InputSlot::LauncherHotkey,
+        InputSlot::ScreenshotDirectory,
     ]
 }
 
@@ -805,8 +807,8 @@ pub(super) fn input_slot_contract_matches(
     source: &[InputSlot],
     destination: &[InputSlot],
 ) -> bool {
-    source.len() == 11
-        && destination.len() == 11
+    source.len() == 12
+        && destination.len() == 12
         && source
             .iter()
             .zip(destination)
@@ -1065,6 +1067,7 @@ impl RootWindow {
             || self.settings_actions.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).owns_focus(window))
+            || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
     }
 
     pub(super) fn dashboard_settings_source_window(
@@ -1650,8 +1653,8 @@ impl RootWindow {
                 retire_settings_window(&root, candidate_window, None, cx).await;
                 return;
             };
-            if controls.len() != 11 {
-                let failure = "Settings could not prepare all 11 destination inputs.";
+            if controls.len() != 12 {
+                let failure = "Settings could not prepare all 12 destination inputs.";
                 let _ = root.update(cx, |root, cx| {
                     root.abort_settings_transition(&receipt, failure.into(), cx)
                 });
@@ -1906,7 +1909,7 @@ impl RootWindow {
                         a.slot != b.slot || a.input.entity_id() != b.input.entity_id()
                     })
             })
-            || pending.source_controls.len() != 11
+            || pending.source_controls.len() != 12
             || self.settings_editor.mount_identity() != Some(floating_workspace::MountIdentity {
                 generation: receipt.mount.generation(),
                 session_epoch: receipt.mount.owner_identity(),
@@ -2108,8 +2111,8 @@ impl RootWindow {
                 }
                 let destination_controls = root.stage_settings_transfer_controls(window, cx)
                     .ok_or_else(|| "Could not prepare all launcher-bound Settings inputs.".to_owned())?;
-                if destination_controls.len() != 11 {
-                    return Err("Could not prepare all 11 launcher-bound Settings inputs.".to_owned());
+                if destination_controls.len() != 12 {
+                    return Err("Could not prepare all 12 launcher-bound Settings inputs.".to_owned());
                 }
                 root.set_settings_transfer_controls_readonly(&destination_controls, true, cx);
                 let current_sources = root.settings_transfer_controls(cx)
@@ -2468,7 +2471,7 @@ impl RootWindow {
     }
 
     pub(super) fn settings_transfer_controls(&self, cx: &App) -> Option<Vec<InputControl>> {
-        let mut controls = Vec::with_capacity(11);
+        let mut controls = Vec::with_capacity(12);
         controls.push(
             self.settings_navigation
                 .as_ref()?
@@ -2493,6 +2496,12 @@ impl RootWindow {
                 .read(cx)
                 .native_transfer_control(cx),
         );
+        controls.push(
+            self.settings_screenshot
+                .as_ref()?
+                .read(cx)
+                .native_transfer_control(cx),
+        );
         Some(controls)
     }
 
@@ -2501,7 +2510,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<InputControl>> {
-        let mut controls = Vec::with_capacity(11);
+        let mut controls = Vec::with_capacity(12);
         let navigation = self.settings_navigation.clone()?;
         controls.push(navigation.update(cx, |view, cx| {
             view.stage_native_transfer_control(window, cx)
@@ -2516,6 +2525,10 @@ impl RootWindow {
         }));
         let hotkey = self.settings_hotkey.clone()?;
         controls.push(hotkey.update(cx, |view, cx| {
+            view.stage_native_transfer_control(window, cx)
+        }));
+        let screenshot = self.settings_screenshot.clone()?;
+        controls.push(screenshot.update(cx, |view, cx| {
             view.stage_native_transfer_control(window, cx)
         }));
         Some(controls)
@@ -2607,6 +2620,7 @@ impl RootWindow {
             || self.settings_actions.as_ref().is_none_or(|view| view.read(cx).busy())
             || self.settings_hotkey.as_ref().is_none_or(|view| view.read(cx).busy())
             || self.settings_omni.as_ref().is_some_and(|view| view.read(cx).busy())
+            || self.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).busy())
     }
 
     pub(super) fn install_settings_transfer_controls(
@@ -2615,7 +2629,7 @@ impl RootWindow {
         window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if controls.len() != 11
+        if controls.len() != 12
             || !input_slot_contract_matches(
                 &controls.iter().map(|control| control.slot).collect::<Vec<_>>(),
                 &expected_slots(),
@@ -2627,24 +2641,28 @@ impl RootWindow {
         let search = std::array::from_fn(|index| controls[index + 1].input.clone());
         let actions = controls[9].input.clone();
         let hotkey = controls[10].input.clone();
+        let screenshot = controls[11].input.clone();
         let navigation_owner = self.settings_navigation.clone().ok_or_else(|| "Settings navigation closed before input commit.".to_owned())?;
         let search_owner = self.settings_search.clone().ok_or_else(|| "Search settings closed before input commit.".to_owned())?;
         let actions_owner = self.settings_actions.clone().ok_or_else(|| "Actions settings closed before input commit.".to_owned())?;
         let hotkey_owner = self.settings_hotkey.clone().ok_or_else(|| "Launcher hotkey settings closed before input commit.".to_owned())?;
+        let screenshot_owner = self.settings_screenshot.clone().ok_or_else(|| "Screenshot Settings closed before input commit.".to_owned())?;
         navigation_owner.update(cx, |view, cx| view.install_native_transfer_control(navigation, cx));
         search_owner.update(cx, |view, cx| view.install_native_transfer_controls(search, cx));
         actions_owner.update(cx, |view, cx| view.install_native_transfer_control(actions, cx));
         hotkey_owner.update(cx, |view, cx| view.install_native_transfer_control(hotkey, window, cx));
+        screenshot_owner.update(cx, |view, cx| view.install_native_transfer_control(screenshot, cx));
         self.restore_settings_transfer_controls_readonly(controls, cx);
         Ok(())
     }
 
     fn settings_transfer_install_owners_current(&self, controls: &[InputControl]) -> bool {
-        controls.len() == 11
+        controls.len() == 12
             && self.settings_navigation.is_some()
             && self.settings_search.is_some()
             && self.settings_actions.is_some()
             && self.settings_hotkey.is_some()
+            && self.settings_screenshot.is_some()
     }
 }
 
@@ -2660,9 +2678,9 @@ mod tests {
     };
 
     #[test]
-    fn settings_transfer_inventory_is_exactly_eleven_ordered_controls() {
+    fn settings_transfer_inventory_is_exactly_twelve_ordered_controls() {
         let slots = expected_slots();
-        assert_eq!(slots.len(), 11);
+        assert_eq!(slots.len(), 12);
         assert!(input_slot_contract_matches(&slots, &slots));
 
         let mut wrong_order = slots;

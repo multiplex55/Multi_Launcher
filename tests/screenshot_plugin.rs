@@ -6,6 +6,8 @@ use multi_launcher::gui::{
 };
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::screenshot::ScreenshotPlugin;
+use multi_launcher::settings::{ScreenshotPreference, ScreenshotPreferencesError, Settings};
+use serde_json::json;
 
 #[test]
 fn search_lists_screenshot_actions() {
@@ -125,4 +127,113 @@ fn screenshot_marker_number_follows_retained_history() {
     assert!(history.undo());
     history.push(marker(2));
     assert!(!history.can_redo());
+}
+
+#[test]
+fn screenshot_preferences_save_syncs_stale_legacy_mirror_and_preserves_unowned_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(
+        &path,
+        br#"{"screenshot_dir":"canonical shots","screenshot_save_file":true,"screenshot_use_editor":false,"screenshot_auto_save":false,"opaque":{"wide":123456789012345678901},"plugin_settings":{"other":{"keep":[1,2,3]},"screenshot":{"screenshot_dir":"legacy shots","screenshot_save_file":true,"screenshot_use_editor":false,"screenshot_auto_save":false,"future":{"keep":true}}}}"#,
+    )
+    .unwrap();
+
+    let baseline = Settings::screenshot_preferences_snapshot(&path).unwrap();
+    let mut desired = baseline.values.clone();
+    desired.screenshot_save_file = false;
+    let acknowledgement =
+        Settings::save_screenshot_preferences_checked(&path, &baseline, &desired).unwrap();
+    assert!(acknowledgement.persisted);
+    assert_eq!(acknowledgement.snapshot.values, desired);
+
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["screenshot_dir"], "canonical shots");
+    assert_eq!(saved["screenshot_save_file"], false);
+    assert_eq!(saved["screenshot_use_editor"], false);
+    assert_eq!(saved["screenshot_auto_save"], false);
+    assert_eq!(saved["plugin_settings"]["other"]["keep"], json!([1, 2, 3]));
+    assert_eq!(
+        saved["plugin_settings"]["screenshot"]["screenshot_dir"],
+        "canonical shots"
+    );
+    assert_eq!(
+        saved["plugin_settings"]["screenshot"]["screenshot_save_file"],
+        false
+    );
+    assert_eq!(
+        saved["plugin_settings"]["screenshot"]["screenshot_use_editor"],
+        false
+    );
+    assert_eq!(
+        saved["plugin_settings"]["screenshot"]["screenshot_auto_save"],
+        false
+    );
+    assert_eq!(
+        saved["plugin_settings"]["screenshot"]["future"]["keep"],
+        true
+    );
+    assert!(
+        String::from_utf8(std::fs::read(&path).unwrap())
+            .unwrap()
+            .contains("\"wide\":123456789012345678901")
+    );
+}
+
+#[test]
+fn screenshot_preferences_save_rejects_a_stale_changed_legacy_leaf() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(
+        &path,
+        br#"{"screenshot_dir":"before","screenshot_save_file":true,"screenshot_use_editor":true,"screenshot_auto_save":true,"plugin_settings":{"screenshot":{"screenshot_dir":"before","screenshot_save_file":true,"screenshot_use_editor":true,"screenshot_auto_save":true}}}"#,
+    )
+    .unwrap();
+    let baseline = Settings::screenshot_preferences_snapshot(&path).unwrap();
+    let mut desired = baseline.values.clone();
+    desired.screenshot_dir = "draft".into();
+
+    let mut external: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    external["plugin_settings"]["screenshot"]["screenshot_dir"] = json!("external");
+    std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+    let changed_bytes = std::fs::read(&path).unwrap();
+
+    assert_eq!(
+        Settings::save_screenshot_preferences_checked(&path, &baseline, &desired),
+        Err(ScreenshotPreferencesError::Conflict(
+            ScreenshotPreference::Directory
+        ))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), changed_bytes);
+}
+
+#[test]
+fn screenshot_preferences_save_keeps_incomplete_legacy_mirror_sparse() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(
+        &path,
+        br#"{"screenshot_dir":"canonical","screenshot_save_file":true,"screenshot_use_editor":true,"screenshot_auto_save":true,"plugin_settings":{"screenshot":{"screenshot_dir":"legacy","opaque":{"keep":true}}}}"#,
+    )
+    .unwrap();
+
+    let baseline = Settings::screenshot_preferences_snapshot(&path).unwrap();
+    let mut desired = baseline.values.clone();
+    desired.screenshot_auto_save = false;
+    Settings::save_screenshot_preferences_checked(&path, &baseline, &desired).unwrap();
+
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mirror = &saved["plugin_settings"]["screenshot"];
+    assert_eq!(mirror["screenshot_dir"], "legacy");
+    assert_eq!(mirror["screenshot_auto_save"], false);
+    assert!(mirror.get("screenshot_save_file").is_none());
+    assert!(mirror.get("screenshot_use_editor").is_none());
+    assert_eq!(mirror["opaque"]["keep"], true);
+    assert!(
+        !Settings::screenshot_preferences_snapshot(&path)
+            .unwrap()
+            .values
+            .screenshot_auto_save
+    );
 }
