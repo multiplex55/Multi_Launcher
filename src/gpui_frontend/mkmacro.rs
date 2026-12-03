@@ -11,6 +11,7 @@ mod action_draft;
 mod authoring;
 pub(super) mod children;
 mod floating;
+mod folders;
 pub(super) mod playback;
 mod step_fields;
 pub(super) use children::{CATALOG_KEY, EDITOR_KEY};
@@ -37,21 +38,9 @@ pub(super) fn current_provider(
         && opener(query).as_ref() == Some(action)
 }
 
+#[cfg(test)]
 fn add_macro(document: &mut MkMacroDocument) -> Option<u64> {
-    document.macros.push(MkMacro {
-        id: 0,
-        name: "New Macro".into(),
-        description: String::new(),
-        enabled: true,
-        hotkey: None,
-        hotkey_scope: Default::default(),
-        folder_id: None,
-        playback: Default::default(),
-        signature: Default::default(),
-        steps: Vec::new(),
-    });
-    repair_ids(document);
-    document.macros.last().map(|item| item.id)
+    multi_launcher::mkmacro::editor_mutation::create_macro_in_folder(document, None)
 }
 
 fn update_delay(
@@ -83,6 +72,7 @@ fn update_delay(
 
 const FILTER: usize = 0;
 const NAME: usize = 1;
+const FOLDER_NAME: usize = 2;
 type FieldPair = (Entity<InputState>, InputTransferReceipt);
 
 #[derive(Clone)]
@@ -260,7 +250,11 @@ pub(super) struct Manager {
     action_editor: Option<Entity<children::Pane>>,
     status: Option<String>,
     pending: Option<Arc<()>>,
-    fields: [Entity<InputState>; 2],
+    fields: [Entity<InputState>; 3],
+    folder_operation: Option<folders::Operation>,
+    collapsed_folders: std::collections::BTreeSet<u64>,
+    folder_confirm_focus: FocusHandle,
+    folder_cancel_focus: FocusHandle,
     step_rows: std::collections::BTreeMap<(u64, u64), step_fields::Row>,
     step_selection: Option<step_fields::RowId>,
     step_table_epoch: Arc<()>,
@@ -322,6 +316,10 @@ impl Manager {
             status: None,
             pending: None,
             fields: std::array::from_fn(|_| cx.new(|cx| InputState::new(window, cx))),
+            folder_operation: None,
+            collapsed_folders: Default::default(),
+            folder_confirm_focus: cx.focus_handle(),
+            folder_cancel_focus: cx.focus_handle(),
             step_rows: Default::default(),
             step_selection: None,
             step_table_epoch: Arc::new(()),
@@ -425,6 +423,7 @@ impl Manager {
                 || self.dirty(cx)
                 || self.preserves_numeric_text(cx)
                 || self.delete_confirmation.is_some()
+                || self.folder_operation.is_some()
                 || matches!(self.child, Child::Editor { .. }))
     }
 
@@ -520,6 +519,7 @@ impl Manager {
     pub(super) fn retire(&mut self) {
         self.open = false;
         self.delete_confirmation = None;
+        self.folder_operation = None;
         self.owner.retire();
     }
 
@@ -528,6 +528,7 @@ impl Manager {
             || self.fenced()
             || self.children_moving(cx)
             || self.delete_confirmation.is_some()
+            || self.folder_operation.is_some()
         {
             return false;
         }
@@ -718,7 +719,8 @@ impl Manager {
                             if view.dirty(cx)
                                 || view.preserves_numeric_text(cx)
                                 || view.child != Child::None
-                                || view.delete_confirmation.is_some() =>
+                                || view.delete_confirmation.is_some()
+                                || view.folder_operation.is_some() =>
                         {
                             view.status = Some(
                                 "The saved macro document changed. Your draft is still open."
@@ -954,6 +956,7 @@ impl Manager {
     pub(super) fn request_rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
             || self.delete_confirmation.is_some()
+            || self.folder_delete_pending()
             || self.close_prompt
             || self.child != Child::None
             || !self.live(&self.mount, window)
@@ -1013,7 +1016,9 @@ impl Manager {
         if self.busy() {
             return true;
         }
-        if self.delete_confirmation.is_some() {
+        if self.folder_operation.is_some() {
+            self.cancel_folder_operation(window, cx);
+        } else if self.delete_confirmation.is_some() {
             self.cancel_delete(window, cx);
         } else if self.close_prompt {
             self.close_prompt = false;
@@ -1083,6 +1088,7 @@ impl Manager {
             || self.transfer.is_some()
             || self.close_prompt
             || self.delete_confirmation.is_some()
+            || self.folder_delete_pending()
         {
             return Err("The macro editor changed before it could move.".into());
         }
@@ -1240,7 +1246,11 @@ impl Manager {
             .label(label)
             .tab_stop(true)
             .disabled(
-                disabled || self.busy() || self.fenced() || self.delete_confirmation.is_some(),
+                disabled
+                    || self.busy()
+                    || self.fenced()
+                    || self.delete_confirmation.is_some()
+                    || self.folder_operation.is_some(),
             )
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.live(&mount, window)
@@ -1249,6 +1259,7 @@ impl Manager {
                     && view.child == child
                     && view.close_prompt == prompt
                     && view.delete_confirmation.is_none()
+                    && view.folder_operation.is_none()
                 {
                     run(view, window, cx);
                 }
@@ -1322,8 +1333,16 @@ impl Manager {
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap_1()
-                .child(Label::new(title.clone()).id("mkmacro-folder-title"));
+                .gap_1();
+            if let Some(folder_id) = folder {
+                group = group.child(self.folder_header(folder_id, &title, !query.is_empty(), cx));
+                if folders::is_collapsed(&self.collapsed_folders, folder_id, !query.is_empty()) {
+                    list = list.child(group);
+                    continue;
+                }
+            } else {
+                group = group.child(Label::new(title).id("mkmacro-folder-title"));
+            }
             for item in rows {
                 let id = item.id;
                 group = group.child(
@@ -1351,25 +1370,7 @@ impl Manager {
             .flex_col()
             .gap_2()
             .child(Label::new("Macros").id("mkmacro-list-title"))
-            .child(div().child(self.button(
-                "mkmacro-new",
-                "New Macro",
-                self.baseline.is_none()
-                    || self.child != Child::None
-                    || self.close_prompt
-                    || pending_number,
-                cx,
-                |view, window, cx| {
-                    if view.preserves_numeric_text(cx) {
-                        return;
-                    }
-                    view.sync_description_draft(cx);
-                    let id = add_macro(&mut view.draft);
-                    view.select(id, window, cx);
-                    view.show_sections = true;
-                    view.fields[NAME].focus_handle(cx).focus(window, cx);
-                },
-            )))
+            .child(self.macro_creation_buttons(pending_number, cx))
             .child(self.macro_list_actions(cx))
             .child(Label::new("Search").id("mkmacro-filter-label"))
             .child(
@@ -1472,6 +1473,10 @@ impl Manager {
                 MkAction::MouseClick(payload) => (
                     "Mouse Click",
                     format!("{:?} × {}", payload.button, payload.clicks),
+                ),
+                action @ MkAction::MouseMove(_) => (
+                    "Mouse Move",
+                    multi_launcher::gui::mkmacro_dialog::action_catalog::action_details(action),
                 ),
                 MkAction::MouseScroll { axis, i32_delta } => {
                     use multi_launcher::mkmacro::editor_mutation::{
@@ -1897,6 +1902,28 @@ impl Manager {
 
 impl Manager {
     #[inline(never)]
+    fn rehost_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mount = self.mount.clone();
+        Button::new("mkmacro-rehost")
+            .label(if self.popout { "Dock" } else { "Pop Out" })
+            .tab_stop(true)
+            .disabled(
+                self.child != Child::None
+                    || self.close_prompt
+                    || self.busy()
+                    || self.fenced()
+                    || self.delete_confirmation.is_some()
+                    || self.folder_delete_pending(),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if view.live(&mount, window) {
+                    view.request_rehost(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let scoped = self.child != Child::None || self.close_prompt;
         let active = self.active_run(cx);
@@ -1905,13 +1932,7 @@ impl Manager {
             .items_center()
             .flex_wrap()
             .gap_1()
-            .child(self.button(
-                "mkmacro-rehost",
-                if self.popout { "Dock" } else { "Pop Out" },
-                scoped,
-                cx,
-                |view, window, cx| view.request_rehost(window, cx),
-            ))
+            .child(self.rehost_button(cx))
             .child(self.button(
                 "mkmacro-save",
                 "Save",
@@ -1988,6 +2009,8 @@ impl Render for Manager {
             }
         }
         self.sync_step_rows(window, cx);
+        self.collapsed_folders
+            .retain(|id| self.draft.folders.iter().any(|folder| folder.id == *id));
         let notice = self
             .status
             .as_deref()
@@ -2024,6 +2047,11 @@ impl Render for Manager {
                     cx.stop_propagation();
                     return;
                 }
+                if view.handle_folder_key(&mount, event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.handle_step_table_key(&mount, event, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -2046,6 +2074,7 @@ impl Render for Manager {
             .children(self.native_manager_children(window, cx))
             .children(self.child_panel(cx))
             .children(self.delete_panel(cx))
+            .children(self.folder_delete_panel(cx))
             .into_any_element()
     }
 }

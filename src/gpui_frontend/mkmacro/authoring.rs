@@ -48,6 +48,7 @@ impl Manager {
             && self.child == Child::None
             && !self.close_prompt
             && self.delete_confirmation.is_none()
+            && self.folder_operation.is_none()
     }
 
     pub(super) fn duplicate_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {

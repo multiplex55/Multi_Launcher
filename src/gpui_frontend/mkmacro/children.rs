@@ -225,35 +225,45 @@ impl Pane {
     }
 
     fn observe_click_matcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use action_draft::{CLICK_REGEX, CLICK_TITLE, ClickTarget, Payload};
+        use action_draft::{CLICK_REGEX, CLICK_TITLE, ClickTarget};
 
         let Some(editor) = self
             .editor
             .as_ref()
-            .filter(|editor| matches!(editor.payload, Payload::MouseClick { .. }))
+            .filter(|editor| editor.payload.coordinate_target().is_some())
         else {
             return;
         };
         self.click_matcher_observers = [(CLICK_TITLE, CLICK_REGEX), (CLICK_REGEX, CLICK_TITLE)]
             .into_iter()
             .map(|(index, other)| {
-                cx.subscribe_in(&editor.fields[index], window, move |pane, source, event: &InputEvent, window, cx| {
-                    if !matches!(event, InputEvent::Change) || !pane.interactive(cx) || source.read(cx).value().is_empty() {
-                        return;
-                    }
-                    let Some(editor) = pane.editor.as_mut() else { return; };
-                    if source.entity_id() != editor.fields[index].entity_id()
-                        || !matches!(&editor.payload, Payload::MouseClick { draft, .. } if draft.target() == ClickTarget::MatchedWindow)
-                    {
-                        return;
-                    }
-                    editor.fields[other].update(cx, |input, cx| {
-                        if !input.value().is_empty() {
-                            input.set_value("", window, cx);
+                cx.subscribe_in(
+                    &editor.fields[index],
+                    window,
+                    move |pane, source, event: &InputEvent, window, cx| {
+                        if !matches!(event, InputEvent::Change)
+                            || !pane.interactive(cx)
+                            || source.read(cx).value().is_empty()
+                        {
+                            return;
                         }
-                    });
-                    cx.notify();
-                })
+                        let Some(editor) = pane.editor.as_mut() else {
+                            return;
+                        };
+                        if source.entity_id() != editor.fields[index].entity_id()
+                            || editor.payload.coordinate_target()
+                                != Some(ClickTarget::MatchedWindow)
+                        {
+                            return;
+                        }
+                        editor.fields[other].update(cx, |input, cx| {
+                            if !input.value().is_empty() {
+                                input.set_value("", window, cx);
+                            }
+                        });
+                        cx.notify();
+                    },
+                )
             })
             .collect();
     }
@@ -1039,7 +1049,7 @@ impl Pane {
                 .id("mkmacro-click-retained-target")
                 .into_any_element()
         } else {
-            self.click_target_choices(target, enabled, cx)
+            self.coordinate_target_choices(target, enabled, false, cx)
         };
         let matcher = (target == ClickTarget::MatchedWindow)
             .then(|| Self::click_matcher_fields(fields, enabled));
@@ -1073,40 +1083,159 @@ impl Pane {
     }
 
     #[inline(never)]
-    fn click_target_choices(
+    fn mouse_move_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use action_draft::{
+            CLICK_COUNT, ClickTarget, DEFAULT_SMOOTH_DURATION_MS, MoveMode, Payload,
+        };
+        let Some(Editor {
+            payload: Payload::MouseMove(draft),
+            fields,
+            ..
+        }) = &self.editor
+        else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let target = draft.target();
+        let retained = draft.retained_target_label();
+        let selector = if target == ClickTarget::Retained {
+            retained.map(|label| {
+                Label::new(label)
+                    .id("mkmacro-move-retained-target")
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+        let selector =
+            selector.unwrap_or_else(|| self.coordinate_target_choices(target, enabled, true, cx));
+        let matcher = (target == ClickTarget::MatchedWindow)
+            .then(|| Self::click_matcher_fields(fields, enabled));
+        let point = matches!(
+            target,
+            ClickTarget::Screen | ClickTarget::ActiveWindow | ClickTarget::MatchedWindow
+        )
+        .then(|| Self::click_point_fields(fields, enabled));
+        let mode = draft.mode();
+        let mode_buttons = [
+            ("mkmacro-move-instant", "Instant", MoveMode::Instant),
+            ("mkmacro-move-smooth", "Smooth", MoveMode::Smooth),
+        ]
+        .map(|(id, label, choice)| {
+            Button::new(id)
+                .label(label)
+                .selected(mode == choice)
+                .disabled(!enabled)
+                .tab_stop(enabled)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if !pane.interactive(cx) {
+                        return;
+                    }
+                    let Some(editor) = pane.editor.as_mut() else {
+                        return;
+                    };
+                    let Payload::MouseMove(draft) = &mut editor.payload else {
+                        return;
+                    };
+                    let prior = draft.mode();
+                    draft.select_mode(choice);
+                    if choice != prior {
+                        let duration = match choice {
+                            MoveMode::Instant => 0,
+                            MoveMode::Smooth => DEFAULT_SMOOTH_DURATION_MS,
+                        };
+                        editor.fields[CLICK_COUNT].update(cx, |field, cx| {
+                            field.set_value(duration.to_string(), window, cx)
+                        });
+                    }
+                    editor.error = None;
+                    cx.notify();
+                }))
+        });
+        let mut section = div()
+            .id("mkmacro-move-fields")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .child(Label::new("Mouse Move").id("mkmacro-move-title"))
+            .child(Label::new("Target").id("mkmacro-move-target-label"));
+        if target == ClickTarget::CurrentPosition {
+            section = section.child(
+                Label::new("Legacy target: Current Position; choose a target to Apply.")
+                    .id("mkmacro-move-current-position"),
+            );
+        }
+        section = section
+            .child(selector)
+            .children(matcher)
+            .children(point)
+            .child(Label::new("Movement").id("mkmacro-move-mode-label"))
+            .child(div().flex().gap_1().children(mode_buttons));
+        if mode == MoveMode::Smooth {
+            section = section.child(Self::click_input(
+                fields,
+                CLICK_COUNT,
+                "Duration (ms)",
+                120.,
+                enabled,
+            ));
+        }
+        section.into_any_element()
+    }
+
+    #[inline(never)]
+    fn coordinate_target_choices(
         &self,
         target: action_draft::ClickTarget,
         enabled: bool,
+        move_only: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use action_draft::{ClickTarget, Payload};
+        let move_targets = [
+            ClickTarget::Screen,
+            ClickTarget::ActiveWindow,
+            ClickTarget::MatchedWindow,
+        ];
+        let targets = if move_only {
+            move_targets.as_slice()
+        } else {
+            ClickTarget::ALL.as_slice()
+        };
         div()
             .flex()
             .flex_wrap()
             .gap_1()
-            .children(
-                ClickTarget::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        Button::new(("mkmacro-click-target", index))
-                            .label(choice.label())
-                            .xsmall()
-                            .selected(target == choice)
-                            .disabled(!enabled)
-                            .tab_stop(enabled)
-                            .on_click(cx.listener(move |pane, _, _, cx| {
-                                if pane.interactive(cx)
-                                    && let Some(editor) = pane.editor.as_mut()
-                                    && let Payload::MouseClick { draft, .. } = &mut editor.payload
-                                {
-                                    draft.select_target(choice);
-                                    editor.error = None;
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-            )
+            .children(targets.into_iter().enumerate().map(|(index, choice)| {
+                let choice = *choice;
+                Button::new((
+                    if move_only {
+                        "mkmacro-move-target"
+                    } else {
+                        "mkmacro-click-target"
+                    },
+                    index,
+                ))
+                .label(choice.label())
+                .xsmall()
+                .selected(target == choice)
+                .disabled(!enabled)
+                .tab_stop(enabled)
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    if pane.interactive(cx)
+                        && let Some(editor) = pane.editor.as_mut()
+                    {
+                        match &mut editor.payload {
+                            Payload::MouseClick { draft, .. } => draft.select_target(choice),
+                            Payload::MouseMove(draft) => draft.select_target(choice),
+                            _ => return,
+                        }
+                        editor.error = None;
+                        cx.notify();
+                    }
+                }))
+            }))
             .into_any_element()
     }
 
@@ -1299,6 +1428,8 @@ impl Pane {
                     self.mouse_scroll_fields(cx)
                 } else if matches!(delay.payload, action_draft::Payload::MouseClick { .. }) {
                     self.mouse_click_fields(cx)
+                } else if matches!(delay.payload, action_draft::Payload::MouseMove(_)) {
+                    self.mouse_move_fields(cx)
                 } else {
                     self.key_fields(cx)
                 })

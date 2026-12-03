@@ -6,6 +6,111 @@ use super::{
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderNameError {
+    Empty,
+    Duplicate(String),
+    MissingFolder(u64),
+}
+
+impl std::fmt::Display for FolderNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "A macro folder name cannot be empty."),
+            Self::Duplicate(name) => write!(f, "A macro folder named \"{name}\" already exists."),
+            Self::MissingFolder(_) => write!(f, "This macro folder no longer exists."),
+        }
+    }
+}
+
+impl std::error::Error for FolderNameError {}
+
+/// Append a folder using the first available stock name and canonical ID repair.
+pub fn create_folder(draft: &mut MkMacroDocument) -> u64 {
+    let names: HashSet<_> = draft
+        .folders
+        .iter()
+        .map(|folder| folder.name.to_lowercase())
+        .collect();
+    let mut name = "New Folder".to_owned();
+    let mut suffix = 2;
+    while names.contains(&name.to_lowercase()) {
+        name = format!("New Folder {suffix}");
+        suffix += 1;
+    }
+    let index = draft.folders.len();
+    draft.folders.push(super::MkMacroFolder { id: 0, name });
+    super::repair_ids(draft);
+    draft.folders[index].id
+}
+
+pub fn rename_folder(
+    draft: &mut MkMacroDocument,
+    folder_id: u64,
+    proposed: &str,
+) -> Result<bool, FolderNameError> {
+    let index = draft
+        .folders
+        .iter()
+        .position(|folder| folder.id == folder_id)
+        .ok_or(FolderNameError::MissingFolder(folder_id))?;
+    let name = proposed.trim();
+    if name.is_empty() {
+        return Err(FolderNameError::Empty);
+    }
+    let normalized = name.to_lowercase();
+    if let Some(conflict) = draft
+        .folders
+        .iter()
+        .find(|folder| folder.id != folder_id && folder.name.trim().to_lowercase() == normalized)
+    {
+        return Err(FolderNameError::Duplicate(conflict.name.clone()));
+    }
+    if draft.folders[index].name == name {
+        return Ok(false);
+    }
+    draft.folders[index].name = name.to_owned();
+    Ok(true)
+}
+
+/// Remove only the identified folder and move its members to Unfiled.
+pub fn delete_folder(draft: &mut MkMacroDocument, folder_id: u64) -> bool {
+    let Some(index) = draft
+        .folders
+        .iter()
+        .position(|folder| folder.id == folder_id)
+    else {
+        return false;
+    };
+    for item in &mut draft.macros {
+        if item.folder_id == Some(folder_id) {
+            item.folder_id = None;
+        }
+    }
+    draft.folders.remove(index);
+    true
+}
+
+pub fn create_macro_in_folder(draft: &mut MkMacroDocument, folder_id: Option<u64>) -> Option<u64> {
+    if folder_id.is_some_and(|id| id == 0 || !draft.folders.iter().any(|folder| folder.id == id)) {
+        return None;
+    }
+    draft.macros.push(super::MkMacro {
+        signature: Default::default(),
+        id: 0,
+        name: "New Macro".into(),
+        description: String::new(),
+        enabled: true,
+        hotkey: None,
+        hotkey_scope: Default::default(),
+        folder_id,
+        playback: Default::default(),
+        steps: Vec::new(),
+    });
+    super::repair_ids(draft);
+    draft.macros.last().map(|item| item.id)
+}
+
 pub const MOUSE_WHEEL_DELTA: i32 = 120;
 pub const MAX_MOUSE_SCROLL_NOTCHES: u32 = i32::MAX as u32 / MOUSE_WHEEL_DELTA as u32;
 

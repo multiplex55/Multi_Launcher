@@ -48,7 +48,7 @@ use crate::gui::utility_host::{
 };
 use crate::gui::utility_window_geometry::NativeViewportIdentity;
 use crate::mkmacro::{
-    DiagnosticSeverity, MkHotkeyScope, MkMacro, MkMacroDocument, MkMacroFolder, MkMacroStore,
+    DiagnosticSeverity, MkHotkeyScope, MkMacro, MkMacroDocument, MkMacroStore,
     MkWindowMatcher, NormalizationConfig, repair_ids, validate_document,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -269,24 +269,9 @@ fn should_resume_annotation_owned(
     pause_owned && state == Some(crate::mkmacro::RecorderRuntimeState::Paused)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FolderNameError {
-    Empty,
-    Duplicate(String),
-    MissingFolder(u64),
-}
-
-impl std::fmt::Display for FolderNameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => write!(f, "A macro folder name cannot be empty."),
-            Self::Duplicate(name) => write!(f, "A macro folder named \"{name}\" already exists."),
-            Self::MissingFolder(_) => write!(f, "This macro folder no longer exists."),
-        }
-    }
-}
-
-impl std::error::Error for FolderNameError {}
+pub use crate::mkmacro::editor_mutation::FolderNameError;
+#[cfg(test)]
+use crate::mkmacro::MkMacroFolder;
 
 /// Immutable launcher data made available to macro authoring.  This is a
 /// snapshot: authoring a macro can never edit the launcher's action list.
@@ -10967,21 +10952,7 @@ impl MkMacroDialog {
     }
 
     pub fn create_folder(&mut self) -> u64 {
-        let names: HashSet<_> = self
-            .draft
-            .folders
-            .iter()
-            .map(|folder| folder.name.to_lowercase())
-            .collect();
-        let mut name = "New Folder".to_owned();
-        let mut suffix = 2;
-        while names.contains(&name.to_lowercase()) {
-            name = format!("New Folder {suffix}");
-            suffix += 1;
-        }
-        self.draft.folders.push(MkMacroFolder { id: 0, name });
-        repair_ids(&mut self.draft);
-        let id = self.draft.folders.last().unwrap().id;
+        let id = crate::mkmacro::editor_mutation::create_folder(&mut self.draft);
         self.mark_dirty();
         id
     }
@@ -11044,25 +11015,12 @@ impl MkMacroDialog {
         folder_id: u64,
         proposed_name: &str,
     ) -> Result<bool, FolderNameError> {
-        let index = self
-            .draft
-            .folders
-            .iter()
-            .position(|folder| folder.id == folder_id)
-            .ok_or(FolderNameError::MissingFolder(folder_id))?;
-        let name = proposed_name.trim();
-        if name.is_empty() {
-            return Err(FolderNameError::Empty);
-        }
-        let normalized = name.to_lowercase();
-        if let Some(conflict) = self.draft.folders.iter().find(|folder| {
-            folder.id != folder_id && folder.name.trim().to_lowercase() == normalized
-        }) {
-            return Err(FolderNameError::Duplicate(conflict.name.clone()));
-        }
-        let changed = self.draft.folders[index].name != name;
+        let changed = crate::mkmacro::editor_mutation::rename_folder(
+            &mut self.draft,
+            folder_id,
+            proposed_name,
+        )?;
         if changed {
-            self.draft.folders[index].name = name.to_owned();
             self.mark_dirty();
         }
         self.cancel_folder_rename();
@@ -11104,20 +11062,9 @@ impl MkMacroDialog {
     /// Remove only the folder organization, preserving macros and editor selection.
     /// Missing folders (including stale confirmations) are a no-op.
     pub fn delete_folder(&mut self, folder_id: u64) -> bool {
-        let Some(index) = self
-            .draft
-            .folders
-            .iter()
-            .position(|folder| folder.id == folder_id)
-        else {
+        if !crate::mkmacro::editor_mutation::delete_folder(&mut self.draft, folder_id) {
             return false;
-        };
-        for m in &mut self.draft.macros {
-            if m.folder_id == Some(folder_id) {
-                m.folder_id = None;
-            }
         }
-        self.draft.folders.remove(index);
         self.collapsed_folders.remove(&folder_id);
         if self.pending_folder_rename == Some(folder_id) {
             self.cancel_folder_rename();
@@ -11772,25 +11719,11 @@ impl MkMacroDialog {
     }
     /// Create and select a macro, rejecting invalid destinations before changing the draft.
     pub fn create_macro_in_folder(&mut self, folder_id: Option<u64>) -> bool {
-        if folder_id
-            .is_some_and(|id| id == 0 || !self.draft.folders.iter().any(|folder| folder.id == id))
-        {
+        let Some(id) = crate::mkmacro::editor_mutation::create_macro_in_folder(&mut self.draft, folder_id)
+        else {
             return false;
-        }
-        self.draft.macros.push(MkMacro {
-            signature: Default::default(),
-            id: 0,
-            name: "New Macro".into(),
-            description: String::new(),
-            enabled: true,
-            hotkey: None,
-            hotkey_scope: Default::default(),
-            folder_id,
-            playback: Default::default(),
-            steps: vec![],
-        });
-        repair_ids(&mut self.draft);
-        self.set_selected_macro(self.draft.macros.last().map(|m| m.id));
+        };
+        self.set_selected_macro(Some(id));
         self.selection.clear();
         self.mark_dirty();
         true

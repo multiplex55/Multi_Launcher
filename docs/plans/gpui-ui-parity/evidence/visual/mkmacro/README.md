@@ -164,3 +164,29 @@ The saved IDs were 55, 53 and 54 in that order. The separate macro and witness a
 Artifact `7B63F2F942B6A992FC55E3E3F22AA3363AD97C30CCFAD4687C949BAEF89279C6` opened the matched three-Delay fixture. The row context menu offered Duplicate, Move Up, Move Down and Delete. Duplicate selected the new Middle delay copy. Pop Out carried the selection, and native Alt+Up moved it without another click in the table. Dock retained the copy and its table keyboard focus. Exact context Delete removed First delay. Save and cold reopen matched stock IDs 55, 53 and 54 and the exact stock file hash. [Context menu](gpui/step-row-context.jpg) · [Native selection after Move Up](gpui/step-row-copy-native.jpg) · [Final draft](gpui/step-row-final-draft.jpg)
 
 Table Enter opened the bookmarked Witness delay’s exact 1,200 ms editor and comment. A separate invalid Repeat draft received Delete in its text field, while all three rows remained. Explicit Discard left the saved file unchanged. Both frontends exited 0, and no step was run. [Repeat focus](gpui/step-row-numeric-focus.jpg)
+
+## Stock macro folder lifecycle
+
+The matched stock fixture appended **New Folder** to the saved sidebar groups. Its context menu offered New Macro Here, Rename Folder and Delete Folder. Rename opened a prefilled inline field and refused a case-insensitive duplicate. The valid name **Release staging Ω** applied in place. [Context menu](egui/folder-context.jpg) · [Rename](egui/folder-rename.jpg) · [Duplicate refusal](egui/folder-rename-refusal.jpg)
+
+Deleting the populated **Destination fixture folder** reported one member and explicitly described moving members to Unfiled. Cancel kept the folder and its selected member. Confirm moved that exact member to Unfiled while preserving both macros. Save retained folder IDs 61, 63 and 64 in order at SHA-256 `C494B25688E8A81674A3E10762A474F184748F1721224718C481049C6A0DD048`. The disposable process exited 0. [Confirmation](egui/folder-delete-confirm.jpg) · [Moved member](egui/folder-deleted-members-unfiled.jpg)
+
+## GPUI macro folder lifecycle
+
+Artifact `DBD125685DC0FF825DD72C258E05014A5A951104323B9BF150E566FCFABC6D01` replayed the same folder creation, duplicate-name refusal, Unicode rename and exact one-member deletion. Cancel retained the original assignment. Confirm moved the selected member to Unfiled. Save wrote the exact stock bytes, and cold reopen showed the renamed folder and both unfiled macros. [Context menu](gpui/folder-context.jpg) · [Rename](gpui/folder-rename.jpg) · [Duplicate refusal](gpui/folder-rename-refusal.jpg) · [Confirmation](gpui/folder-delete-confirm.jpg) · [Moved member](gpui/folder-deleted-members-unfiled.jpg)
+
+A separate temporary rename transferred its exact text through native Pop Out and Dock. Cancel preserved the saved bytes. Both frontends exited 0. [Native rename](gpui/folder-rename-native.jpg)
+
+New Macro Here selected a fresh draft in **Release staging Ω**. Collapsing the folder hid its row, and filtering by the draft name exposed it again. Discard kept the saved file exact.
+
+## Stock Mouse Move authoring
+
+The stock 1516 × 937 fixture opened Mouse Move in the retained Action Editor with Screen X/Y 0 and Instant selected. Smooth exposed a 250 ms default duration. Active Window retained the ordinary signed coordinate controls. The matched draft saved Active Window X −25 and Y 60 with Smooth 300 ms at SHA-256 `38C85AD57DAA278CE141D6637CAE5CC78320736A651CC1928132246B172F0E13`. The fixture exited 0 without executing the step or opening a capture control. [Instant](egui/mouse-move-default.jpg) · [Default Smooth](egui/mouse-move-smooth.jpg) · [Saved draft](egui/mouse-move-active-smooth.jpg)
+
+## GPUI Mouse Move authoring
+
+The matched GPUI fixture showed the stock Screen, X/Y 0, Instant and 250 ms Smooth defaults. Active Window accepted X −25 and Y 60. Pop Out retained the selected last two digits of the 350 ms draft. Direct typing replaced them to produce 310. Dock retained a new selection, and direct typing produced 300 without another field click. Apply returned to the catalog and manager Save produced the exact stock bytes. [Instant](gpui/mouse-move-default.jpg) · [Default Smooth](gpui/mouse-move-smooth.jpg) · [Native draft](gpui/mouse-move-native-draft.jpg) · [Docked draft](gpui/mouse-move-active-smooth.jpg)
+
+Applying Smooth with zero duration kept the child editor open. Cancel preserved the saved file. Cold reopen showed the exact Active Window and Smooth 300 ms row, and both frontends exited 0. This replay used the same candidate as the folder lifecycle. [Cold row](gpui/mouse-move-cold.jpg)
+
+Corrected GPUI artifact `61A99EC8FCDE92D6750CF939F6CA8EA7B9C0EFE3F9692B7A5C532B02405E89A9` matched the stock mode toggle on the saved 300 ms step. Instant hid duration, and selecting Smooth again seeded 250 ms. Cancel left the saved 300 ms step byte-identical and both fixtures exited 0. [Stock reset](egui/mouse-move-smooth-reset.jpg) · [GPUI reset](gpui/mouse-move-smooth-reset.jpg)
