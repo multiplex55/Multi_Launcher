@@ -12,3 +12,7 @@ G10 owns `zip-extractor`. The built-in `zip_extractor` plugin matches `zip` and 
 | ZIP-06 | Collect owner-bound pickers for the archive, extraction destination, files, folder and save path. Rehost preserves current applicable drafts, while mode/host revisions fence stale picker and write decisions. On close, request cancellation and drain retained work through the app owner. |
 
 `G10-EGUI-ZIP-HANDOFF-PREVIEW` records native Downloads Triage handoff, read-only preview and the empty Create gate. No archive write occurred. Use `zip_extractor_command_opens_panel_without_starting_archive_io`, `extract_picker_cancel_and_stale_results_preserve_drafts`, `zip_host_preview_confirm_survives_moves_and_rejects_discarded_actions`, `session_preview_keeps_held_handles_and_has_no_effect_before_confirmation` and the scoped creation tests. GPUI, actual output operations and remaining native interaction evidence are pending.
+
+## Matched Windows reference
+
+Stock native picker and read-only preview showed both Deflated entries and the explicit acknowledgement gate. Create showed a staged 14-byte member with editable archive path and disabled Create ZIP. GPUI Search with the ZIP plugin enabled exposed no command. Route and retain the shared Extract session first, and then reuse CreationSession for Create. [Visual evidence](../evidence/visual/zip-extractor/README.md)

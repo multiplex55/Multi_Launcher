@@ -436,3 +436,7 @@ Checked member Open/Reveal, stale-file rejection and stock compatibility passed.
 ### Resume at P2.04 ZIP Extract and Create
 
 Duplicate Finder's compact roots are visible and removable alongside completed results. Native Copy Paths still needs an isolated clipboard. Start P2.04 with stock Extract and Create captures and a current GPUI Search probe, using `target/zip-parity-fixture/sample.zip` (Deflated `alpha.txt` and `nested/beta.txt`) and `create-source.txt`. Disposable `zip-extractor-egui` and `zip-extractor-gpui` profiles have the plugin enabled and both Paste Sequence shortcuts unset. First verify read-only open and preview. Preserve the shared writer's preview and confirmation authority. [ZIP criteria](gui/zip-extractor.md)
+
+### Resume at ZIP Extract session and Search route
+
+The stock Extract and Create captures are available. Current GPUI has no ZIP result. Start with the narrow archive-session API boundary and exact installed `zip` Search action. Build the retained Extract shell and real read-only catalog/preview against the same two-entry fixture before enabling any writes. Preserve the original preview token, explicit acknowledgement, no-overwrite and native window requirements. Then complete Create through the existing creation session. [Checkpoint](CHECKPOINTS.md#g10-p204-zip-stock-reference-and-gpui-probe) · [Captures](evidence/visual/zip-extractor/README.md)

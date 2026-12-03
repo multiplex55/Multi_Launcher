@@ -3548,3 +3548,7 @@ Next ensure the roots list remains visible or scrollable at the narrowed complet
 ## G10 P2.03 Duplicate Finder compact roots
 
 The bounded root and diagnostics regions retain their own heights inside the scrollable body, keeping roots visible alongside a completed report. Parent implemented and verified the focused correction. Weekly allowance measurement unavailable. Isolated native Copy Paths remains tracked. Proceed to P2.04 ZIP Extract and Create with the prepared synthetic archive and matched disposable profiles. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-compact-roots)
+
+## G10 P2.04 ZIP stock reference and GPUI probe
+
+Parent captured stock idle Extract, populated catalog, read-only Preview, idle Create, and populated Create draft. The current GPUI launcher lacks the provider route. Weekly allowance measurement unavailable. First source batch should expose a narrow Windows archive-session facade across the library/binary boundary, reuse the session that already owns catalog, exact plan and preview token, then connect the exact `zip` provider and a retained Extract presentation. Preserve the existing writer and explicit confirmation checks. Create uses its separate existing CreationSession and remains in the subsequent batch. [Validation](VALIDATION_LOG.md#g10-p204-zip-stock-reference-and-gpui-probe)
