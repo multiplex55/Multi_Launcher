@@ -1116,8 +1116,34 @@ impl HostedUtility for super::file_lock::FileLockView {
     fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
     fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
     fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) { if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); } }
-    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) { root.remember_host_presentation(Self::KEY, mode, cx); }
-    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) { if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(file_lock::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_file_lock_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(file_lock::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.file_lock_view.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
+            && root.sync_file_lock_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(file_lock::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_file_lock_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(file_lock::FLOATING_KEY);
+    }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
     fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
     fn open(&self) -> bool { self.open }

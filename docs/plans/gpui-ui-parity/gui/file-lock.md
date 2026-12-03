@@ -21,3 +21,5 @@ Use `file_lock_ui_file_search_prefill_requires_a_retained_result_menu_action`, `
 ## Owned Windows comparison
 
 Both frontends inspected the exact disposable holder. GPUI preserved the selected holder across native rehosting, but the File Search source covered the attached Inspect control after prefill. Stock uses a compact floating frame. The next change must make the GPUI Inspector reachable without closing File Search and preserve native retention. [Evidence](../evidence/visual/file-lock/README.md)
+
+The attached Inspector now floats above File Search and keeps its own geometry. Owned Windows replay verified prefill, explicit inspection, retained report and selection through native transitions, checked executable reveal and a fresh empty result after release. The long process button still truncates the executable path at default size. Stock presents those fields on separate lines. [Validation](../VALIDATION_LOG.md#g10-p202-file-lock-floating-workspace)

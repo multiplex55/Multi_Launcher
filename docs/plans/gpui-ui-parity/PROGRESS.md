@@ -412,3 +412,7 @@ Folder Size native Explorer reveal selected the exact synthetic file. Native Cop
 ### Resume at File Lock attached window parity
 
 Stock and GPUI matched the owned holder PID and creation time. GPUI retains the selected report through Pop Out and Dock, but File Search covers the inline Inspector after prefill. Move the attached Inspector into the shared floating workspace and verify Inspect is reachable with the source window still open. Preserve stock-like toolbar grouping and report hierarchy, and keep native checked reveal and isolated Copy verification open. [Checkpoint](CHECKPOINTS.md#g10-p202-file-lock-baseline-and-prefill-obstruction) · [Visual evidence](evidence/visual/file-lock/README.md)
+
+### Resume at File Lock structured report parity
+
+File Lock now opens above File Search and the attached inspection works with the source left open. Completed report selection, Pop Out/Dock, native checked Reveal and an empty report after release were verified. Next restore the stock process hierarchy with separately readable PID, start time and executable details, then cover pointer move/resize, refresh of an already displayed report after release, keyboard selection and isolated snapshot Copy. [Checkpoint](CHECKPOINTS.md#g10-p202-file-lock-floating-workspace)

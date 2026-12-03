@@ -1,5 +1,7 @@
 //! Retained, read-only File Lock Inspector.
 mod actions;
+mod floating;
+pub(super) use floating::{DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame};
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::file_lock::{FileLockSession, FileLockSessionStatus};
@@ -91,6 +93,7 @@ pub(super) struct FileLockView {
     copy_focus: FocusHandle,
     reveal_focus: FocusHandle,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
     pub(super) choose_focus: FocusHandle,
     rows_scroll: ScrollHandle,
     message: Option<String>,
@@ -124,13 +127,13 @@ impl FileLockView {
             owner, mount, popout: false, rehosting: false, staging: false, presentation_error: None, geometry_error: None, session, wake, selected_file: None, submitted: None, selected: None, picker: false,
             picker_attempt: 0, permit: None, action_lease: None, action_pending: false, action_blur: None, action_activation: None, action_escape_waiting: false,
             copy_focus: cx.focus_handle(), reveal_focus: cx.focus_handle(),
-            focus: cx.focus_handle(), choose_focus: cx.focus_handle(), rows_scroll: ScrollHandle::new(), message: None }
+            focus: cx.focus_handle(), resize_focus: cx.focus_handle(), choose_focus: cx.focus_handle(), rows_scroll: ScrollHandle::new(), message: None }
     }
     pub(super) fn host_close_blocked(&self) -> bool { self.picker || self.rehosting || self.action_pending }
     pub(super) fn is_mounted_in(&self, id: WindowId, popout: bool) -> bool { self.open && (!self.staging || popout) && self.popout == popout && self.mount.is_current() && self.host.window_id() == id }
     pub(super) fn replace_mount(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, cx: &mut Context<Self>) {
         self.mount = self.owner.attach(); self.host = host; self.native = native;
-        self.focus = cx.focus_handle(); self.choose_focus = cx.focus_handle();
+        self.focus = cx.focus_handle(); self.resize_focus = cx.focus_handle(); self.choose_focus = cx.focus_handle();
         self.copy_focus = cx.focus_handle(); self.reveal_focus = cx.focus_handle();
     }
     pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,7 +159,8 @@ impl FileLockView {
         cx.notify();
     }
     pub(super) fn busy(&self) -> bool { self.picker || self.action_pending || self.session.view().is_busy() }
-    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool { self.open && self.focus.contains_focused(window, cx) }
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool { self.open && (self.focus.contains_focused(window, cx)
+        || (!self.popout && self.resize_focus.is_focused(window))) }
     pub(super) fn shutdown(&mut self) {
         if let Some(lease) = &self.action_lease { lease.store(false, Ordering::Release); }
         self.owner.retire(); self.picker_attempt = self.picker_attempt.wrapping_add(1);
@@ -177,12 +181,19 @@ impl FileLockView {
         if self.picker || self.action_pending { self.message = Some(WAIT.into()); cx.notify(); return; }
         if !self.current(window, cx) { return; }
         if self.popout { let _ = self.root.update(cx, |root, cx| root.drain_file_lock_geometry(cx, true)); self.shutdown(); window.remove_window(); return; }
-        let owns = self.owns_focus(window, cx); let focus = self.focus.clone();
+        let owns = self.owns_focus(window, cx);
+        let focus = self.focus.clone();
+        let resize_focus = self.resize_focus.clone();
         let root = self.root.clone(); let owner = cx.entity_id(); let native = self.native;
         let revision = self.visibility.request_revision.load(Ordering::Acquire);
         self.shutdown();
-        if owns { window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
-            let valid = root.file_lock_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+        window.defer(cx, move |window, app| { let _ = root.update(app, |root, cx| {
+            let retired = root.file_lock_view.as_ref().is_some_and(|view| view.entity_id() == owner && !view.read(cx).open);
+            if retired {
+                root.floating_workspace.unmount(FLOATING_KEY);
+                panel_stack::retire(&mut root.panel_stack, Panel::FileLockDialog);
+            }
+            let valid = owns && retired
                 && root.root_window.is_some_and(|host| host.window_id() == window.window_handle().window_id())
                 && native.is_some_and(|native| root.native_window == Some(native)
                     && current_foreground_identity() == Some(native.identity)
@@ -190,10 +201,10 @@ impl FileLockView {
                 && window.is_window_active() && !window.has_active_dialog(cx)
                 && root.action_sheet.is_none() && root.context_favorite_popup.is_none()
                 && !context_stack_has_primary(&window.context_stack(), "PopupMenu")
-                && window.focused(cx).is_none_or(|current| focus.contains(&current, window));
-            if valid { root.query.focus_handle(cx).focus(window, cx); root.root_scroll.scroll_to_top_of_item(ROOT_SCROLL_SEARCH_ITEM); }
+                && window.focused(cx).is_none_or(|current| focus.contains(&current, window) || current == resize_focus);
+            if valid { root.focus_focused_floating_window(window, cx); }
             cx.notify();
-        }); }); }
+        }); });
         cx.notify();
     }
     pub(super) fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>, held: bool) -> bool {
@@ -295,13 +306,12 @@ impl Render for FileLockView {
             .capture_key_up(cx.listener(|view, event: &gpui_kit::KeyUpEvent, _, _| {
                 if event.keystroke.key == "escape" { view.action_escape_waiting = false; }
             })).flex().flex_col().gap_2().w_full().p_3()
-            .child(Label::new("File Lock Inspector"))
-            .child(Button::new("file-lock-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.action_pending)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.current(window, cx) { view.request_rehost(target, cx); }
-                })))
-            .child(Label::new(self.selected_file.as_ref().map_or_else(|| "No file selected".into(), |path| path.display().to_string())))
-            .child(div().flex().flex_wrap().gap_2()
+            .when(self.popout, |panel| panel.child(Label::new("File Lock Inspector")))
+            .child(div().flex().flex_wrap().items_center().gap_2()
+                .child(Button::new("file-lock-rehost").label(if self.popout { "Dock" } else { "Pop Out" }).disabled(self.picker || self.rehosting || self.action_pending)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if rehost_mount.is_current() && rehost_mount.matches(&view.mount) && view.current(window, cx) { view.request_rehost(target, cx); }
+                    })))
                 .child(Button::new("file-lock-choose").label("Choose file").tab_stop(true).track_focus(&self.choose_focus).disabled(self.picker || self.action_pending)
                     .on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                         if mount.is_current() && mount.matches(&view.mount) && view.picker_attempt == picker_attempt { view.choose(window, cx); }
@@ -323,9 +333,12 @@ impl Render for FileLockView {
                             view.selected = None; cx.notify();
                         }
                     }) }))
-                .child(Button::new("file-lock-close").label("Close").on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
+                .when(self.popout, |toolbar| toolbar.child(Button::new("file-lock-close").label("Close").on_click({ let mount = mount.clone(); cx.listener(move |view, _, window, cx| {
                     if mount.is_current() && mount.matches(&view.mount) { view.close(window, cx); }
-                }) })));
+                }) }))));
+        if let Some(path) = &self.selected_file {
+            panel = panel.child(Label::new(format!("Selected file: {}", path.display())));
+        }
         if let Some(error) = self.presentation_error.as_ref().or(self.geometry_error.as_ref()) { panel = panel.child(Label::new(error.clone())); }
         if let Some(message) = &self.message { panel = panel.child(Label::new(message.clone())); }
         panel = panel.child(Label::new(if !submitted {
@@ -426,9 +439,9 @@ impl RootWindow {
             let mount = view.update(cx, |view, _| { view.rehosting = true; view.staging = fresh; view.mount.clone() });
             self.start_inherited_file_lock_rehost(mount, origin, permit, cx);
         } else if let HandoffTarget::FileLock(path) = &origin.target {
-            view.update(cx, |view, cx| { view.prefill(path.clone(), cx); view.focus_host(window, cx); });
+            view.update(cx, |view, cx| { view.prefill(path.clone(), cx); });
             source.update(cx, |view, cx| view.clear_file_lock_error(&origin.receipt, cx));
-            self.reveal_file_lock(window, cx); cx.notify();
+            self.raise_file_lock_workspace(window, cx); cx.notify();
         }
     }
     pub(super) fn open_file_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,8 +453,7 @@ impl RootWindow {
         if let Some(existing) = &self.file_lock_view {
             if existing.read(cx).rehosting { return; }
             if existing.read(cx).open {
-                existing.update(cx, |view, cx| { view.choose_focus.focus(window, cx); cx.notify(); });
-                self.reveal_file_lock(window, cx); cx.notify(); return;
+                self.raise_file_lock_workspace(window, cx); cx.notify(); return;
             }
             if existing.read(cx).busy() { self.launcher_search_error = Some(WAIT.into()); cx.notify(); return; }
         }
@@ -449,8 +461,8 @@ impl RootWindow {
         let root = cx.entity().downgrade(); let native = self.native_window;
         let visibility = self.root_visibility.clone(); let admission = self.restart_admission.clone();
         let view = cx.new(|cx| FileLockView::new(window, cx, root, native, visibility, admission));
-        view.update(cx, |view, cx| { view.selected_file = retained_path; view.choose_focus.focus(window, cx); });
-        self.file_lock_view = Some(view.clone()); self.query_history.reset(); self.reveal_file_lock(window, cx);
+        view.update(cx, |view, _| { view.selected_file = retained_path; });
+        self.file_lock_view = Some(view.clone()); self.query_history.reset(); self.raise_file_lock_workspace(window, cx);
         let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("file-lock").ok().is_some_and(|key|
             self.utility_presentations.preference(key).unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
                 == multi_launcher::settings::RememberedPresentation::Popout);
@@ -506,13 +518,6 @@ impl RootWindow {
                     && current_foreground_identity() == Some(native.identity) && !window.has_active_dialog(cx) { view.focus_host(window, cx); cx.notify(); }
             }); }
         }).detach();
-    }
-    pub(super) fn reveal_file_lock(&self, window: &Window, cx: &App) {
-        let id = window.window_handle().window_id();
-        let history = self.clipboard_history.as_ref().is_some_and(|view| view.read(cx).is_mounted_in(id, false));
-        let fill = self.snippet_fill.as_ref().is_some_and(|view| view.read(cx).open);
-        self.root_scroll.scroll_to_top_of_item(self.clipboard_scroll_item(id, cx)
-            + usize::from(history) + usize::from(fill));
     }
 }
 
