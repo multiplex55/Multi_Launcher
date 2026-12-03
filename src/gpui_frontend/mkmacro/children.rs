@@ -60,8 +60,11 @@ impl Receipt {
 
 struct Editor {
     payload: action_draft::Payload,
+    payload_field_count: usize,
     fields: Vec<Entity<InputState>>,
     text: Option<Entity<TextareaState>>,
+    comment: Entity<TextareaState>,
+    settings: action_draft::StepSettings,
     error: Option<String>,
 }
 
@@ -94,13 +97,14 @@ pub(in crate::gpui_frontend) struct Pane {
 #[derive(Clone, Copy)]
 enum FieldFocus {
     Input(usize),
-    Text,
+    ActionText,
+    Comment,
 }
 
 enum Action {
     Open(action_draft::Kind),
     Close,
-    Apply(MkAction, step_fields::Common),
+    Apply(MkAction, step_fields::Common, action_draft::StepSettings),
 }
 
 impl Pane {
@@ -171,10 +175,13 @@ impl Pane {
         receipt: Receipt,
         payload: action_draft::Payload,
         common: step_fields::Common,
+        settings: action_draft::StepSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut pane = Self::new(manager, root, receipt, window, cx);
+        let payload_values = payload.values();
+        let payload_field_count = payload_values.len();
         let text = if let action_draft::Payload::Text(original) = &payload {
             Some(cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -184,10 +191,18 @@ impl Pane {
         } else {
             None
         };
-        let fields: Vec<_> = payload
-            .values()
+        let comment = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .default_value(settings.metadata.comment.clone())
+        });
+        let fields: Vec<_> = payload_values
             .into_iter()
-            .chain([common.repeat.to_string(), common.delay.to_string()])
+            .chain([
+                settings.metadata.label.clone(),
+                common.repeat.to_string(),
+                common.delay.to_string(),
+            ])
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
             .collect();
         if matches!(
@@ -198,8 +213,11 @@ impl Pane {
         }
         pane.editor = Some(Editor {
             payload,
+            payload_field_count,
             fields,
             text,
+            comment,
+            settings,
             error: None,
         });
         pane.observe_click_matcher(window, cx);
@@ -300,6 +318,191 @@ impl Pane {
             .into_any_element()
     }
 
+    #[inline(never)]
+    fn annotations_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use multi_launcher::mkmacro::MkStepAccent;
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let label_index = editor.payload_field_count;
+        let bookmarked = editor.settings.metadata.bookmarked;
+        let owner = cx.weak_entity();
+        let theme = cx.theme();
+        let bookmark_indicator = CheckboxIndicator::new()
+            .checked(bookmarked)
+            .size(px(16.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(theme.input)
+            .when(bookmarked, |square| {
+                square.bg(theme.accent).text_color(theme.accent_foreground)
+            })
+            .items_center()
+            .justify_center()
+            .child(if bookmarked { "✓" } else { "" });
+        let mut section = div()
+            .id("mkmacro-step-annotations")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new("Annotations").id("mkmacro-annotations-heading"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Label").id("mkmacro-step-label-label"))
+                    .child(
+                        div().flex_1().min_w(px(100.)).child(
+                            Input::new(&editor.fields[label_index])
+                                .aria_label("Label")
+                                .disabled(!enabled),
+                        ),
+                    )
+                    .child(
+                        Checkbox::new("mkmacro-step-bookmark")
+                            .checked(bookmarked)
+                            .disabled(!enabled)
+                            .accessibility_label("Bookmark")
+                            .on_change(move |state, _, _, app| {
+                                let _ = owner.update(app, |pane, cx| {
+                                    if pane.interactive(cx)
+                                        && let Some(editor) = pane.editor.as_mut()
+                                        && editor.settings.metadata.bookmarked == bookmarked
+                                    {
+                                        editor.settings.metadata.bookmarked =
+                                            state == CheckboxState::Checked;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(bookmark_indicator)
+                                    .child("Bookmark"),
+                            ),
+                    ),
+            )
+            .child(Label::new("Comment").id("mkmacro-step-comment-label"))
+            .child(
+                div()
+                    .id("mkmacro-step-comment-field")
+                    .w_full()
+                    .min_h(px(72.))
+                    .child(
+                        Textarea::new(&editor.comment)
+                            .aria_label("Comment")
+                            .disabled(!enabled),
+                    ),
+            )
+            .child(Label::new("Accent").id("mkmacro-step-accent-label"));
+        let accents = [
+            ("Default", MkStepAccent::Default),
+            ("Red", MkStepAccent::Red),
+            ("Orange", MkStepAccent::Orange),
+            ("Yellow", MkStepAccent::Yellow),
+            ("Green", MkStepAccent::Green),
+            ("Blue", MkStepAccent::Blue),
+            ("Purple", MkStepAccent::Purple),
+            ("Gray", MkStepAccent::Gray),
+        ];
+        section = section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(
+                    accents
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (label, accent))| {
+                            Button::new(("mkmacro-step-accent", index))
+                                .label(label)
+                                .xsmall()
+                                .selected(editor.settings.metadata.accent == accent)
+                                .disabled(!enabled)
+                                .tab_stop(enabled)
+                                .on_click(cx.listener(move |pane, _, _, cx| {
+                                    if !pane.interactive(cx) {
+                                        return;
+                                    }
+                                    if let Some(editor) = pane.editor.as_mut() {
+                                        editor.settings.metadata.accent = accent;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                ),
+        );
+        section.into_any_element()
+    }
+
+    #[inline(never)]
+    fn on_error_fields(&self, cx: &mut Context<Self>) -> AnyElement {
+        use action_draft::ErrorChoice;
+        use multi_launcher::mkmacro::MkErrorPolicy;
+        let Some(editor) = &self.editor else {
+            return Empty.into_any_element();
+        };
+        let enabled = self.interactive(cx);
+        let current = editor.settings.on_error.clone();
+        let current_retry = match &current {
+            MkErrorPolicy::Retry(retry) => Some(retry.clone()),
+            MkErrorPolicy::Stop | MkErrorPolicy::Continue => None,
+        };
+        let choices = [
+            ("Stop", ErrorChoice::Stop),
+            ("Continue", ErrorChoice::Continue),
+            ("Retry", ErrorChoice::Retry),
+        ];
+        let mut section = div()
+            .id("mkmacro-step-on-error")
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(Label::new("On error").id("mkmacro-on-error-label"));
+        for (index, (label, choice)) in choices.into_iter().enumerate() {
+            let selected = match (&current, choice) {
+                (MkErrorPolicy::Stop, ErrorChoice::Stop)
+                | (MkErrorPolicy::Continue, ErrorChoice::Continue)
+                | (MkErrorPolicy::Retry(_), ErrorChoice::Retry) => true,
+                _ => false,
+            };
+            section = section.child(
+                Button::new(("mkmacro-on-error-choice", index))
+                    .label(label)
+                    .xsmall()
+                    .selected(selected)
+                    .disabled(!enabled)
+                    .tab_stop(enabled)
+                    .on_click(cx.listener(move |pane, _, _, cx| {
+                        if !pane.interactive(cx) {
+                            return;
+                        }
+                        if let Some(editor) = pane.editor.as_mut() {
+                            editor.settings.select_error_policy(choice);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if let Some(retry) = current_retry {
+            section = section.child(
+                Label::new(format!(
+                    "{} attempts · {} ms delay",
+                    retry.attempts, retry.delay_ms
+                ))
+                .id("mkmacro-on-error-retry-details"),
+            );
+        }
+        section.into_any_element()
+    }
+
     fn title(&self) -> &'static str {
         if self.editor.is_some() {
             "Action Editor"
@@ -357,8 +560,8 @@ impl Pane {
                 }
                 match action {
                     Action::Open(kind) => manager.begin_action(None, kind, window, cx),
-                    Action::Apply(payload, common) => {
-                        manager.apply_action(receipt, payload, common, cx)
+                    Action::Apply(payload, common, settings) => {
+                        manager.apply_action(receipt, payload, common, settings, cx)
                     }
                     Action::Close => manager.dismiss_child(cx),
                 }
@@ -393,32 +596,43 @@ impl Pane {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(delay) = self.editor.as_mut() else {
+        let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        let values = delay
+        let values = editor
             .fields
             .iter()
             .map(|field| field.read(cx).value())
             .collect::<Vec<_>>();
-        let common = values.len() - 2;
-        let action = if let Some(text) = &delay.text {
-            delay.payload.compose_text(text.read(cx).value().as_str())
+        let label_index = editor.payload_field_count;
+        let repeat_index = label_index + 1;
+        let action = if let Some(text) = &editor.text {
+            editor.payload.compose_text(text.read(cx).value().as_str())
         } else {
-            let payload_values = values[..common]
+            let payload_values = values[..editor.payload_field_count]
                 .iter()
                 .map(|value| value.as_str())
                 .collect::<Vec<_>>();
-            delay.payload.compose(payload_values)
+            editor.payload.compose(payload_values)
         };
         let result = action.and_then(|payload| {
-            step_fields::Common::parse(values[common].as_str(), values[common + 1].as_str())
-                .map(|common| (payload, common))
+            step_fields::Common::parse(
+                values[repeat_index].as_str(),
+                values[repeat_index + 1].as_str(),
+            )
+            .map(|common| {
+                let mut settings = editor.settings.clone();
+                settings.metadata.label = values[label_index].to_string();
+                settings.metadata.comment = editor.comment.read(cx).value().to_string();
+                (payload, common, settings)
+            })
         });
         match result {
-            Ok((payload, common)) => self.deliver(Action::Apply(payload, common), window, cx),
+            Ok((payload, common, settings)) => {
+                self.deliver(Action::Apply(payload, common, settings), window, cx)
+            }
             Err(error) => {
-                delay.error = Some(error.into());
+                editor.error = Some(error.into());
                 cx.notify();
             }
         }
@@ -1091,6 +1305,11 @@ impl Pane {
         };
         let common = delay.fields.len() - 2;
         fields
+            .id("mkmacro-action-editor-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(self.annotations_fields(cx))
             .child(Label::new("Step settings").id("mkmacro-step-settings-label"))
             .child(
                 div()
@@ -1101,6 +1320,7 @@ impl Pane {
                     .child(field(common, "Repeat"))
                     .child(field(common + 1, "Delay after (ms)")),
             )
+            .child(self.on_error_fields(cx))
             .children(
                 delay
                     .error

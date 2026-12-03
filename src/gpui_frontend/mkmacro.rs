@@ -675,11 +675,15 @@ impl Manager {
             return;
         };
         let macro_id = item.id;
-        let (payload, common) = if let Some(id) = step {
+        let (payload, common, settings) = if let Some(id) = step {
             let Some(step) = item.steps.iter().find(|step| step.id == id) else {
                 return;
             };
-            (step.action.clone(), step_fields::Common::read(step))
+            (
+                step.action.clone(),
+                step_fields::Common::read(step),
+                action_draft::StepSettings::from_step(step),
+            )
         } else {
             (
                 action.default_action(),
@@ -687,6 +691,7 @@ impl Manager {
                     repeat: 1,
                     delay: 0,
                 },
+                action_draft::StepSettings::default(),
             )
         };
         let Some(payload) = action_draft::Payload::from_action(payload) else {
@@ -703,10 +708,9 @@ impl Manager {
         };
         let owner = cx.weak_entity();
         let root = self.root.clone();
-        self.action_editor =
-            Some(cx.new(|cx| {
-                children::Pane::editor(owner, root, receipt, payload, common, window, cx)
-            }));
+        self.action_editor = Some(cx.new(|cx| {
+            children::Pane::editor(owner, root, receipt, payload, common, settings, window, cx)
+        }));
         self.child = phase;
         if let Some(pane) = self.action_editor.as_ref().map(Entity::downgrade) {
             window.defer(cx, move |window, app| {
@@ -724,6 +728,7 @@ impl Manager {
         preview: children::Receipt,
         payload: MkAction,
         common: step_fields::Common,
+        settings: action_draft::StepSettings,
         cx: &mut Context<Self>,
     ) {
         let Child::Editor { step, .. } = preview.origin else {
@@ -741,8 +746,9 @@ impl Manager {
             };
             step.action = payload;
             common.apply(step);
+            settings.apply(step);
         } else {
-            item.steps.push(MkStep {
+            let mut new_step = MkStep {
                 id: 0,
                 enabled: true,
                 breakpoint: false,
@@ -751,7 +757,9 @@ impl Manager {
                 on_error: Default::default(),
                 metadata: Default::default(),
                 action: payload,
-            });
+            };
+            settings.apply(&mut new_step);
+            item.steps.push(new_step);
             repair_ids(&mut self.draft);
         }
         self.dismiss_child(cx);
@@ -1274,6 +1282,27 @@ impl Manager {
                 Some(StepState::Failed) => "Failed",
                 _ => "",
             };
+            let mut indicators = Vec::with_capacity(3);
+            if step.metadata.accent != multi_launcher::mkmacro::MkStepAccent::Default {
+                indicators.push(format!("● {:?}", step.metadata.accent));
+            }
+            if step.metadata.bookmarked {
+                indicators.push("★".to_owned());
+            }
+            if !step.metadata.comment.is_empty() {
+                indicators.push("≡".to_owned());
+            }
+            let annotations = if indicators.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", indicators.join(" "))
+            };
+            let label = if step.metadata.label.is_empty() {
+                String::new()
+            } else {
+                format!("{} — ", step.metadata.label)
+            };
+            let text = format!("{annotations}{label}{text}");
             let row = self.step_row(item.id, step, index, kind, text, status, locked, cx);
             let id = step.id;
             area = area.child(div().flex().items_center().gap_2().child(row).children(
@@ -1578,17 +1607,20 @@ impl Manager {
                 cx,
                 |view, window, cx| view.open_catalog(window, cx),
             ))
-            .child(self.button(
-                "mkmacro-run",
-                "Run",
-                scoped
-                    || self.selected().is_none_or(|item| !item.enabled)
-                    || self.baseline.is_none()
-                    || active.is_some()
-                    || !self.rows_valid(cx),
-                cx,
-                |view, window, cx| view.start_run(window, cx),
-            ).track_focus(&self.run_focus))
+            .child(
+                self.button(
+                    "mkmacro-run",
+                    "Run",
+                    scoped
+                        || self.selected().is_none_or(|item| !item.enabled)
+                        || self.baseline.is_none()
+                        || active.is_some()
+                        || !self.rows_valid(cx),
+                    cx,
+                    |view, window, cx| view.start_run(window, cx),
+                )
+                .track_focus(&self.run_focus),
+            )
             .child(self.stop_button(active, cx))
             .into_any_element()
     }

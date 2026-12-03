@@ -105,7 +105,8 @@ pub(super) struct Transfer {
     prepared: Option<(
         utility_mount::MountReceipt,
         Vec<(Entity<InputState>, Entity<InputState>, InputTransferReceipt)>,
-        Option<(
+        Vec<(
+            TextareaRole,
             Entity<TextareaState>,
             Entity<TextareaState>,
             TextareaTransferReceipt,
@@ -113,9 +114,29 @@ pub(super) struct Transfer {
     )>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextareaRole {
+    ActionText,
+    Comment,
+}
+
 impl Pane {
     fn text(&self) -> Option<&Entity<TextareaState>> {
         self.editor.as_ref()?.text.as_ref()
+    }
+    fn comment(&self) -> Option<&Entity<TextareaState>> {
+        Some(&self.editor.as_ref()?.comment)
+    }
+    fn textareas(&self) -> Vec<(TextareaRole, Entity<TextareaState>)> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let mut textareas = Vec::with_capacity(2);
+        if let Some(text) = &editor.text {
+            textareas.push((TextareaRole::ActionText, text.clone()));
+        }
+        textareas.push((TextareaRole::Comment, editor.comment.clone()));
+        textareas
     }
     pub(in crate::gpui_frontend) fn receipt(&self) -> utility_mount::MountReceipt {
         self.mount.clone()
@@ -228,25 +249,35 @@ impl Pane {
                 .map_err(|_| "Could not prepare macro companion input.".to_owned())?;
             fields.push((field, target, receipt));
         }
-        let text = if let Some(field) = self.text().cloned() {
+        let mut textareas = Vec::new();
+        for (role, field) in self.textareas() {
             let value = field.read(cx).value();
             let target = cx.new(|cx| {
+                let rows = if role == TextareaRole::Comment { 3 } else { 8 };
                 TextareaState::new(window, cx)
-                    .auto_grow(8, 10)
+                    .auto_grow(rows, 10)
                     .default_value(value)
             });
             let receipt = field
                 .read(cx)
                 .preflight_transfer_to(target.read(cx))
-                .map_err(|_| "Could not prepare the macro text for transfer.".to_owned())?;
-            Some((field, target, receipt))
-        } else {
-            None
-        };
+                .map_err(|_| {
+                    match role {
+                        TextareaRole::ActionText => {
+                            "Could not prepare the macro text for transfer."
+                        }
+                        TextareaRole::Comment => {
+                            "Could not prepare the macro comment for transfer."
+                        }
+                    }
+                    .to_owned()
+                })?;
+            textareas.push((role, field, target, receipt));
+        }
         let Some(transfer) = self.transfer.as_mut() else {
             return Err("The macro companion move was retired.".into());
         };
-        transfer.prepared = Some((destination.clone(), fields, text));
+        transfer.prepared = Some((destination.clone(), fields, textareas));
         Ok(())
     }
 
@@ -261,7 +292,7 @@ impl Pane {
         if !self.replaces_current(ticket, source, destination, window) {
             return Err("The macro companion destination changed.".into());
         }
-        let (prepared_for, fields, text) = self
+        let (prepared_for, fields, textareas) = self
             .transfer
             .as_mut()
             .and_then(|t| t.prepared.take())
@@ -287,19 +318,34 @@ impl Pane {
                 .map_err(|_| "The macro companion input changed.".to_owned())?;
             checked.push((field, target, receipt));
         }
-        let checked_text = match (self.text(), text) {
-            (None, None) => None,
-            (Some(active), Some((source, target, receipt)))
-                if active.entity_id() == source.entity_id() =>
-            {
-                let receipt = source
-                    .read(cx)
-                    .validate_transfer_to(target.read(cx), receipt)
-                    .map_err(|_| "The macro text changed before the move.".to_owned())?;
-                Some((source, target, receipt))
-            }
-            _ => return Err("The macro text field changed before the move.".into()),
-        };
+        let current_textareas = self.textareas();
+        if textareas.len() != current_textareas.len()
+            || textareas.iter().zip(&current_textareas).any(
+                |((role, source, _, _), (current_role, active))| {
+                    role != current_role || source.entity_id() != active.entity_id()
+                },
+            )
+            || (self.editor.is_some()
+                && !textareas
+                    .iter()
+                    .any(|(role, _, _, _)| *role == TextareaRole::Comment))
+        {
+            return Err("The macro textareas changed before the move.".into());
+        }
+        let mut checked_textareas = Vec::with_capacity(textareas.len());
+        for (role, source, target, receipt) in textareas {
+            let receipt = source
+                .read(cx)
+                .validate_transfer_to(target.read(cx), receipt)
+                .map_err(|_| {
+                    match role {
+                        TextareaRole::ActionText => "The macro text changed before the move.",
+                        TextareaRole::Comment => "The macro comment changed before the move.",
+                    }
+                    .to_owned()
+                })?;
+            checked_textareas.push((role, source, target, receipt));
+        }
         let mut adopted = Vec::new();
         for (field, target, receipt) in checked {
             field
@@ -311,21 +357,33 @@ impl Pane {
                 .map_err(|_| "Could not transfer macro companion input.".to_owned())?;
             adopted.push(target);
         }
-        let adopted_text = if let Some((source, target, receipt)) = checked_text {
+        let mut adopted_text = None;
+        let mut adopted_comment = None;
+        for (role, source, target, receipt) in checked_textareas {
             source
                 .update(cx, |source, cx| {
                     target.update(cx, |target, cx| {
                         target.apply_prevalidated_transfer_from(source, receipt, cx)
                     })
                 })
-                .map_err(|_| "Could not transfer the macro text.".to_owned())?;
-            Some(target)
-        } else {
-            None
-        };
+                .map_err(|_| {
+                    match role {
+                        TextareaRole::ActionText => "Could not transfer the macro text.",
+                        TextareaRole::Comment => "Could not transfer the macro comment.",
+                    }
+                    .to_owned()
+                })?;
+            match role {
+                TextareaRole::ActionText => adopted_text = Some(target),
+                TextareaRole::Comment => adopted_comment = Some(target),
+            }
+        }
         if let Some(delay) = self.editor.as_mut() {
             delay.fields = adopted;
             delay.text = adopted_text;
+            if let Some(comment) = adopted_comment {
+                delay.comment = comment;
+            }
             if matches!(
                 &delay.payload,
                 action_draft::Payload::Key { .. } | action_draft::Payload::Hotkey { .. }
@@ -404,7 +462,8 @@ impl Pane {
             return;
         }
         let focus = match self.focus_field.take() {
-            Some(FieldFocus::Text) => self.text().map(|field| field.focus_handle(cx).clone()),
+            Some(FieldFocus::ActionText) => self.text().map(|field| field.focus_handle(cx).clone()),
+            Some(FieldFocus::Comment) => self.comment().map(|field| field.focus_handle(cx).clone()),
             Some(FieldFocus::Input(index)) => self
                 .inputs()
                 .get(index)
@@ -454,7 +513,14 @@ impl Pane {
             .text()
             .is_some_and(|field| field.focus_handle(cx).is_focused(window))
         {
-            self.focus_field = Some(FieldFocus::Text);
+            self.focus_field = Some(FieldFocus::ActionText);
+            return;
+        }
+        if self
+            .comment()
+            .is_some_and(|field| field.focus_handle(cx).is_focused(window))
+        {
+            self.focus_field = Some(FieldFocus::Comment);
             return;
         }
         if let Some(index) = self

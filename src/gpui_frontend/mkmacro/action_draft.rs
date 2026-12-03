@@ -1,10 +1,60 @@
 use super::*;
 use multi_launcher::mkmacro::{
-    MkCoordinateTarget, MkKey, MkMouseButton, MkMousePayload, MkMouseScrollAxis, MkPoint,
-    MkTextMode, MkTextPayload, MkWindowMatcher,
+    MkCoordinateTarget, MkErrorPolicy, MkKey, MkMouseButton, MkMousePayload, MkMouseScrollAxis,
+    MkPoint, MkRetry, MkStep, MkStepMetadata, MkTextMode, MkTextPayload, MkWindowMatcher,
     keyboard::{display_name, key_inventory, key_validation_error},
     validate_window_matcher,
 };
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StepSettings {
+    pub metadata: MkStepMetadata,
+    pub on_error: MkErrorPolicy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ErrorChoice {
+    Stop,
+    Continue,
+    Retry,
+}
+
+impl StepSettings {
+    pub fn from_step(step: &MkStep) -> Self {
+        Self {
+            metadata: step.metadata.clone(),
+            on_error: step.on_error.clone(),
+        }
+    }
+
+    pub fn apply(&self, step: &mut MkStep) {
+        step.metadata = self.metadata.clone();
+        step.on_error = self.on_error.clone();
+    }
+
+    pub fn select_error_policy(&mut self, choice: ErrorChoice) {
+        self.on_error = match choice {
+            ErrorChoice::Stop => MkErrorPolicy::Stop,
+            ErrorChoice::Continue => MkErrorPolicy::Continue,
+            ErrorChoice::Retry if matches!(&self.on_error, MkErrorPolicy::Retry(_)) => {
+                self.on_error.clone()
+            }
+            ErrorChoice::Retry => MkErrorPolicy::Retry(MkRetry {
+                attempts: 3,
+                delay_ms: 100,
+            }),
+        };
+    }
+}
+
+impl Default for StepSettings {
+    fn default() -> Self {
+        Self {
+            metadata: MkStepMetadata::default(),
+            on_error: MkErrorPolicy::Stop,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -464,9 +514,11 @@ pub(super) fn matching_keys(query: &str) -> Vec<(usize, MkKey, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Kind, MkAction, MkKey, MkTextMode, MkTextPayload, Payload, append_hotkey_key,
+        ErrorChoice, Kind, MkAction, MkDelayPayload, MkErrorPolicy, MkKey, MkRetry, MkStep,
+        MkStepMetadata, MkTextMode, MkTextPayload, Payload, StepSettings, append_hotkey_key,
         matching_keys, raw_key, toggle_hotkey_key,
     };
+    use multi_launcher::mkmacro::MkStepAccent;
 
     #[test]
     fn mkmacro_mouse_click_round_trips_ordinary_targets_and_all_mouse_buttons() {
@@ -774,5 +826,69 @@ mod tests {
         );
         assert!(default_draft.compose(["0", "", ""]).is_err());
         assert!(default_draft.compose(["17895698", "", ""]).is_err());
+    }
+
+    #[test]
+    fn mkmacro_step_settings_apply_exact_annotations_and_preserve_custom_retry() {
+        let mut delay = MkDelayPayload::default();
+        delay.fixed_ms = 750;
+        let custom_retry = MkErrorPolicy::Retry(MkRetry {
+            attempts: 9,
+            delay_ms: 675,
+        });
+        let mut step = MkStep {
+            id: 74,
+            enabled: false,
+            breakpoint: true,
+            repeat: 6,
+            delay_after_ms: 850,
+            on_error: custom_retry.clone(),
+            metadata: MkStepMetadata {
+                label: "Old label".into(),
+                comment: "Old comment".into(),
+                accent: MkStepAccent::Blue,
+                bookmarked: false,
+            },
+            action: MkAction::Delay(delay.clone()),
+        };
+        let mut settings = StepSettings::from_step(&step);
+        settings.metadata = MkStepMetadata {
+            label: "Wait for fixture".into(),
+            comment: "First line\nSecond line".into(),
+            accent: MkStepAccent::Blue,
+            bookmarked: true,
+        };
+        settings.select_error_policy(ErrorChoice::Retry);
+        settings.apply(&mut step);
+
+        assert_eq!(step.metadata.label, "Wait for fixture");
+        assert_eq!(step.metadata.comment, "First line\nSecond line");
+        assert_eq!(step.metadata.accent, MkStepAccent::Blue);
+        assert!(step.metadata.bookmarked);
+        assert_eq!(step.on_error, custom_retry);
+        assert_eq!(
+            (
+                step.id,
+                step.enabled,
+                step.breakpoint,
+                step.repeat,
+                step.delay_after_ms
+            ),
+            (74, false, true, 6, 850)
+        );
+        assert_eq!(step.action, MkAction::Delay(delay));
+
+        settings.select_error_policy(ErrorChoice::Continue);
+        settings.select_error_policy(ErrorChoice::Retry);
+        assert_eq!(
+            settings.on_error,
+            MkErrorPolicy::Retry(MkRetry {
+                attempts: 3,
+                delay_ms: 100,
+            })
+        );
+        let mut new_settings = StepSettings::default();
+        new_settings.select_error_policy(ErrorChoice::Retry);
+        assert_eq!(new_settings.on_error, settings.on_error);
     }
 }
