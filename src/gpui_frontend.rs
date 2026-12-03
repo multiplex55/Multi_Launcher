@@ -11881,7 +11881,9 @@ impl RootWindow {
                         mode, destination, markup, invocation, operation, window, cx,
                     )
                 } else {
-                    let result = self.capture_screenshot_editor(mode, destination, markup, window, cx);
+                    let result = self.capture_immediate_screenshot(
+                        mode, destination, markup, invocation, window, cx,
+                    );
                     drop(operation);
                     result
                 };

@@ -350,3 +350,7 @@ Immediate and delayed Region → Editor routes now share Windows Snipping Tool a
 ### Resume after Screenshot destination delivery
 
 Stock Screenshot destinations and editor-disabled delivery are implemented. Next, reuse the delayed/Region successful-delivery history path for immediate Window and Desktop and verify that canceled or failed output skips history. Immediate Window and Desktop currently deliver without appending history. Then advance P1.14 Image Crop with the stocked file picker, exact source-space crop and checked save workflow. Keep the isolated clipboard, protected capture, viewport and native file-open checks open until verified. [Checkpoint](CHECKPOINTS.md#g18-p113-screenshot-clipboard-and-file-destinations) · [Image Crop criteria](gui/image-crop-editor.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+### Resume at P1.14 Image Crop
+
+Screenshot delivery history now shares one success path. The native Window refusal skipped history. Successful native history still depends on a protected capture grant. Advance P1.14 with the stock `crop image` and `crop file` route. Reuse the existing crop source, RGBA slicing and encode/write ownership. Verify actual picker delivery, a source-space selection, and Save As or exact overwrite confirmation. The separate Screenshot crop route should converge on the same retained canvas through the admitted capture owner. [Screenshot checkpoint](CHECKPOINTS.md#g18-p113-screenshot-delivery-history) · [Image Crop criteria](gui/image-crop-editor.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)

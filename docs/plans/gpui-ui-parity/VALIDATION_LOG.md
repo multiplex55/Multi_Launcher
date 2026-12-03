@@ -1396,3 +1396,9 @@ The owned Windows fixture used candidate SHA-256 `4AECD99F661EB2927B15E40EEBAD9E
 Locked single-job `fast-dev` Nextest run `eb546e79-1185-4594-bd9a-11ed2f3b3be0` passed all 36 tests across the library, launcher and `screenshot_cancel`, with 10056 skipped. Compilation took 12m 30s and tests took 4.368s. Exact RGBA, copy-before-save, copy failure skipping save, and save-before-open passed with synthetic sinks. Typed routing and provider results covered all stock destinations and timing choices. Existing capture grants, stale results, cancellation, and explicit Copy cases passed. `git diff --check` passed.
 
 Owned GPUI candidate `CEA20FABD246BB0F6C0DBDB0C874D4182DD85740A68C9E7412B3DF72928368DE` exposed all three clipboard labels immediately and at 3, 5 and 10 seconds. The fixture exited 0 with no PNG or history entry. The replay inspected Search only. Real clipboard output and file fallback through the Windows file association remain unverified. [Search replay](evidence/visual/screenshot/README.md#gpui-screenshot-clipboard-destinations)
+
+## G18 P1.13 Screenshot delivery history
+
+Locked single-job `fast-dev` Nextest run `ead4932b-bdb1-4663-8f35-ec33a0885f10` passed eight focused routing, cancellation and Copy tests across the launcher and `screenshot_cancel` target. Compilation took 1m 28s and tests took 0.943s. Source review confirmed both immediate and asynchronous completion enter the same delivery-to-history sequence, with history after successful output. `git diff --check` passed.
+
+Owned GPUI candidate `748E9B8A0EF01B5B284CC100D028ADF808B3081EDAFAB64D6DEC725AC1FE8B24` refused the exact immediate Window action because a foreign window covered the target. The fixture exited 0 with no PNG or history file. Successful native history publication remains open with the protected capture gates.

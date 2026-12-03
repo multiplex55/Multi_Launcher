@@ -1358,11 +1358,12 @@ fn bgra_for_render_image(rgba: &image::RgbaImage) -> Option<image_025::RgbaImage
 }
 
 impl RootWindow {
-    pub(super) fn capture_screenshot_editor(
+    pub(super) fn capture_immediate_screenshot(
         &mut self,
         mode: multi_launcher::commands::ScreenshotMode,
         destination: multi_launcher::commands::ScreenshotDestination,
         markup: multi_launcher::commands::ScreenshotMarkup,
+        invocation: multi_launcher::commands::CommandInvocation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1391,6 +1392,7 @@ impl RootWindow {
 
         #[cfg(windows)]
         {
+            let history_query = self.screenshot_history_query(&invocation, cx);
             let captured = match mode {
                 multi_launcher::commands::ScreenshotMode::Window => {
                     // The service repeats this identity check at the
@@ -1417,7 +1419,9 @@ impl RootWindow {
             }
             .map_err(|error| error.to_string())?;
 
-            self.deliver_screenshot_capture(captured, destination, markup, cx)
+            self.deliver_screenshot_capture(
+                captured, destination, markup, invocation, history_query, cx,
+            )
         }
     }
 
@@ -1428,16 +1432,29 @@ impl RootWindow {
         Ok(())
     }
 
+    pub(super) fn screenshot_history_query(
+        &self,
+        invocation: &multi_launcher::commands::CommandInvocation,
+        cx: &Context<Self>,
+    ) -> String {
+        invocation
+            .query_override
+            .clone()
+            .unwrap_or_else(|| self.query.read(cx).value().to_string())
+    }
+
     pub(super) fn deliver_screenshot_capture(
         &mut self,
         captured: image::RgbaImage,
         destination: multi_launcher::commands::ScreenshotDestination,
         markup: multi_launcher::commands::ScreenshotMarkup,
+        invocation: multi_launcher::commands::CommandInvocation,
+        history_query: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.ensure_screenshot_settings_reconciled()?;
         if self.screenshot_editor_enabled {
-            self.open_captured_screenshot_editor(captured, markup, cx)
+            self.open_captured_screenshot_editor(captured, markup, cx)?;
         } else {
             multi_launcher::plugins::screenshot::deliver_without_editor(
                 captured,
@@ -1445,8 +1462,19 @@ impl RootWindow {
                 self.screenshot_save_file,
                 || self.screenshot_output_dir.clone(),
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
         }
+        multi_launcher::history::append_history(
+            multi_launcher::history::HistoryEntry {
+                query_lc: String::new(),
+                query: history_query,
+                action: invocation.original_action,
+                source: Some(invocation.source.label().to_owned()),
+                timestamp: 0,
+            },
+            self.screenshot_history_limit,
+        )
+        .map_err(|error| format!("Screenshot delivered, but its history could not be saved: {error}"))
     }
 
     pub(super) fn open_captured_screenshot_editor(

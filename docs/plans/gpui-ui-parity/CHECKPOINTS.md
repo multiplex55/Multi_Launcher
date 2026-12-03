@@ -3458,3 +3458,7 @@ Immediate and delayed Region now reach the retained Editor with the requested Re
 ### G18 P1.13 Screenshot clipboard and file destinations
 
 Immediate and delayed Window, Desktop and Region clipboard rows retain their typed destination through capture. Both frontends share raw delivery when the editor is disabled. Clipboard output precedes the optional file and regular output saves then opens the PNG. The enabled editor waits for explicit Copy or Save. The orchestrator implemented this cross-frontend batch with no build rework or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-clipboard-and-file-destinations)
+
+### G18 P1.13 Screenshot delivery history
+
+Immediate Window and Desktop now use the same successful-delivery history path as Region and delayed capture. History uses the query captured at admission, original action and activation source. Acquisition refusal, cancellation, stale requests and failed delivery return before history. The orchestrator completed the frontend batch without build rework or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-delivery-history)

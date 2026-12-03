@@ -324,10 +324,7 @@ impl RootWindow {
         {
             return Err("Activate the owned launcher window before capturing a screenshot".into());
         }
-        let history_query = invocation
-            .query_override
-            .clone()
-            .unwrap_or_else(|| self.query.read(cx).value().to_string());
+        let history_query = self.screenshot_history_query(&invocation, cx);
         let now = Instant::now();
         let delayed = &mut self.screenshot_countdown;
         delayed
@@ -443,21 +440,14 @@ impl RootWindow {
             let Some(image) = completion.image else {
                 return Ok(());
             };
-            self.deliver_screenshot_capture(image, completion.destination, completion.markup, cx)?;
-            let query = completion.history_query;
-            multi_launcher::history::append_history(
-                multi_launcher::history::HistoryEntry {
-                    query_lc: String::new(),
-                    query,
-                    action: completion.invocation.original_action,
-                    source: Some(completion.invocation.source.label().to_owned()),
-                    timestamp: 0,
-                },
-                self.screenshot_history_limit,
+            self.deliver_screenshot_capture(
+                image,
+                completion.destination,
+                completion.markup,
+                completion.invocation,
+                completion.history_query,
+                cx,
             )
-            .map_err(|error| {
-                format!("Screenshot delivered, but its history could not be saved: {error}")
-            })
         });
         if let Err(error) = result {
             self.launcher_search_error = Some(error);
