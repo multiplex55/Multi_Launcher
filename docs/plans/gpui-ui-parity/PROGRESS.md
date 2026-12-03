@@ -494,4 +494,6 @@ The attached GPUI path loader now prepares a read-only Folder comparison on its 
 
 The visible selected Folder row now opens a checked Text or Binary child through the existing comparison loaders. The checked scan captures file identity and admission revalidates the ordered row sources before pushing the parent. Back restores the retained Folder presentation, including its filter, expansion and scroll handle.
 
-Continue with the remaining primary Folder view controls and the rules/rescan workflow. Keep watcher refresh, mutation previews, exports, persistence and native rehosting in G08. [G08](goals/G08-diff.md) · [Priorities](USER_PRIORITIES.md) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution strategy](EXECUTION_STRATEGY.md)
+The attached Folder view now has sortable path, status and size columns, a Folder Rules draft, and a transactional checked rescan. The shared scanner applies size and timestamp options, include/exclude rules and content policy. The default content mode retains the stock automatic refinement of metadata matches. The editor labels that behavior explicitly. Rule application publishes only to the original Folder view after a successful scan.
+
+Continue with the remaining primary Folder controls, live scan progress, and watcher reconciliation. Keep independently hosted rules, mutation previews, exports, persistence and native rehosting in G08. [G08](goals/G08-diff.md) · [Priorities](USER_PRIORITIES.md) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution strategy](EXECUTION_STRATEGY.md)

@@ -2147,6 +2147,7 @@ fn poll_folder_runtime(
 
     // A child editor can invalidate one row. Refresh it directly instead of
     // discarding the retained folder model or restarting both root scans.
+    let entry_policy = state.entry_policy();
     for relative in std::mem::take(&mut state.stale_paths) {
         if let Some(entry) = state
             .model
@@ -2171,12 +2172,8 @@ fn poll_folder_runtime(
                     Err(error) => side.error = Some(error.to_string()),
                 }
             }
-            entry.metadata_status = crate::diff::folder_compare::fast_status(
-                entry.left.as_ref(),
-                entry.right.as_ref(),
-                state.timestamp_tolerance,
-            );
-            entry.effective_status = entry.metadata_status;
+            (entry.metadata_status, entry.effective_status) =
+                entry_policy(entry.left.as_ref(), entry.right.as_ref());
             entry.content_checked = false;
             state.model.revision = state.model.revision.wrapping_add(1);
         }

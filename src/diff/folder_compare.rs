@@ -162,6 +162,16 @@ pub fn fast_status(
     r: Option<&EntrySide>,
     tolerance: Duration,
 ) -> FolderStatus {
+    metadata_status(l, r, tolerance, true, true)
+}
+
+pub(super) fn metadata_status(
+    l: Option<&EntrySide>,
+    r: Option<&EntrySide>,
+    tolerance: Duration,
+    compare_size: bool,
+    compare_timestamps: bool,
+) -> FolderStatus {
     let (l, r) = match (l, r) {
         (Some(l), Some(r)) => (l, r),
         (Some(_), None) => return FolderStatus::LeftOnly,
@@ -175,10 +185,14 @@ pub fn fast_status(
         (Some(l), Some(r)) => (l, r),
         _ => return FolderStatus::Unreadable,
     };
-    if lm.kind != rm.kind || lm.size != rm.size {
+    if lm.kind != rm.kind || (compare_size && lm.size != rm.size) {
         return FolderStatus::Different;
     }
-    match (lm.modified, rm.modified) {
+    match if compare_timestamps {
+        (lm.modified, rm.modified)
+    } else {
+        (None, None)
+    } {
         (Some(a), Some(b)) => {
             let d = a
                 .duration_since(b)
@@ -267,6 +281,20 @@ impl FolderModel {
         policy: PathKeyPolicy,
         tolerance: Duration,
     ) -> Result<(), String> {
+        self.upsert_with(relative, side, left, policy, |left, right| {
+            let status = fast_status(left, right, tolerance);
+            (status, status)
+        })
+    }
+
+    pub(super) fn upsert_with(
+        &mut self,
+        relative: &Path,
+        side: EntrySide,
+        left: bool,
+        policy: PathKeyPolicy,
+        status: impl FnOnce(Option<&EntrySide>, Option<&EntrySide>) -> (FolderStatus, FolderStatus),
+    ) -> Result<(), String> {
         let rel = normalized_relative(relative)?;
         let key = path_key(&rel, policy)?;
         let e = self.entries.entry(key).or_insert(FolderEntry {
@@ -282,8 +310,7 @@ impl FolderModel {
         } else {
             e.right = Some(side)
         };
-        e.metadata_status = fast_status(e.left.as_ref(), e.right.as_ref(), tolerance);
-        e.effective_status = e.metadata_status;
+        (e.metadata_status, e.effective_status) = status(e.left.as_ref(), e.right.as_ref());
         e.content_checked = false;
         self.revision += 1;
         Ok(())

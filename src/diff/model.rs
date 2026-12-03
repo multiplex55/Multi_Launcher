@@ -229,6 +229,45 @@ impl Default for FolderCompareState {
 }
 
 impl FolderCompareState {
+    pub fn prepare_rescan(&self, draft: FolderRulesDraft) -> Result<Self, String> {
+        let mut next = Self {
+            left_root: self.left_root.clone(),
+            right_root: self.right_root.clone(),
+            selected_paths: self.selected_paths.clone(),
+            primary_selection: self.primary_selection.clone(),
+            expanded_nodes: self.expanded_nodes.clone(),
+            scroll_anchor: self.scroll_anchor.clone(),
+            display_filter: self.display_filter.clone(),
+            path_filter: self.path_filter.clone(),
+            sort: self.sort.clone(),
+            column_widths: self.column_widths.clone(),
+            alignment_overrides: self.alignment_overrides.clone(),
+            draft_rules: draft,
+            ..Self::default()
+        };
+        next.apply_draft()?;
+        Ok(next)
+    }
+
+    pub(crate) fn entry_policy(&self) -> impl Fn(Option<&super::folder_compare::EntrySide>, Option<&super::folder_compare::EntrySide>) -> (super::folder_compare::FolderStatus, super::folder_compare::FolderStatus) + use<> {
+        use super::folder_compare::{EntryKind, FolderStatus, metadata_status};
+        let (tolerance, compare_size, compare_timestamps, mode) = (
+            self.timestamp_tolerance, self.compare_file_size, self.compare_modified_timestamps, self.content_comparison,
+        );
+        move |left, right| {
+        let status = metadata_status(
+            left, right, tolerance, compare_size, compare_timestamps,
+        );
+        let effective = match mode {
+            ContentComparisonMode::Metadata if status == FolderStatus::PendingContentComparison => FolderStatus::Identical,
+            ContentComparisonMode::Always if [left, right].into_iter().all(|side| side.is_some_and(|side| {
+                side.error.is_none() && side.metadata.as_ref().is_some_and(|meta| meta.kind == EntryKind::File)
+            })) => FolderStatus::PendingContentComparison,
+            _ => status,
+        };
+        (status, effective)
+        }
+    }
     pub fn apply_table_preferences(&mut self, settings: &DiffConfigV1) {
         self.sort = FolderSortState {
             column: settings.folder_sort.column,
@@ -557,6 +596,22 @@ impl DiffWorkspace {
         }
         Ok(self.push_child_view(prepared.view))
     }
+
+    pub fn adopt_folder_rescan(&mut self, view_id: u64, prepared: PreparedPaths) -> Result<(), String> {
+        let (DiffView::FolderCompare(current), DiffView::FolderCompare(refreshed)) =
+            (&self.current_view.view, prepared.view) else {
+                return Err("The Folder comparison is no longer open.".into());
+            };
+        if self.current_view.id != view_id
+            || (current.left_root.as_path(), current.right_root.as_path())
+                != (refreshed.left_root.as_path(), refreshed.right_root.as_path())
+        {
+            return Err("The Folder comparison changed before rescan completed.".into());
+        }
+        self.current_view.view = DiffView::FolderCompare(refreshed);
+        self.current_job_generation += 1;
+        Ok(())
+    }
     pub fn back(&mut self) -> bool {
         if let Some(previous) = self.navigation_stack.pop() {
             self.current_view = previous;
@@ -766,6 +821,11 @@ impl FolderChildSource {
 }
 
 impl PreparedPaths {
+    pub fn from_folder_rescan(state: FolderCompareState) -> Self {
+        let normalized = [state.left_root.clone(), state.right_root.clone()];
+        let visible = normalized.each_ref().map(|path| path.display().to_string());
+        Self { visible, normalized, view: DiffView::FolderCompare(Box::new(state)), files: None, child: None }
+    }
     pub fn resolve(
         visible: [String; 2], settings: &DiffConfigV1, token: &super::worker::CancellationToken,
     ) -> Result<Self, String> {

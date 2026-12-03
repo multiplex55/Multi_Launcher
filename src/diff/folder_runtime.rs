@@ -146,6 +146,7 @@ impl FolderOperationFeedback {
 
 pub struct FolderRuntime {
     checked_sources: bool,
+    use_text_rules: bool,
     pub left_scan: Option<ScanHandle>,
     pub right_scan: Option<ScanHandle>,
     pub generation: u64,
@@ -200,6 +201,7 @@ impl Default for FolderRuntime {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
             checked_sources: false,
+            use_text_rules: true,
             left_scan: None,
             right_scan: None,
             generation: 0,
@@ -275,6 +277,7 @@ impl FolderRuntime {
             self.prepare_rescan();
         }
         self.restart_prepared = false;
+        self.use_text_rules = state.use_text_compare_rules;
         self.left_root = Some(left);
         self.right_root = Some(right);
         state.left_scan_complete = false;
@@ -573,9 +576,10 @@ impl FolderRuntime {
             let tx = self.result_tx.clone();
             let token = self.refinement_cancel.clone();
             let checked_sources = self.checked_sources;
+            let use_text_rules = self.use_text_rules;
             std::thread::spawn(move || {
                 let activity = activity.map(FolderRefinementActivity::new);
-                let status = compare_job_cancellable(&job, &token, checked_sources);
+                let status = compare_job_cancellable(&job, &token, checked_sources, use_text_rules);
                 if let Some(activity) = activity {
                     activity.finish(status, token.is_cancelled());
                 }
@@ -677,13 +681,14 @@ pub(crate) fn process_scan_events(
             ScanEvent::ScanStarted { .. } => {}
             ScanEvent::EntriesDiscovered { entries, .. }
             | ScanEvent::EntriesUpdated { entries, .. } => {
+                let policy = state.entry_policy();
                 for item in entries {
-                    let _ = state.model.upsert(
+                    let _ = state.model.upsert_with(
                         &item.relative_path,
                         item.side,
                         left,
                         PathKeyPolicy::Platform,
-                        state.timestamp_tolerance,
+                        &policy,
                     );
                 }
             }
@@ -771,20 +776,21 @@ fn find_entry_mut<'a>(model: &'a mut FolderModel, path: &PathBuf) -> Option<&'a 
 
 #[cfg(test)]
 fn compare_job(job: &RefinementJob) -> FolderStatus {
-    compare_job_cancellable(job, &CancellationToken::default(), false)
+    compare_job_cancellable(job, &CancellationToken::default(), false, true)
 }
 
 fn compare_job_cancellable(
     job: &RefinementJob,
     token: &CancellationToken,
     checked_sources: bool,
+    use_text_rules: bool,
 ) -> FolderStatus {
     if job.left_identity.size > MAX_CONTENT_BYTES || job.right_identity.size > MAX_CONTENT_BYTES {
         return FolderStatus::Error;
     }
-    let load = |path: &PathBuf, identity: &EntryMetadata| {
+    let open = |path: &PathBuf, identity: &EntryMetadata| {
         use super::source::CheckedSource;
-        let mut source = if checked_sources {
+        let source = if checked_sources {
             CheckedSource::open_folder_entry(path)?
         } else {
             CheckedSource::open(path)?
@@ -792,10 +798,24 @@ fn compare_job_cancellable(
         if !source.matches_folder_metadata(identity) {
             return Err(io::Error::other("File changed since the folder scan"));
         }
+        Ok(source)
+    };
+    let load = |path: &PathBuf, identity: &EntryMetadata| {
+        let mut source = open(path, identity)?;
         let loaded = read_checked_text(&mut source, token)?;
         source.recheck()?;
         Ok((source, loaded))
     };
+    if !use_text_rules {
+        return match (|| {
+            let mut left = open(&job.left_path, &job.left_identity)?;
+            let mut right = open(&job.right_path, &job.right_identity)?;
+            checked_byte_status(&mut left, &mut right, token)
+        })() {
+            Ok(status) => status,
+            Err(error) => io_status(&error),
+        };
+    }
     match (
         load(&job.left_path, &job.left_identity),
         load(&job.right_path, &job.right_identity),
@@ -818,29 +838,33 @@ fn compare_job_cancellable(
                     Err(_) => FolderStatus::Error,
                 }
             }
-            (LoadedContent::Binary { .. }, LoadedContent::Binary { .. }) => match (|| {
-                if job.left_identity.size != job.right_identity.size {
-                    return Ok(false);
+            (LoadedContent::Binary { .. }, LoadedContent::Binary { .. }) => {
+                match checked_byte_status(&mut left, &mut right, token) {
+                    Ok(status) => status,
+                    Err(e) => io_status(&e),
                 }
-                left.file_mut().rewind()?;
-                right.file_mut().rewind()?;
-                let equal = super::worker::byte_equal_cancellable(
-                    left.file_mut(),
-                    right.file_mut(),
-                    token,
-                )?;
-                left.recheck()?;
-                right.recheck()?;
-                Ok(equal)
-            })() {
-                Ok(true) => FolderStatus::Identical,
-                Ok(false) => FolderStatus::Different,
-                Err(e) => io_status(&e),
-            },
+            }
             _ => FolderStatus::Different,
         },
         (Err(e), _) | (_, Err(e)) => io_status(&e),
     }
+}
+
+fn checked_byte_status(
+    left: &mut super::source::CheckedSource,
+    right: &mut super::source::CheckedSource,
+    token: &CancellationToken,
+) -> io::Result<FolderStatus> {
+    left.file_mut().rewind()?;
+    right.file_mut().rewind()?;
+    let equal = super::worker::byte_equal_cancellable(left.file_mut(), right.file_mut(), token)?;
+    left.recheck()?;
+    right.recheck()?;
+    Ok(if equal {
+        FolderStatus::Identical
+    } else {
+        FolderStatus::Different
+    })
 }
 
 fn io_status(error: &io::Error) -> FolderStatus {

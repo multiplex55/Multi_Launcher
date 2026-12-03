@@ -3592,3 +3592,7 @@ The coordinator connected checked background directory admission to the shared r
 ## G08 P2.05 GPUI Folder file drilldown
 
 Folder file rows open through the existing Text and Binary models with the ordered snapshot and absent-side semantics. Review found scan-time identity and hidden-selection gaps, which the final replay and focused tests address. Back restores the retained parent presentation. Continue with the remaining primary Folder controls and rules/rescan. [Tests and replay](VALIDATION_LOG.md#g08-gpui-checked-folder-file-drilldown) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 GPUI Folder Rules and rescan
+
+Folder rules control the shared scan and refinement policies. Review led to inline validation, protected pending drafts, and separate metadata and effective statuses. Windows replay initially overflowed the render stack. Separate Text and Folder rendering frames resolved the repro, and the final candidate verified invalid-input feedback, Escape, apply, plain rescan and sort retention. Independent Rules hosting and the remaining Folder controls remain open. [Tests and replay](VALIDATION_LOG.md#g08-gpui-folder-rules-and-rescan) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

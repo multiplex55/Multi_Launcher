@@ -1631,3 +1631,15 @@ December 3 Windows replay used source based on `2047e11af`, view blob `694e67313
 Quoted Folder Search opened the ordered roots. After expansion and filtering, switching to Right only hid the selected left file and disabled Compare selected file. Restoring Differences re-enabled it. The Text child showed `from left only` with the right side absent. Back restored the filtered parent and selection. The Binary child showed `00 2A FF 11` with the left side absent. Back restored the same filtered parent with the Binary row selected. The process exited 0 and all fixture hashes matched before and after. [Binary child](evidence/visual/diff-workbench/gpui/folder-binary-child.jpg) · [Restored Folder](evidence/visual/diff-workbench/gpui/folder-child-back.jpg)
 
 The branch verifies Windows child admission. Unix nonblocking entry open, offscreen scroll retention, native active cancellation, rules, watchers and full G08 acceptance remain open for runtime verification.
+
+## G08 GPUI Folder Rules and rescan
+
+Locked `fast-dev` launcher Nextest run `c2e7a580-6203-4111-9627-83fded5c01d7` passed three focused cases (929 skipped, compile 1m 28s, execution 1.332s). The new case rejects an invalid timestamp tolerance and a stale parent, checks exclusion rules, and verifies case-insensitive content equality alongside a preserved newer-file metadata status. The existing ordered Folder admission and checked child cases also passed.
+
+Two Windows candidates hit a stack overflow when displaying Folder results. Bare Diff opened. Isolating Text result rendering and splitting Folder filters, actions, and sorting into independent render functions resolved the reproduced overflow. December 3 replay then used source based on `445bdf3cd`, Rules blob `caaa719b45e6728c1aabef6d675453632dc8c932`, and view blob `9b979be3525832c21307524c7a24c42108c72f67`. The final locked `fast-dev` build took 1m 04s with SHA-256 `58EF0B56234B5890788D254DF5DA543461BDD78B18B25FFB3A727090F37FE362`.
+
+The disposable dark profile enabled Diff and disabled both Paste Sequence shortcuts. Search opened the two directories. Path sort reversed the displayed order. A negative tolerance disabled Apply and showed an inline error. Escape returned to the existing Folder comparison, and reopening restored the applied tolerance of 2 seconds. Applying `*.log` removed the log row and preserved descending sort. Reopening showed the applied exclusion, Cancel returned to the parent, and a plain Rescan kept the exclusion and sort. All four fixture hashes matched and the final candidate exited 0. [Rescan capture](evidence/visual/diff-workbench/gpui/folder-rules-rescan.jpg)
+
+Progressive scan counts, live cancellation under load, independently hosted Rules, and full G08 acceptance remain open.
+
+Post-replay Nextest run `d3c6f40f-e796-4dde-b78e-0c3027a02ff6` passed the same three cases on the final render-split source (929 skipped, compile 27.51s, execution 0.687s).

@@ -19,6 +19,8 @@ use std::ops::Range;
 
 #[path = "diff_folder.rs"]
 mod folder;
+#[path = "diff_folder_rules.rs"]
+mod folder_rules;
 
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -139,6 +141,7 @@ fn load_prepared(
 enum PathTarget {
     Draft([String; 2]),
     FolderRow(FolderChildSource),
+    FolderRescan(u64, Box<multi_launcher::diff::model::FolderCompareState>),
 }
 
 struct Comparison {
@@ -274,6 +277,88 @@ mod tests {
     }
 
     #[test]
+    fn folder_rescan_applies_rules_only_to_same_retained_view() {
+        use multi_launcher::diff::{
+            folder_compare::FolderStatus,
+            model::{ContentComparisonMode, FolderRulesDraft},
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        for root in [&left, &right] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("drop.log"), "drop").unwrap();
+        }
+        std::fs::write(left.join("keep.txt"), "ABC").unwrap();
+        std::fs::write(right.join("keep.txt"), "abc").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(right.join("keep.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        let settings = DiffConfigV1::default();
+        let token = CancellationToken::default();
+        let paths = [&left, &right].map(|p| p.to_string_lossy().into_owned());
+        let loaded = load_paths(paths, settings.clone(), &token).unwrap();
+        let mut workspace = DiffWorkspace::default();
+        let id = workspace.adopt_prepared_paths(loaded.prepared);
+        let super::DomainView::FolderCompare(state) = &workspace.current_view.view else {
+            panic!("expected a Folder comparison")
+        };
+        assert!(
+            state
+                .prepare_rescan(FolderRulesDraft {
+                    timestamp_tolerance_seconds: "-1".into(),
+                    ..FolderRulesDraft::default()
+                })
+                .is_err()
+        );
+        assert_eq!(state.model.entries.len(), 2);
+        let mut draft = FolderRulesDraft {
+            exclude_rules: "*.log".into(),
+            content_comparison: ContentComparisonMode::Always,
+            ..FolderRulesDraft::default()
+        };
+        draft.text_rules.case_sensitive = false;
+        let state = state.prepare_rescan(draft).unwrap();
+        let rescan = super::load_prepared(
+            super::PreparedPaths::from_folder_rescan(state),
+            settings,
+            &token,
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .adopt_folder_rescan(
+                    id + 1,
+                    super::PreparedPaths::from_folder_rescan(Default::default())
+                )
+                .is_err()
+        );
+        workspace.adopt_folder_rescan(id, rescan.prepared).unwrap();
+        assert_eq!(workspace.current_view.id, id);
+        let super::DomainView::FolderCompare(state) = &workspace.current_view.view else {
+            panic!("expected retained Folder comparison")
+        };
+        assert_eq!(state.model.entries.len(), 1);
+        assert_eq!(
+            state.model.entries.values().next().unwrap().metadata_status,
+            FolderStatus::LeftNewer
+        );
+        assert_eq!(
+            state
+                .model
+                .entries
+                .values()
+                .next()
+                .unwrap()
+                .effective_status,
+            FolderStatus::Identical
+        );
+    }
+
+    #[test]
     fn checked_folder_child_retains_parent_and_refuses_stale_rows() {
         use std::path::Path;
         let fixture = tempfile::tempdir().unwrap();
@@ -399,6 +484,7 @@ pub(super) struct DiffView {
     comparisons: HashMap<u64, Comparison>,
     pub(super) binary: HashMap<u64, BinaryPresentation>,
     folders: HashMap<u64, folder::FolderPresentation>,
+    folder_rules: Option<folder_rules::Editor>,
     error: Option<String>,
 }
 
@@ -419,7 +505,7 @@ impl DiffView {
                         .as_ref()
                         .is_some_and(|(target, _)| match target {
                             PathTarget::Draft(expected) => *expected != view.path_draft(cx),
-                            PathTarget::FolderRow(_) => true,
+                            PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
                         })
                 {
                     view.cancel_paths();
@@ -444,6 +530,7 @@ impl DiffView {
             comparisons: HashMap::new(),
             binary: HashMap::new(),
             folders: HashMap::new(),
+            folder_rules: None,
             error: None,
         }
     }
@@ -532,6 +619,7 @@ impl DiffView {
             return;
         };
         self.cancel_paths();
+        self.folder_rules = None;
         let compare = payload.right.is_some();
         for (input, path) in self
             .paths
@@ -589,6 +677,11 @@ impl DiffView {
                         PreparedPaths::resolve_folder_child(source, &worker_cancellation)?;
                     load_prepared(prepared, settings, &worker_cancellation)
                 }
+                PathTarget::FolderRescan(_, state) => load_prepared(
+                    PreparedPaths::from_folder_rescan(*state),
+                    settings,
+                    &worker_cancellation,
+                ),
             }
         });
         let owner = cx.weak_entity();
@@ -652,6 +745,20 @@ impl DiffView {
             return;
         }
         let (id, sources) = match target {
+            PathTarget::FolderRescan(id, _) => {
+                match self.workspace.adopt_folder_rescan(id, prepared) {
+                    Ok(()) => {
+                        if let LoadedComparison::Folder(rows) = comparison
+                            && let Some(presentation) = self.folders.get_mut(&id)
+                        {
+                            presentation.replace_rows(rows, &self.workspace.current_view.view);
+                        }
+                        self.folder_rules = None;
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+                return;
+            }
             PathTarget::Draft(sources) => {
                 self.comparisons.clear();
                 self.binary.clear();
@@ -684,6 +791,7 @@ impl DiffView {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_paths();
+        self.folder_rules = None;
         let retired = self.workspace.current_view.id;
         if !self.workspace.back() {
             return;
@@ -721,6 +829,11 @@ impl DiffView {
         {
             return Some(folder::render(self, presentation, state, id, cx));
         }
+        self.render_text_result(id, cx)
+    }
+
+    #[inline(never)]
+    fn render_text_result(&self, id: u64, cx: &Context<Self>) -> Option<AnyElement> {
         let comparison = self.comparisons.get(&id)?;
         let model = &comparison.model;
         if let Some(error) = &model.comparison_error {
@@ -857,6 +970,26 @@ fn cell(
 
 impl Render for DiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = if self.folder_rules.is_some() {
+            folder_rules::render(self, cx)
+        } else {
+            self.render_main(cx)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.0))
+            .p_2()
+            .track_focus(&self.focus)
+            .key_context("DiffPane")
+            .child(content)
+    }
+}
+
+impl DiffView {
+    #[inline(never)]
+    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
         let inputs = div().flex().gap_2().children(
             ["Left text draft", "Right text draft"]
                 .into_iter()
@@ -875,12 +1008,9 @@ impl Render for DiffView {
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
             .min_h(px(0.0))
             .gap_2()
-            .p_2()
-            .track_focus(&self.focus)
-            .key_context("DiffPane")
             .child(self.render_path_draft(cx))
             .child(inputs)
             .child(
@@ -908,6 +1038,7 @@ impl Render for DiffView {
                     .then(|| Label::new("Previous comparison is finishing.")),
             )
             .children(self.render_result(cx))
+            .into_any_element()
     }
 }
 
@@ -1033,6 +1164,7 @@ impl RootWindow {
             return false;
         };
         let mount = view.mount;
+        let editing_rules = view.folder_rules.is_some();
         if !view.owns_focus(window, cx)
             || !self.floating_workspace_mount_is_current(KEY, mount, cx)
             || window.has_active_dialog(cx)
@@ -1042,7 +1174,13 @@ impl RootWindow {
         }
         if !held {
             self.pane_escape_latched = true;
-            self.close_diff_view(mount, window, cx);
+            if editing_rules {
+                if let Some(view) = self.diff_view.as_ref() {
+                    view.update(cx, |view, cx| view.cancel_folder_rules(window, cx));
+                }
+            } else {
+                self.close_diff_view(mount, window, cx);
+            }
         }
         true
     }
