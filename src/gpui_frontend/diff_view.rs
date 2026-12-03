@@ -16,6 +16,9 @@ use multi_launcher::{
 };
 use std::ops::Range;
 
+#[path = "diff_folder.rs"]
+mod folder;
+
 pub(super) const KEY: FloatingWindowKey = FloatingWindowKey::Diff;
 pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 440.0,
@@ -83,6 +86,7 @@ enum LoadedComparison {
         lines: [Vec<Range<usize>>; 2],
     },
     Binary(Box<LoadedBinary>),
+    Folder(Vec<folder::Row>),
 }
 
 fn load_paths(
@@ -108,7 +112,11 @@ fn load_paths(
             LoadedComparison::Binary(Box::new(LoadedBinary::from_model(model, cancellation)?))
         }
         DomainView::FolderCompare(_) => {
-            return Err("This pair requires the Folder comparison view.".into());
+            prepared.load_folder(cancellation)?;
+            let DomainView::FolderCompare(state) = prepared.view() else {
+                return Err("Expected a Folder comparison.".into());
+            };
+            LoadedComparison::Folder(folder::project(state))
         }
         DomainView::Start => return Err("Choose two text files to compare.".into()),
     };
@@ -217,6 +225,40 @@ mod tests {
     }
 
     #[test]
+    fn checked_folder_paths_admit_only_complete_ordered_results() {
+        use multi_launcher::diff::folder_compare::FolderStatus;
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left source");
+        let right = fixture.path().join("right source");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("nested")).unwrap();
+        }
+        std::fs::write(left.join("nested/left.txt"), "left").unwrap();
+        std::fs::write(right.join("right.txt"), "right").unwrap();
+        let paths = [&left, &right].map(|p| p.to_string_lossy().into_owned());
+        let token = CancellationToken::default();
+        let loaded = load_paths(paths.clone(), DiffConfigV1::default(), &token).unwrap();
+        let super::DomainView::FolderCompare(state) = loaded.prepared.view() else {
+            panic!("expected an admitted folder comparison")
+        };
+        assert!(state.left_scan_complete && state.right_scan_complete);
+        assert!(state.model.entries.values().any(|entry| {
+            entry.relative_path.ends_with("left.txt")
+                && entry.effective_status == FolderStatus::LeftOnly
+        }));
+        assert!(state.model.entries.values().any(|entry| {
+            entry.relative_path.ends_with("right.txt")
+                && entry.effective_status == FolderStatus::RightOnly
+        }));
+        assert!(matches!(
+            loaded.comparison,
+            super::LoadedComparison::Folder(_)
+        ));
+        token.cancel();
+        assert!(load_paths(paths, DiffConfigV1::default(), &token).is_err());
+    }
+
+    #[test]
     fn diff_file_paths_load_exact_text_and_commit_only_on_success() {
         let directory = tempfile::tempdir().unwrap();
         let left = directory.path().join("left file.txt");
@@ -275,6 +317,7 @@ pub(super) struct DiffView {
     pending: Option<u64>,
     comparisons: HashMap<u64, Comparison>,
     pub(super) binary: HashMap<u64, BinaryPresentation>,
+    folders: HashMap<u64, folder::FolderPresentation>,
     error: Option<String>,
 }
 
@@ -316,6 +359,7 @@ impl DiffView {
             pending: None,
             comparisons: HashMap::new(),
             binary: HashMap::new(),
+            folders: HashMap::new(),
             error: None,
         }
     }
@@ -505,6 +549,7 @@ impl DiffView {
         let id = self.workspace.adopt_prepared_paths(prepared);
         self.comparisons.clear();
         self.binary.clear();
+        self.folders.clear();
         match comparison {
             LoadedComparison::Text { model, lines } => {
                 self.comparisons
@@ -513,6 +558,10 @@ impl DiffView {
             LoadedComparison::Binary(loaded) => {
                 self.binary
                     .insert(id, BinaryPresentation::new(*loaded, sources));
+            }
+            LoadedComparison::Folder(rows) => {
+                self.folders
+                    .insert(id, folder::FolderPresentation::new(rows));
             }
         }
     }
@@ -528,6 +577,7 @@ impl DiffView {
         }
         self.comparisons.remove(&retired);
         self.binary.remove(&retired);
+        self.folders.remove(&retired);
         let texts = self
             .comparisons
             .get(&self.workspace.current_view.id)
@@ -549,6 +599,11 @@ impl DiffView {
         }
         if let Some(binary) = self.binary.get(&id) {
             return Some(diff_binary::render(binary, id, cx));
+        }
+        if let (Some(presentation), DomainView::FolderCompare(state)) =
+            (self.folders.get(&id), &self.workspace.current_view.view)
+        {
+            return Some(folder::render(presentation, state, id, cx));
         }
         let comparison = self.comparisons.get(&id)?;
         let model = &comparison.model;

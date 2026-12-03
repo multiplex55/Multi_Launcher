@@ -23,6 +23,59 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn scan_prepared(
+    state: &mut FolderCompareState,
+    token: &CancellationToken,
+) -> Result<(), String> {
+    use super::source::CheckedDirectory;
+    let checkpoint = || {
+        token
+            .checkpoint()
+            .map_err(|_| "Comparison canceled.".to_owned())
+    };
+    checkpoint()?;
+    let mut candidate = FolderCompareState {
+        model: FolderModel::default(),
+        ..state.clone()
+    };
+    let open = |path: &std::path::Path| {
+        CheckedDirectory::open(path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let left = open(&candidate.left_root)?;
+    let right = open(&candidate.right_root)?;
+    let mut runtime = FolderRuntime::default();
+    let left_root = RootIdentity::new(candidate.left_root.clone());
+    let right_root = RootIdentity::new(candidate.right_root.clone());
+    runtime.ensure_scans(&mut candidate, left_root, right_root);
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+    loop {
+        checkpoint()?;
+        runtime.drain_scans(&mut candidate);
+        if let Some(error) = runtime.left_error.as_ref() {
+            return Err(format!("Left folder: {error}"));
+        }
+        if let Some(error) = runtime.right_error.as_ref() {
+            return Err(format!("Right folder: {error}"));
+        }
+        if candidate.left_scan_complete && candidate.right_scan_complete {
+            break;
+        }
+        wait();
+    }
+    runtime.pump_comparison(&mut candidate, &[]);
+    while runtime.is_active() {
+        checkpoint()?;
+        wait();
+        runtime.pump(&mut candidate.model, &candidate.text_rules);
+    }
+    left.recheck()
+        .and_then(|_| right.recheck())
+        .map_err(|error| error.to_string())?;
+    checkpoint()?;
+    *state = candidate;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FolderComparisonIdentity {
     pub view_id: u64,

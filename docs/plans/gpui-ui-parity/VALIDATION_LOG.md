@@ -1611,3 +1611,13 @@ Locked `fast-dev` launcher Nextest run `a09c97d9-b1a4-4f82-8b65-2b1dc9999e76` pa
 ## G08 shared Folder scan lifecycle
 
 Locked `fast-dev` library Nextest run `8b0eb473-bcc9-42a7-97c8-f9206cd386c8` passed seven focused tests (9184 skipped, test execution 1.498s). Coverage includes scan cancellation without successful completion, late refinement delivery, content comparison, the stock egui folder workflow and rescan retention. GPUI Folder admission, rendering and native replay remain open.
+
+## G08 GPUI checked Folder comparison
+
+Locked `fast-dev` launcher Nextest run `fe6bd03e-1caa-4e73-993d-c551277b7675` passed the checked Folder admission case (929 skipped, compile 42.34s, test execution 0.225s). The fixture invokes the background loader with directory names containing spaces and checks completed scans, ordered one-sided entries, the Folder result variant and pre-cancellation.
+
+December 3 Windows replay used source based on `5e0648179`, Folder view blob `5b0f84c460ac19e928a9446569b6faa539e07bd8` and runtime blob `71a3e7528557091d2951a965fc72e71c1aa10335`. The locked `fast-dev` executable built in 7m 48s. SHA-256 `E427A311826B4B6D4088999FB44CBBDB3D8C5CFE41529B19CDE0760BDCD19128`.
+
+A malformed theme value on the first launch caused settings fallback. That launch is excluded from the profile-controlled evidence. On the repeat, the disposable dark profile enabled Diff and left both Paste Sequence shortcuts unset. Search `diff "left source" "right source"` opened the ordered directory pair. Expanding `nested` showed `equal.txt` and `left-only.txt`. Differences hid the equal entry, Next selected the left-only and then the right-only row, and Previous returned to the left-only row. The candidate exited 0 and all four source file SHA-256 values matched their pre-replay values. [Selected right-only row](evidence/visual/diff-workbench/gpui/folder-differences.jpg)
+
+Review found that filter and expansion rebuild the projection on the UI thread, and cancellation fences result delivery while an already blocked filesystem operation can finish later. Large-directory responsiveness, live per-side progress, native active cancellation, file drilldown and broader acceptance remain open.

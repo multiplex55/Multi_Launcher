@@ -4,6 +4,61 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Keeps the admitted directory open while the path-based scanner runs.
+pub(super) struct CheckedDirectory {
+    path: PathBuf,
+    _handle: fs::File,
+    #[cfg(windows)]
+    identity: crate::file_operations::NativeFileIdentity,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl CheckedDirectory {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
+            options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+        }
+        let handle = options.open(path)?;
+        let metadata = handle.metadata()?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a directory",
+            ));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path: path.to_owned(),
+            #[cfg(windows)]
+            identity: crate::file_operations::native_file_identity(&handle)?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            _handle: handle,
+        })
+    }
+
+    pub(super) fn recheck(&self) -> io::Result<()> {
+        let _current = Self::open(&self.path)?;
+        #[cfg(any(windows, unix))]
+        if self.identity != _current.identity {
+            return Err(io::Error::other(
+                "Directory changed during comparison. Compare the folders again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct CheckedSource {
     path: PathBuf,

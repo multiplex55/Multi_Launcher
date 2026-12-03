@@ -3584,3 +3584,7 @@ The coordinator connected the checked path route to the authoritative Binary mod
 ## G08 P2.05 shared Folder runtime
 
 The stock Folder view delegates scan startup, bounded event delivery and content refinement to the shared runtime. Cancellation, failure and disconnect end the affected scan. Refinement delivery checks the generation before changing the in-flight queue. Seven focused Windows library tests passed. Continue with checked directory admission and the GPUI Folder view. [Tests](VALIDATION_LOG.md#g08-shared-folder-scan-lifecycle) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 GPUI checked Folder view
+
+The coordinator connected checked background directory admission to the shared runtime and attached a virtualized Folder tree and status table. Independent review identified large-tree projection latency and cancellation overlap during blocked I/O. A focused launcher test and Windows replay verify ordered completed results, tree expansion, filtering and visible-difference navigation. Continue with checked file-row drilldown and retained Folder Back behavior. [Tests and replay](VALIDATION_LOG.md#g08-gpui-checked-folder-comparison) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

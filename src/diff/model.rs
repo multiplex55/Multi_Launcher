@@ -746,6 +746,15 @@ impl PreparedPaths {
         &self.view
     }
 
+    /// Complete the read-only scan on the caller's background worker before
+    /// publishing the prepared view through the workspace.
+    pub fn load_folder(&mut self, token: &super::worker::CancellationToken) -> Result<(), String> {
+        let DiffView::FolderCompare(state) = &mut self.view else {
+            return Err("Expected a Folder comparison.".into());
+        };
+        super::folder_runtime::scan_prepared(state, token)
+    }
+
     pub fn load_text(
         &mut self, settings: &DiffConfigV1, token: &super::worker::CancellationToken,
     ) -> Result<TextViewModel, String> {
