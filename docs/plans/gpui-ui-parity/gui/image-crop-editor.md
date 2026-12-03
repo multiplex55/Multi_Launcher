@@ -10,3 +10,5 @@ G18 owns `image-crop-editor`. `crop image` or `crop file` emits `crop:image` and
 | CROP-IMAGE-04 | Keep reachable canvas and scrolling metadata/footer. Retain current editor on write/encode failure. GPUI acceptance must verify actual source/picker/decision admission and reject duplicate or retired gestures. |
 
 Select `crop_queries_return_stable_gui_action_ids`, `crop_routes_through_the_typed_host_and_keeps_history_skipped`, `cancelled_crop_picker_result_keeps_dialog_closed`, `crop_has_exact_dimensions_and_preserves_source_pixels`, `zoom_is_presentation_only_and_does_not_change_stored_selection`, `crop_chrome_bounds_long_metadata_and_keeps_canvas_and_actions_reachable`, `collision_is_reported_before_destination_changes` and `invalid_existing_context_does_not_leave_an_empty_dialog_open`. `G18-EGUI-CROP-IMAGE-PICKER` verifies actual picker delivery, dimensions and overwrite Cancel with exact file bytes. Pointer handles, accepted output, screenshot route and GPUI remain pending.
+
+The matched stock file fixture also verified full-selection Save As and all output RGBA pixels for a generated 96 × 72 source. [Stock evidence](../evidence/visual/image-crop/README.md)

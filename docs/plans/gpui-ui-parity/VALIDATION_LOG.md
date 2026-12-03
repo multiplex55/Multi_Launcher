@@ -1402,3 +1402,7 @@ Owned GPUI candidate `CEA20FABD246BB0F6C0DBDB0C874D4182DD85740A68C9E7412B3DF7292
 Locked single-job `fast-dev` Nextest run `ead4932b-bdb1-4663-8f35-ec33a0885f10` passed eight focused routing, cancellation and Copy tests across the launcher and `screenshot_cancel` target. Compilation took 1m 28s and tests took 0.943s. Source review confirmed both immediate and asynchronous completion enter the same delivery-to-history sequence, with history after successful output. `git diff --check` passed.
 
 Owned GPUI candidate `748E9B8A0EF01B5B284CC100D028ADF808B3081EDAFAB64D6DEC725AC1FE8B24` refused the exact immediate Window action because a foreign window covered the target. The fixture exited 0 with no PNG or history file. Successful native history publication remains open with the protected capture gates.
+
+## G18 P1.14 stock file Crop and Save As
+
+Owned egui candidate `748E9B8A0EF01B5B284CC100D028ADF808B3081EDAFAB64D6DEC725AC1FE8B24` opened the stock Crop Image file picker and admitted the exact synthetic 96 × 72 PNG. It exposed the source, zoom, crop actions and the default filename. Native Save As to a distinct path closed the editor, and an independent comparison verified every RGBA pixel. The source hash was unchanged and the process exited 0. [Stock evidence](evidence/visual/image-crop/README.md)

@@ -354,3 +354,5 @@ Stock Screenshot destinations and editor-disabled delivery are implemented. Next
 ### Resume at P1.14 Image Crop
 
 Screenshot delivery history now shares one success path. The native Window refusal skipped history. Successful native history still depends on a protected capture grant. Advance P1.14 with the stock `crop image` and `crop file` route. Reuse the existing crop source, RGBA slicing and encode/write ownership. Verify actual picker delivery, a source-space selection, and Save As or exact overwrite confirmation. The separate Screenshot crop route should converge on the same retained canvas through the admitted capture owner. [Screenshot checkpoint](CHECKPOINTS.md#g18-p113-screenshot-delivery-history) · [Image Crop criteria](gui/image-crop-editor.md) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
+The stock reference established native Open, full-image initial fit, output naming and exact PNG Save As. Reuse the 96 × 72 `target/crop-parity-fixtures/crop-staircase.png` fixture for GPUI comparison. [Stock reference](evidence/visual/image-crop/README.md)

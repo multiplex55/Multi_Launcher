@@ -3462,3 +3462,7 @@ Immediate and delayed Window, Desktop and Region clipboard rows retain their typ
 ### G18 P1.13 Screenshot delivery history
 
 Immediate Window and Desktop now use the same successful-delivery history path as Region and delayed capture. History uses the query captured at admission, original action and activation source. Acquisition refusal, cancellation, stale requests and failed delivery return before history. The orchestrator completed the frontend batch without build rework or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-delivery-history)
+
+### G18 P1.14 stock file Crop reference
+
+The stock native Open and Save As workflow passed with a synthetic 96 × 72 PNG and exact output comparison. The bounded 1516 × 937 reference shows the full selection, initial fit, and available controls. The paired GPUI fixture can reuse the same source under the ignored `target/crop-parity-fixtures` directory. [Validation](VALIDATION_LOG.md#g18-p114-stock-file-crop-and-save-as)
