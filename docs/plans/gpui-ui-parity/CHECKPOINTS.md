@@ -3544,3 +3544,7 @@ Shared floating and native hosts preserve the scanner, root draft, complete repo
 Both frontends share exact verified alias revalidation and bounded group Copy Paths preparation. GPUI adds current report, mount, focus, foreground and action lane admission. A Sol 6.2 Low worker implemented the batch; parent corrected test scope imports and verified native attached Open and Reveal, native popout Reveal, stale-file rejection and stock Reveal. Weekly allowance measurement unavailable. Native clipboard publication remains pending with an isolated clipboard. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-checked-report-actions)
 
 Next ensure the roots list remains visible or scrollable at the narrowed completed-report size, then proceed to P2.04 ZIP Extract and Create. Geometry and active-scan rehost are already evidenced.
+
+## G10 P2.03 Duplicate Finder compact roots
+
+The bounded root and diagnostics regions retain their own heights inside the scrollable body, keeping roots visible alongside a completed report. Parent implemented and verified the focused correction. Weekly allowance measurement unavailable. Isolated native Copy Paths remains tracked. Proceed to P2.04 ZIP Extract and Create with the prepared synthetic archive and matched disposable profiles. [Validation](VALIDATION_LOG.md#g10-p203-duplicate-finder-compact-roots)

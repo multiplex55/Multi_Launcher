@@ -432,3 +432,7 @@ Duplicate Finder now floats, pops out and docks with the same report and draft. 
 ### Resume at Duplicate Finder compact roots and P2.04 ZIP
 
 Checked member Open/Reveal, stale-file rejection and stock compatibility passed. Group Copy Paths preparation passed focused checks; native clipboard publication needs isolation. The compact completed report capture exposes the root list collapsing beneath the fixed-height result viewport. Keep it reachable in the vertically scrollable body and verify at the stored narrow geometry, then proceed to ZIP Extract and Create. [Checkpoint](CHECKPOINTS.md#g10-p203-duplicate-finder-checked-report-actions)
+
+### Resume at P2.04 ZIP Extract and Create
+
+Duplicate Finder's compact roots are visible and removable alongside completed results. Native Copy Paths still needs an isolated clipboard. Start P2.04 with stock Extract and Create captures and a current GPUI Search probe, using `target/zip-parity-fixture/sample.zip` (Deflated `alpha.txt` and `nested/beta.txt`) and `create-source.txt`. Disposable `zip-extractor-egui` and `zip-extractor-gpui` profiles have the plugin enabled and both Paste Sequence shortcuts unset. First verify read-only open and preview. Preserve the shared writer's preview and confirmation authority. [ZIP criteria](gui/zip-extractor.md)

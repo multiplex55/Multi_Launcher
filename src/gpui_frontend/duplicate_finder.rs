@@ -399,7 +399,8 @@ impl Render for DuplicateFinderView {
             body = body.child(Label::new(message.clone()));
         }
         if self.roots.is_empty() { body = body.child(Label::new("No roots selected.")); }
-        let mut root_list = div().id("dff-roots").flex().flex_col().max_h(px(120.0)).overflow_y_scroll();
+        let mut root_list = div().id("dff-roots").flex().flex_col().flex_shrink_0()
+            .max_h(px(120.0)).overflow_y_scroll();
         for (index, path) in self.roots.iter().enumerate() {
             let path = path.clone(); let issued = mount.clone();
             root_list = root_list.child(div().flex().gap_2().child(Label::new(path.display().to_string()).id(SharedString::from(format!("dff-root-label-{index}"))))
@@ -440,7 +441,8 @@ impl Render for DuplicateFinderView {
             body = body.child(Label::new(format!("{} files · {} directories scanned · {} inaccessible · {} excluded",
                 counts.files_seen, counts.directories_scanned, counts.inaccessible, counts.reparse_excluded + counts.cloud_excluded)));
         }
-        let mut diagnostics = div().id("dff-diagnostics").flex().flex_col().max_h(px(120.0)).overflow_y_scroll();
+        let mut diagnostics = div().id("dff-diagnostics").flex().flex_col().flex_shrink_0()
+            .max_h(px(120.0)).overflow_y_scroll();
         for (index, (path, status)) in report.roots().enumerate() {
             diagnostics = diagnostics.child(Label::new(format!("{} · {status}", path.display())).id(SharedString::from(format!("dff-report-root-{index}"))));
         }

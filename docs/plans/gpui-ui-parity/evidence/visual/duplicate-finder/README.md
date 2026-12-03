@@ -20,3 +20,7 @@ The [moved and narrowed GPUI report](gpui/moved-resized-report.jpg) shows the sa
 ## Checked result actions
 
 December 3, 2026, dark disposable GPUI profile, 1516 × 937 launcher at the baseline scale. Candidate `2E77E0FBAD01F6B88ABD16F26B44D704A394CB0F88A1EA326F49AF05B02BAFF3` on the retained-windowing checkpoint. The separate three-file fixture was opened via `dff`, exact root entry, and explicit Start Scan. At the narrowed attached size, the [verified result](gpui/checked-report-actions.jpg) shows group Copy Paths and per-member Open/Reveal alongside names and sizes. The root list is clipped in this compact completed-report state. Native Reveal and stale rejection are recorded in [Validation](../../../VALIDATION_LOG.md#g10-p203-duplicate-finder-checked-report-actions).
+
+## Compact completed report with roots
+
+The corrected candidate `52D922A820FE8DE1C7DA8872A1094B18B35C005EC9C7B19F524C8B55E6711ABF` was replayed at the same saved 848 × 602 attached size on the dark Windows profile. The [compact report](gpui/compact-roots.jpg) shows the root, Remove, verified results and fixed footer together. Native Remove preserved the completed result. [Validation](../../../VALIDATION_LOG.md#g10-p203-duplicate-finder-compact-roots)
