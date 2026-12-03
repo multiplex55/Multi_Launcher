@@ -11,6 +11,9 @@ use multi_launcher::gui::{
     MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke, MarkupText,
     render_markup_layers,
 };
+use multi_launcher::image_crop::ImageCropRect;
+#[cfg(test)]
+use multi_launcher::image_crop::crop_rgba;
 
 const KEY_PREFIX: &str = "screenshot-editor";
 const MAX_RETAINED_IMAGE_PIXELS: u64 = 16_777_216;
@@ -42,6 +45,7 @@ enum ActiveTool {
 #[derive(Clone)]
 struct ActiveMarkup {
     tool: ActiveTool,
+    transform: ImageTransform,
     start: Pos2,
     current: Pos2,
     points: Vec<Pos2>,
@@ -50,6 +54,21 @@ struct ActiveMarkup {
     marker_number: Option<u64>,
     text_size: f32,
     redaction_effect: Option<RedactionEffect>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveCrop {
+    transform: ImageTransform,
+    start: Pos2,
+    current: Pos2,
+}
+
+#[derive(Clone)]
+struct CanvasPaintState {
+    transform: Option<ImageTransform>,
+    markup: Option<ActiveMarkup>,
+    crop: Option<ActiveCrop>,
+    crop_selection: Option<Rect>,
 }
 
 struct TextDraft {
@@ -77,6 +96,74 @@ struct ImageRect {
     height: f32,
 }
 
+/// Maps source pixels to the current screen-space image bounds.
+///
+/// Zoom 1.0 is anchored to one source image pixel per GPUI pixel. The image
+/// origin remains at the scroll area's content origin, matching stock egui's
+/// source-pixel zoom and keeping crop, markup, and text on one transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImageTransform {
+    image_rect: ImageRect,
+    image_width: u32,
+    image_height: u32,
+}
+
+impl ImageTransform {
+    fn from_bounds(bounds: Bounds<Pixels>, image_width: u32, image_height: u32) -> Option<Self> {
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if image_width == 0
+            || image_height == 0
+            || !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            image_rect: ImageRect {
+                left: bounds.origin.x.as_f32(),
+                top: bounds.origin.y.as_f32(),
+                width,
+                height,
+            },
+            image_width,
+            image_height,
+        })
+    }
+
+    fn source_to_screen(self, point: Pos2) -> (f32, f32) {
+        (
+            self.image_rect.left + point.x * self.image_rect.width / self.image_width as f32,
+            self.image_rect.top + point.y * self.image_rect.height / self.image_height as f32,
+        )
+    }
+
+    fn screen_to_source(self, pointer: Point<Pixels>, clamp: bool) -> Option<Pos2> {
+        let mut x = (pointer.x.as_f32() - self.image_rect.left) * self.image_width as f32
+            / self.image_rect.width;
+        let mut y = (pointer.y.as_f32() - self.image_rect.top) * self.image_height as f32
+            / self.image_rect.height;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if clamp {
+            x = x.clamp(0.0, self.image_width as f32);
+            y = y.clamp(0.0, self.image_height as f32);
+        } else if !(0.0..=self.image_width as f32).contains(&x)
+            || !(0.0..=self.image_height as f32).contains(&y)
+        {
+            return None;
+        }
+        Some(Pos2::new(x, y))
+    }
+
+    fn scale(self) -> f32 {
+        self.image_rect.width / self.image_width as f32
+    }
+}
+
 pub(super) struct ScreenshotEditor {
     open: bool,
     mount: MountIdentity,
@@ -86,11 +173,15 @@ pub(super) struct ScreenshotEditor {
     image_height: u32,
     history: MarkupHistory,
     active_markup: Option<ActiveMarkup>,
+    active_crop: Option<ActiveCrop>,
+    crop_selection: Option<Rect>,
     text_draft: Option<TextDraft>,
     canvas_bounds: Option<Bounds<Pixels>>,
+    viewport_scroll: ScrollHandle,
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
+    zoom: f32,
     text_size: f32,
     redaction_mode: RedactionMode,
     redaction_color_index: usize,
@@ -98,9 +189,11 @@ pub(super) struct ScreenshotEditor {
     pixel_block_size: u8,
     blur_slider: Entity<SliderState>,
     pixel_block_slider: Entity<SliderState>,
+    zoom_slider: Entity<SliderState>,
     text_size_slider: Entity<SliderState>,
     _blur_subscription: Subscription,
     _pixel_block_subscription: Subscription,
+    _zoom_subscription: Subscription,
     _text_size_subscription: Subscription,
     focus: FocusHandle,
     resize: FocusHandle,
@@ -115,6 +208,13 @@ impl ScreenshotEditor {
         image_height: u32,
         cx: &mut Context<Self>,
     ) -> Self {
+        let zoom_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.1)
+                .max(4.0)
+                .step(0.01)
+                .default_value(1.0)
+        });
         let blur_slider = cx.new(|_| {
             SliderState::new()
                 .min(f32::from(MIN_BLUR_RADIUS))
@@ -136,6 +236,14 @@ impl ScreenshotEditor {
                 .step(1.0)
                 .default_value(18.0)
         });
+        let zoom_subscription = cx.subscribe(
+            &zoom_slider,
+            |editor: &mut Self, _, event: &SliderEvent, cx| {
+                if let Some(value) = slider_event_value(event) {
+                    editor.set_zoom(value, cx);
+                }
+            },
+        );
         let blur_subscription = cx.subscribe(
             &blur_slider,
             |editor: &mut Self, _, event: &SliderEvent, cx| {
@@ -172,11 +280,15 @@ impl ScreenshotEditor {
             image_height,
             history: MarkupHistory::default(),
             active_markup: None,
+            active_crop: None,
+            crop_selection: None,
             text_draft: None,
             canvas_bounds: None,
+            viewport_scroll: ScrollHandle::new(),
             tool: ActiveTool::Rectangle,
             color_index: 0,
             thickness: 4.0,
+            zoom: 1.0,
             text_size: 18.0,
             redaction_mode: RedactionMode::Solid,
             redaction_color_index: 0,
@@ -184,9 +296,11 @@ impl ScreenshotEditor {
             pixel_block_size: DEFAULT_PIXEL_BLOCK_SIZE,
             blur_slider,
             pixel_block_slider,
+            zoom_slider,
             text_size_slider,
             _blur_subscription: blur_subscription,
             _pixel_block_subscription: pixel_block_subscription,
+            _zoom_subscription: zoom_subscription,
             _text_size_subscription: text_size_subscription,
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
@@ -240,24 +354,20 @@ impl ScreenshotEditor {
     }
 
     fn update_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(bounds) = self.canvas_bounds else {
+        let current_transform = self.image_transform();
+        if self
+            .active_markup
+            .as_ref()
+            .is_some_and(|drag| current_transform != Some(drag.transform))
+        {
+            self.active_markup = None;
+            cx.notify();
             return;
-        };
-        let Some(image_rect) = fitted_image_rect(bounds, self.image_width, self.image_height)
-        else {
-            return;
-        };
-        let Some(current) = map_pointer_to_image(
-            pointer,
-            bounds,
-            image_rect,
-            self.image_width,
-            self.image_height,
-            true,
-        ) else {
-            return;
-        };
+        }
         let Some(drag) = &mut self.active_markup else {
+            return;
+        };
+        let Some(current) = drag.transform.screen_to_source(pointer, true) else {
             return;
         };
         drag.current = current;
@@ -271,27 +381,17 @@ impl ScreenshotEditor {
         if !self.open {
             return;
         }
-        let Some(bounds) = self.canvas_bounds else {
+        let Some(transform) = self.image_transform() else {
             return;
         };
-        let Some(image_rect) = fitted_image_rect(bounds, self.image_width, self.image_height)
-        else {
-            return;
-        };
-        let Some(start) = map_pointer_to_image(
-            pointer,
-            bounds,
-            image_rect,
-            self.image_width,
-            self.image_height,
-            false,
-        ) else {
+        let Some(start) = transform.screen_to_source(pointer, false) else {
             return;
         };
         if self.tool == ActiveTool::Text {
             self.begin_text_draft(start, window, cx);
             return;
         }
+        self.active_crop = None;
         self.focus.focus(window, cx);
         let marker_number = if self.tool == ActiveTool::Marker {
             self.history.next_marker_number()
@@ -310,6 +410,7 @@ impl ScreenshotEditor {
         }
         self.active_markup = Some(ActiveMarkup {
             tool: self.tool,
+            transform,
             start,
             current: start,
             points: vec![start],
@@ -320,6 +421,67 @@ impl ScreenshotEditor {
             redaction_effect,
         });
         cx.notify();
+    }
+
+    fn begin_crop(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        let Some(transform) = self.image_transform() else {
+            return;
+        };
+        let Some(start) = transform.screen_to_source(pointer, false) else {
+            return;
+        };
+        self.active_markup = None;
+        self.crop_selection = None;
+        self.active_crop = Some(ActiveCrop {
+            transform,
+            start,
+            current: start,
+        });
+        cx.notify();
+    }
+
+    fn update_crop(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let current_transform = self.image_transform();
+        if self
+            .active_crop
+            .is_some_and(|crop| current_transform != Some(crop.transform))
+        {
+            self.active_crop = None;
+            cx.notify();
+            return;
+        }
+        let Some(crop) = &mut self.active_crop else {
+            return;
+        };
+        let Some(current) = crop.transform.screen_to_source(pointer, true) else {
+            return;
+        };
+        crop.current = current;
+        cx.notify();
+    }
+
+    fn finish_crop(&mut self, cx: &mut Context<Self>) {
+        let Some(crop) = self.active_crop.take() else {
+            return;
+        };
+        if self.image_transform() != Some(crop.transform) {
+            cx.notify();
+            return;
+        }
+        self.crop_selection = crop_selection_from_drag(
+            crop.start,
+            crop.current,
+            self.image_width,
+            self.image_height,
+        );
+        cx.notify();
+    }
+
+    fn image_transform(&self) -> Option<ImageTransform> {
+        ImageTransform::from_bounds(self.canvas_bounds?, self.image_width, self.image_height)
     }
 
     fn begin_text_draft(&mut self, position: Pos2, window: &mut Window, cx: &mut Context<Self>) {
@@ -402,22 +564,16 @@ impl ScreenshotEditor {
     }
 
     fn text_draft_contains(&self, pointer: Point<Pixels>, cx: &App) -> bool {
-        let (Some(draft), Some(bounds)) = (&self.text_draft, self.canvas_bounds) else {
+        let (Some(draft), Some(transform)) = (&self.text_draft, self.image_transform()) else {
             return false;
         };
         let text_len = draft.input.read(cx).value().chars().count();
-        let Some(layout) = text_draft_layout(
-            bounds,
-            draft.position,
-            draft.size,
-            self.image_width,
-            self.image_height,
-            text_len,
-        ) else {
+        let Some(layout) = text_draft_layout(transform, draft.position, draft.size, text_len)
+        else {
             return false;
         };
-        let local_x = pointer.x.as_f32() - bounds.origin.x.as_f32();
-        let local_y = pointer.y.as_f32() - bounds.origin.y.as_f32();
+        let local_x = pointer.x.as_f32() - transform.image_rect.left;
+        let local_y = pointer.y.as_f32() - transform.image_rect.top;
         (layout.left..=layout.left + layout.width).contains(&local_x)
             && (layout.top..=layout.top + layout.height).contains(&local_y)
     }
@@ -425,6 +581,33 @@ impl ScreenshotEditor {
     fn set_canvas_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         if self.canvas_bounds != Some(bounds) {
             self.canvas_bounds = Some(bounds);
+            let transform = self.image_transform();
+            if self
+                .active_markup
+                .as_ref()
+                .is_some_and(|drag| Some(drag.transform) != transform)
+            {
+                self.active_markup = None;
+            }
+            if self
+                .active_crop
+                .is_some_and(|crop| Some(crop.transform) != transform)
+            {
+                self.active_crop = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if !zoom.is_finite() {
+            return;
+        }
+        let zoom = zoom.clamp(0.1, 4.0);
+        if (zoom - self.zoom).abs() > f32::EPSILON {
+            self.zoom = zoom;
+            self.active_markup = None;
+            self.active_crop = None;
             cx.notify();
         }
     }
@@ -552,6 +735,7 @@ impl ScreenshotEditor {
         }
         self.tool = tool;
         self.active_markup = None;
+        self.active_crop = None;
         cx.notify();
     }
 
@@ -626,30 +810,6 @@ fn redaction_operation_from_drag(
     Some(RedactionOperation::new(bounds, effect))
 }
 
-fn fitted_image_rect(
-    bounds: Bounds<Pixels>,
-    image_width: u32,
-    image_height: u32,
-) -> Option<ImageRect> {
-    if image_width == 0 || image_height == 0 {
-        return None;
-    }
-    let container_width = bounds.size.width.as_f32();
-    let container_height = bounds.size.height.as_f32();
-    if container_width <= 0.0 || container_height <= 0.0 {
-        return None;
-    }
-    let scale = (container_width / image_width as f32).min(container_height / image_height as f32);
-    let width = image_width as f32 * scale;
-    let height = image_height as f32 * scale;
-    Some(ImageRect {
-        left: (container_width - width) * 0.5,
-        top: (container_height - height) * 0.5,
-        width,
-        height,
-    })
-}
-
 fn stock_text_character(character: char) -> bool {
     character.is_alphanumeric() || character.is_whitespace()
 }
@@ -675,25 +835,20 @@ fn stock_text_selection(value: &str, selection: std::ops::Range<usize>) -> std::
 }
 
 fn text_draft_layout(
-    bounds: Bounds<Pixels>,
+    transform: ImageTransform,
     position: Pos2,
     text_size: f32,
-    image_width: u32,
-    image_height: u32,
     text_len: usize,
 ) -> Option<TextDraftLayout> {
-    let image_rect = fitted_image_rect(bounds, image_width, image_height)?;
-    let scale = image_rect.width / image_width as f32;
-    let (screen_x, screen_y) =
-        screen_point(position, bounds, image_rect, image_width, image_height);
-    let left = screen_x - bounds.origin.x.as_f32();
-    let top = screen_y - bounds.origin.y.as_f32();
-    let available_width = (bounds.size.width.as_f32() - left).max(0.0);
-    let available_height = (bounds.size.height.as_f32() - top).max(0.0);
+    let (screen_x, screen_y) = transform.source_to_screen(position);
+    let left = screen_x - transform.image_rect.left;
+    let top = screen_y - transform.image_rect.top;
+    let available_width = (transform.image_rect.width - left).max(0.0);
+    let available_height = (transform.image_rect.height - top).max(0.0);
     if available_width <= 0.0 || available_height <= 0.0 {
         return None;
     }
-    let font_size = (text_size * scale).max(1.0);
+    let font_size = (text_size * transform.scale()).max(1.0);
     let width = (font_size * (text_len as f32 * 0.65 + 2.0))
         .max(font_size * 3.0)
         .min(available_width);
@@ -712,46 +867,67 @@ fn gpui_color(color: Color32) -> Hsla {
     gpui_kit::rgba(u32::from_be_bytes([red, green, blue, alpha])).into()
 }
 
-fn map_pointer_to_image(
-    pointer: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-    image_rect: ImageRect,
+fn crop_selection_from_drag(
+    first: Pos2,
+    second: Pos2,
     image_width: u32,
     image_height: u32,
-    clamp: bool,
-) -> Option<Pos2> {
-    if image_rect.width <= 0.0 || image_rect.height <= 0.0 {
+) -> Option<Rect> {
+    if image_width == 0 || image_height == 0 {
         return None;
     }
-    let local_x = pointer.x.as_f32() - bounds.origin.x.as_f32() - image_rect.left;
-    let local_y = pointer.y.as_f32() - bounds.origin.y.as_f32() - image_rect.top;
-    let mut x = local_x * image_width as f32 / image_rect.width;
-    let mut y = local_y * image_height as f32 / image_rect.height;
-    if clamp {
-        x = x.clamp(0.0, image_width as f32);
-        y = y.clamp(0.0, image_height as f32);
-    } else if !(0.0..=image_width as f32).contains(&x) || !(0.0..=image_height as f32).contains(&y)
-    {
-        return None;
-    }
-    Some(Pos2::new(x, y))
+    let clip = |value: f32, extent: u32| value.is_finite().then(|| value.clamp(0.0, extent as f32));
+    let rect = Rect::from_two_pos(
+        Pos2::new(clip(first.x, image_width)?, clip(first.y, image_height)?),
+        Pos2::new(clip(second.x, image_width)?, clip(second.y, image_height)?),
+    );
+    (rect.min.x < rect.max.x && rect.min.y < rect.max.y).then_some(rect)
 }
 
-fn screen_point(
-    point: Pos2,
-    bounds: Bounds<Pixels>,
-    image_rect: ImageRect,
-    image_width: u32,
-    image_height: u32,
-) -> (f32, f32) {
-    (
-        bounds.origin.x.as_f32()
-            + image_rect.left
-            + point.x * image_rect.width / image_width as f32,
-        bounds.origin.y.as_f32()
-            + image_rect.top
-            + point.y * image_rect.height / image_height as f32,
-    )
+/// Converts the stock floating selection to its source-pixel, half-open crop.
+/// Positive subpixel selections retain stock's minimum 1×1 output rule.
+fn image_crop_rect(selection: Rect, image_width: u32, image_height: u32) -> Option<ImageCropRect> {
+    if image_width == 0 || image_height == 0 {
+        return None;
+    }
+    let edge = |value: f32, extent: u32| {
+        value
+            .is_finite()
+            .then(|| value.clamp(0.0, extent as f32) as u32)
+    };
+    let x = edge(selection.min.x, image_width)?;
+    let y = edge(selection.min.y, image_height)?;
+    let right = edge(selection.max.x, image_width)?;
+    let bottom = edge(selection.max.y, image_height)?;
+    if x >= image_width || y >= image_height {
+        return None;
+    }
+    let width = right.saturating_sub(x).max(1).min(image_width - x);
+    let height = bottom.saturating_sub(y).max(1).min(image_height - y);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(ImageCropRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(test)]
+fn compose_and_crop(
+    source: &image::RgbaImage,
+    layers: &[MarkupLayer],
+    selection: Option<Rect>,
+) -> Result<image::RgbaImage, String> {
+    let composed = render_markup_layers(source, layers).map_err(|error| error.to_string())?;
+    let Some(selection) = selection else {
+        return Ok(composed);
+    };
+    let rect = image_crop_rect(selection, composed.width(), composed.height())
+        .ok_or_else(|| "the selected screenshot crop is empty".to_owned())?;
+    crop_rgba(&composed, rect).map_err(|error| error.to_string())
 }
 
 fn paint_line(window: &mut Window, from: (f32, f32), to: (f32, f32), thickness: f32, color: Hsla) {
@@ -774,43 +950,44 @@ fn paint_line(window: &mut Window, from: (f32, f32), to: (f32, f32), thickness: 
     }
 }
 
-fn paint_active_markup(
-    bounds: Bounds<Pixels>,
-    drag: &ActiveMarkup,
-    image_width: u32,
-    image_height: u32,
-    window: &mut Window,
-) {
-    let Some(image_rect) = fitted_image_rect(bounds, image_width, image_height) else {
-        return;
-    };
-    let scale = image_rect.width / image_width as f32;
-    let thickness = drag.thickness * scale;
+fn paint_crop_selection(transform: ImageTransform, selection: Rect, window: &mut Window) {
+    let top_left = transform.source_to_screen(selection.min);
+    let bottom_right = transform.source_to_screen(selection.max);
+    let green = gpui_color(Color32::GREEN);
+    paint_line(window, top_left, (bottom_right.0, top_left.1), 1.0, green);
+    paint_line(
+        window,
+        (bottom_right.0, top_left.1),
+        bottom_right,
+        1.0,
+        green,
+    );
+    paint_line(
+        window,
+        bottom_right,
+        (top_left.0, bottom_right.1),
+        1.0,
+        green,
+    );
+    paint_line(window, (top_left.0, bottom_right.1), top_left, 1.0, green);
+}
+
+fn paint_active_markup(drag: &ActiveMarkup, window: &mut Window) {
+    let transform = drag.transform;
+    let thickness = drag.thickness * transform.scale();
     let color = gpui_color(drag.color);
-    let from = screen_point(drag.start, bounds, image_rect, image_width, image_height);
-    let to = screen_point(drag.current, bounds, image_rect, image_width, image_height);
+    let from = transform.source_to_screen(drag.start);
+    let to = transform.source_to_screen(drag.current);
     match drag.tool {
         ActiveTool::Rectangle | ActiveTool::Highlight | ActiveTool::Redact => {
-            let top_left = screen_point(
-                Pos2::new(
-                    drag.start.x.min(drag.current.x),
-                    drag.start.y.min(drag.current.y),
-                ),
-                bounds,
-                image_rect,
-                image_width,
-                image_height,
-            );
-            let bottom_right = screen_point(
-                Pos2::new(
-                    drag.start.x.max(drag.current.x),
-                    drag.start.y.max(drag.current.y),
-                ),
-                bounds,
-                image_rect,
-                image_width,
-                image_height,
-            );
+            let top_left = transform.source_to_screen(Pos2::new(
+                drag.start.x.min(drag.current.x),
+                drag.start.y.min(drag.current.y),
+            ));
+            let bottom_right = transform.source_to_screen(Pos2::new(
+                drag.start.x.max(drag.current.x),
+                drag.start.y.max(drag.current.y),
+            ));
             if drag.tool == ActiveTool::Highlight {
                 let fill_bounds = Bounds::new(
                     point(px(top_left.0), px(top_left.1)),
@@ -868,15 +1045,15 @@ fn paint_active_markup(
                         drag.current.x - rotated.x * head_length,
                         drag.current.y - rotated.y * head_length,
                     );
-                    let head = screen_point(head, bounds, image_rect, image_width, image_height);
+                    let head = transform.source_to_screen(head);
                     paint_line(window, to, head, thickness, color);
                 }
             }
         }
         ActiveTool::Pen => {
             for pair in drag.points.windows(2) {
-                let from = screen_point(pair[0], bounds, image_rect, image_width, image_height);
-                let to = screen_point(pair[1], bounds, image_rect, image_width, image_height);
+                let from = transform.source_to_screen(pair[0]);
+                let to = transform.source_to_screen(pair[1]);
                 paint_line(window, from, to, thickness, color);
             }
         }
@@ -1050,14 +1227,19 @@ pub(super) fn render_frames(
                 tool,
                 color_index,
                 thickness,
+                zoom,
                 text_size,
                 redaction_mode,
                 redaction_color_index,
                 blur_radius,
                 pixel_block_size,
+                crop_output_dimensions,
                 blur_slider,
                 pixel_block_slider,
+                zoom_slider,
                 text_size_slider,
+                viewport_scroll,
+                gesture_active,
                 can_undo,
                 can_redo,
                 open,
@@ -1073,14 +1255,22 @@ pub(super) fn render_frames(
                     editor.tool,
                     editor.color_index,
                     editor.thickness,
+                    editor.zoom,
                     editor.text_size,
                     editor.redaction_mode,
                     editor.redaction_color_index,
                     editor.blur_radius,
                     editor.pixel_block_size,
+                    editor.crop_selection.and_then(|selection| {
+                        image_crop_rect(selection, editor.image_width, editor.image_height)
+                            .map(|rect| (rect.width, rect.height))
+                    }),
                     editor.blur_slider.clone(),
                     editor.pixel_block_slider.clone(),
+                    editor.zoom_slider.clone(),
                     editor.text_size_slider.clone(),
+                    editor.viewport_scroll.clone(),
+                    editor.active_markup.is_some() || editor.active_crop.is_some(),
                     !editor.history.layers().is_empty(),
                     editor.history.can_redo(),
                     editor.open,
@@ -1117,14 +1307,19 @@ pub(super) fn render_frames(
                     tool,
                     color_index,
                     thickness,
+                    zoom,
                     text_size,
                     redaction_mode,
                     redaction_color_index,
                     blur_radius,
                     pixel_block_size,
+                    crop_output_dimensions,
                     blur_slider,
                     pixel_block_slider,
+                    zoom_slider,
                     text_size_slider,
+                    viewport_scroll,
+                    gesture_active,
                     can_undo,
                     can_redo,
                     fitted,
@@ -1153,14 +1348,19 @@ struct AttachedFrame {
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
+    zoom: f32,
     text_size: f32,
     redaction_mode: RedactionMode,
     redaction_color_index: usize,
     blur_radius: u8,
     pixel_block_size: u8,
+    crop_output_dimensions: Option<(u32, u32)>,
     blur_slider: Entity<SliderState>,
     pixel_block_slider: Entity<SliderState>,
+    zoom_slider: Entity<SliderState>,
     text_size_slider: Entity<SliderState>,
+    viewport_scroll: ScrollHandle,
+    gesture_active: bool,
     can_undo: bool,
     can_redo: bool,
     fitted: floating_workspace::FittedFloatingRect,
@@ -1251,24 +1451,31 @@ impl AttachedFrame {
             .into_any_element()
     }
 
+    fn zoom_control(&self) -> AnyElement {
+        div()
+            .id(format!("{KEY_PREFIX}-{}-zoom-control", self.id))
+            .flex()
+            .items_center()
+            .gap_2()
+            .role(Role::Group)
+            .aria_label("Zoom from 0.1× to 4×; 1× displays one source pixel per GPUI pixel")
+            .child(Label::new(format!("Zoom {:.3}×", self.zoom)))
+            .child(Slider::new(&self.zoom_slider).w(px(150.0)))
+            .into_any_element()
+    }
+
     fn text_draft_overlay(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let (input, color, layout) = {
             let editor = self.editor.read(cx);
             let Some(draft) = &editor.text_draft else {
                 return Empty.into_any_element();
             };
-            let Some(bounds) = editor.canvas_bounds else {
+            let Some(transform) = editor.image_transform() else {
                 return Empty.into_any_element();
             };
             let text_len = draft.input.read(cx).value().chars().count();
-            let Some(layout) = text_draft_layout(
-                bounds,
-                draft.position,
-                draft.size,
-                editor.image_width,
-                editor.image_height,
-                text_len,
-            ) else {
+            let Some(layout) = text_draft_layout(transform, draft.position, draft.size, text_len)
+            else {
                 return Empty.into_any_element();
             };
             (draft.input.clone(), gpui_color(draft.color), layout)
@@ -1389,7 +1596,12 @@ impl AttachedFrame {
             .child(self.tool_button(ActiveTool::Marker, "Marker", cx))
             .child(self.tool_button(ActiveTool::Text, "Text", cx))
             .child(self.tool_button(ActiveTool::Redact, "Redact", cx))
+            .child(self.zoom_control())
             .child(self.text_size_control())
+            .child(Label::new(match self.crop_output_dimensions {
+                Some((width, height)) => format!("Crop output: {width} × {height} px"),
+                None => "Right-drag to select crop".to_owned(),
+            }))
             .child(Label::new("Color"))
             .children(colors)
             .child(Label::new(format!("Thickness {}", self.thickness as i32)))
@@ -1449,7 +1661,12 @@ impl AttachedFrame {
                     .update(app, |editor, cx| {
                         if editor.open && editor.mount == mount {
                             editor.set_canvas_bounds(bounds, cx);
-                            editor.active_markup.clone()
+                            Some(CanvasPaintState {
+                                transform: editor.image_transform(),
+                                markup: editor.active_markup.clone(),
+                                crop: editor.active_crop,
+                                crop_selection: editor.crop_selection,
+                            })
                         } else {
                             None
                         }
@@ -1457,33 +1674,64 @@ impl AttachedFrame {
                     .ok()
                     .flatten()
             },
-            move |bounds, active, window, _| {
+            move |_bounds, active, window, _| {
                 let move_editor = paint_editor.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, app| {
-                    if phase != DispatchPhase::Capture
-                        || event.pressed_button != Some(MouseButton::Left)
-                    {
+                    if phase != DispatchPhase::Capture || event.pressed_button.is_none() {
                         return;
                     }
                     let _ = move_editor.update(app, |editor, cx| {
                         if editor.open && editor.mount == mount {
-                            editor.update_drag(event.position, cx);
+                            match event.pressed_button {
+                                Some(MouseButton::Left) => editor.update_drag(event.position, cx),
+                                Some(MouseButton::Right) => editor.update_crop(event.position, cx),
+                                _ => {}
+                            }
                         }
                     });
                 });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
-                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                    if phase != DispatchPhase::Capture
+                        || !matches!(event.button, MouseButton::Left | MouseButton::Right)
+                    {
                         return;
                     }
                     let _ = paint_editor.update(app, |editor, cx| {
                         if editor.open && editor.mount == mount {
-                            editor.update_drag(event.position, cx);
-                            editor.finish_drag(window, cx);
+                            match event.button {
+                                MouseButton::Left => {
+                                    editor.update_drag(event.position, cx);
+                                    editor.finish_drag(window, cx);
+                                }
+                                MouseButton::Right => {
+                                    editor.update_crop(event.position, cx);
+                                    editor.finish_crop(cx);
+                                }
+                                _ => {}
+                            }
                         }
                     });
                 });
-                if let Some(active) = active {
-                    paint_active_markup(bounds, &active, image_width, image_height, window);
+                if let Some(state) = active {
+                    if let Some(markup) = state.markup {
+                        paint_active_markup(&markup, window);
+                    }
+                    if let Some(transform) = state.transform {
+                        let selection = state
+                            .crop
+                            .and_then(|crop| {
+                                crop_selection_from_drag(
+                                    crop.start,
+                                    crop.current,
+                                    image_width,
+                                    image_height,
+                                )
+                            })
+                            .or(state.crop_selection);
+                        if let Some(selection) = selection {
+                            paint_crop_selection(transform, selection, window);
+                        }
+                    }
                 }
             },
         );
@@ -1533,7 +1781,14 @@ impl AttachedFrame {
     fn body(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let id = self.id;
         let mount = self.mount;
-        let image = img(Arc::clone(&self.image)).w_full().h_full();
+        let image_size = size(
+            px(self.image_width as f32 * self.zoom),
+            px(self.image_height as f32 * self.zoom),
+        );
+        let image = img(Arc::clone(&self.image))
+            .w(image_size.width)
+            .h(image_size.height)
+            .flex_shrink_0();
         let resize_grip = div()
             .id(format!("{KEY_PREFIX}-{id}-resize"))
             .absolute()
@@ -1585,8 +1840,35 @@ impl AttachedFrame {
                     cx.stop_propagation();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.raise_floating_utility_preserving_child_focus(
+                        FloatingWindowKey::ScreenshotEditor(id),
+                        mount,
+                        window,
+                        cx,
+                    );
+                    if let Some(editor) = root.screenshot_editors.get(&id).cloned() {
+                        editor.update(cx, |editor, cx| {
+                            if editor.mount == mount {
+                                editor.begin_crop(event.position, cx);
+                            }
+                        });
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .child(self.image_canvas())
             .child(self.text_draft_overlay(cx));
+        let image_content = div()
+            .id(format!("{KEY_PREFIX}-{id}-image-content"))
+            .relative()
+            .w(image_size.width)
+            .h(image_size.height)
+            .flex_shrink_0()
+            .child(image)
+            .child(canvas_input);
         let image_viewport = div()
             .id(format!("{KEY_PREFIX}-{id}-image-viewport"))
             .relative()
@@ -1594,15 +1876,18 @@ impl AttachedFrame {
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .items_center()
-            .justify_center()
+            .overflow_x_scroll()
+            .overflow_y_scroll()
+            .track_scroll(&self.viewport_scroll)
+            .horizontal_scrollbar(&self.viewport_scroll)
+            .vertical_scrollbar(&self.viewport_scroll)
+            .when(self.gesture_active, |viewport| viewport.overflow_hidden())
             .role(Role::Group)
             .aria_label(format!(
-                "Captured image, {} by {} pixels",
-                self.image_width, self.image_height
+                "Captured image, {} by {} pixels at {:.3}× zoom; scroll horizontally and vertically",
+                self.image_width, self.image_height, self.zoom
             ))
-            .child(image)
-            .child(canvas_input);
+            .child(image_content);
         div()
             .id(format!("{KEY_PREFIX}-{id}-body"))
             .relative()
@@ -1614,7 +1899,7 @@ impl AttachedFrame {
             .child(self.toolbar(cx))
             .child(
                 div()
-                    .id(format!("{KEY_PREFIX}-{id}-image-content"))
+                    .id(format!("{KEY_PREFIX}-{id}-image-padding"))
                     .relative()
                     .flex()
                     .flex_1()
@@ -1724,10 +2009,11 @@ impl AttachedFrame {
 #[cfg(test)]
 mod tests {
     use super::{
-        Bounds, ImageRect, MAX_RETAINED_IMAGE_PIXELS, Pos2, bgra_for_render_image,
-        dimensions_are_admissible, fitted_image_rect, map_pointer_to_image, point, px,
-        redaction_operation_from_drag, retained_dimensions_are_admissible, size,
-        stock_text_selection, stock_text_value, text_draft_layout,
+        Bounds, ImageCropRect, ImageTransform, MAX_RETAINED_IMAGE_PIXELS, Pos2, Rect,
+        bgra_for_render_image, compose_and_crop, crop_selection_from_drag,
+        dimensions_are_admissible, image_crop_rect, point, px, redaction_operation_from_drag,
+        retained_dimensions_are_admissible, size, stock_text_selection, stock_text_value,
+        text_draft_layout,
     };
     use eframe::egui::Color32;
     use gpui_kit::RenderImage;
@@ -1766,61 +2052,40 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_pointer_mapping_uses_the_centered_aspect_fit_image_bounds() {
-        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(200.0), px(100.0)));
-        let image_rect = fitted_image_rect(bounds, 100, 100).unwrap();
+    fn screenshot_transform_round_trips_source_pixels_at_zoom_and_after_scroll() {
+        let one_to_one = Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(50.0)));
         assert_eq!(
-            image_rect,
-            ImageRect {
-                left: 50.0,
-                top: 0.0,
-                width: 100.0,
-                height: 100.0,
-            }
+            ImageTransform::from_bounds(one_to_one, 100, 50)
+                .unwrap()
+                .scale(),
+            1.0
+        );
+        let zoomed = Bounds::new(point(px(10.0), px(20.0)), size(px(200.0), px(100.0)));
+        let transform = ImageTransform::from_bounds(zoomed, 100, 50).unwrap();
+        assert_eq!(transform.scale(), 2.0);
+        assert_eq!(
+            transform.source_to_screen(Pos2::new(0.0, 0.0)),
+            (10.0, 20.0)
         );
         assert_eq!(
-            map_pointer_to_image(
-                point(px(60.0), px(20.0)),
-                bounds,
-                image_rect,
-                100,
-                100,
-                false
-            ),
-            Some(Pos2::new(0.0, 0.0))
+            transform.screen_to_source(point(px(110.0), px(70.0)), false),
+            Some(Pos2::new(50.0, 25.0))
+        );
+
+        let scrolled = Bounds::new(point(px(-90.0), px(-30.0)), size(px(200.0), px(100.0)));
+        let scrolled_transform = ImageTransform::from_bounds(scrolled, 100, 50).unwrap();
+        assert_ne!(transform, scrolled_transform);
+        assert_eq!(
+            scrolled_transform.screen_to_source(point(px(10.0), px(20.0)), false),
+            Some(Pos2::new(50.0, 25.0))
         );
         assert_eq!(
-            map_pointer_to_image(
-                point(px(110.0), px(70.0)),
-                bounds,
-                image_rect,
-                100,
-                100,
-                false
-            ),
-            Some(Pos2::new(50.0, 50.0))
+            transform.screen_to_source(point(px(210.0), px(120.0)), true),
+            Some(Pos2::new(100.0, 50.0))
         );
         assert_eq!(
-            map_pointer_to_image(
-                point(px(50.0), px(70.0)),
-                bounds,
-                image_rect,
-                100,
-                100,
-                false
-            ),
+            transform.screen_to_source(point(px(211.0), px(120.0)), false),
             None
-        );
-        assert_eq!(
-            map_pointer_to_image(
-                point(px(50.0), px(70.0)),
-                bounds,
-                image_rect,
-                100,
-                100,
-                true
-            ),
-            Some(Pos2::new(0.0, 50.0))
         );
     }
 
@@ -1833,13 +2098,69 @@ mod tests {
 
     #[test]
     fn screenshot_text_draft_layout_maps_source_position_and_text_size_to_canvas() {
-        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(400.0), px(200.0)));
-        let layout = text_draft_layout(bounds, Pos2::new(25.0, 75.0), 18.0, 100, 100, 3)
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(200.0), px(200.0)));
+        let transform = ImageTransform::from_bounds(bounds, 100, 100).unwrap();
+        let layout = text_draft_layout(transform, Pos2::new(25.0, 75.0), 18.0, 3)
             .expect("a visible source position has a canvas text input");
 
-        assert_eq!(layout.left, 150.0);
+        assert_eq!(layout.left, 50.0);
         assert_eq!(layout.top, 150.0);
         assert_eq!(layout.font_size, 36.0);
+    }
+
+    #[test]
+    fn screenshot_crop_selection_clips_and_uses_stock_truncated_source_bounds() {
+        let selection = crop_selection_from_drag(Pos2::new(-4.0, 1.5), Pos2::new(8.0, 5.0), 6, 4)
+            .expect("a dragged selection clips to the image bounds");
+        assert_eq!(selection.min, Pos2::new(0.0, 1.5));
+        assert_eq!(selection.max, Pos2::new(6.0, 4.0));
+        assert_eq!(
+            image_crop_rect(selection, 6, 4),
+            Some(ImageCropRect {
+                x: 0,
+                y: 1,
+                width: 6,
+                height: 3,
+            })
+        );
+        let one_pixel = Rect::from_two_pos(Pos2::new(4.2, 2.1), Pos2::new(4.9, 2.8));
+        assert_eq!(
+            image_crop_rect(one_pixel, 6, 4),
+            Some(ImageCropRect {
+                x: 4,
+                y: 2,
+                width: 1,
+                height: 1,
+            })
+        );
+        assert!(crop_selection_from_drag(Pos2::new(3.0, 1.0), Pos2::new(3.0, 2.0), 6, 4).is_none());
+    }
+
+    #[test]
+    fn screenshot_crop_composes_markup_before_returning_a_sized_image() {
+        let source =
+            image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 17, 255]));
+        let operation = redaction_operation_from_drag(
+            Pos2::new(1.0, 0.0),
+            Pos2::new(2.0, 1.0),
+            3,
+            2,
+            RedactionEffect::solid([255, 0, 0]),
+        )
+        .unwrap();
+        let selection = Rect::from_two_pos(Pos2::new(1.0, 0.0), Pos2::new(3.0, 2.0));
+        let output = compose_and_crop(
+            &source,
+            &[MarkupLayer::Redaction(operation)],
+            Some(selection),
+        )
+        .unwrap();
+
+        assert_eq!(output.dimensions(), (2, 2));
+        assert_eq!(output.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(output.get_pixel(1, 1).0, [2, 1, 17, 255]);
+        assert_eq!(source.dimensions(), (3, 2));
+        assert_eq!(source.get_pixel(1, 0).0, [1, 0, 17, 255]);
     }
 
     #[test]

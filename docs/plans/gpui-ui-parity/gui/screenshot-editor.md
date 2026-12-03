@@ -15,3 +15,5 @@ GPUI replay verified Rectangle, Arrow, Pen, focused Undo/Redo, and Close without
 Windows replay also verified Highlight, click Marker, and Solid/Blur/Pixelate with focused history. The source-pixel operations use the shared compositor. Text, zoom, crop, export, and broader native verification remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-highlight-marker-and-redact)
 
 The Text tool now places and commits retained input in source pixels. Windows verified Enter, Escape, draft-local Undo, tool-switch commit and the shared size control. Zoom, crop and export remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-text)
+
+GPUI viewport zoom, two-axis scrolling and secondary-drag crop are implemented with a single source-pixel transform. Focused cases verify crop bounds and compose-then-crop pixels. Native viewport replay and explicit export remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-viewport-and-crop)

@@ -1350,3 +1350,9 @@ The matched Windows fixture used a 1516 × 937 launcher with both Paste Sequence
 Locked single-job `fast-dev` Nextest run `d7b3f13b-847e-496d-a0b0-637866c1446f` passed 39 tests with 969 skipped. The final build took 2m 01s and tests took 3.429s. New focused checks cover character filtering with caret mapping and source-coordinate overlay placement. The first compile identified an incorrect Escape-handler return-type assumption, corrected before the final run.
 
 The matched owned Windows launcher and capture verified source-positioned entry, stock filtering of punctuation, Enter commit, draft-local Undo, Escape cancellation, tool-switch commit and shared Text/Marker size from 18 to 36. Close produced zero PNGs and exit 0. Alternate display scale, crop/export and clipboard verification remain open. [Paired visuals](evidence/visual/screenshot/README.md#gpui-screenshot-text)
+
+## G18 P1.13 Screenshot viewport and crop
+
+Locked single-job `fast-dev` Nextest run `9e242824-960f-44c0-a7c8-5a7f7829d8af` passed 41 tests with 969 skipped. Compilation took 2m 01s and tests took 3.342s. Focused cases checked the source-coordinate round trip after zoom/scroll, clipped and truncated crop bounds, and exact output dimensions and pixels after composing markup and then cropping.
+
+The stock editor displayed 2.030× with fixed controls. Candidate `73E3B025678ED81E8F8FD22CDBF35F800BCFB58DD3FF5C5E8FCC966D23AFD703` reached the GPUI exact Search capture by keyboard. The guard reported a foreign window covering the target. The owned fixture exited 0 and emitted no PNGs. Windows replay of GPUI zoom, scrolling, and secondary crop is pending. [Stock reference](evidence/visual/screenshot/README.md)

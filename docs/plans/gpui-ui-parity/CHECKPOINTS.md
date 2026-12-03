@@ -3426,3 +3426,7 @@ The GPUI editor applies Highlight, Marker and all three redaction effects throug
 ### G18 P1.13 Screenshot Text
 
 The retained Kit input follows a source-pixel anchor and captures the current color and size. Stock character filtering, Enter, Escape, and tool-switch commit are integrated with the shared markup history and compositor. Text Size defaults to 18 and also controls Marker. Luna Max implemented the edit. The parent fixed one compiler error in the Escape handler and verified the result. No escalation was needed and weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-text)
+
+### G18 P1.13 Screenshot viewport and crop
+
+The editor uses stock source-pixel zoom from 0.1× to 4×, scrolls the canvas on both axes under fixed controls, and maps all editing through one transform. Secondary drag retains a non-destructive source-pixel selection, with clipped integer output dimensions. A focused composition fixture verifies that output is cropped after applying markup. The file and clipboard delivery entry points remain open. Luna Max implemented the source; the grouped build passed without corrective compilation or escalation. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-viewport-and-crop)

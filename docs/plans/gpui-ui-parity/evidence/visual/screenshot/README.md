@@ -14,6 +14,8 @@ Stock Text replay used candidate `F33BFD551CBE374B29D23A6546C3CD16003F02C8C9DB17
 
 [Text draft](egui/text-draft.jpg) · [Text committed](egui/text-committed.jpg)
 
+The stock Zoom control displayed the capture at 2.030× while the toolbar remained in view. The stock canvas uses source-pixel scale, so the enlarged image extends beyond the viewport. This isolated replay used candidate `C846C4549B444EF48348A70B034DA0EA05F06C0967A59D708A347C668257E726`. [Zoomed stock canvas](egui/zoomed-canvas.jpg)
+
 ## GPUI active-window preview
 
 Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53F2F` used the same visible launcher bounds and output settings. Search `ss` offered the active-window editor entry. The protected route refused capture while the controller's two full-display cursor overlay windows were above the fixture. After raising only the disposable launcher above those windows and invoking the exact Search result through UI Automation, the attached frame displayed the owned launcher at the source's 1530 × 944 capture dimensions. That source includes the earlier refusal message. Close retired the frame, the fixture emitted zero PNG files, and the launcher exited 0.
