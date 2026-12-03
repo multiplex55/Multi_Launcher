@@ -1607,3 +1607,7 @@ Quoted two-path Search opened the Binary surface. Initial synchronized 16-byte r
 Classification and loading share held file handles. Index cancellation is checked between blocks and the row cache reads bounded pages off-thread. File replacement during or after preparation is checked before publishing new results or pages. Native interruption during indexing, watcher refresh, compact horizontal navigation, and Pop Out/Dock remain open.
 
 Locked `fast-dev` launcher Nextest run `a09c97d9-b1a4-4f82-8b65-2b1dc9999e76` passed all five selected cases (924 skipped, compile 4m 09s, test execution 1.068s). Binary cases covered the page cap, offsets, changed and missing cells, pre-cancellation, and source replacement across both admission and retained page reads. Text cases covered checked file loading and the retained memory comparison helpers after the common source change.
+
+## G08 shared Folder scan lifecycle
+
+Locked `fast-dev` library Nextest run `8b0eb473-bcc9-42a7-97c8-f9206cd386c8` passed seven focused tests (9184 skipped, test execution 1.498s). Coverage includes scan cancellation without successful completion, late refinement delivery, content comparison, the stock egui folder workflow and rescan retention. GPUI Folder admission, rendering and native replay remain open.

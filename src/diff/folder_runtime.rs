@@ -9,11 +9,13 @@ use crate::activity::{
 };
 use crate::diff::file_ops::{ExecutionReport, ItemOutcome, OperationEvent, OperationHandle};
 use crate::diff::folder_compare::{EntryMetadata, FolderEntry, FolderModel, FolderStatus};
-use crate::diff::folder_scan::{RootIdentity, ScanHandle};
+use crate::diff::folder_scan::{RootIdentity, ScanEvent, ScanHandle};
+use crate::diff::model::FolderCompareState;
 use crate::diff::text_compare::{CompiledRules, TextComparisonRules, project};
-use crate::diff::text_file::{LoadedContent, load_text_file};
+use crate::diff::text_file::{LoadedContent, read_checked_text};
+use crate::diff::worker::CancellationToken;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, Read};
+use std::io::{self, Seek};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +101,7 @@ pub struct FolderRuntime {
     pub comparison_queue: VecDeque<PathBuf>,
     queued: HashSet<PathBuf>,
     in_flight: HashSet<PathBuf>,
+    refinement_cancel: CancellationToken,
     result_tx: Sender<RefinementResult>,
     result_rx: Receiver<RefinementResult>,
     pub completed_comparisons: u64,
@@ -116,7 +119,6 @@ pub struct FolderRuntime {
 
 const MAX_IN_FLIGHT: usize = 2;
 const MAX_CONTENT_BYTES: u64 = 32 * 1024 * 1024;
-const BLOCK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RefinementJob {
@@ -152,6 +154,7 @@ impl Default for FolderRuntime {
             comparison_queue: VecDeque::new(),
             queued: HashSet::new(),
             in_flight: HashSet::new(),
+            refinement_cancel: CancellationToken::default(),
             result_tx,
             result_rx,
             completed_comparisons: 0,
@@ -192,6 +195,122 @@ impl FolderRuntime {
         } else {
             crate::diff::folder_scan::spawn_scan(root, generation, rules)
         }
+    }
+
+    /// Starts a generation once for these ordered scan identities.
+    pub fn ensure_scans(
+        &mut self,
+        state: &mut FolderCompareState,
+        left: RootIdentity,
+        right: RootIdentity,
+    ) {
+        if self.left_root.as_ref() == Some(&left) && self.right_root.as_ref() == Some(&right) {
+            return;
+        }
+        if !self.restart_prepared {
+            self.prepare_rescan();
+        }
+        self.restart_prepared = false;
+        self.left_root = Some(left);
+        self.right_root = Some(right);
+        state.left_scan_complete = false;
+        state.right_scan_complete = false;
+        self.left_scan = Some(self.spawn_scan(
+            state.left_root.clone(),
+            self.generation,
+            state.applied_scan_rules.clone(),
+            ActivitySlot::Primary,
+        ));
+        self.right_scan = Some(self.spawn_scan(
+            state.right_root.clone(),
+            self.generation,
+            state.applied_scan_rules.clone(),
+            ActivitySlot::Secondary,
+        ));
+    }
+
+    pub fn drain_scans(&mut self, state: &mut FolderCompareState) {
+        use mpsc::TryRecvError;
+        for left in [true, false] {
+            let (handle, expected) = if left {
+                (&self.left_scan, &self.left_root)
+            } else {
+                (&self.right_scan, &self.right_root)
+            };
+            let (Some(handle), Some(expected)) = (handle, expected.clone()) else {
+                continue;
+            };
+            let mut events = Vec::new();
+            let mut disconnected = false;
+            for _ in 0..64 {
+                match handle.receiver.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            process_scan_events(state, self, left, &expected, events);
+            let active = if left {
+                self.left_scan.is_some()
+            } else {
+                self.right_scan.is_some()
+            };
+            if disconnected && active {
+                self.end_scan(
+                    state,
+                    left,
+                    "Folder scan stopped without a completion result.".into(),
+                );
+            }
+        }
+    }
+
+    fn end_scan(&mut self, state: &mut FolderCompareState, left: bool, error: String) {
+        if left {
+            self.left_error = Some(error);
+            self.left_scan = None;
+            state.left_scan_complete = false;
+        } else {
+            self.right_error = Some(error);
+            self.right_scan = None;
+            state.right_scan_complete = false;
+        }
+        self.refinement_cancel.cancel();
+        self.comparison_queue.clear();
+        self.queued.clear();
+    }
+
+    pub fn pump_comparison(&mut self, state: &mut FolderCompareState, visible: &[PathBuf]) {
+        if state.left_scan_complete && state.right_scan_complete {
+            let surviving: HashSet<_> = state
+                .model
+                .entries
+                .values()
+                .map(|entry| &entry.relative_path)
+                .collect();
+            state.selected_paths.retain(|path| surviving.contains(path));
+            if state
+                .primary_selection
+                .as_ref()
+                .is_some_and(|path| !surviving.contains(path))
+            {
+                state.primary_selection = state.selected_paths.iter().next().cloned();
+            }
+            if state
+                .scroll_anchor
+                .as_ref()
+                .is_some_and(|path| !surviving.contains(path))
+            {
+                state.scroll_anchor = state.primary_selection.clone();
+            }
+        }
+        if !self.refinement_cancel.is_cancelled() {
+            self.prioritize(state.primary_selection.as_ref(), visible, &state.model);
+        }
+        self.pump(&mut state.model, &state.text_rules);
     }
 
     pub fn next_generation() -> u64 {
@@ -307,21 +426,24 @@ impl FolderRuntime {
         visible: &[PathBuf],
         model: &FolderModel,
     ) {
-        let mut order = Vec::new();
-        if let Some(path) = selected {
-            order.push(path.clone());
-        }
-        order.extend(visible.iter().cloned());
-        order.extend(model.entries.values().map(|e| e.relative_path.clone()));
+        let pending: HashSet<_> = model
+            .entries
+            .values()
+            .filter(|entry| entry.effective_status == FolderStatus::PendingContentComparison)
+            .map(|entry| &entry.relative_path)
+            .collect();
+        let order = selected
+            .into_iter()
+            .chain(visible)
+            .chain(model.entries.values().map(|entry| &entry.relative_path));
         let mut queue = VecDeque::new();
         let mut queued = HashSet::new();
         for path in order {
-            let pending = model.entries.values().any(|e| {
-                e.relative_path == path
-                    && e.effective_status == FolderStatus::PendingContentComparison
-            });
-            if pending && !self.in_flight.contains(&path) && queued.insert(path.clone()) {
-                queue.push_back(path);
+            if pending.contains(path)
+                && !self.in_flight.contains(path)
+                && queued.insert(path.clone())
+            {
+                queue.push_back(path.clone());
             }
         }
         self.comparison_queue = queue;
@@ -330,6 +452,9 @@ impl FolderRuntime {
 
     pub fn pump(&mut self, model: &mut FolderModel, rules: &TextComparisonRules) {
         while let Ok(result) = self.result_rx.try_recv() {
+            if self.generation != result.job.generation {
+                continue;
+            }
             self.in_flight.remove(&result.job.relative_path);
             if self
                 .refinement_slots
@@ -338,7 +463,8 @@ impl FolderRuntime {
             {
                 self.refinement_slots.remove(&result.job.relative_path);
             }
-            if self.result_is_current(&result.job, model, rules)
+            if !self.refinement_cancel.is_cancelled()
+                && self.result_is_current(&result.job, model, rules)
                 && let Some(entry) = find_entry_mut(model, &result.job.relative_path)
             {
                 entry.content_checked = true;
@@ -346,6 +472,9 @@ impl FolderRuntime {
                 self.completed_comparisons += 1;
                 model.revision = model.revision.wrapping_add(1);
             }
+        }
+        if self.refinement_cancel.is_cancelled() {
+            return;
         }
         while self.in_flight.len() < MAX_IN_FLIGHT {
             let Some(path) = self.comparison_queue.pop_front() else {
@@ -378,11 +507,12 @@ impl FolderRuntime {
                 )
             });
             let tx = self.result_tx.clone();
+            let token = self.refinement_cancel.clone();
             std::thread::spawn(move || {
-                let mut activity = activity.map(FolderRefinementActivity::new);
-                let status = compare_job(&job);
-                if let Some(activity) = activity.take() {
-                    activity.finish(status);
+                let activity = activity.map(FolderRefinementActivity::new);
+                let status = compare_job_cancellable(&job, &token);
+                if let Some(activity) = activity {
+                    activity.finish(status, token.is_cancelled());
                 }
                 let _ = tx.send(RefinementResult { job, status });
             });
@@ -428,6 +558,7 @@ impl FolderRuntime {
                 })
     }
     pub fn cancel(&self) {
+        self.refinement_cancel.cancel();
         if let Some(scan) = &self.left_scan {
             scan.cancel();
         }
@@ -444,6 +575,7 @@ impl FolderRuntime {
     /// terminal acknowledgement: cancellation alone does not finish an effect.
     pub fn prepare_rescan(&mut self) {
         self.cancel();
+        self.refinement_cancel = CancellationToken::default();
         self.generation = Self::next_generation_after(self.generation);
         self.restart_prepared = true;
         self.left_root = None;
@@ -462,6 +594,70 @@ impl FolderRuntime {
     }
 }
 
+/// Deterministic controller seam: production passes events drained from scan
+/// handles; tests inject the same event stream without threads or egui.
+pub(crate) fn process_scan_events(
+    state: &mut FolderCompareState,
+    runtime: &mut FolderRuntime,
+    left: bool,
+    expected: &RootIdentity,
+    events: impl IntoIterator<Item = ScanEvent>,
+) {
+    use crate::diff::folder_compare::PathKeyPolicy;
+    for event in events {
+        if !event.is_current(runtime.generation, expected) {
+            continue;
+        }
+        match event {
+            ScanEvent::ScanStarted { .. } => {}
+            ScanEvent::EntriesDiscovered { entries, .. }
+            | ScanEvent::EntriesUpdated { entries, .. } => {
+                for item in entries {
+                    let _ = state.model.upsert(
+                        &item.relative_path,
+                        item.side,
+                        left,
+                        PathKeyPolicy::Platform,
+                        state.timestamp_tolerance,
+                    );
+                }
+            }
+            ScanEvent::Progress { visited, .. } => {
+                if left {
+                    runtime.left_visited = visited
+                } else {
+                    runtime.right_visited = visited
+                }
+            }
+            ScanEvent::Completed { visited, .. } => {
+                if left {
+                    runtime.left_visited = visited;
+                    state.left_scan_complete = true;
+                    runtime.left_scan = None;
+                } else {
+                    runtime.right_visited = visited;
+                    state.right_scan_complete = true;
+                    runtime.right_scan = None;
+                }
+                break;
+            }
+            ScanEvent::Cancelled { visited, .. } => {
+                if left {
+                    runtime.left_visited = visited;
+                } else {
+                    runtime.right_visited = visited;
+                }
+                runtime.end_scan(state, left, "Folder scan canceled.".into());
+                break;
+            }
+            ScanEvent::Failed { error, .. } => {
+                runtime.end_scan(state, left, error);
+                break;
+            }
+        }
+    }
+}
+
 struct FolderRefinementActivity(Option<ActivityTask>);
 
 impl FolderRefinementActivity {
@@ -470,11 +666,14 @@ impl FolderRefinementActivity {
         Self(Some(task))
     }
 
-    fn finish(mut self, status: FolderStatus) {
+    fn finish(mut self, status: FolderStatus, cancelled: bool) {
         if let Some(task) = self.0.take() {
-            let failed = matches!(status, FolderStatus::Error | FolderStatus::Unreadable);
+            let failed =
+                !cancelled && matches!(status, FolderStatus::Error | FolderStatus::Unreadable);
             task.finish(
-                if failed {
+                if cancelled {
+                    ActivityOutcome::Cancelled
+                } else if failed {
                     ActivityOutcome::Failed
                 } else {
                     ActivityOutcome::Completed
@@ -505,15 +704,30 @@ fn find_entry_mut<'a>(model: &'a mut FolderModel, path: &PathBuf) -> Option<&'a 
         .find(|e| &e.relative_path == path)
 }
 
+#[cfg(test)]
 fn compare_job(job: &RefinementJob) -> FolderStatus {
+    compare_job_cancellable(job, &CancellationToken::default())
+}
+
+fn compare_job_cancellable(job: &RefinementJob, token: &CancellationToken) -> FolderStatus {
     if job.left_identity.size > MAX_CONTENT_BYTES || job.right_identity.size > MAX_CONTENT_BYTES {
         return FolderStatus::Error;
     }
+    let load = |path: &PathBuf, identity: &EntryMetadata| {
+        let mut source = super::source::CheckedSource::open(path)?;
+        let current = EntryMetadata::from_fs(source.metadata(), identity.kind);
+        if current != *identity {
+            return Err(io::Error::other("File changed since the folder scan"));
+        }
+        let loaded = read_checked_text(&mut source, token)?;
+        source.recheck()?;
+        Ok((source, loaded))
+    };
     match (
-        load_text_file(&job.left_path),
-        load_text_file(&job.right_path),
+        load(&job.left_path, &job.left_identity),
+        load(&job.right_path, &job.right_identity),
     ) {
-        (Ok(a), Ok(b)) => match (&a.content, &b.content) {
+        (Ok((mut left, a)), Ok((mut right, b))) => match (&a.content, &b.content) {
             (LoadedContent::Text(a), LoadedContent::Text(b)) => {
                 match CompiledRules::compile(&job.rules) {
                     Ok(c) => {
@@ -531,12 +745,21 @@ fn compare_job(job: &RefinementJob) -> FolderStatus {
                     Err(_) => FolderStatus::Error,
                 }
             }
-            (LoadedContent::Binary { .. }, LoadedContent::Binary { .. }) => match binary_equal(
-                &job.left_path,
-                &job.right_path,
-                job.left_identity.size,
-                job.right_identity.size,
-            ) {
+            (LoadedContent::Binary { .. }, LoadedContent::Binary { .. }) => match (|| {
+                if job.left_identity.size != job.right_identity.size {
+                    return Ok(false);
+                }
+                left.file_mut().rewind()?;
+                right.file_mut().rewind()?;
+                let equal = super::worker::byte_equal_cancellable(
+                    left.file_mut(),
+                    right.file_mut(),
+                    token,
+                )?;
+                left.recheck()?;
+                right.recheck()?;
+                Ok(equal)
+            })() {
                 Ok(true) => FolderStatus::Identical,
                 Ok(false) => FolderStatus::Different,
                 Err(e) => io_status(&e),
@@ -544,29 +767,6 @@ fn compare_job(job: &RefinementJob) -> FolderStatus {
             _ => FolderStatus::Different,
         },
         (Err(e), _) | (_, Err(e)) => io_status(&e),
-    }
-}
-
-fn binary_equal(
-    left: &PathBuf,
-    right: &PathBuf,
-    left_size: u64,
-    right_size: u64,
-) -> io::Result<bool> {
-    if left_size != right_size {
-        return Ok(false);
-    }
-    let (mut left, mut right) = (std::fs::File::open(left)?, std::fs::File::open(right)?);
-    let (mut a, mut b) = (vec![0; BLOCK_BYTES], vec![0; BLOCK_BYTES]);
-    loop {
-        let an = left.read(&mut a)?;
-        let bn = right.read(&mut b)?;
-        if an != bn || a[..an] != b[..bn] {
-            return Ok(false);
-        }
-        if an == 0 {
-            return Ok(true);
-        }
     }
 }
 
@@ -709,6 +909,35 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_scan_preserves_progress_without_completing() {
+        let mut state = FolderCompareState::default();
+        let mut runtime = FolderRuntime::default();
+        let root = RootIdentity::new("folder".into());
+        let generation = runtime.generation;
+        process_scan_events(
+            &mut state,
+            &mut runtime,
+            true,
+            &root,
+            [
+                ScanEvent::Cancelled {
+                    generation,
+                    root: root.clone(),
+                    visited: 2,
+                },
+                ScanEvent::Completed {
+                    generation,
+                    root: root.clone(),
+                    visited: 4,
+                },
+            ],
+        );
+        assert_eq!(runtime.left_visited, 2);
+        assert!(runtime.left_error.is_some());
+        assert!(!state.left_scan_complete);
+    }
+
+    #[test]
     fn stale_generation_identity_and_rules_are_rejected_and_completion_updates_one_entry() {
         let dir = tempfile::tempdir().unwrap();
         let (l, r) = (dir.path().join("l"), dir.path().join("r"));
@@ -731,6 +960,16 @@ mod tests {
         let mut stale = j.clone();
         stale.generation -= 1;
         assert!(!runtime.result_is_current(&stale, &model, &rules));
+        runtime.in_flight.insert(j.relative_path.clone());
+        runtime
+            .result_tx
+            .send(RefinementResult {
+                job: stale,
+                status: FolderStatus::Different,
+            })
+            .unwrap();
+        runtime.pump(&mut model, &rules);
+        assert!(runtime.in_flight.contains(&j.relative_path));
         stale = j.clone();
         stale.left_identity.modified = Some(SystemTime::UNIX_EPOCH);
         assert!(!runtime.result_is_current(&stale, &model, &rules));

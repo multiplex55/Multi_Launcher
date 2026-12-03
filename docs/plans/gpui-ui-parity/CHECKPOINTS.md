@@ -3580,3 +3580,7 @@ The coordinator split pure Search payload parsing from path admission and reused
 ## G08 P2.05 checked Binary Diff
 
 The coordinator connected the checked path route to the authoritative Binary model and added a bounded asynchronous row cache and synchronized view. Independent review found a mode-classification handle gap and insufficient ASCII lane width. The corrected source classifies and compares through the same handles and renders complete lanes with a shared horizontal viewport. GPUI and stock egui replay used one Windows candidate. GPUI verified all four navigation controls, a page beyond the initial rows, and a missing final byte. Continue with Folder runtime and view. [Replay and tests](VALIDATION_LOG.md#g08-gpui-checked-binary-comparison-and-paging) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 shared Folder runtime
+
+The stock Folder view delegates scan startup, bounded event delivery and content refinement to the shared runtime. Cancellation, failure and disconnect end the affected scan. Refinement delivery checks the generation before changing the in-flight queue. Seven focused Windows library tests passed. Continue with checked directory admission and the GPUI Folder view. [Tests](VALIDATION_LOG.md#g08-shared-folder-scan-lifecycle) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

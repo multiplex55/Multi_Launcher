@@ -2182,143 +2182,11 @@ fn poll_folder_runtime(
         }
     }
 
-    let left_identity = comparison.left_root;
-    let right_identity = comparison.right_root;
-    if runtime.left_root.as_ref() != Some(&left_identity)
-        || runtime.right_root.as_ref() != Some(&right_identity)
-    {
-        runtime.cancel();
-        if runtime.restart_prepared {
-            runtime.restart_prepared = false;
-        } else {
-            runtime.generation = crate::diff::folder_runtime::FolderRuntime::next_generation();
-        }
-        runtime.left_root = Some(left_identity.clone());
-        runtime.right_root = Some(right_identity.clone());
-        runtime.left_visited = 0;
-        runtime.right_visited = 0;
-        runtime.comparison_queue.clear();
-        runtime.completed_comparisons = 0;
-        runtime.left_error = None;
-        runtime.right_error = None;
-        state.left_scan_complete = false;
-        state.right_scan_complete = false;
-        runtime.left_scan = Some(runtime.spawn_scan(
-            state.left_root.clone(),
-            runtime.generation,
-            state.applied_scan_rules.clone(),
-            crate::activity::ActivitySlot::Primary,
-        ));
-        runtime.right_scan = Some(runtime.spawn_scan(
-            state.right_root.clone(),
-            runtime.generation,
-            state.applied_scan_rules.clone(),
-            crate::activity::ActivitySlot::Secondary,
-        ));
-    }
-
-    let left_events: Vec<_> = runtime
-        .left_scan
-        .as_ref()
-        .map(|h| h.receiver.try_iter().collect())
-        .unwrap_or_default();
-    let right_events: Vec<_> = runtime
-        .right_scan
-        .as_ref()
-        .map(|h| h.receiver.try_iter().collect())
-        .unwrap_or_default();
-    process_scan_events(state, runtime, true, &left_identity, left_events);
-    process_scan_events(state, runtime, false, &right_identity, right_events);
-
-    if state.left_scan_complete && state.right_scan_complete {
-        let surviving: HashSet<_> = state
-            .model
-            .entries
-            .values()
-            .map(|entry| entry.relative_path.clone())
-            .collect();
-        state.selected_paths.retain(|path| surviving.contains(path));
-        if state
-            .primary_selection
-            .as_ref()
-            .is_some_and(|path| !surviving.contains(path))
-        {
-            state.primary_selection = state.selected_paths.iter().next().cloned();
-        }
-        if state
-            .scroll_anchor
-            .as_ref()
-            .is_some_and(|path| !surviving.contains(path))
-        {
-            state.scroll_anchor = state.primary_selection.clone();
-        }
-    }
+    runtime.ensure_scans(state, comparison.left_root, comparison.right_root);
+    runtime.drain_scans(state);
 
     let visible = folder_view::ordered_visible(state);
-    runtime.prioritize(state.primary_selection.as_ref(), &visible, &state.model);
-    runtime.pump(&mut state.model, &state.text_rules);
-}
-
-/// Deterministic controller seam: production passes events drained from scan
-/// handles; tests inject the same event stream without threads or egui.
-fn process_scan_events(
-    state: &mut crate::diff::model::FolderCompareState,
-    runtime: &mut crate::diff::folder_runtime::FolderRuntime,
-    left: bool,
-    expected: &crate::diff::folder_scan::RootIdentity,
-    events: impl IntoIterator<Item = crate::diff::folder_scan::ScanEvent>,
-) {
-    use crate::diff::folder_compare::PathKeyPolicy;
-    use crate::diff::folder_scan::ScanEvent;
-    for event in events {
-        if !event.is_current(runtime.generation, expected) {
-            continue;
-        }
-        match event {
-            ScanEvent::ScanStarted { .. } => {}
-            ScanEvent::EntriesDiscovered { entries, .. }
-            | ScanEvent::EntriesUpdated { entries, .. } => {
-                for item in entries {
-                    let _ = state.model.upsert(
-                        &item.relative_path,
-                        item.side,
-                        left,
-                        PathKeyPolicy::Platform,
-                        state.timestamp_tolerance,
-                    );
-                }
-            }
-            ScanEvent::Progress { visited, .. } => {
-                if left {
-                    runtime.left_visited = visited
-                } else {
-                    runtime.right_visited = visited
-                }
-            }
-            ScanEvent::Completed { visited, .. } | ScanEvent::Cancelled { visited, .. } => {
-                if left {
-                    runtime.left_visited = visited;
-                    state.left_scan_complete = true;
-                    runtime.left_scan = None;
-                } else {
-                    runtime.right_visited = visited;
-                    state.right_scan_complete = true;
-                    runtime.right_scan = None;
-                }
-            }
-            ScanEvent::Failed { error, .. } => {
-                if left {
-                    runtime.left_error = Some(error);
-                    state.left_scan_complete = true;
-                    runtime.left_scan = None;
-                } else {
-                    runtime.right_error = Some(error);
-                    state.right_scan_complete = true;
-                    runtime.right_scan = None;
-                }
-            }
-        }
-    }
+    runtime.pump_comparison(state, &visible);
 }
 
 /// Refresh boundary intentionally accepts the affected subtree even though the
@@ -2864,7 +2732,7 @@ mod tests {
             unreachable!()
         };
         // Inject progressive scanner batches instead of starting worker threads.
-        process_scan_events(
+        crate::diff::folder_runtime::process_scan_events(
             state,
             runtime,
             true,
@@ -2895,7 +2763,7 @@ mod tests {
                 },
             ],
         );
-        process_scan_events(
+        crate::diff::folder_runtime::process_scan_events(
             state,
             runtime,
             false,
@@ -3008,7 +2876,7 @@ mod tests {
         );
         // Inject the refreshed surviving row, then apply the same reconciliation
         // performed after completed scans.
-        process_scan_events(
+        crate::diff::folder_runtime::process_scan_events(
             state,
             runtime,
             false,
