@@ -39,6 +39,7 @@ pub(super) enum FloatingWindowKey {
     LegacyMacros,
     JsonUtility,
     XmlToolkit,
+    RegexTester,
     PasteSequences,
     MkMacro,
     MkMacroCatalog,

@@ -5804,6 +5804,8 @@ impl RootWindow {
                     .json_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 xml_utility::KEY => self
                     .xml_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                regex_tester::floating::KEY => self
+                    .regex_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child_mount_current(child, mount, cx),
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
@@ -6148,6 +6150,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
                     }
                 }
+                regex_tester::floating::KEY => {
+                    if let Some(view) = &self.regex_view {
+                        view.update(cx, |view, cx| view.focus_host(window, cx));
+                    }
+                }
                 key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                     if let Some(view) = self.mkmacro_child(key, cx) {
                         view.update(cx, |view, cx| view.focus(window, cx));
@@ -6202,6 +6209,7 @@ impl RootWindow {
                 | legacy_macros::KEY
                 | json_utility::KEY
                 | xml_utility::KEY
+                | regex_tester::floating::KEY
                 | mkmacro::CATALOG_KEY
                 | mkmacro::EDITOR_KEY
                 | file_search_preview::FLOATING_KEY
@@ -6341,6 +6349,13 @@ impl RootWindow {
             }
             xml_utility::KEY => {
                 if let Some(view) = &self.xml_view {
+                    view.update(cx, |view, cx| {
+                        if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
+                    });
+                }
+            }
+            regex_tester::floating::KEY => {
+                if let Some(view) = &self.regex_view {
                     view.update(cx, |view, cx| {
                         if !view.owns_focus(window, cx) { view.focus_host(window, cx); }
                     });
@@ -6616,6 +6631,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
                 }
             }
+            regex_tester::floating::KEY => {
+                if let Some(view) = &self.regex_view {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             key @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 if let Some(view) = self.mkmacro_child(key, cx) {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -6840,6 +6860,11 @@ impl RootWindow {
                 xml_utility::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, xml_utility::DEFAULT_SIZE),
             )),
+            regex_tester::floating::KEY => Some((
+                regex_tester::floating::MIN_SIZE,
+                regex_tester::floating::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, regex_tester::floating::DEFAULT_SIZE),
+            )),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => {
                 let (minimum, maximum, default) = mkmacro::children::dimensions(child);
                 Some((minimum, maximum, self.floating_workspace.preferred_size(child, default)))
@@ -6944,6 +6969,8 @@ impl RootWindow {
                 .json_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             xml_utility::KEY => self
                 .xml_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            regex_tester::floating::KEY => self
+                .regex_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.mkmacro_child(child, cx).is_some_and(|view| view.read(cx).resize_focused(window)),
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
@@ -6986,6 +7013,7 @@ impl RootWindow {
                 legacy_macros::KEY => self.save_legacy_macros_attached_size(preferred, cx),
                 json_utility::KEY => self.save_json_attached_size(preferred, cx),
                 xml_utility::KEY => self.save_xml_attached_size(preferred, cx),
+                regex_tester::floating::KEY => self.save_regex_attached_size(preferred, cx),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
                 _ => {}
@@ -7066,6 +7094,7 @@ impl RootWindow {
                         legacy_macros::KEY => self.save_legacy_macros_attached_size(size, cx),
                         json_utility::KEY => self.save_json_attached_size(size, cx),
                         xml_utility::KEY => self.save_xml_attached_size(size, cx),
+                        regex_tester::floating::KEY => self.save_regex_attached_size(size, cx),
                         child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
                         _ => {}
@@ -7113,6 +7142,7 @@ impl RootWindow {
             | legacy_macros::KEY
             | json_utility::KEY
             | xml_utility::KEY
+            | regex_tester::floating::KEY
             | mkmacro::CATALOG_KEY
             | mkmacro::EDITOR_KEY
             | file_search_preview::FLOATING_KEY
@@ -7249,6 +7279,11 @@ impl RootWindow {
             }
             Some(xml_utility::KEY) => {
                 if let Some(view) = &self.xml_view {
+                    view.update(cx, |view, cx| view.focus_host(window, cx));
+                }
+            }
+            Some(regex_tester::floating::KEY) => {
+                if let Some(view) = &self.regex_view {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
                 }
             }
@@ -15067,6 +15102,7 @@ impl Render for RootWindow {
         let floating_legacy_macros = legacy_macros::render_frame(self, cx, metrics, palette);
         let floating_json = json_utility::render_frame(self, cx, metrics, palette);
         let floating_xml = xml_utility::render_frame(self, cx, metrics, palette);
+        let floating_regex = regex_tester::floating::render_frame(self, cx, metrics, palette);
         let floating_mkmacro_catalog = mkmacro::children::render_frame(self, mkmacro::CATALOG_KEY, cx, metrics, palette);
         let floating_mkmacro_action = mkmacro::children::render_frame(self, mkmacro::EDITOR_KEY, cx, metrics, palette);
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
@@ -15474,9 +15510,6 @@ impl Render for RootWindow {
         if let Some(view) = self.activity_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.regex_view.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.clipboard_history.as_ref().filter(|view| view.read(cx).is_mounted_in(window.window_handle().window_id(), false)) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -15524,6 +15557,7 @@ impl Render for RootWindow {
             || floating_legacy_macros.is_some()
             || floating_json.is_some()
             || floating_xml.is_some()
+            || floating_regex.is_some()
             || floating_mkmacro_catalog.is_some()
             || floating_mkmacro_action.is_some()
             || floating_file_preview_frame.is_some()
@@ -15618,6 +15652,7 @@ impl Render for RootWindow {
         let mut floating_legacy_macros = floating_legacy_macros;
         let mut floating_json = floating_json;
         let mut floating_xml = floating_xml;
+        let mut floating_regex = floating_regex;
         let mut floating_mkmacro_catalog = floating_mkmacro_catalog;
         let mut floating_mkmacro_action = floating_mkmacro_action;
         let mut floating_file_preview_frame = floating_file_preview_frame;
@@ -15708,6 +15743,8 @@ impl Render for RootWindow {
             } else if key == legacy_macros::KEY && let Some(frame) = floating_legacy_macros.take() {
                 workspace = workspace.child(frame);
             } else if key == json_utility::KEY && let Some(frame) = floating_json.take() {
+                workspace = workspace.child(frame);
+            } else if key == regex_tester::floating::KEY && let Some(frame) = floating_regex.take() {
                 workspace = workspace.child(frame);
             } else if key == xml_utility::KEY && let Some(frame) = floating_xml.take() {
                 workspace = workspace.child(frame);
@@ -17285,6 +17322,7 @@ impl RootWindow {
             utility_mount::UtilityKind::Regex => self.regex_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount_receipt()) && receipt.is_current()
+                    && view.floating_mount().is_some_and(|identity| self.floating_workspace.is_mounted(regex_tester::floating::KEY, identity))
             }),
         }
     }
@@ -19807,7 +19845,10 @@ pub(crate) fn run_foundation_window(
                                     .and_then(|(receipt, _)| {
                                         Some((root.xml_view.as_ref()?.clone(), receipt, dock_reveal.as_ref()?.0))
                                     });
-                                let regex_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Regex).and_then(|_| root.regex_view.as_ref()).cloned();
+                                let regex_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::Regex)
+                                    .and_then(|(receipt, _)| {
+                                        Some((root.regex_view.as_ref()?.clone(), receipt, dock_reveal.as_ref()?.0))
+                                    });
                                 let clipboard_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardHistory).and_then(|_| root.clipboard_history.as_ref()).cloned();
                                 let clipboard_modify_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::ClipboardModify).map(|(mount, _)| mount.clone());
                                 let clipboard_modify_view = clipboard_modify_receipt.as_ref().and_then(|_| root.clipboard_modify_view.as_ref()).cloned();
@@ -20019,9 +20060,8 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(view) = clipboard_view {
                                     root.scroll_to_clipboard(window.window_handle().window_id(), cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_editor(window, cx); tool.contains_focus(window, cx) });
-                                } else if let Some(view) = regex_view {
-                                    root.scroll_to_regex(cx);
-                                    utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_editor(window, cx); tool.contains_focus(window, cx) });
+                                } else if let Some((view, receipt, gesture)) = regex_view {
+                                    utility_focus_delivered = root.focus_attached_regex_dock(&view, receipt, gesture, window, cx);
                                 } else if let Some((view, receipt, gesture)) = xml_view {
                                     utility_focus_delivered = root.focus_attached_xml_dock(&view, receipt, gesture, window, cx);
                                 } else if let Some((view, receipt, gesture)) = json_view {
@@ -20324,6 +20364,10 @@ pub(crate) fn run_foundation_window(
                                         && root.utility_destination_current(*kind, &reveal.mount, window.window_handle().window_id(), app)
                                         && (*kind != utility_mount::UtilityKind::Json
                                             || root.json_view.as_ref().is_some_and(|view| {
+                                                view.read(app).focus.is_focused(window)
+                                            }))
+                                        && (*kind != utility_mount::UtilityKind::Regex
+                                            || root.regex_view.as_ref().is_some_and(|view| {
                                                 view.read(app).focus.is_focused(window)
                                             }))
                                         && (*kind != utility_mount::UtilityKind::Xml

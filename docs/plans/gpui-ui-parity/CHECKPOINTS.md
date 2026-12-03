@@ -3392,3 +3392,11 @@ The XML Toolkit now mounts as a separate 1120 × 760 attached frame. Its own che
 The first two native candidates exposed a Windows main-thread overflow despite passing targeted tests. WER dump symbolization located the large toolbar Button frame. Per-button type erasure reduced the measured toolbar frame from 498,848 to 10,128 bytes with a separate bounded button frame. XPath section boundaries reduced its primary frame from 504,368 to 26,384 bytes. The final candidate passed 34 scoped cases and matched Windows replay. [Validation](VALIDATION_LOG.md#g14-p111-windows-floating-xml-toolkit) · [Paired replay](evidence/visual/xml-toolkit/README.md)
 
 Assignment started on Sol 6.2 Low for cross-component ownership and escalated once to Sol 6.2 Medium after the native failure. The first render split needed rework after the crash was localized in the dumps. Weekly allowance was unavailable. XML stays Stage 2 with real clipboard, native overwrite and schema validation coverage still open. Continue P1.12 Regex for the next independently verifiable host gap.
+
+### G14 P1.12 floating Regex Tester and retained editors
+
+Regex now uses an independent 960 × 680 attached frame and the checked native utility host. The same retained session and active inspector survive an exact host move. Pattern, Test Text and the applicable auxiliary editor controls use checked transfer. The owned window replay verified both core editor selections and Undo, selected Unicode match, native geometry, exact history and attached move and resize.
+
+Sol 6.2 Low owned implementation and Sol 6.2 Medium handled the native stack escalation. The first executable passed 51 focused cases but aborted on exact typed open. Its WER dump confirmed the failure under Substitution checkbox rendering below a 442,544-byte workspace body. The corrective build reduced that body to 40,784 bytes and isolated broad Presets and Inspector rendering. Root corrected extracted inspector receipt bindings before the successful rerun. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g14-p112-windows-floating-regex-tester) · [Paired evidence](evidence/visual/regex-tester/README.md)
+
+Regex remains Stage 2. Passive pin startup, precise visible Regex diagnostics, protected native clipboard and broader secondary evidence remain open.

@@ -1,5 +1,5 @@
 //! Window-local case editors backed by the retained RegexSession.
-use super::regex_tester::RegexWorkspace;
+use super::regex_tester::{EditorFocus, RegexWorkspace, observe_editor_focus};
 use super::*;
 use gpui_kit::component::Sizable as _;
 use multi_launcher::regex_tester::{
@@ -9,8 +9,8 @@ use multi_launcher::regex_tester::{
 use std::time::Instant;
 
 pub(super) struct CaseEditor {
-    label: Entity<InputState>,
-    input: Entity<TextareaState>,
+    pub(super) label: Entity<InputState>,
+    pub(super) input: Entity<TextareaState>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -53,6 +53,8 @@ impl CaseEditor {
                 }
             },
         );
+        let label_focus = observe_editor_focus(&label.focus_handle(cx), EditorFocus::CaseLabel(id), &receipt, window, cx);
+        let input_focus = observe_editor_focus(&input.focus_handle(cx), EditorFocus::CaseText(id), &receipt, window, cx);
         let input_sub = cx.subscribe(
             &input,
             move |view: &mut RegexWorkspace,
@@ -75,7 +77,7 @@ impl CaseEditor {
             label,
             input,
             focus: cx.focus_handle(),
-            _subscriptions: vec![label_sub, input_sub],
+            _subscriptions: vec![label_sub, input_sub, label_focus, input_focus],
         }
     }
 }

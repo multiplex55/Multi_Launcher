@@ -17,47 +17,13 @@ fn utf8_prefix(text: &str, maximum: usize) -> &str {
 fn preview(text: &str) -> &str {
     utf8_prefix(text, PREVIEW_BYTES)
 }
+#[inline(never)]
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced();
     let active = view.session.substitution_enabled();
     let receipt = view.mount.receipt.clone();
-    let toggle_receipt = receipt.clone();
     let clear_receipt = receipt.clone();
-    let owner = cx.entity().downgrade();
-    let toggle = Checkbox::new("regex-substitution-enabled")
-        .checked(active)
-        .disabled(!enabled)
-        .accessibility_label("Enable substitution preview")
-        .on_change(move |state, _, _, app| {
-            let _ = owner.update(app, |view, cx| {
-                if !toggle_receipt.is_current()
-                    || !view.open
-                    || view.rehosting
-                    || view.admission.is_fenced()
-                {
-                    return;
-                }
-                view.session
-                    .set_substitution_enabled(state == CheckboxState::Checked, Instant::now());
-                view.clipboard_epochs.replacement.fetch_add(1, Ordering::AcqRel);
-                view.pump(cx);
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    CheckboxIndicator::new()
-                        .checked(active)
-                        .size(px(16.0))
-                        .border_1()
-                        .child(if active { "✓" } else { "" }),
-                )
-                .child(Label::new("Enable substitution preview")),
-        );
+    let toggle = render_toggle(view, enabled, active, cx);
     let (status, output) = if !active {
         ("Substitution preview is disabled.".to_owned(), None)
     } else {
@@ -135,7 +101,9 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                     }
                     if !view.session.draft.replacement.is_empty() {
                         view.session.draft.replacement.clear();
-                        view.clipboard_epochs.replacement.fetch_add(1, Ordering::AcqRel);
+                        view.clipboard_epochs
+                            .replacement
+                            .fetch_add(1, Ordering::AcqRel);
                         view.mount
                             .replacement
                             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -153,6 +121,53 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                 .overflow_y_scroll()
                 .child(Label::new(output).id("regex-substitution-output"))
         }))
+        .into_any_element()
+}
+#[inline(never)]
+fn render_toggle(
+    view: &RegexWorkspace,
+    enabled: bool,
+    active: bool,
+    cx: &mut Context<RegexWorkspace>,
+) -> AnyElement {
+    let toggle_receipt = view.mount.receipt.clone();
+    let owner = cx.entity().downgrade();
+    Checkbox::new("regex-substitution-enabled")
+        .checked(active)
+        .disabled(!enabled)
+        .accessibility_label("Enable substitution preview")
+        .on_change(move |state, _, _, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !toggle_receipt.is_current()
+                    || !view.open
+                    || view.rehosting
+                    || view.admission.is_fenced()
+                {
+                    return;
+                }
+                view.session
+                    .set_substitution_enabled(state == CheckboxState::Checked, Instant::now());
+                view.clipboard_epochs
+                    .replacement
+                    .fetch_add(1, Ordering::AcqRel);
+                view.pump(cx);
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    CheckboxIndicator::new()
+                        .checked(active)
+                        .size(px(16.0))
+                        .border_1()
+                        .child(if active { "✓" } else { "" }),
+                )
+                .child(Label::new("Enable substitution preview")),
+        )
         .into_any_element()
 }
 #[cfg(test)]

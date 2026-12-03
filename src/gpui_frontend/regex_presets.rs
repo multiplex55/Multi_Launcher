@@ -262,13 +262,14 @@ fn base_current(
 fn current(view: &RegexWorkspace, receipt: &utility_mount::MountReceipt, generation: u64) -> bool {
     base_current(view, receipt, generation) && view.presets.expanded
 }
+#[inline(never)]
 pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>) -> AnyElement {
     let receipt = view.mount.receipt.clone();
     let generation = view.presets.generation;
     let enabled = view.open && !view.rehosting && !view.admission.is_fenced() && !view.presets.busy;
     let expanded = view.presets.expanded;
     let toggle = receipt.clone();
-    let mut panel = div().id("regex-presets").flex().flex_col().gap_2().child(
+    let panel = div().id("regex-presets").flex().flex_col().gap_2().child(
         Button::new("regex-presets-disclosure")
             .label(if expanded {
                 "▾ Presets"
@@ -290,6 +291,21 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
     if !expanded {
         return panel.into_any_element();
     }
+    let panel = render_preset_list(view, panel, enabled, cx);
+    let panel = render_preset_editor(view, panel, enabled, cx);
+    let panel = render_preset_actions(view, panel, enabled, cx);
+    render_preset_confirmation(view, panel, enabled, cx).into_any_element()
+}
+
+#[inline(never)]
+fn render_preset_list(
+    view: &RegexWorkspace,
+    mut panel: Stateful<Div>,
+    enabled: bool,
+    cx: &mut Context<RegexWorkspace>,
+) -> Stateful<Div> {
+    let receipt = view.mount.receipt.clone();
+    let generation = view.presets.generation;
     let reload = receipt.clone();
     panel = panel.child(
         Button::new("regex-presets-reload")
@@ -349,7 +365,19 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
             })),
         );
     }
-    panel = panel.child(rows).child(
+    panel.child(rows)
+}
+
+#[inline(never)]
+fn render_preset_editor(
+    view: &RegexWorkspace,
+    mut panel: Stateful<Div>,
+    enabled: bool,
+    cx: &mut Context<RegexWorkspace>,
+) -> Stateful<Div> {
+    let receipt = view.mount.receipt.clone();
+    let generation = view.presets.generation;
+    panel = panel.child(
         Input::new(&view.mount.preset_name)
             .disabled(!enabled || view.presets.confirmation.is_some())
             .aria_label("Preset name"),
@@ -401,6 +429,18 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                 ),
         );
     }
+    panel
+}
+
+#[inline(never)]
+fn render_preset_actions(
+    view: &RegexWorkspace,
+    mut panel: Stateful<Div>,
+    enabled: bool,
+    cx: &mut Context<RegexWorkspace>,
+) -> Stateful<Div> {
+    let receipt = view.mount.receipt.clone();
+    let generation = view.presets.generation;
     let selected = view
         .presets
         .selected
@@ -524,6 +564,16 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                 })),
         );
     }
+    panel
+}
+
+#[inline(never)]
+fn render_preset_confirmation(
+    view: &RegexWorkspace,
+    mut panel: Stateful<Div>,
+    enabled: bool,
+    cx: &mut Context<RegexWorkspace>,
+) -> Stateful<Div> {
     if let Some(confirmation) = view.presets.confirmation.clone() {
         let confirm = confirmation.clone();
         let cancel = confirmation.clone();
@@ -581,9 +631,8 @@ pub(super) fn render(view: &mut RegexWorkspace, cx: &mut Context<RegexWorkspace>
                 ),
         );
     }
-    panel.into_any_element()
+    panel
 }
-
 #[cfg(test)]
 mod tests {
     use super::{Operation, perform};

@@ -1706,6 +1706,7 @@ fn floating_owner_has_focus(
         legacy_macros::KEY => root.legacy_macros.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         json_utility::KEY => root.json_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         xml_utility::KEY => root.xml_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        regex_tester::floating::KEY => root.regex_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         mkmacro::FLOATING_KEY => root.mkmacro.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search_preview::FLOATING_KEY => root.attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).owns_focus(window, cx)),
         floating_workspace::FloatingWindowKey::MouseGestureSettings => root.gesture_settings.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

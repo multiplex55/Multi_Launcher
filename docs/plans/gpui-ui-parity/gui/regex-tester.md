@@ -14,6 +14,8 @@ Select `regex_tester_open_is_exact_and_arguments_remain_metadata`, `regex_tester
 
 ## GPUI retained matcher
 
+The attached editor now floats independently over Search and Dashboard. A checked native replay verified both core editor selections and Undo, exact Unicode match details and byte-identical stock history with cold Load. Passive saved pin restoration and the full visible parser diagnostic remain open. [Paired evidence](../evidence/visual/regex-tester/README.md)
+
 Stock exact `regex` Search opens the retained tester. Pattern, the five flags and multiline Test Text feed the shared `RegexSession`. One checked due-time callback runs the existing bounded evaluation and reflects pending, invalid, suspended and truncated states. Match rows are virtualized, and details show exact UTF-8 spans and distinguish empty and unmatched captures. Previous, Next and scoped F3 preserve authored input. Close retires pending view authority and retains the draft. Restart review accounts for the exact authored draft, including a closed retained workspace.
 
 Regex defaults to the stock Pop Out and honors saved Dock and native geometry. A checked host move retains the same session, draft, pending evaluation and selected match. Window-local editor and interaction authority retires with the old mount. Dock acknowledges the exact launcher focus delivery and foreground before retiring its source. Escape and Ctrl+W close only the owned standalone workspace outside nested overlays. Grouped tests passed for typed Search, session state and host receipts. Native tests at the matched 1516 × 937 launcher baseline must still exercise actual editor remount, Windows foreground, geometry and close.

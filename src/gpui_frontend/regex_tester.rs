@@ -6,6 +6,25 @@ use multi_launcher::regex_tester::{
 };
 use std::time::Instant;
 
+pub(super) mod floating;
+mod transfer;
+
+use multi_launcher::regex_tester::RegexTestCaseId;
+const TITLE: &str = "Regex Tester";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum EditorFocus {
+    #[default]
+    Pattern,
+    Text,
+    Replacement,
+    PresetName,
+    ReferenceFilter,
+    ExamplesFilter,
+    CaseLabel(RegexTestCaseId),
+    CaseText(RegexTestCaseId),
+}
+
 pub(super) fn provider_is_current(
     query: &str,
     action: &Action,
@@ -62,6 +81,19 @@ pub(super) fn advance_due(session: &mut RegexSession, now: Instant) -> (bool, bo
     let cases = session.tick_test_cases(now);
     (main_completed, replacement, cases)
 }
+fn flag_suffix(flags: multi_launcher::regex_tester::RegexFlags) -> String {
+    [
+        ('i', flags.case_insensitive),
+        ('m', flags.multi_line),
+        ('s', flags.dot_matches_new_line),
+        ('u', flags.unicode),
+        ('x', flags.ignore_whitespace),
+    ]
+    .into_iter()
+    .filter_map(|(letter, enabled)| enabled.then_some(letter))
+    .collect()
+}
+
 fn preview(text: &str) -> String {
     let mut chars = text.chars();
     let mut output: String = chars.by_ref().take(160).collect();
@@ -93,6 +125,7 @@ pub(super) struct RegexMount {
     pub(super) cases:
         HashMap<multi_launcher::regex_tester::RegexTestCaseId, super::regex_cases::CaseEditor>,
     pub(super) focus: FocusHandle,
+    resize: FocusHandle,
     scroll: gpui_kit::UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -100,6 +133,7 @@ pub(super) struct RegexWorkspace {
     pub open: bool,
     pub(super) popout: bool,
     pub(super) rehosting: bool,
+    pub(super) rehost_requires_activation: bool,
     pub(super) presentation_error: Option<String>,
     pub(super) geometry_error: Option<String>,
     pub(super) root: WeakEntity<RootWindow>,
@@ -114,8 +148,11 @@ pub(super) struct RegexWorkspace {
     pub(super) clipboard_epochs: super::regex_clipboard::Epochs,
     pub(super) clipboard_feedback: Option<String>,
     pub(super) selected_capture: usize,
+    information_open: bool,
     mount_owner: utility_mount::MountOwner,
     pub(super) mount: RegexMount,
+    transfer: Option<transfer::RegexTransfer>,
+    editor_focus: EditorFocus,
     pub(super) cases_expanded: bool,
     pub(super) cases_error: Option<String>,
     return_focus: Option<FocusHandle>,
@@ -134,6 +171,21 @@ impl std::ops::DerefMut for RegexWorkspace {
         &mut self.mount
     }
 }
+pub(super) fn observe_editor_focus(
+    focus: &FocusHandle,
+    editor: EditorFocus,
+    receipt: &utility_mount::MountReceipt,
+    window: &mut Window,
+    cx: &mut Context<RegexWorkspace>,
+) -> Subscription {
+    let receipt = receipt.clone();
+    cx.on_focus(focus, window, move |view, _, _| {
+        if receipt.matches(&view.mount.receipt) && receipt.is_current() && !view.rehosting {
+            view.editor_focus = editor;
+        }
+    })
+}
+
 impl RegexMount {
     fn new(
         window: &mut Window,
@@ -277,6 +329,17 @@ impl RegexMount {
         let focus_receipt = receipt.clone();
         let focus_sub = cx.on_focus_out(&focus, window, move |view: &mut RegexWorkspace, _, _, cx| { if focus_receipt.is_current() { view.retire_jump(cx); } });
         let jump = super::regex_jump::RegexJump::new(jump_controller, cx);
+        let mut subscriptions = vec![pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub];
+        for (handle, editor) in [
+            (pattern.focus_handle(cx), EditorFocus::Pattern),
+            (text.focus_handle(cx), EditorFocus::Text),
+            (replacement.focus_handle(cx), EditorFocus::Replacement),
+            (preset_name.focus_handle(cx), EditorFocus::PresetName),
+            (reference_filter.focus_handle(cx), EditorFocus::ReferenceFilter),
+            (examples_filter.focus_handle(cx), EditorFocus::ExamplesFilter),
+        ] {
+            subscriptions.push(observe_editor_focus(&handle, editor, &receipt, window, cx));
+        }
         Self {
             receipt,
             window: host,
@@ -295,8 +358,9 @@ impl RegexMount {
             case_receipt,
             cases: HashMap::new(),
             focus,
+            resize: cx.focus_handle(),
             scroll: Default::default(),
-            _subscriptions: vec![pattern_sub, text_sub, replacement_sub, preset_sub, reference_sub, examples_sub, selection_observer, focus_sub],
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -318,6 +382,7 @@ impl RegexWorkspace {
             open: false,
             popout: false,
             rehosting: false,
+            rehost_requires_activation: false,
             presentation_error: None,
             geometry_error: None,
             root,
@@ -332,8 +397,11 @@ impl RegexWorkspace {
             clipboard_epochs: super::regex_clipboard::Epochs::default(),
             clipboard_feedback: None,
             selected_capture: 0,
+            information_open: true,
             mount_owner,
             mount,
+            transfer: None,
+            editor_focus: EditorFocus::Pattern,
             cases_expanded: true,
             cases_error: None,
             return_focus: None,
@@ -349,8 +417,12 @@ impl RegexWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.restore_source_mount(host) {
+            return;
+        }
         let jump_controller = self.mount.jump.core.controller.fresh();
-        let mount = RegexMount::new(window, cx, &self.mount_owner, host, native, jump_controller);
+        let owner = utility_mount::MountOwner::default();
+        let mount = RegexMount::new(window, cx, &owner, host, native, jump_controller);
         let pattern = self.session.draft.pattern.clone();
         let text = self.session.draft.test_text.clone();
         let replacement = self.session.draft.replacement.clone();
@@ -366,7 +438,13 @@ impl RegexWorkspace {
         mount.preset_name.update(cx, |input, cx| input.set_value(self.presets.name.clone(), window, cx));
         mount.reference_filter.update(cx, |input, cx| input.set_value(self.inspectors.reference_query.clone(), window, cx));
         mount.examples_filter.update(cx, |input, cx| input.set_value(self.inspectors.examples_query.clone(), window, cx));
-        self.mount = mount;
+        let previous = std::mem::replace(&mut self.mount, mount);
+        let previous_owner = std::mem::replace(&mut self.mount_owner, owner);
+        if let Some(transfer) = self.transfer.as_mut() {
+            transfer.keep_source(previous, previous_owner);
+        } else {
+            previous_owner.retire();
+        }
         super::regex_cases::sync_editors(self, window, cx);
     }
     pub(super) fn mount_receipt(&self) -> utility_mount::MountReceipt {
@@ -382,10 +460,7 @@ impl RegexWorkspace {
         if !self.open || self.rehosting || self.admission.is_fenced() || !self.mount.receipt.is_current()
             || self.mount.window.window_id() != window.window_handle().window_id() { return; }
         let Some((measured, measured_offset)) = self.mount.pattern_geometry.get() else { return; };
-        let scroll = if self.popout { Some(self.mount.outer_scroll.clone()) } else {
-            self.root.upgrade().map(|root| root.read(cx).root_scroll.clone())
-        };
-        let Some(scroll) = scroll else { return; };
+        let scroll = &self.mount.outer_scroll;
         let viewport = scroll.bounds(); let offset = scroll.offset();
         if viewport.size.height <= px(0.) || measured.size.height <= px(0.) { return; }
         let top = measured.top() + offset.y - measured_offset.y;
@@ -405,8 +480,24 @@ impl RegexWorkspace {
         } else if self.presets.has_confirmation() {
             self.mount.preset_confirmation_focus.focus(window, cx);
         } else {
-            self.pattern.focus_handle(cx).focus(window, cx);
+            self.restore_editor_focus(window, cx);
         }
+    }
+    fn restore_editor_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.editor_focus {
+            EditorFocus::Pattern => Some(self.pattern.focus_handle(cx)),
+            EditorFocus::Text if self.session.draft.test_text.len() <= self.session.policy().text_bytes =>
+                Some(self.text.focus_handle(cx)),
+            EditorFocus::Replacement if self.session.draft.replacement.len() <= self.session.policy().replacement_bytes =>
+                Some(self.replacement.focus_handle(cx)),
+            EditorFocus::PresetName if self.presets.can_edit_name() => Some(self.preset_name.focus_handle(cx)),
+            EditorFocus::ReferenceFilter if self.inspectors.is_reference() => Some(self.reference_filter.focus_handle(cx)),
+            EditorFocus::ExamplesFilter if self.inspectors.is_examples() => Some(self.examples_filter.focus_handle(cx)),
+            EditorFocus::CaseLabel(id) if self.cases_expanded => self.cases.get(&id).map(|case| case.label.focus_handle(cx)),
+            EditorFocus::CaseText(id) if self.cases_expanded => self.cases.get(&id).map(|case| case.input.focus_handle(cx)),
+            _ => None,
+        };
+        target.unwrap_or_else(|| self.pattern.focus_handle(cx)).focus(window, cx);
     }
     pub(super) fn finish_popout_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.is_focused(window) {
@@ -434,6 +525,8 @@ impl RegexWorkspace {
                 && current_foreground_identity() == Some(source.identity),
             visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
         });
+        self.presentation_error = None;
+        self.rehost_requires_activation = gesture.is_some_and(|gesture| gesture.foreground_authorized);
         self.retire_jump(cx);
         self.rehosting = true;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
@@ -525,6 +618,7 @@ impl RegexWorkspace {
         self.open = false;
         self.activation_revision.fetch_add(1, Ordering::AcqRel);
         self.mount_owner.retire();
+        self.abandon_transfer();
         self.generation = self.generation.wrapping_add(1);
         self.pumping = false;
     }
@@ -539,10 +633,12 @@ impl RegexWorkspace {
                 .root
                 .update(cx, |root, cx| root.drain_regex_native_geometry(cx, true));
         }
-        let restore = window.is_window_active() && self.focus.contains_focused(window, cx);
+        let restore = window.is_window_active() && self.owns_focus(window, cx);
         self.shutdown();
         let _ = self.root.update(cx, |root, cx| {
             panel_stack::retire(&mut root.panel_stack, Panel::RegexTesterDialog);
+            root.floating_workspace.unmount(floating::KEY);
+            cx.notify();
             if popout {
                 if let Some(popup) = root.regex_popup.take() {
                     let retiring = RetiringHashWindow {
@@ -608,25 +704,45 @@ impl RegexWorkspace {
 }
 impl Render for RegexWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scope = super::regex_jump::Scope::new(self);
-        let jump_draft = self.mount.jump.begin(scope, window);
-        let jump_publisher = jump_draft.clone().map(|draft| self.mount.jump.publish(draft, self.mount.receipt.clone(), self.mount.window.window_id(), scope, cx));
+        if self.popout {
+            self.render_body(window, cx)
+        } else {
+            div()
+                .id("regex-attached-scroll")
+                .size_full()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .track_scroll(&self.mount.outer_scroll)
+                .child(self.render_body(window, cx))
+                .into_any_element()
+        }
+    }
+}
+
+// Erase each control group before composing the workspace. Keeping Kit's
+// typed builders in a single unoptimized frame exhausts the Windows UI stack.
+impl RegexWorkspace {
+    #[inline(never)]
+    fn render_flags(&self, cx: &mut Context<Self>) -> AnyElement {
         let render_receipt = self.mount.receipt.clone();
-        let escape_receipt = render_receipt.clone();
-        let key_receipt = render_receipt.clone();
-        let previous_receipt = render_receipt.clone();
-        let next_receipt = render_receipt.clone();
-        let close_receipt = render_receipt.clone();
-        let rehost_receipt = render_receipt.clone();
-        let clear_source_receipt = render_receipt.clone();
         let flags = self.session.draft.flags;
-        let mut flag_row = div().flex().flex_wrap().gap_2();
-        for (index, label, selected) in [
-            (0, "i · case insensitive", flags.case_insensitive),
-            (1, "m · multi-line", flags.multi_line),
-            (2, "s · dot matches newline", flags.dot_matches_new_line),
-            (3, "u · Unicode", flags.unicode),
-            (4, "x · ignore whitespace", flags.ignore_whitespace),
+        let mut flag_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Flags"));
+        for (index, flag, label, selected) in [
+            (0, "i", "i · case insensitive", flags.case_insensitive),
+            (1, "m", "m · multi-line", flags.multi_line),
+            (
+                2,
+                "s",
+                "s · dot matches newline",
+                flags.dot_matches_new_line,
+            ),
+            (3, "u", "u · Unicode", flags.unicode),
+            (4, "x", "x · ignore whitespace", flags.ignore_whitespace),
         ] {
             let owner = cx.entity().downgrade();
             let receipt = render_receipt.clone();
@@ -668,31 +784,271 @@ impl Render for RegexWorkspace {
                                     .child(if selected { "✓" } else { "" }),
                             )
                             .child(
-                                Label::new(label)
+                                Label::new(flag)
                                     .id(SharedString::from(format!("regex-flag-label-{index}"))),
                             ),
                     ),
             );
         }
-        let status = match self.session.result() {
-            None => "Evaluating…".to_owned(),
-            Some(EvaluationResult::InvalidPattern(error)) => {
-                format!("Invalid pattern: {}", error.message)
-            }
-            Some(EvaluationResult::Suspended(reason)) => {
-                format!("Evaluation suspended: {reason:?}")
-            }
-            Some(EvaluationResult::Success {
-                matches,
-                completeness,
-            }) => match completeness {
-                MatchCompleteness::Complete => format!("{} matches", matches.len()),
-                MatchCompleteness::Truncated { reason, at_least } => format!(
-                    "{} displayed matches; truncated ({reason:?}, at least {at_least})",
-                    matches.len()
-                ),
-            },
+        flag_row.into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_host_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rehost_receipt = self.mount.receipt.clone();
+        let close_receipt = self.mount.receipt.clone();
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                Button::new("regex-rehost")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(
+                        self.rehosting || self.clipboard_pending || self.presets.blocks_host(),
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if rehost_receipt.is_current() {
+                            view.request_rehost(!view.popout, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("regex-close")
+                    .label("Close")
+                    .disabled(self.clipboard_pending || self.presets.busy())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if close_receipt.is_current() {
+                            view.close(window, cx);
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_info_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let info_receipt = self.mount.receipt.clone();
+        let visualize_receipt = self.mount.receipt.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Engine: Rust regex · all matches"))
+            .child(
+                Button::new("regex-information-toggle")
+                    .label(if self.information_open {
+                        "Hide info"
+                    } else {
+                        "Show info"
+                    })
+                    .disabled(self.rehosting || self.admission.is_fenced())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if info_receipt.is_current()
+                            && view.open
+                            && !view.rehosting
+                            && !view.admission.is_fenced()
+                            && !view.presets.has_confirmation()
+                        {
+                            view.information_open = !view.information_open;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("regex-visualize")
+                    .label("Visualize")
+                    .disabled(
+                        self.rehosting
+                            || self.admission.is_fenced()
+                            || self.presets.has_confirmation(),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if visualize_receipt.is_current()
+                            && view.open
+                            && !view.rehosting
+                            && !view.admission.is_fenced()
+                            && !view.presets.has_confirmation()
+                        {
+                            view.information_open = true;
+                            view.inspectors.open_syntax(&view.clipboard_epochs);
+                            super::regex_syntax::reconcile(view, cx);
+                            let scroll = view.outer_scroll.clone();
+                            window.defer(cx, move |_, _| {
+                                let offset = scroll.offset();
+                                scroll.set_offset(point(offset.x, -scroll.max_offset().y));
+                            });
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_pattern(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pattern_geometry = self.mount.pattern_geometry.clone();
+        let geometry_receipt = self.mount.receipt.clone();
+        let geometry_host = self.mount.window;
+        let geometry_scroll = self.mount.outer_scroll.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new("Pattern /"))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        self.mount.jump.wrap(
+                            Input::new(&self.pattern)
+                                .disabled(self.rehosting || self.admission.is_fenced())
+                                .aria_label("Pattern"),
+                            super::regex_jump::Role::Pattern,
+                            jump_draft.clone(),
+                            cx,
+                        ),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                if geometry_receipt.is_current()
+                                    && window.window_handle().window_id()
+                                        == geometry_host.window_id()
+                                {
+                                    pattern_geometry.set(Some((bounds, geometry_scroll.offset())));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    ),
+            )
+            .child(Label::new(format!(
+                "/{}",
+                flag_suffix(self.session.draft.flags)
+            )))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_editor(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport_height = self.mount.outer_scroll.bounds().size.height;
+        let viewport_height = if viewport_height > px(0.) {
+            viewport_height
+        } else if self.popout {
+            window.viewport_size().height
+        } else {
+            px(floating::DEFAULT_SIZE.height - 36.)
         };
+        let editor_height = (viewport_height - px(222.)).max(px(120.));
+        let editor = self.render_test_editor(jump_draft.clone(), editor_height, cx);
+        let info = self
+            .information_open
+            .then(|| self.render_match_information(jump_draft, editor_height, cx));
+        div()
+            .flex()
+            .gap_2()
+            .min_w(px(0.))
+            .child(editor)
+            .children(info)
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_test_editor(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        editor_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let clear_source_receipt = self.mount.receipt.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .child(Label::new("Input / test text"))
+            .when(
+                self.session.draft.test_text.len() <= self.session.policy().text_bytes,
+                |element| {
+                    element.child(
+                        self.mount.jump.wrap(
+                            Textarea::new(&self.text)
+                                .readonly(self.rehosting || self.admission.is_fenced())
+                                .h(editor_height)
+                                .aria_label("Test Text"),
+                            super::regex_jump::Role::Text,
+                            jump_draft.clone(),
+                            cx,
+                        ),
+                    )
+                },
+            )
+            .when(
+                self.session.draft.test_text.len() > self.session.policy().text_bytes,
+                |element| {
+                    element.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new(format!(
+                                "Test Text retained ({} bytes), above the evaluation limit.",
+                                self.session.draft.test_text.len()
+                            )))
+                            .child(
+                                Label::new(preview(&self.session.draft.test_text))
+                                    .id("regex-test-text-oversize-preview"),
+                            )
+                            .child(
+                                Button::new("regex-test-text-clear")
+                                    .label("Clear Test Text")
+                                    .disabled(self.rehosting || self.admission.is_fenced())
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if clear_source_receipt.is_current()
+                                            && view.open
+                                            && !view.rehosting
+                                            && !view.admission.is_fenced()
+                                        {
+                                            view.session.draft.test_text.clear();
+                                            view.focus_anchor(window, cx);
+                                            view.clipboard_epochs
+                                                .source
+                                                .fetch_add(1, Ordering::AcqRel);
+                                            view.mount.text.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            view.changed(false, cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_match_information(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        editor_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let render_receipt = self.mount.receipt.clone();
         let revision = self.session.revision();
         let count = self.session.matches().len();
         let owner = cx.entity().downgrade();
@@ -718,20 +1074,43 @@ impl Render for RegexWorkspace {
                     );
                     let id = item.id;
                     let evaluated = state.session.evaluated_revision()?;
-                    let focus = row_draft.as_ref().map(|_| state.mount.jump.row_focus(evaluated, id, app));
+                    let focus = row_draft
+                        .as_ref()
+                        .map(|_| state.mount.jump.row_focus(evaluated, id, app));
                     let target = owner.clone();
                     let receipt = rows_receipt.clone();
-                    let button = Button::new(SharedString::from(format!("regex-select-{revision}-{index}")))
-                        .small().selected(state.session.selected_index() == Some(index)).label(label)
-                        .on_click(move |_, _, app| {
-                            let _ = target.update(app, |view, cx| {
-                                if receipt.is_current() { view.select_exact_match(evaluated, id, cx); }
-                            });
+                    let button = Button::new(SharedString::from(format!(
+                        "regex-select-{revision}-{index}"
+                    )))
+                    .small()
+                    .selected(state.session.selected_index() == Some(index))
+                    .label(label)
+                    .on_click(move |_, _, app| {
+                        let _ = target.update(app, |view, cx| {
+                            if receipt.is_current() {
+                                view.select_exact_match(evaluated, id, cx);
+                            }
                         });
+                    });
                     let button = if let Some(focus) = focus {
-                        state.mount.jump.wrap(button.track_focus(&focus), super::regex_jump::Role::Match(evaluated, id), row_draft.clone(), app)
-                    } else { button.into_any_element() };
-                    Some(div().id(SharedString::from(format!("regex-match-{revision}-{index}"))).h(px(32.0)).child(button).into_any_element())
+                        state.mount.jump.wrap(
+                            button.track_focus(&focus),
+                            super::regex_jump::Role::Match(evaluated, id),
+                            row_draft.clone(),
+                            app,
+                        )
+                    } else {
+                        button.into_any_element()
+                    };
+                    Some(
+                        div()
+                            .id(SharedString::from(format!(
+                                "regex-match-{revision}-{index}"
+                            )))
+                            .h(px(32.0))
+                            .child(button)
+                            .into_any_element(),
+                    )
                 })
                 .collect()
         })
@@ -777,10 +1156,162 @@ impl Render for RegexWorkspace {
             }));
             (index, rows)
         });
-        let pattern_geometry = self.mount.pattern_geometry.clone();
-        let geometry_receipt = self.mount.receipt.clone();
-        let geometry_host = self.mount.window;
-        let geometry_scroll = if self.popout { Some(self.mount.outer_scroll.clone()) } else { self.root.upgrade().map(|root| root.read(cx).root_scroll.clone()) };
+        div()
+            .id("regex-match-information")
+            .w(gpui::relative(0.32))
+            .min_w(px(92.))
+            .max_h(editor_height)
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Label::new("Matches"))
+            .child(div().flex_shrink_0().child(rows))
+            .children(details.map(|(index, rows)| {
+                let match_id = self.session.matches()[index].id;
+                let receipt = render_receipt.clone();
+                let owner = cx.entity().downgrade();
+                let selected = self.selected_capture;
+                div()
+                    .id("regex-capture-details")
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows.into_iter().map(move |(group, text)| {
+                        if group == 0 {
+                            return Label::new(text)
+                                .id(SharedString::from(format!(
+                                    "regex-match-detail-{revision}-{index}"
+                                )))
+                                .into_any_element();
+                        }
+                        let owner = owner.clone();
+                        let receipt = receipt.clone();
+                        Button::new(SharedString::from(format!(
+                            "regex-capture-{revision}-{index}-{group}"
+                        )))
+                        .label(text)
+                        .selected(selected == group - 1)
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                if receipt.is_current()
+                                    && view.open
+                                    && !view.rehosting
+                                    && !view.admission.is_fenced()
+                                    && view.session.revision() == revision
+                                    && view
+                                        .session
+                                        .selected_index()
+                                        .and_then(|selected| view.session.matches().get(selected))
+                                        .is_some_and(|item| {
+                                            item.id == match_id
+                                                && item.captures.get(group - 1).is_some_and(
+                                                    |capture| capture.group_index == group,
+                                                )
+                                        })
+                                {
+                                    view.selected_capture = group - 1;
+                                    view.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .into_any_element()
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_navigation(
+        &self,
+        jump_draft: Option<Rc<RefCell<JumpGeometryDraft>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let previous_receipt = self.mount.receipt.clone();
+        let next_receipt = previous_receipt.clone();
+        let count = self.session.matches().len();
+        let status = match self.session.result() {
+            None => "Evaluating…".to_owned(),
+            Some(EvaluationResult::InvalidPattern(error)) => {
+                format!("Invalid pattern: {}", error.message)
+            }
+            Some(EvaluationResult::Suspended(reason)) => {
+                format!("Evaluation suspended: {reason:?}")
+            }
+            Some(EvaluationResult::Success {
+                matches,
+                completeness,
+            }) => match completeness {
+                MatchCompleteness::Complete => format!("{} matches", matches.len()),
+                MatchCompleteness::Truncated { reason, at_least } => format!(
+                    "{} displayed matches; truncated ({reason:?}, at least {at_least})",
+                    matches.len()
+                ),
+            },
+        };
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                self.mount.jump.wrap(
+                    Button::new("regex-previous")
+                        .label("Previous")
+                        .track_focus(&self.mount.jump.previous)
+                        .disabled(count == 0)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if previous_receipt.is_current() {
+                                view.navigate(true, cx);
+                            }
+                        })),
+                    super::regex_jump::Role::Previous,
+                    if count > 0 { jump_draft.clone() } else { None },
+                    cx,
+                ),
+            )
+            .child(
+                self.mount.jump.wrap(
+                    Button::new("regex-next")
+                        .label("Next")
+                        .track_focus(&self.mount.jump.next)
+                        .disabled(count == 0)
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if next_receipt.is_current() {
+                                view.navigate(false, cx);
+                            }
+                        })),
+                    super::regex_jump::Role::Next,
+                    if count > 0 { jump_draft.clone() } else { None },
+                    cx,
+                ),
+            )
+            .child(div().id("regex-status").role(Role::Status).child(status))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let scope = super::regex_jump::Scope::new(self);
+        let jump_draft = self.mount.jump.begin(scope, window);
+        let jump_publisher = jump_draft.clone().map(|draft| {
+            self.mount.jump.publish(
+                draft,
+                self.mount.receipt.clone(),
+                self.mount.window.window_id(),
+                scope,
+                cx,
+            )
+        });
+        let render_receipt = self.mount.receipt.clone();
+        let escape_receipt = render_receipt.clone();
+        let key_receipt = render_receipt.clone();
+        let host_controls = self.render_host_controls(cx);
+        let info_controls = self.render_info_controls(cx);
+        let pattern = self.render_pattern(jump_draft.clone(), cx);
+        let flags = self.render_flags(cx);
+        let editor = self.render_editor(jump_draft.clone(), window, cx);
+        let navigation = self.render_navigation(jump_draft, cx);
         div()
             .id("regex-workspace")
             .key_context("RegexUtilityWindow")
@@ -807,24 +1338,41 @@ impl Render for RegexWorkspace {
                 },
             ))
             .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if window.default_prevented() { return; }
+                if window.default_prevented() {
+                    return;
+                }
                 let contexts = window.context_stack();
                 let child_free = !window.has_active_dialog(cx)
                     && !context_stack_has_primary(&contexts, "PopupMenu")
                     && !context_stack_has_primary(&contexts, "Dialog")
                     && !context_stack_has_primary(&contexts, "AlertDialog");
-                if key_receipt.is_current() && view.open && !view.rehosting && child_free
-                    && view.contains_focus(window, cx) && event.keystroke.key == "escape"
-                    && event.keystroke.modifiers == Modifiers::default() && view.presets.has_confirmation() {
+                if key_receipt.is_current()
+                    && view.open
+                    && !view.rehosting
+                    && child_free
+                    && view.contains_focus(window, cx)
+                    && event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && view.presets.has_confirmation()
+                {
                     view.focus_anchor(window, cx);
                     view.presets.cancel_confirmation();
                     cx.notify();
                     cx.stop_propagation();
                     return;
                 }
-                if key_receipt.is_current() && event.is_held && view.open && child_free
-                    && standalone_close_key(view.popout, child_free, view.contains_focus(window, cx),
-                        &event.keystroke.key, event.keystroke.modifiers) {
+                if key_receipt.is_current()
+                    && event.is_held
+                    && view.open
+                    && child_free
+                    && standalone_close_key(
+                        view.popout,
+                        child_free,
+                        view.contains_focus(window, cx),
+                        &event.keystroke.key,
+                        event.keystroke.modifiers,
+                    )
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -870,93 +1418,12 @@ impl Render for RegexWorkspace {
                     cx.stop_propagation();
                 }
             }))
-            .child(Label::new("Regex Tester"))
-            .child(
-                div().relative().w_full()
-                    .child(self.mount.jump.wrap(Input::new(&self.pattern)
-                        .disabled(self.rehosting || self.admission.is_fenced())
-                        .aria_label("Pattern"), super::regex_jump::Role::Pattern, jump_draft.clone(), cx))
-                    .child(canvas(move |bounds, window, _| {
-                        if geometry_receipt.is_current() && window.window_handle().window_id() == geometry_host.window_id() {
-                            if let Some(scroll) = geometry_scroll { pattern_geometry.set(Some((bounds, scroll.offset()))); }
-                        }
-                    }, |_, _, _, _| {}).absolute().size_full()),
-            )
-            .child(flag_row)
-            .when(
-                self.session.draft.test_text.len() <= self.session.policy().text_bytes,
-                |element| element.child(
-                    self.mount.jump.wrap(Textarea::new(&self.text)
-                        .readonly(self.rehosting || self.admission.is_fenced())
-                        .aria_label("Test Text"), super::regex_jump::Role::Text, jump_draft.clone(), cx),
-                ),
-            )
-            .when(
-                self.session.draft.test_text.len() > self.session.policy().text_bytes,
-                |element| element.child(
-                    div().flex().flex_col().gap_1()
-                        .child(Label::new(format!("Test Text retained ({} bytes), above the evaluation limit.", self.session.draft.test_text.len())))
-                        .child(Label::new(preview(&self.session.draft.test_text)).id("regex-test-text-oversize-preview"))
-                        .child(Button::new("regex-test-text-clear").label("Clear Test Text")
-                            .disabled(self.rehosting || self.admission.is_fenced())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if clear_source_receipt.is_current() && view.open && !view.rehosting && !view.admission.is_fenced() {
-                                    view.session.draft.test_text.clear();
-                                    view.focus_anchor(window, cx);
-                                    view.clipboard_epochs.source.fetch_add(1, Ordering::AcqRel);
-                                    view.mount.text.update(cx, |input, cx| input.set_value("", window, cx));
-                                    view.changed(false, cx);
-                                }
-                            })))),
-            )
-            .child(div().id("regex-status").role(Role::Status).child(status))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        self.mount.jump.wrap(Button::new("regex-previous")
-                            .label("Previous")
-                            .track_focus(&self.mount.jump.previous)
-                            .disabled(count == 0)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if previous_receipt.is_current() {
-                                    view.navigate(true, cx);
-                                }
-                            })), super::regex_jump::Role::Previous, if count > 0 { jump_draft.clone() } else { None }, cx),
-                    )
-                    .child(
-                        self.mount.jump.wrap(Button::new("regex-next")
-                            .label("Next")
-                            .track_focus(&self.mount.jump.next)
-                            .disabled(count == 0)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if next_receipt.is_current() {
-                                    view.navigate(false, cx);
-                                }
-                            })), super::regex_jump::Role::Next, if count > 0 { jump_draft.clone() } else { None }, cx),
-                    )
-                    .child(
-                        Button::new("regex-rehost")
-                            .label(if self.popout { "Dock" } else { "Pop Out" })
-                            .disabled(self.rehosting || self.clipboard_pending || self.presets.blocks_host())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if rehost_receipt.is_current() {
-                                    view.request_rehost(!view.popout, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("regex-close")
-                            .label("Close")
-                            .disabled(self.clipboard_pending || self.presets.busy())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                if close_receipt.is_current() {
-                                    view.close(window, cx);
-                                }
-                            })),
-                    ),
-            )
+            .child(host_controls)
+            .child(info_controls)
+            .child(pattern)
+            .child(flags)
+            .child(editor)
+            .child(navigation)
             .children(self.history.diagnostic.as_ref().map(|message| {
                 div().id("regex-history-warning").role(Role::Alert).child(
                     Label::new(format!("Regex history: {message}"))
@@ -973,43 +1440,6 @@ impl Render for RegexWorkspace {
                     .as_ref()
                     .map(|message| Label::new(message.clone())),
             )
-            .child(rows)
-            .children(details.map(|(index, rows)| {
-                let match_id = self.session.matches()[index].id;
-                let receipt = render_receipt.clone();
-                let owner = cx.entity().downgrade();
-                let selected = self.selected_capture;
-                div()
-                    .id("regex-capture-details")
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows.into_iter().map(move |(group, text)| {
-                        if group == 0 {
-                            return Label::new(text).id(SharedString::from(format!(
-                                "regex-match-detail-{revision}-{index}"
-                            ))).into_any_element();
-                        }
-                        let owner = owner.clone();
-                        let receipt = receipt.clone();
-                        Button::new(SharedString::from(format!("regex-capture-{revision}-{index}-{group}")))
-                            .label(text)
-                            .selected(selected == group - 1)
-                            .on_click(move |_, _, cx| {
-                                let _ = owner.update(cx, |view, cx| {
-                                    if receipt.is_current() && view.open && !view.rehosting
-                                        && !view.admission.is_fenced() && view.session.revision() == revision
-                                        && view.session.selected_index().and_then(|selected| view.session.matches().get(selected))
-                                            .is_some_and(|item| item.id == match_id && item.captures.get(group - 1).is_some_and(|capture| capture.group_index == group)) {
-                                        view.selected_capture = group - 1;
-                                        view.clipboard_epochs.capture.fetch_add(1, Ordering::AcqRel);
-                                        cx.notify();
-                                    }
-                                });
-                            }).into_any_element()
-                    }))
-            }))
             .child(super::regex_substitution::render(self, cx))
             .child(super::regex_cases::render(self, cx))
             .child(super::regex_clipboard::render(self, cx))
@@ -1017,24 +1447,11 @@ impl Render for RegexWorkspace {
             .child(super::regex_presets::render(self, cx))
             .children(jump_publisher)
             .child(super::regex_inspectors::render(self, cx))
+            .into_any_element()
     }
 }
+
 impl RootWindow {
-    pub(super) fn scroll_to_regex(&self, cx: &App) {
-        let index = self.file_search_scroll_item()
-            + usize::from(self.downloads_triage_open(cx))
-            + usize::from(
-                self.plugin_editor
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).open),
-            )
-            + usize::from(
-                self.activity_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).open),
-            );
-        self.root_scroll.scroll_to_top_of_item(index);
-    }
     pub(super) fn open_regex_tester(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.restart_admission.is_fenced()
             || self
@@ -1137,7 +1554,7 @@ impl RootWindow {
         if !was_open && popout {
             view.update(cx, |view, cx| view.request_rehost(true, cx));
         }
-        self.scroll_to_regex(cx);
+        self.raise_attached_regex(&view, window, cx);
         panel_stack::promote(&mut self.panel_stack, Panel::RegexTesterDialog);
         cx.notify();
     }

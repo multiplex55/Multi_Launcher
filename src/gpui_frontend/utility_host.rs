@@ -364,12 +364,62 @@ impl HostedUtility for super::regex_tester::RegexWorkspace {
         root.set_regex_size_error(message, cx);
     }
     fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout {
+            root.floating_workspace.unmount(super::regex_tester::floating::KEY);
+        }
         root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.regex_view.as_ref().is_some_and(|view| view.read(cx).mount_receipt().matches(destination))
+            && root.sync_regex_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_regex_workspace_mount(cx);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.sync_regex_workspace_mount(cx);
+        cx.notify();
+    }
+    fn transfer_requires_activation(&self) -> bool {
+        self.rehost_requires_activation
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        root.regex_popup.as_ref().is_some_and(|popup| {
+            popup.native == self.mount.native && self.is_mounted_in(popup.window.window_id(), true)
+        })
+    }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, cx: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_transfer(source, cx)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, _: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_transfer(ticket, source, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, popout: bool, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let activation_required = !popout || self.rehost_requires_activation;
+        if self.mount.native != native
+            || (activation_required && (!self.mount.focus.is_focused(window)
+                || native.is_none_or(|native| current_foreground_identity() != Some(native.identity))))
+        {
+            return Err("Regex Tester no longer owns the destination focus.".into());
+        }
+        self.commit_transfer(ticket, source, destination, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, _: &mut Window, _: &mut Context<Self>) -> Result<(), String> {
+        self.restore_transfer(ticket, source, restored)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        self.commit_transfer(ticket, source, destination, window, cx)?;
+        Ok(true)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) {
+        self.cancel_transfer(ticket, source);
     }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
         if let Some(view) = root.regex_view.clone() {
             view.update(cx, |view, _| view.shutdown());
         }
+        root.floating_workspace.unmount(super::regex_tester::floating::KEY);
     }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
     fn activation_lost(&mut self, cx: &mut Context<Self>) { self.retire_jump(cx); }
@@ -1773,7 +1823,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    matches!(kind, utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    matches!(kind, utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
