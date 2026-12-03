@@ -2659,6 +2659,7 @@ struct RootWindow {
     screenshot_editor_enabled: bool,
     screenshot_output_dir: std::path::PathBuf,
     screenshot_auto_save: bool,
+    screenshot_save_file: bool,
     clipboard_history: Option<Entity<clipboard_history::ClipboardHistory>>,
     snippets_view: Option<Entity<snippets::SnippetsView>>,
     snippets_popup: Option<utility_mount::UtilityPopup>,
@@ -17989,6 +17990,7 @@ pub(crate) fn run_foundation_window(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| app_data_root.path().join("MultiLauncher_Screenshots"));
     let screenshot_auto_save_for_root = startup_settings.screenshot_auto_save;
+    let screenshot_save_file_for_root = startup_settings.screenshot_save_file;
     let quick_help_shortcut_admission = admit_quick_help_shortcut(
         configured_help_hotkey.as_deref(),
         hotkey,
@@ -18520,6 +18522,7 @@ pub(crate) fn run_foundation_window(
                 screenshot_editor_enabled: screenshot_editor_enabled_for_root,
                 screenshot_output_dir: screenshot_output_dir_for_root.clone(),
                 screenshot_auto_save: screenshot_auto_save_for_root,
+                screenshot_save_file: screenshot_save_file_for_root,
                 clipboard_history: None,
                 snippets_view: None,
                 snippets_popup: None,

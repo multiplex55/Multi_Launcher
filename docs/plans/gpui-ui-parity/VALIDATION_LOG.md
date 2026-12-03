@@ -1362,3 +1362,7 @@ The stock editor displayed 2.030× with fixed controls. Candidate `73E3B025678ED
 Locked single-job `fast-dev` Nextest run `89901790-a845-4c79-b453-4638421f03c0` passed all 45 tests with 969 skipped. The final build took 1m 59s and tests took 3.745s. The focused PNG round-trip verifies exact cropped RGBA after composition. Other cases cover configured filename policy, cancelled destination, stale authorizations and output suppression. One picker error callback signature was corrected before this run.
 
 Stock Windows replay verified one configured-directory 1530 × 944 PNG with the generated name and a separate Save As cancellation that emitted zero PNGs. GPUI native replay remains under the existing foreign-window coverage gate. [Stock fixture](evidence/visual/screenshot/README.md) · [Native gate](BLOCKERS.md)
+
+## G18 P1.13 Screenshot explicit Copy
+
+Locked single-job `fast-dev` Nextest run `83a17305-cafd-426a-98f5-970e7ddad0fd` passed all 47 tests with 969 skipped. The final build took 2m 22s and tests took 5.210s. Fake clipboard cases check one byte-exact RGBA publication, optional PNG ordering and denial after stale authority, composition failure or clipboard failure. A single PNG test was reported as passing with a leak warning in the grouped run. It passed without the warning in the cached exact-filter rerun `ca87b826-91ed-4894-94e5-b453c4a25e51`. The shared Windows clipboard was untouched. Native Copy and optional picker replay remain pending. [Native gates](BLOCKERS.md)

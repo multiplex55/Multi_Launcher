@@ -19,3 +19,5 @@ The Text tool now places and commits retained input in source pixels. Windows ve
 GPUI viewport zoom, two-axis scrolling and secondary-drag crop are implemented with a single source-pixel transform. Focused cases verify crop bounds and compose-then-crop pixels. Native viewport replay and explicit export remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-viewport-and-crop)
 
 GPUI explicit Save now uses the configured path or cancellable PNG picker and publishes the exact compose-then-crop result. Focused tests cover PNG pixels and stale authority. Native GPUI picker and Save, clipboard Copy and extra-file delivery remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-explicit-png-save)
+
+GPUI explicit Copy now hands the exact accepted RGBA pixels to the image clipboard writer. The optional PNG starts after successful Copy and uses the same snapshot. Fake-sink evidence covers output bytes and effect ordering. Native clipboard and optional picker verification remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-explicit-copy)
