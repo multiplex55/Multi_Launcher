@@ -3,6 +3,7 @@ use crate::diff::folder_runtime::{
 };
 use crate::diff::model::{DiffView, DiffWorkspace, TextCompareOrigin, TextCompareState};
 use crate::diff::query::DiffOpenPayload;
+use crate::diff::text_file::TextSourceRevision;
 use crate::gui::theme::widgets::{StatusTone, semantic_status};
 use crate::gui::utility_dialog_size::UtilityDialogSizeWindowExt as _;
 use eframe::egui;
@@ -137,23 +138,8 @@ struct TextInputDraft {
     purpose: TextInputPurpose,
     left: String,
     right: String,
-    expected_sources: Option<(TextInputSourceSnapshot, TextInputSourceSnapshot)>,
+    expected_sources: Option<(TextSourceRevision, TextSourceRevision)>,
     error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TextInputSourceSnapshot {
-    source_id: u64,
-    revision: u64,
-}
-
-impl TextInputSourceSnapshot {
-    fn capture(document: &crate::diff::text_file::TextDocument) -> Self {
-        Self {
-            source_id: document.source_id(),
-            revision: document.revision,
-        }
-    }
 }
 
 fn paste_memory_input(
@@ -479,8 +465,8 @@ impl DiffDialogState {
                     model.left.source().to_owned(),
                     model.right.source().to_owned(),
                     Some((
-                        TextInputSourceSnapshot::capture(&model.left),
-                        TextInputSourceSnapshot::capture(&model.right),
+                        TextSourceRevision::capture(&model.left),
+                        TextSourceRevision::capture(&model.right),
                     )),
                 )
             }
@@ -539,13 +525,9 @@ impl DiffDialogState {
         }
 
         let empty_clipboard = clipboard.is_empty();
-        let mut new_model = crate::diff::model::TextViewModel::new_memory(
-            selected.text,
-            clipboard,
-            &self.workspace.settings,
-        )?;
+        let (new_view_id, mut new_model) =
+            self.workspace.open_memory_text(selected.text, clipboard)?;
         configure_text_model(&mut new_model, &self.workspace.settings, &self.persistence);
-        let new_view_id = self.workspace.push_memory_text_compare();
         self.text_views.insert(new_view_id, new_model);
         self.watch_views.remove(&new_view_id);
         self.workspace.error = None;
@@ -566,16 +548,10 @@ impl DiffDialogState {
         }
         match draft.purpose {
             TextInputPurpose::NewComparison => {
-                let mut model = match crate::diff::model::TextViewModel::new_memory(
-                    draft.left.clone(),
-                    draft.right.clone(),
-                    &self.workspace.settings,
-                ) {
-                    Ok(model) => model,
-                    Err(error) => return Err(error),
-                };
+                let (view_id, mut model) = self
+                    .workspace
+                    .open_memory_text(draft.left.clone(), draft.right.clone())?;
                 configure_text_model(&mut model, &self.workspace.settings, &self.persistence);
-                let view_id = self.workspace.push_memory_text_compare();
                 self.text_views.insert(view_id, model);
                 self.watch_views.remove(&view_id);
                 self.workspace.error = None;
@@ -598,8 +574,8 @@ impl DiffDialogState {
                     );
                 };
                 let current_sources = (
-                    TextInputSourceSnapshot::capture(&model.left),
-                    TextInputSourceSnapshot::capture(&model.right),
+                    TextSourceRevision::capture(&model.left),
+                    TextSourceRevision::capture(&model.right),
                 );
                 if current_sources != expected_sources {
                     return Err(
@@ -912,15 +888,14 @@ impl DiffDialogState {
     }
 
     fn retained_view_ids(&self) -> HashSet<u64> {
-        std::iter::once(self.workspace.current_view.id)
-            .chain(self.workspace.navigation_stack.iter().map(|view| view.id))
-            .collect()
+        self.workspace.retained_views().map(|view| view.id).collect()
     }
 
     fn reconcile_runtime_resources(&mut self) {
         let retained = self.retained_view_ids();
-        let comparisons: HashMap<_, _> = std::iter::once(&self.workspace.current_view)
-            .chain(&self.workspace.navigation_stack)
+        let comparisons: HashMap<_, _> = self
+            .workspace
+            .retained_views()
             .filter_map(|view| match &view.view {
                 DiffView::FolderCompare(state) => {
                     Some((view.id, folder_comparison_identity(view.id, state)))

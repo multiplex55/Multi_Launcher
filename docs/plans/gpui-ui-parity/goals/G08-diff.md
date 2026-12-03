@@ -1,6 +1,6 @@
 # G08 — Diff workspaces, text/binary/folder views, and child dialogs
 
-**Status:** Pending. **Owner:** G08 implementer, coordinating file mutations with their existing domain owners. No execution evidence exists yet. Continue on the single migration branch.
+**Status:** In implementation. **Owner:** G08 implementer, coordinating file mutations with their existing domain owners. The shared workspace and source revision boundary is the first increment. GPUI comparison and original acceptance remain open.
 
 ## Objective and dependencies
 
@@ -36,6 +36,12 @@ Preserve the supported relationship between parent workspaces and independently 
 **Invariants:** An input decision applies to the reviewed source revision; late work cannot replace a newer comparison. Closing a view retires its effects and child ownership. Text input validation retains the user's original draft on failure.
 
 **Evidence and acceptance:** A view/source/effect ownership map and focused existing session tests prove preserved transitions. **Commit boundary:** Neutral session/host contracts plus egui regression adaptations, not a replacement diff engine.
+
+The current workspace owns view IDs and Back history. The first increment validates and creates memory text in that workspace before publishing a view. The view model continues to own comparison work and stale-result checks. A shared source revision binds the egui edit draft, child admission, save and hunk copy to the reviewed documents. The egui dialog still owns window handles, pickers, the child registry and rendering.
+
+Locked `fast-dev` library Nextest passed seven cases in runs `a4d9d9a0-119d-4cf1-a222-18bea859e651` and `c7bda0c9-3623-4414-99be-9800506a6a14`. Evidence covers invalid input leaving the retained view intact, exact text admission and Back, stale edits, same-revision source swaps, invalid draft retention, and rejection of stale hosted child actions before clipboard access. Native Diff and GPUI comparison remain pending.
+
+For the GPUI text slice, route a checked Diff Search action to a retained floating comparison, submit both text inputs through the workspace admission, and render pending, error and aligned result rows from the existing model. Associate each receiver and child draft with its retained view. Close and Back must retire deliveries for views that no longer exist. Verify invalid drafts, comparisons with changes and empty sides, rapid replacement, and close during calculation before expanding to the file-backed Text, Binary and Folder controls. [Windowing](../DAILY_DRIVER_WINDOWING.md) · [Execution strategy](../EXECUTION_STRATEGY.md)
 
 ### B — Implement the three primary comparison surfaces
 

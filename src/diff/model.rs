@@ -362,6 +362,11 @@ impl Default for DiffWorkspace {
     }
 }
 impl DiffWorkspace {
+    /// Includes the active comparison and its retained Back navigation chain.
+    pub fn retained_views(&self) -> impl Iterator<Item = &RetainedView> {
+        std::iter::once(&self.current_view).chain(&self.navigation_stack)
+    }
+
     /// Swap the semantic endpoints of the active comparison.  When a folder
     /// child is open its retained parent is swapped as well, so Back continues
     /// to describe (and reconcile against) the same pair of roots.
@@ -548,6 +553,17 @@ impl DiffWorkspace {
         } else {
             false
         }
+    }
+
+    /// Validates both sources before publishing a retained comparison and
+    /// returns the model owned by that view.
+    pub fn open_memory_text(
+        &mut self,
+        left: String,
+        right: String,
+    ) -> Result<(u64, TextViewModel), String> {
+        let model = TextViewModel::new_memory(left, right, &self.settings)?;
+        Ok((self.push_memory_text_compare(), model))
     }
 
     /// Pushes a new memory comparison while retaining the current view and its
@@ -4488,8 +4504,24 @@ mod tests {
                 origin: TextCompareOrigin::FileBacked,
             }),
         };
-        let memory_id = workspace.push_memory_text_compare();
+        assert!(
+            workspace
+                .open_memory_text("x\n".repeat(100_001), String::new())
+                .is_err()
+        );
+        assert_eq!(workspace.current_view.id, 761);
+        assert!(workspace.navigation_stack.is_empty());
+
+        let (memory_id, model) = workspace
+            .open_memory_text("left text".into(), "right text".into())
+            .unwrap();
+        assert_eq!(model.left.source(), "left text");
+        assert_eq!(model.right.source(), "right text");
         assert_eq!(workspace.current_view.id, memory_id);
+        assert_eq!(
+            workspace.retained_views().map(|view| view.id).collect::<Vec<_>>(),
+            [memory_id, 761]
+        );
         assert!(matches!(
             &workspace.current_view.view,
             DiffView::TextCompare(state)

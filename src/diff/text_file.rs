@@ -295,6 +295,22 @@ pub struct TextDocument {
     bookmark_invalidation: bool,
 }
 
+/// Identifies the exact document revision that an edit or effect reviewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSourceRevision {
+    source_id: u64,
+    revision: u64,
+}
+
+impl TextSourceRevision {
+    pub fn capture(document: &TextDocument) -> Self {
+        Self {
+            source_id: document.source_id(),
+            revision: document.revision,
+        }
+    }
+}
+
 impl fmt::Debug for TextDocument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TextDocument")

@@ -1,5 +1,6 @@
 //! Private hosted editors for one retained Diff workspace.
 use super::{DiffUiAction, TextInputDraft, TextInputPurpose};
+use crate::diff::text_file::TextSourceRevision;
 use crate::gui::jump_mode::ui::{NavigationOwner, NavigationViewportBinding};
 use crate::gui::utility_host::UtilityPresentation;
 use crate::gui::utility_window_host::HostedUtilityDialog;
@@ -287,8 +288,8 @@ use std::path::PathBuf;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Basis {
     Rules {
-        left: super::TextInputSourceSnapshot,
-        right: super::TextInputSourceSnapshot,
+        left: TextSourceRevision,
+        right: TextSourceRevision,
         rules: crate::diff::text_compare::TextComparisonRules,
     },
     Folder {
@@ -318,8 +319,8 @@ pub(super) enum Open {
     Input(
         TextInputPurpose,
         Option<(
-            super::TextInputSourceSnapshot,
-            super::TextInputSourceSnapshot,
+            TextSourceRevision,
+            TextSourceRevision,
         )>,
     ),
 }
@@ -334,8 +335,8 @@ impl Open {
         Some(Self::Rules(
             view,
             Basis::Rules {
-                left: super::TextInputSourceSnapshot::capture(&model.left),
-                right: super::TextInputSourceSnapshot::capture(&model.right),
+                left: TextSourceRevision::capture(&model.left),
+                right: TextSourceRevision::capture(&model.right),
                 rules: model.rules.clone(),
             },
         ))
@@ -369,8 +370,8 @@ impl Open {
                     return None;
                 }
                 Some((
-                    super::TextInputSourceSnapshot::capture(&model.left),
-                    super::TextInputSourceSnapshot::capture(&model.right),
+                    TextSourceRevision::capture(&model.left),
+                    TextSourceRevision::capture(&model.right),
                 ))
             }
         };
@@ -639,8 +640,8 @@ fn input_source_current(
                         model.origin == crate::diff::model::TextCompareOrigin::Memory
                             && draft.expected_sources
                                 == Some((
-                                    super::TextInputSourceSnapshot::capture(&model.left),
-                                    super::TextInputSourceSnapshot::capture(&model.right),
+                                    TextSourceRevision::capture(&model.left),
+                                    TextSourceRevision::capture(&model.right),
                                 ))
                     })
             }
@@ -662,8 +663,8 @@ fn apply_rules(
         && matches!(parent.workspace.current_view.view, DiffView::TextCompare(_))
         && match (basis, parent.text_views.get(&view)) {
             (Basis::Rules { left, right, rules }, Some(model)) => {
-                *left == super::TextInputSourceSnapshot::capture(&model.left)
-                    && *right == super::TextInputSourceSnapshot::capture(&model.right)
+                *left == TextSourceRevision::capture(&model.left)
+                    && *right == TextSourceRevision::capture(&model.right)
                     && *rules == model.rules
             }
             _ => false,

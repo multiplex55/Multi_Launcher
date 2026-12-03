@@ -1,5 +1,6 @@
 //! File effects produced by a Diff view and applied by its workspace owner.
 use crate::diff::model::{DiffSide, TextViewModel};
+use crate::diff::text_file::TextSourceRevision;
 
 pub(super) enum ViewEffect {
     SaveText(TextSaveRequest),
@@ -13,8 +14,7 @@ pub(super) enum ViewEffect {
 #[derive(Clone, Copy)]
 pub(super) struct TextSaveRequest {
     side: DiffSide,
-    source_id: u64,
-    revision: u64,
+    source: TextSourceRevision,
 }
 
 impl TextSaveRequest {
@@ -25,8 +25,7 @@ impl TextSaveRequest {
         };
         Self {
             side,
-            source_id: document.source_id(),
-            revision: document.revision,
+            source: TextSourceRevision::capture(document),
         }
     }
 
@@ -38,8 +37,7 @@ impl TextSaveRequest {
     }
 
     fn matches(self, model: &TextViewModel) -> bool {
-        let current = Self::capture(model, self.side);
-        current.source_id == self.source_id && current.revision == self.revision
+        Self::capture(model, self.side).source == self.source
     }
 
     pub(super) fn targets_side(self, side: DiffSide) -> bool {
@@ -51,10 +49,8 @@ impl TextSaveRequest {
 pub(super) struct HunkCopyRequest {
     from: DiffSide,
     row: Option<usize>,
-    left_source_id: u64,
-    right_source_id: u64,
-    left_revision: u64,
-    right_revision: u64,
+    left: TextSourceRevision,
+    right: TextSourceRevision,
     rules_revision: u64,
     annotation_revision: u64,
 }
@@ -64,10 +60,8 @@ impl HunkCopyRequest {
         Self {
             from,
             row: model.current_row,
-            left_source_id: model.left.source_id(),
-            right_source_id: model.right.source_id(),
-            left_revision: model.left.revision,
-            right_revision: model.right.revision,
+            left: TextSourceRevision::capture(&model.left),
+            right: TextSourceRevision::capture(&model.right),
             rules_revision: model.rules.revision,
             annotation_revision: model.annotation_revision,
         }
@@ -81,10 +75,8 @@ impl HunkCopyRequest {
     }
 
     fn matches(self, model: &TextViewModel) -> bool {
-        self.left_source_id == model.left.source_id()
-            && self.right_source_id == model.right.source_id()
-            && self.left_revision == model.left.revision
-            && self.right_revision == model.right.revision
+        self.left == TextSourceRevision::capture(&model.left)
+            && self.right == TextSourceRevision::capture(&model.right)
             && self.rules_revision == model.rules.revision
             && self.annotation_revision == model.annotation_revision
     }
