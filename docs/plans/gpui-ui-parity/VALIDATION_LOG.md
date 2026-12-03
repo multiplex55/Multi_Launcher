@@ -1344,3 +1344,9 @@ Owned Windows replay at 1516 × 937 and 100% scaling verified the exact foreign-
 Locked single-job `fast-dev` Nextest run `0599b891-a88b-4198-a15d-7859721cc187` passed 37 tests with 969 skipped. Compilation took 3m 50s and tests took 3.299s. Coverage includes bounded source-pixel redaction, marker numbering after Undo/Redo in the shared model, and existing markup, capture, Search and floating workspace coverage.
 
 The matched Windows fixture used a 1516 × 937 launcher with both Paste Sequence shortcuts and automatic Screenshot output disabled. An owned capture showed Highlight and two markers and rendered committed Solid, Blur and Pixelate at the stock defaults. Pixelate was removed and reapplied using editor keyboard history. Close yielded zero PNGs and exit 0. [Paired evidence](evidence/visual/screenshot/README.md#gpui-highlight-marker-and-redact)
+
+## G18 P1.13 Screenshot Text
+
+Locked single-job `fast-dev` Nextest run `d7b3f13b-847e-496d-a0b0-637866c1446f` passed 39 tests with 969 skipped. The final build took 2m 01s and tests took 3.429s. New focused checks cover character filtering with caret mapping and source-coordinate overlay placement. The first compile identified an incorrect Escape-handler return-type assumption, corrected before the final run.
+
+The matched owned Windows launcher and capture verified source-positioned entry, stock filtering of punctuation, Enter commit, draft-local Undo, Escape cancellation, tool-switch commit and shared Text/Marker size from 18 to 36. Close produced zero PNGs and exit 0. Alternate display scale, crop/export and clipboard verification remain open. [Paired visuals](evidence/visual/screenshot/README.md#gpui-screenshot-text)

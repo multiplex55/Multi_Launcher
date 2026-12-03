@@ -3422,3 +3422,7 @@ The retained editor keeps the source RGBA, uses actual aspect-fit bounds to map 
 ### G18 P1.13 Screenshot Highlight Marker and Redact
 
 The GPUI editor applies Highlight, Marker and all three redaction effects through the shared compositor. Marker numbering follows retained history in both frontends and the Redo button reflects history availability. Each operation captures its effect and constrains coordinates to source pixels. A compositor failure preserves the previously accepted image and history. Windows replay verified rendered effects and Undo/Redo for Pixelate. Luna Max handled the GPUI source and the parent shared the stock marker and history accessors. One grouped build passed with no corrective build or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-highlight-marker-and-redact)
+
+### G18 P1.13 Screenshot Text
+
+The retained Kit input follows a source-pixel anchor and captures the current color and size. Stock character filtering, Enter, Escape, and tool-switch commit are integrated with the shared markup history and compositor. Text Size defaults to 18 and also controls Marker. Luna Max implemented the edit. The parent fixed one compiler error in the Escape handler and verified the result. No escalation was needed and weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-text)

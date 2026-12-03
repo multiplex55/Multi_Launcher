@@ -10,6 +10,10 @@ A follow-up run of stock egui from candidate `442434BA2402A33986E80674AE4709905E
 
 [Applied Solid fill](egui/solid-redaction-applied.jpg) · [Blur radius](egui/blur-settings.jpg) · [Pixel block size](egui/pixelate-settings.jpg)
 
+Stock Text replay used candidate `F33BFD551CBE374B29D23A6546C3CD16003F02C8C9DB1751783F5C112B2D629C`. Text Size defaulted to 18. Select Text, click the canvas, type `Text 42` with individual keystrokes, and press Enter. The red text remained in place after commit. The fixture only used the owned launcher as the captured source.
+
+[Text draft](egui/text-draft.jpg) · [Text committed](egui/text-committed.jpg)
+
 ## GPUI active-window preview
 
 Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53F2F` used the same visible launcher bounds and output settings. Search `ss` offered the active-window editor entry. The protected route refused capture while the controller's two full-display cursor overlay windows were above the fixture. After raising only the disposable launcher above those windows and invoking the exact Search result through UI Automation, the attached frame displayed the owned launcher at the source's 1530 × 944 capture dimensions. That source includes the earlier refusal message. Close retired the frame, the fixture emitted zero PNG files, and the launcher exited 0.
@@ -27,3 +31,9 @@ Candidate SHA-256 `442434BA2402A33986E80674AE4709905E6BA9CD8754A1E837E42948ED507
 Candidate SHA-256 `F33BFD551CBE374B29D23A6546C3CD16003F02C8C9DB1751783F5C112B2D629C` used the same owned profile. Highlight and two single-click markers used the current image. Black Solid filled the rectangle, and Blur and Pixelate processed selected source pixels on release with their stock 8-pixel defaults. Ctrl+Z removed the last Pixelate operation and Ctrl+Y restored it. Close produced zero PNGs and the process exited 0.
 
 [Highlight and markers](gpui/highlight-markers.jpg) · [Solid](gpui/solid-redaction-applied.jpg) · [Blur](gpui/blur-applied.jpg) · [Pixelate](gpui/pixelate-applied.jpg) · [Pixelate undone](gpui/pixelate-undo.jpg)
+
+## GPUI Screenshot Text
+
+Candidate SHA-256 `C846C4549B444EF48348A70B034DA0EA05F06C0967A59D708A347C668257E726` placed a retained editor over the owned capture. Direct input of `Text 42!` showed `Text 42` and Enter committed it in the image. Ctrl+Z cleared a fresh draft without removing committed markup, Escape discarded that draft, and switching to Rectangle committed a separate `Next` draft. Text Size moved from 18 to 36 and retained 36 on Marker. Close yielded zero PNGs and the isolated launcher exited 0.
+
+[Draft](gpui/text-draft.jpg) · [Enter commit](gpui/text-committed.jpg) · [Tool-switch commit](gpui/text-tool-switch-commit.jpg)

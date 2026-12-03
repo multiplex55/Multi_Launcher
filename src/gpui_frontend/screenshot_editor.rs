@@ -8,7 +8,7 @@ use multi_launcher::annotation::redaction::{
     RedactionOperation,
 };
 use multi_launcher::gui::{
-    MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke,
+    MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke, MarkupText,
     render_markup_layers,
 };
 
@@ -35,6 +35,7 @@ enum ActiveTool {
     Rectangle,
     Highlight,
     Marker,
+    Text,
     Redact,
 }
 
@@ -47,8 +48,25 @@ struct ActiveMarkup {
     color: Color32,
     thickness: f32,
     marker_number: Option<u64>,
-    marker_size: f32,
+    text_size: f32,
     redaction_effect: Option<RedactionEffect>,
+}
+
+struct TextDraft {
+    input: Entity<InputState>,
+    position: Pos2,
+    color: Color32,
+    size: f32,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextDraftLayout {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    font_size: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,21 +86,22 @@ pub(super) struct ScreenshotEditor {
     image_height: u32,
     history: MarkupHistory,
     active_markup: Option<ActiveMarkup>,
+    text_draft: Option<TextDraft>,
     canvas_bounds: Option<Bounds<Pixels>>,
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
-    marker_size: f32,
+    text_size: f32,
     redaction_mode: RedactionMode,
     redaction_color_index: usize,
     blur_radius: u8,
     pixel_block_size: u8,
     blur_slider: Entity<SliderState>,
     pixel_block_slider: Entity<SliderState>,
-    marker_size_slider: Entity<SliderState>,
+    text_size_slider: Entity<SliderState>,
     _blur_subscription: Subscription,
     _pixel_block_subscription: Subscription,
-    _marker_size_subscription: Subscription,
+    _text_size_subscription: Subscription,
     focus: FocusHandle,
     resize: FocusHandle,
 }
@@ -110,7 +129,7 @@ impl ScreenshotEditor {
                 .step(1.0)
                 .default_value(f32::from(DEFAULT_PIXEL_BLOCK_SIZE))
         });
-        let marker_size_slider = cx.new(|_| {
+        let text_size_slider = cx.new(|_| {
             SliderState::new()
                 .min(6.0)
                 .max(48.0)
@@ -135,11 +154,11 @@ impl ScreenshotEditor {
                 }
             },
         );
-        let marker_size_subscription = cx.subscribe(
-            &marker_size_slider,
+        let text_size_subscription = cx.subscribe(
+            &text_size_slider,
             |editor: &mut Self, _, event: &SliderEvent, cx| {
                 if let Some(value) = slider_event_value(event) {
-                    editor.marker_size = value.round();
+                    editor.text_size = value.round();
                     cx.notify();
                 }
             },
@@ -153,21 +172,22 @@ impl ScreenshotEditor {
             image_height,
             history: MarkupHistory::default(),
             active_markup: None,
+            text_draft: None,
             canvas_bounds: None,
             tool: ActiveTool::Rectangle,
             color_index: 0,
             thickness: 4.0,
-            marker_size: 18.0,
+            text_size: 18.0,
             redaction_mode: RedactionMode::Solid,
             redaction_color_index: 0,
             blur_radius: DEFAULT_BLUR_RADIUS,
             pixel_block_size: DEFAULT_PIXEL_BLOCK_SIZE,
             blur_slider,
             pixel_block_slider,
-            marker_size_slider,
+            text_size_slider,
             _blur_subscription: blur_subscription,
             _pixel_block_subscription: pixel_block_subscription,
-            _marker_size_subscription: marker_size_subscription,
+            _text_size_subscription: text_size_subscription,
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
         }
@@ -268,6 +288,10 @@ impl ScreenshotEditor {
         ) else {
             return;
         };
+        if self.tool == ActiveTool::Text {
+            self.begin_text_draft(start, window, cx);
+            return;
+        }
         self.focus.focus(window, cx);
         let marker_number = if self.tool == ActiveTool::Marker {
             self.history.next_marker_number()
@@ -292,10 +316,110 @@ impl ScreenshotEditor {
             color: self.selected_color(),
             thickness: self.thickness,
             marker_number,
-            marker_size: self.marker_size,
+            text_size: self.text_size,
             redaction_effect,
         });
         cx.notify();
+    }
+
+    fn begin_text_draft(&mut self, position: Pos2, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.commit_text_draft(window, cx) {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |editor: &mut Self, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value().to_string();
+                    let filtered = stock_text_value(&value);
+                    if filtered != value {
+                        let selection = input.read(cx).selected_range();
+                        let filtered_selection = stock_text_selection(&value, selection);
+                        input.update(cx, |input, cx| {
+                            input.set_value(filtered, window, cx);
+                            input.set_selected_range(filtered_selection, cx);
+                        });
+                    }
+                }
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
+                    editor.commit_text_draft(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.text_draft = Some(TextDraft {
+            input: input.clone(),
+            position,
+            color: self.selected_color(),
+            size: self.text_size,
+            _subscription: subscription,
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn commit_text_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(draft) = self.text_draft.take() else {
+            return true;
+        };
+        let text = draft.input.read(cx).value().to_string();
+        if !text.is_empty() {
+            let committed = self.push_markup(
+                MarkupLayer::Text(MarkupText {
+                    position: draft.position,
+                    text,
+                    color: draft.color,
+                    size: draft.size,
+                }),
+                window,
+                cx,
+            );
+            if !committed {
+                draft.input.read(cx).focus_handle(cx).focus(window, cx);
+                self.text_draft = Some(draft);
+                cx.notify();
+                return false;
+            }
+        } else {
+            cx.notify();
+        }
+        self.focus.focus(window, cx);
+        true
+    }
+
+    fn cancel_text_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.text_draft.take().is_none() {
+            return false;
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn text_draft_contains(&self, pointer: Point<Pixels>, cx: &App) -> bool {
+        let (Some(draft), Some(bounds)) = (&self.text_draft, self.canvas_bounds) else {
+            return false;
+        };
+        let text_len = draft.input.read(cx).value().chars().count();
+        let Some(layout) = text_draft_layout(
+            bounds,
+            draft.position,
+            draft.size,
+            self.image_width,
+            self.image_height,
+            text_len,
+        ) else {
+            return false;
+        };
+        let local_x = pointer.x.as_f32() - bounds.origin.x.as_f32();
+        let local_y = pointer.y.as_f32() - bounds.origin.y.as_f32();
+        (layout.left..=layout.left + layout.width).contains(&local_x)
+            && (layout.top..=layout.top + layout.height).contains(&local_y)
     }
 
     fn set_canvas_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -341,9 +465,10 @@ impl ScreenshotEditor {
                     center: drag.start,
                     number,
                     color: drag.color,
-                    size: drag.marker_size,
+                    size: drag.text_size,
                 })
             }),
+            ActiveTool::Text => None,
             ActiveTool::Redact => drag.redaction_effect.and_then(|effect| {
                 redaction_operation_from_drag(
                     drag.start,
@@ -359,19 +484,31 @@ impl ScreenshotEditor {
             cx.notify();
             return;
         };
+        self.push_markup(layer, window, cx);
+    }
+
+    fn push_markup(
+        &mut self,
+        layer: MarkupLayer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut history = self.history.clone();
         history.push(layer);
-        match render_shared_preview(&self.source, history.layers()) {
+        let committed = match render_shared_preview(&self.source, history.layers()) {
             Ok(image) => {
                 cx.drop_image(Arc::clone(&self.image), Some(window));
                 self.image = image;
                 self.history = history;
+                true
             }
             Err(error) => {
                 tracing::error!(%error, "could not render Screenshot Editor markup");
+                false
             }
-        }
+        };
         cx.notify();
+        committed
     }
 
     fn apply_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,12 +538,21 @@ impl ScreenshotEditor {
         }
     }
 
-    fn set_tool(&mut self, tool: ActiveTool, cx: &mut Context<Self>) {
-        if self.tool != tool {
-            self.tool = tool;
-            self.active_markup = None;
-            cx.notify();
+    fn set_tool(&mut self, tool: ActiveTool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool == tool {
+            if tool == ActiveTool::Text
+                && let Some(draft) = &self.text_draft
+            {
+                draft.input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            return;
         }
+        if !self.commit_text_draft(window, cx) {
+            return;
+        }
+        self.tool = tool;
+        self.active_markup = None;
+        cx.notify();
     }
 
     fn set_color(&mut self, color_index: usize, cx: &mut Context<Self>) {
@@ -504,6 +650,68 @@ fn fitted_image_rect(
     })
 }
 
+fn stock_text_character(character: char) -> bool {
+    character.is_alphanumeric() || character.is_whitespace()
+}
+
+fn stock_text_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| stock_text_character(*character))
+        .collect()
+}
+
+fn stock_text_selection(value: &str, selection: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let filtered_prefix_len = |end: usize| {
+        value
+            .get(..end)
+            .unwrap_or(value)
+            .chars()
+            .filter(|character| stock_text_character(*character))
+            .map(char::len_utf8)
+            .sum()
+    };
+    filtered_prefix_len(selection.start)..filtered_prefix_len(selection.end)
+}
+
+fn text_draft_layout(
+    bounds: Bounds<Pixels>,
+    position: Pos2,
+    text_size: f32,
+    image_width: u32,
+    image_height: u32,
+    text_len: usize,
+) -> Option<TextDraftLayout> {
+    let image_rect = fitted_image_rect(bounds, image_width, image_height)?;
+    let scale = image_rect.width / image_width as f32;
+    let (screen_x, screen_y) =
+        screen_point(position, bounds, image_rect, image_width, image_height);
+    let left = screen_x - bounds.origin.x.as_f32();
+    let top = screen_y - bounds.origin.y.as_f32();
+    let available_width = (bounds.size.width.as_f32() - left).max(0.0);
+    let available_height = (bounds.size.height.as_f32() - top).max(0.0);
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return None;
+    }
+    let font_size = (text_size * scale).max(1.0);
+    let width = (font_size * (text_len as f32 * 0.65 + 2.0))
+        .max(font_size * 3.0)
+        .min(available_width);
+    let height = (font_size * 1.5).max(8.0).min(available_height);
+    Some(TextDraftLayout {
+        left,
+        top,
+        width,
+        height,
+        font_size,
+    })
+}
+
+fn gpui_color(color: Color32) -> Hsla {
+    let [red, green, blue, alpha] = color.to_array();
+    gpui_kit::rgba(u32::from_be_bytes([red, green, blue, alpha])).into()
+}
+
 fn map_pointer_to_image(
     pointer: Point<Pixels>,
     bounds: Bounds<Pixels>,
@@ -578,8 +786,7 @@ fn paint_active_markup(
     };
     let scale = image_rect.width / image_width as f32;
     let thickness = drag.thickness * scale;
-    let [red, green, blue, alpha] = drag.color.to_array();
-    let color = gpui_kit::rgba(u32::from_be_bytes([red, green, blue, alpha])).into();
+    let color = gpui_color(drag.color);
     let from = screen_point(drag.start, bounds, image_rect, image_width, image_height);
     let to = screen_point(drag.current, bounds, image_rect, image_width, image_height);
     match drag.tool {
@@ -673,7 +880,7 @@ fn paint_active_markup(
                 paint_line(window, from, to, thickness, color);
             }
         }
-        ActiveTool::Marker => {}
+        ActiveTool::Marker | ActiveTool::Text => {}
     }
 }
 
@@ -811,6 +1018,7 @@ impl RootWindow {
         editor.update(cx, |editor, _| {
             editor.open = false;
             editor.active_markup = None;
+            editor.text_draft = None;
         });
         cx.drop_image(image, Some(window));
         self.screenshot_editors.remove(&id);
@@ -842,14 +1050,14 @@ pub(super) fn render_frames(
                 tool,
                 color_index,
                 thickness,
-                marker_size,
+                text_size,
                 redaction_mode,
                 redaction_color_index,
                 blur_radius,
                 pixel_block_size,
                 blur_slider,
                 pixel_block_slider,
-                marker_size_slider,
+                text_size_slider,
                 can_undo,
                 can_redo,
                 open,
@@ -865,14 +1073,14 @@ pub(super) fn render_frames(
                     editor.tool,
                     editor.color_index,
                     editor.thickness,
-                    editor.marker_size,
+                    editor.text_size,
                     editor.redaction_mode,
                     editor.redaction_color_index,
                     editor.blur_radius,
                     editor.pixel_block_size,
                     editor.blur_slider.clone(),
                     editor.pixel_block_slider.clone(),
-                    editor.marker_size_slider.clone(),
+                    editor.text_size_slider.clone(),
                     !editor.history.layers().is_empty(),
                     editor.history.can_redo(),
                     editor.open,
@@ -909,14 +1117,14 @@ pub(super) fn render_frames(
                     tool,
                     color_index,
                     thickness,
-                    marker_size,
+                    text_size,
                     redaction_mode,
                     redaction_color_index,
                     blur_radius,
                     pixel_block_size,
                     blur_slider,
                     pixel_block_slider,
-                    marker_size_slider,
+                    text_size_slider,
                     can_undo,
                     can_redo,
                     fitted,
@@ -945,14 +1153,14 @@ struct AttachedFrame {
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
-    marker_size: f32,
+    text_size: f32,
     redaction_mode: RedactionMode,
     redaction_color_index: usize,
     blur_radius: u8,
     pixel_block_size: u8,
     blur_slider: Entity<SliderState>,
     pixel_block_slider: Entity<SliderState>,
-    marker_size_slider: Entity<SliderState>,
+    text_size_slider: Entity<SliderState>,
     can_undo: bool,
     can_redo: bool,
     fitted: floating_workspace::FittedFloatingRect,
@@ -996,8 +1204,8 @@ impl AttachedFrame {
                 label.to_owned()
             })
             .tab_stop(true)
-            .on_click(cx.listener(move |_, _, _, cx| {
-                let _ = editor.update(cx, |editor, cx| editor.set_tool(tool, cx));
+            .on_click(cx.listener(move |_, _, window, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.set_tool(tool, window, cx));
             }))
             .into_any_element()
     }
@@ -1030,6 +1238,56 @@ impl AttachedFrame {
             .on_click(cx.listener(move |_, _, _, cx| {
                 let _ = editor.update(cx, |editor, cx| editor.set_redaction_mode(mode, cx));
             }))
+            .into_any_element()
+    }
+
+    fn text_size_control(&self) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new(format!("Text Size {}", self.text_size as u8)))
+            .child(Slider::new(&self.text_size_slider).w(px(160.0)))
+            .into_any_element()
+    }
+
+    fn text_draft_overlay(&self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let (input, color, layout) = {
+            let editor = self.editor.read(cx);
+            let Some(draft) = &editor.text_draft else {
+                return Empty.into_any_element();
+            };
+            let Some(bounds) = editor.canvas_bounds else {
+                return Empty.into_any_element();
+            };
+            let text_len = draft.input.read(cx).value().chars().count();
+            let Some(layout) = text_draft_layout(
+                bounds,
+                draft.position,
+                draft.size,
+                editor.image_width,
+                editor.image_height,
+                text_len,
+            ) else {
+                return Empty.into_any_element();
+            };
+            (draft.input.clone(), gpui_color(draft.color), layout)
+        };
+        let transparent: Hsla = gpui_kit::rgba(0x00000000).into();
+        Input::new(&input)
+            .id(format!("{KEY_PREFIX}-{}-text-draft", self.id))
+            .aria_label("Screenshot annotation text")
+            .absolute()
+            .left(px(layout.left))
+            .top(px(layout.top))
+            .w(px(layout.width))
+            .h(px(layout.height))
+            .px_0()
+            .py_0()
+            .border_0()
+            .bg(transparent)
+            .text_color(color)
+            .text_size(px(layout.font_size))
             .into_any_element()
     }
 
@@ -1114,18 +1372,6 @@ impl AttachedFrame {
                 }
             }
             controls.into_any_element()
-        } else if self.tool == ActiveTool::Marker {
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(Label::new(format!(
-                    "Marker size {}",
-                    self.marker_size as u8
-                )))
-                .child(Slider::new(&self.marker_size_slider).w(px(160.0)))
-                .into_any_element()
         } else {
             Empty.into_any_element()
         };
@@ -1141,7 +1387,9 @@ impl AttachedFrame {
             .child(self.tool_button(ActiveTool::Rectangle, "Rect", cx))
             .child(self.tool_button(ActiveTool::Highlight, "Highlight", cx))
             .child(self.tool_button(ActiveTool::Marker, "Marker", cx))
+            .child(self.tool_button(ActiveTool::Text, "Text", cx))
             .child(self.tool_button(ActiveTool::Redact, "Redact", cx))
+            .child(self.text_size_control())
             .child(Label::new("Color"))
             .children(colors)
             .child(Label::new(format!("Thickness {}", self.thickness as i32)))
@@ -1327,7 +1575,9 @@ impl AttachedFrame {
                     );
                     if let Some(editor) = root.screenshot_editors.get(&id).cloned() {
                         editor.update(cx, |editor, cx| {
-                            if editor.mount == mount {
+                            if editor.mount == mount
+                                && !editor.text_draft_contains(event.position, cx)
+                            {
                                 editor.begin_drag(event.position, window, cx);
                             }
                         });
@@ -1335,7 +1585,8 @@ impl AttachedFrame {
                     cx.stop_propagation();
                 }),
             )
-            .child(self.image_canvas());
+            .child(self.image_canvas())
+            .child(self.text_draft_overlay(cx));
         let image_viewport = div()
             .id(format!("{KEY_PREFIX}-{id}-image-viewport"))
             .relative()
@@ -1400,6 +1651,14 @@ impl AttachedFrame {
         )
         .key_context("ScreenshotEditor")
         .track_focus(&self.focus)
+        .capture_action(cx.listener({
+            let editor = self.editor.clone();
+            move |_, _: &gpui_kit::base::input::Escape, window, cx| {
+                if editor.update(cx, |editor, cx| editor.cancel_text_draft(window, cx)) {
+                    cx.stop_propagation();
+                }
+            }
+        }))
         .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
             if window.default_prevented() || window.has_active_dialog(cx) {
                 return;
@@ -1416,13 +1675,19 @@ impl AttachedFrame {
             if !redo && !undo {
                 return;
             }
-            let handled = editor.update(cx, |editor, cx| {
-                if !editor.open || !editor.focus.contains_focused(window, cx) {
-                    return false;
-                }
-                editor.apply_history(redo, window, cx);
-                true
-            });
+            let handled =
+                editor.update(cx, |editor, cx| {
+                    if !editor.open || !editor.focus.contains_focused(window, cx) {
+                        return false;
+                    }
+                    if editor.text_draft.as_ref().is_some_and(|draft| {
+                        draft.input.read(cx).focus_handle(cx).is_focused(window)
+                    }) {
+                        return false;
+                    }
+                    editor.apply_history(redo, window, cx);
+                    true
+                });
             if handled {
                 cx.stop_propagation();
             }
@@ -1462,6 +1727,7 @@ mod tests {
         Bounds, ImageRect, MAX_RETAINED_IMAGE_PIXELS, Pos2, bgra_for_render_image,
         dimensions_are_admissible, fitted_image_rect, map_pointer_to_image, point, px,
         redaction_operation_from_drag, retained_dimensions_are_admissible, size,
+        stock_text_selection, stock_text_value, text_draft_layout,
     };
     use eframe::egui::Color32;
     use gpui_kit::RenderImage;
@@ -1556,6 +1822,24 @@ mod tests {
             ),
             Some(Pos2::new(0.0, 50.0))
         );
+    }
+
+    #[test]
+    fn screenshot_text_input_keeps_stock_character_filter_and_caret_position() {
+        let text = "a!é z";
+        assert_eq!(stock_text_value(text), "aé z");
+        assert_eq!(stock_text_selection(text, 2..5), 1..4);
+    }
+
+    #[test]
+    fn screenshot_text_draft_layout_maps_source_position_and_text_size_to_canvas() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(400.0), px(200.0)));
+        let layout = text_draft_layout(bounds, Pos2::new(25.0, 75.0), 18.0, 100, 100, 3)
+            .expect("a visible source position has a canvas text input");
+
+        assert_eq!(layout.left, 150.0);
+        assert_eq!(layout.top, 150.0);
+        assert_eq!(layout.font_size, 36.0);
     }
 
     #[test]
