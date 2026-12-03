@@ -9,3 +9,5 @@ G18 owns `screenshot-editor`. An accepted capture opens the retained annotation 
 | SHOT-EDIT-03 | Explicit Save uses configured destination or selected PNG path with cancellation. Explicit Copy uses the approved edited RGBA and current extra-file preference. Close releases textures and has no implicit output. |
 
 Select `screenshot_redaction_drag_captures_effects_and_history_shortcuts`, `screenshot_redaction_apply_edits_crops_after_effect_and_saved_png_matches`, `screenshot_marker_canvas_click_is_single_shot_zoomed_and_matches_preview_export`, `screenshot_redaction_render_error_never_displays_stale_pixels_or_retries_idle` and `screenshot_chrome_scaled_toolbar_controls_remain_reachable_without_editing_image`. Existing generated RGBA `ScreenshotEditor::new` fixtures avoid desktop capture. Native and GPUI evidence are pending.
+
+GPUI replay verified Rectangle, Arrow, Pen, focused Undo/Redo, and Close without output on the existing captured image. The retained RGBA and shared history underpin the remaining tools and export. [Checkpoint](../CHECKPOINTS.md#g18-p113-basic-screenshot-markup)

@@ -1332,3 +1332,9 @@ The stock `ss` active-window entry opened Screenshot Editor using the owned laun
 Locked single-job `fast-dev` Nextest run `5fe9c1dc-634f-463c-83b2-656285611201` passed 33 tests with 969 skipped in 3.216s after a 2m 19s build. It covered image bounds and BGRA bytes, the published and typed route, floating workspace, Screenshot plugin and cancellation, and typed bus architecture. Before the successful run, the compile caught the difference between the shared capture library's image type and GPUI's Image 0.25 frame type.
 
 Windows replay showed the exact active-window Search result, protected refusal under the controller's cursor overlays, and capture and Close in the matched owned profile after changing fixture Z-order. The fixture exited 0 and produced zero PNGs. Multiple preview interactions, movement, and resize remain unverified in Windows. No clipboard or region action was invoked. [Visual evidence](evidence/visual/screenshot/README.md#gpui-active-window-preview)
+
+## G18 P1.13 basic Screenshot markup
+
+Locked single-job `fast-dev` Nextest run `2ba49c1c-a1bb-4d83-984b-f059575f908b` passed all 34 selected tests, with 969 skipped. The final compilation took 2m 15s and the tests 3.365s. Coverage included image-fit coordinate mapping, image bounds and display bytes, screenshot history and compositor, capture cancellation, Search and floating workspace.
+
+Owned Windows replay at 1516 × 937 and 100% scaling verified the exact foreign-coverage error, then captured after raising the fixture above the controller overlays. Rectangle drag, focused Ctrl+Z and Ctrl+Y, Arrow and Pen changed the visible image as expected. Close produced zero PNGs and the launcher exited 0. Clipboard, export, other markup tools, and mixed-DPI editing remain open. [Captures](evidence/visual/screenshot/README.md#gpui-basic-markup)

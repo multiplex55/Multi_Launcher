@@ -43,10 +43,7 @@ impl std::fmt::Display for ScreenshotCaptureError {
                 )
             }
             Self::UnexpectedForegroundWindow => {
-                write!(
-                    f,
-                    "the foreground window does not match the QA-owned capture target"
-                )
+                write!(f, "the foreground window does not match the owned capture target")
             }
             Self::ForeignWindowCoversCapture => {
                 write!(f, "a foreign window covers the requested screenshot target")
@@ -294,16 +291,17 @@ fn ensure_no_foreign_capture_coverage(
         )
     };
     if let Some(hwnd) = scan.query_failed {
-        anyhow::bail!("could not verify coverage above the QA screenshot target (HWND 0x{hwnd:x})");
+        anyhow::bail!("could not verify coverage above the screenshot target (HWND 0x{hwnd:x})");
+    }
+    // The callback intentionally stops enumeration when it finds an obstruction.
+    if scan.obstruction.is_some() {
+        anyhow::bail!(ScreenshotCaptureError::ForeignWindowCoversCapture);
     }
     if !scan.target_seen {
         if let Err(error) = enumeration {
-            anyhow::bail!("could not enumerate windows above the QA screenshot target: {error}");
+            anyhow::bail!("could not enumerate windows above the screenshot target: {error}");
         }
         anyhow::bail!(ScreenshotCaptureError::UnexpectedForegroundWindow);
-    }
-    if scan.obstruction.is_some() {
-        anyhow::bail!(ScreenshotCaptureError::ForeignWindowCoversCapture);
     }
     Ok(())
 }

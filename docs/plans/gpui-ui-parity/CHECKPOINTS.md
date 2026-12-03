@@ -3414,3 +3414,7 @@ The owned egui replay established the immediate window capture and editor layout
 ### G18 P1.13 GPUI active-window image preview
 
 The normal `ss` provider publishes the typed active-window editor route. The shared Windows capture path checks exact window and process identity and rejects foreign coverage. Independent attached frames retain bounded GPUI images and release the atlas entry on Close. Editor-disabled settings refuse before capture. All 33 scoped tests and owned Windows capture and Close passed. Luna Max implemented the preview, and the parent wired the provider. An image crate boundary required one corrective pass. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-gpui-active-window-image-preview)
+
+### G18 P1.13 basic Screenshot markup
+
+The retained editor keeps the source RGBA, uses actual aspect-fit bounds to map pointer coordinates, and commits Rectangle, Arrow, and Pen to shared markup history. Undo and Redo recompose the source and retire the previous GPUI texture. The Windows capture guard reports recorded obstruction before interpreting the enumeration result. Luna Max implemented the editor, with one compiler correction and no escalation. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-basic-screenshot-markup)

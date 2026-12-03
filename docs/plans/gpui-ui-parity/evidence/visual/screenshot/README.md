@@ -11,3 +11,9 @@ Enter `ss` and activate **Screenshot active window** with the owned launcher in 
 Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53F2F` used the same visible launcher bounds and output settings. Search `ss` offered the active-window editor entry. The protected route refused capture while the controller's two full-display cursor overlay windows were above the fixture. After raising only the disposable launcher above those windows and invoking the exact Search result through UI Automation, the attached frame displayed the owned launcher at the source's 1530 × 944 capture dimensions. That source includes the earlier refusal message. Close retired the frame, the fixture emitted zero PNG files, and the launcher exited 0.
 
 [Retained preview](gpui/active-window-preview.jpg)
+
+## GPUI basic markup
+
+Candidate SHA-256 `442434BA2402A33986E80674AE4709905E6BA9CD8754A1E837E42948ED5079E1` used the same profile. The covered attempt reported a foreign window obstruction. After raising only the fixture, the owned capture opened with Rectangle and thickness 4. A canvas drag rendered the red outline, Ctrl+Z removed it, and Ctrl+Y restored it. Arrow and Pen added visible strokes in the same editor. Close retired the frame, produced zero PNGs, and the launcher exited 0.
+
+[Rectangle](gpui/markup-rectangle.jpg) · [Undo](gpui/markup-undo.jpg) · [Redo](gpui/markup-redo.jpg) · [Three tools](gpui/markup-three-tools.jpg)

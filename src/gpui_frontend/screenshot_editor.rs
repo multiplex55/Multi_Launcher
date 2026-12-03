@@ -1,5 +1,9 @@
 use super::*;
+use eframe::egui::{Color32, Pos2, Rect};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use multi_launcher::gui::{
+    MarkupArrow, MarkupHistory, MarkupLayer, MarkupRect, MarkupStroke, render_markup_layers,
+};
 
 const KEY_PREFIX: &str = "screenshot-editor";
 const MAX_RETAINED_IMAGE_PIXELS: u64 = 16_777_216;
@@ -17,27 +21,71 @@ pub(super) const MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 1600.0,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveTool {
+    Pen,
+    Arrow,
+    Rectangle,
+}
+
+#[derive(Clone)]
+struct ActiveMarkup {
+    tool: ActiveTool,
+    start: Pos2,
+    current: Pos2,
+    points: Vec<Pos2>,
+    color: Color32,
+    thickness: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ImageRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
 pub(super) struct ScreenshotEditor {
+    open: bool,
     mount: MountIdentity,
+    source: image::RgbaImage,
     image: Arc<RenderImage>,
     image_width: u32,
     image_height: u32,
+    history: MarkupHistory,
+    active_markup: Option<ActiveMarkup>,
+    canvas_bounds: Option<Bounds<Pixels>>,
+    tool: ActiveTool,
+    color_index: usize,
+    thickness: f32,
+    focus: FocusHandle,
     resize: FocusHandle,
 }
 
 impl ScreenshotEditor {
     fn new(
         mount: MountIdentity,
+        source: image::RgbaImage,
         image: Arc<RenderImage>,
         image_width: u32,
         image_height: u32,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            open: true,
             mount,
+            source,
             image,
             image_width,
             image_height,
+            history: MarkupHistory::default(),
+            active_markup: None,
+            canvas_bounds: None,
+            tool: ActiveTool::Rectangle,
+            color_index: 0,
+            thickness: 4.0,
+            focus: cx.focus_handle(),
             resize: cx.focus_handle(),
         }
     }
@@ -52,6 +100,372 @@ impl ScreenshotEditor {
 
     pub(super) fn focus_resize_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.resize.focus(window, cx);
+    }
+
+    fn selected_color(&self) -> Color32 {
+        const PALETTE: [[u8; 3]; 5] = [
+            [231, 76, 60],
+            [241, 196, 15],
+            [46, 204, 113],
+            [52, 152, 219],
+            [155, 89, 182],
+        ];
+        let [red, green, blue] = PALETTE[self.color_index];
+        Color32::from_rgb(red, green, blue)
+    }
+
+    fn update_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(bounds) = self.canvas_bounds else {
+            return;
+        };
+        let Some(image_rect) = fitted_image_rect(bounds, self.image_width, self.image_height)
+        else {
+            return;
+        };
+        let Some(current) = map_pointer_to_image(
+            pointer,
+            bounds,
+            image_rect,
+            self.image_width,
+            self.image_height,
+            true,
+        ) else {
+            return;
+        };
+        let Some(drag) = &mut self.active_markup else {
+            return;
+        };
+        drag.current = current;
+        if drag.tool == ActiveTool::Pen {
+            drag.points.push(current);
+        }
+        cx.notify();
+    }
+
+    fn begin_drag(&mut self, pointer: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        let Some(bounds) = self.canvas_bounds else {
+            return;
+        };
+        let Some(image_rect) = fitted_image_rect(bounds, self.image_width, self.image_height)
+        else {
+            return;
+        };
+        let Some(start) = map_pointer_to_image(
+            pointer,
+            bounds,
+            image_rect,
+            self.image_width,
+            self.image_height,
+            false,
+        ) else {
+            return;
+        };
+        self.focus.focus(window, cx);
+        self.active_markup = Some(ActiveMarkup {
+            tool: self.tool,
+            start,
+            current: start,
+            points: vec![start],
+            color: self.selected_color(),
+            thickness: self.thickness,
+        });
+        cx.notify();
+    }
+
+    fn set_canvas_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        if self.canvas_bounds != Some(bounds) {
+            self.canvas_bounds = Some(bounds);
+            cx.notify();
+        }
+    }
+
+    fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            self.active_markup = None;
+            return;
+        }
+        let Some(drag) = self.active_markup.take() else {
+            return;
+        };
+        let layer = match drag.tool {
+            ActiveTool::Rectangle => Some(MarkupLayer::Rectangle(MarkupRect {
+                rect: Rect::from_two_pos(drag.start, drag.current),
+                color: drag.color,
+                thickness: drag.thickness,
+            })),
+            ActiveTool::Arrow => Some(MarkupLayer::Arrow(MarkupArrow {
+                start: drag.start,
+                end: drag.current,
+                color: drag.color,
+                thickness: drag.thickness,
+            })),
+            ActiveTool::Pen if drag.points.len() > 1 => Some(MarkupLayer::Stroke(MarkupStroke {
+                points: drag.points,
+                color: drag.color,
+                thickness: drag.thickness,
+            })),
+            ActiveTool::Pen => None,
+        };
+        let Some(layer) = layer else {
+            cx.notify();
+            return;
+        };
+        let mut history = self.history.clone();
+        history.push(layer);
+        match render_shared_preview(&self.source, history.layers()) {
+            Ok(image) => {
+                cx.drop_image(Arc::clone(&self.image), Some(window));
+                self.image = image;
+                self.history = history;
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not render Screenshot Editor markup");
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut history = self.history.clone();
+        let changed = if redo { history.redo() } else { history.undo() };
+        if !changed {
+            return;
+        }
+        match render_shared_preview(&self.source, history.layers()) {
+            Ok(image) => {
+                cx.drop_image(Arc::clone(&self.image), Some(window));
+                self.image = image;
+                self.history = history;
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not render Screenshot Editor history");
+            }
+        }
+        cx.notify();
+    }
+
+    fn adjust_thickness(&mut self, amount: f32, cx: &mut Context<Self>) {
+        let thickness = (self.thickness + amount).clamp(1.0, 20.0);
+        if thickness != self.thickness {
+            self.thickness = thickness;
+            cx.notify();
+        }
+    }
+
+    fn set_tool(&mut self, tool: ActiveTool, cx: &mut Context<Self>) {
+        if self.tool != tool {
+            self.tool = tool;
+            self.active_markup = None;
+            cx.notify();
+        }
+    }
+
+    fn set_color(&mut self, color_index: usize, cx: &mut Context<Self>) {
+        if self.color_index != color_index {
+            self.color_index = color_index;
+            cx.notify();
+        }
+    }
+}
+
+fn render_shared_preview(
+    source: &image::RgbaImage,
+    layers: &[MarkupLayer],
+) -> Result<Arc<RenderImage>, String> {
+    let rgba = render_markup_layers(source, layers).map_err(|error| error.to_string())?;
+    let bgra = bgra_for_render_image(&rgba)
+        .ok_or_else(|| "the edited screenshot pixels could not be converted for GPUI".to_owned())?;
+    Ok(Arc::new(RenderImage::new(vec![image_025::Frame::new(
+        bgra,
+    )])))
+}
+
+fn fitted_image_rect(
+    bounds: Bounds<Pixels>,
+    image_width: u32,
+    image_height: u32,
+) -> Option<ImageRect> {
+    if image_width == 0 || image_height == 0 {
+        return None;
+    }
+    let container_width = bounds.size.width.as_f32();
+    let container_height = bounds.size.height.as_f32();
+    if container_width <= 0.0 || container_height <= 0.0 {
+        return None;
+    }
+    let scale = (container_width / image_width as f32).min(container_height / image_height as f32);
+    let width = image_width as f32 * scale;
+    let height = image_height as f32 * scale;
+    Some(ImageRect {
+        left: (container_width - width) * 0.5,
+        top: (container_height - height) * 0.5,
+        width,
+        height,
+    })
+}
+
+fn map_pointer_to_image(
+    pointer: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    image_rect: ImageRect,
+    image_width: u32,
+    image_height: u32,
+    clamp: bool,
+) -> Option<Pos2> {
+    if image_rect.width <= 0.0 || image_rect.height <= 0.0 {
+        return None;
+    }
+    let local_x = pointer.x.as_f32() - bounds.origin.x.as_f32() - image_rect.left;
+    let local_y = pointer.y.as_f32() - bounds.origin.y.as_f32() - image_rect.top;
+    let mut x = local_x * image_width as f32 / image_rect.width;
+    let mut y = local_y * image_height as f32 / image_rect.height;
+    if clamp {
+        x = x.clamp(0.0, image_width as f32);
+        y = y.clamp(0.0, image_height as f32);
+    } else if !(0.0..=image_width as f32).contains(&x) || !(0.0..=image_height as f32).contains(&y)
+    {
+        return None;
+    }
+    Some(Pos2::new(x, y))
+}
+
+fn screen_point(
+    point: Pos2,
+    bounds: Bounds<Pixels>,
+    image_rect: ImageRect,
+    image_width: u32,
+    image_height: u32,
+) -> (f32, f32) {
+    (
+        bounds.origin.x.as_f32()
+            + image_rect.left
+            + point.x * image_rect.width / image_width as f32,
+        bounds.origin.y.as_f32()
+            + image_rect.top
+            + point.y * image_rect.height / image_height as f32,
+    )
+}
+
+fn paint_line(window: &mut Window, from: (f32, f32), to: (f32, f32), thickness: f32, color: Hsla) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let length = dx.hypot(dy);
+    let diameter = thickness.max(1.0);
+    let steps = (length / (diameter * 0.5).max(1.0))
+        .ceil()
+        .clamp(1.0, 4096.0) as usize;
+    for step in 0..=steps {
+        let fraction = step as f32 / steps as f32;
+        let center_x = from.0 + dx * fraction;
+        let center_y = from.1 + dy * fraction;
+        let bounds = Bounds::new(
+            point(px(center_x - diameter * 0.5), px(center_y - diameter * 0.5)),
+            size(px(diameter), px(diameter)),
+        );
+        window.paint_quad(gpui_kit::fill(bounds, color));
+    }
+}
+
+fn paint_active_markup(
+    bounds: Bounds<Pixels>,
+    drag: &ActiveMarkup,
+    image_width: u32,
+    image_height: u32,
+    window: &mut Window,
+) {
+    let Some(image_rect) = fitted_image_rect(bounds, image_width, image_height) else {
+        return;
+    };
+    let scale = image_rect.width / image_width as f32;
+    let thickness = drag.thickness * scale;
+    let [red, green, blue, alpha] = drag.color.to_array();
+    let color = gpui_kit::rgba(u32::from_be_bytes([red, green, blue, alpha])).into();
+    let from = screen_point(drag.start, bounds, image_rect, image_width, image_height);
+    let to = screen_point(drag.current, bounds, image_rect, image_width, image_height);
+    match drag.tool {
+        ActiveTool::Rectangle => {
+            let top_left = screen_point(
+                Pos2::new(
+                    drag.start.x.min(drag.current.x),
+                    drag.start.y.min(drag.current.y),
+                ),
+                bounds,
+                image_rect,
+                image_width,
+                image_height,
+            );
+            let bottom_right = screen_point(
+                Pos2::new(
+                    drag.start.x.max(drag.current.x),
+                    drag.start.y.max(drag.current.y),
+                ),
+                bounds,
+                image_rect,
+                image_width,
+                image_height,
+            );
+            paint_line(
+                window,
+                top_left,
+                (bottom_right.0, top_left.1),
+                thickness,
+                color,
+            );
+            paint_line(
+                window,
+                (bottom_right.0, top_left.1),
+                bottom_right,
+                thickness,
+                color,
+            );
+            paint_line(
+                window,
+                bottom_right,
+                (top_left.0, bottom_right.1),
+                thickness,
+                color,
+            );
+            paint_line(
+                window,
+                (top_left.0, bottom_right.1),
+                top_left,
+                thickness,
+                color,
+            );
+        }
+        ActiveTool::Arrow => {
+            paint_line(window, from, to, thickness, color);
+            let delta = drag.current - drag.start;
+            let length = delta.length();
+            if length > 0.5 {
+                let unit = delta / length;
+                let head_length = (10.0 + drag.thickness * 2.0).min(length * 0.5);
+                let angle = 30.0_f32.to_radians();
+                for sign in [-1.0, 1.0] {
+                    let angle = angle * sign;
+                    let rotated = Pos2::new(
+                        unit.x * angle.cos() - unit.y * angle.sin(),
+                        unit.x * angle.sin() + unit.y * angle.cos(),
+                    );
+                    let head = Pos2::new(
+                        drag.current.x - rotated.x * head_length,
+                        drag.current.y - rotated.y * head_length,
+                    );
+                    let head = screen_point(head, bounds, image_rect, image_width, image_height);
+                    paint_line(window, to, head, thickness, color);
+                }
+            }
+        }
+        ActiveTool::Pen => {
+            for pair in drag.points.windows(2) {
+                let from = screen_point(pair[0], bounds, image_rect, image_width, image_height);
+                let to = screen_point(pair[1], bounds, image_rect, image_width, image_height);
+                paint_line(window, from, to, thickness, color);
+            }
+        }
     }
 }
 
@@ -152,12 +566,11 @@ impl RootWindow {
                 generation: id,
                 session_epoch: id,
             };
-            let image = bgra_for_render_image(&captured).ok_or_else(|| {
-                "the captured screenshot pixels could not be converted for GPUI".to_owned()
-            })?;
-            let image = Arc::new(RenderImage::new(vec![image_025::Frame::new(image)]));
-            let editor =
-                cx.new(|cx| ScreenshotEditor::new(mount, image, image_width, image_height, cx));
+            let image = render_shared_preview(&captured, &[])
+                .map_err(|_| "the captured screenshot pixels could not be converted for GPUI")?;
+            let editor = cx.new(|cx| {
+                ScreenshotEditor::new(mount, captured, image, image_width, image_height, cx)
+            });
 
             self.screenshot_editor_sequence = id;
             self.screenshot_editors.insert(id, editor);
@@ -187,6 +600,10 @@ impl RootWindow {
         }
 
         let image = Arc::clone(&editor.read(cx).image);
+        editor.update(cx, |editor, _| {
+            editor.open = false;
+            editor.active_markup = None;
+        });
         cx.drop_image(image, Some(window));
         self.screenshot_editors.remove(&id);
         self.floating_workspace.retire(key);
@@ -207,7 +624,19 @@ pub(super) fn render_frames(
     ids.into_iter()
         .filter_map(|id| {
             let editor = root.screenshot_editors.get(&id)?.clone();
-            let (mount, image, image_width, image_height, resize) = {
+            let (
+                mount,
+                image,
+                image_width,
+                image_height,
+                resize,
+                focus,
+                tool,
+                color_index,
+                thickness,
+                can_undo,
+                open,
+            ) = {
                 let editor = editor.read(cx);
                 (
                     editor.mount,
@@ -215,8 +644,17 @@ pub(super) fn render_frames(
                     editor.image_width,
                     editor.image_height,
                     editor.resize.clone(),
+                    editor.focus.clone(),
+                    editor.tool,
+                    editor.color_index,
+                    editor.thickness,
+                    !editor.history.layers().is_empty(),
+                    editor.open,
                 )
             };
+            if !open {
+                return None;
+            }
             let key = FloatingWindowKey::ScreenshotEditor(id);
             let available = root
                 .root_body_viewport
@@ -234,12 +672,18 @@ pub(super) fn render_frames(
                 id,
                 AttachedFrame {
                     root: cx.weak_entity(),
+                    editor,
                     id,
                     mount,
                     image,
                     image_width,
                     image_height,
+                    focus,
                     resize,
+                    tool,
+                    color_index,
+                    thickness,
+                    can_undo,
                     fitted,
                     movement,
                     resize_capture,
@@ -255,12 +699,18 @@ pub(super) fn render_frames(
 #[derive(IntoElement)]
 struct AttachedFrame {
     root: WeakEntity<RootWindow>,
+    editor: Entity<ScreenshotEditor>,
     id: u64,
     mount: MountIdentity,
     image: Arc<RenderImage>,
     image_width: u32,
     image_height: u32,
+    focus: FocusHandle,
     resize: FocusHandle,
+    tool: ActiveTool,
+    color_index: usize,
+    thickness: f32,
+    can_undo: bool,
     fitted: floating_workspace::FittedFloatingRect,
     movement: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
@@ -287,6 +737,159 @@ impl RenderOnce for AttachedFrame {
 }
 
 impl AttachedFrame {
+    fn tool_button(
+        &self,
+        tool: ActiveTool,
+        label: &'static str,
+        cx: &mut Context<RootWindow>,
+    ) -> AnyElement {
+        let editor = self.editor.clone();
+        let selected = self.tool == tool;
+        Button::new(format!("{KEY_PREFIX}-{}-{label}", self.id))
+            .label(if selected {
+                format!("{label} ✓")
+            } else {
+                label.to_owned()
+            })
+            .tab_stop(true)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.set_tool(tool, cx));
+            }))
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn toolbar(&self, cx: &mut Context<RootWindow>) -> AnyElement {
+        let id = self.id;
+        let editor = self.editor.clone();
+        let undo_editor = editor.clone();
+        let redo_editor = editor.clone();
+        let colors: Vec<_> = (0..5)
+            .map(|index| {
+                let editor = editor.clone();
+                Button::new(format!("{KEY_PREFIX}-{id}-color-{index}"))
+                    .label(if index == self.color_index {
+                        format!("● {}", index + 1)
+                    } else {
+                        (index + 1).to_string()
+                    })
+                    .accessibility_label(format!("Select color {}", index + 1))
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = editor.update(cx, |editor, cx| editor.set_color(index, cx));
+                    }))
+            })
+            .collect();
+        let decrease_editor = editor.clone();
+        let increase_editor = editor;
+        div()
+            .id(format!("{KEY_PREFIX}-{id}-toolbar"))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .child(self.tool_button(ActiveTool::Pen, "Pen", cx))
+            .child(self.tool_button(ActiveTool::Arrow, "Arrow", cx))
+            .child(self.tool_button(ActiveTool::Rectangle, "Rect", cx))
+            .child(Label::new("Color"))
+            .children(colors)
+            .child(Label::new(format!("Thickness {}", self.thickness as i32)))
+            .child(
+                Button::new(format!("{KEY_PREFIX}-{id}-thickness-down"))
+                    .label("−")
+                    .accessibility_label("Decrease stroke thickness")
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = decrease_editor
+                            .update(cx, |editor, cx| editor.adjust_thickness(-1.0, cx));
+                    })),
+            )
+            .child(
+                Button::new(format!("{KEY_PREFIX}-{id}-thickness-up"))
+                    .label("+")
+                    .accessibility_label("Increase stroke thickness")
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = increase_editor
+                            .update(cx, |editor, cx| editor.adjust_thickness(1.0, cx));
+                    })),
+            )
+            .child(
+                Button::new(format!("{KEY_PREFIX}-{id}-undo"))
+                    .label("Undo")
+                    .disabled(!self.can_undo)
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let _ = undo_editor
+                            .update(cx, |editor, cx| editor.apply_history(false, window, cx));
+                    })),
+            )
+            .child(
+                Button::new(format!("{KEY_PREFIX}-{id}-redo"))
+                    .label("Redo")
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let _ = redo_editor
+                            .update(cx, |editor, cx| editor.apply_history(true, window, cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn image_canvas(&self) -> AnyElement {
+        let editor = self.editor.downgrade();
+        let mount = self.mount;
+        let image_width = self.image_width;
+        let image_height = self.image_height;
+        let paint_editor = editor.clone();
+        let paint = canvas(
+            move |bounds, _, app| {
+                editor
+                    .update(app, |editor, cx| {
+                        if editor.open && editor.mount == mount {
+                            editor.set_canvas_bounds(bounds, cx);
+                            editor.active_markup.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten()
+            },
+            move |bounds, active, window, _| {
+                let move_editor = paint_editor.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, app| {
+                    if phase != DispatchPhase::Capture
+                        || event.pressed_button != Some(MouseButton::Left)
+                    {
+                        return;
+                    }
+                    let _ = move_editor.update(app, |editor, cx| {
+                        if editor.open && editor.mount == mount {
+                            editor.update_drag(event.position, cx);
+                        }
+                    });
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let _ = paint_editor.update(app, |editor, cx| {
+                        if editor.open && editor.mount == mount {
+                            editor.update_drag(event.position, cx);
+                            editor.finish_drag(window, cx);
+                        }
+                    });
+                });
+                if let Some(active) = active {
+                    paint_active_markup(bounds, &active, image_width, image_height, window);
+                }
+            },
+        );
+        paint.absolute().inset_0().into_any_element()
+    }
+
     #[inline(never)]
     fn title(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let id = self.id;
@@ -356,8 +959,33 @@ impl AttachedFrame {
                     cx.stop_propagation();
                 }
             }));
-        div()
-            .id(format!("{KEY_PREFIX}-{id}-body"))
+        let canvas_input = div()
+            .id(format!("{KEY_PREFIX}-{id}-canvas-input"))
+            .absolute()
+            .inset_0()
+            .cursor(CursorStyle::Crosshair)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |root, event: &MouseDownEvent, window, cx| {
+                    root.raise_floating_utility_preserving_child_focus(
+                        FloatingWindowKey::ScreenshotEditor(id),
+                        mount,
+                        window,
+                        cx,
+                    );
+                    if let Some(editor) = root.screenshot_editors.get(&id).cloned() {
+                        editor.update(cx, |editor, cx| {
+                            if editor.mount == mount {
+                                editor.begin_drag(event.position, window, cx);
+                            }
+                        });
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(self.image_canvas());
+        let image_viewport = div()
+            .id(format!("{KEY_PREFIX}-{id}-image-viewport"))
             .relative()
             .flex()
             .flex_1()
@@ -365,22 +993,32 @@ impl AttachedFrame {
             .min_w(px(0.0))
             .items_center()
             .justify_center()
-            .p(px(12.0))
+            .role(Role::Group)
+            .aria_label(format!(
+                "Captured image, {} by {} pixels",
+                self.image_width, self.image_height
+            ))
+            .child(image)
+            .child(canvas_input);
+        div()
+            .id(format!("{KEY_PREFIX}-{id}-body"))
+            .relative()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.0))
+            .min_w(px(0.0))
+            .child(self.toolbar(cx))
             .child(
                 div()
-                    .id(format!("{KEY_PREFIX}-{id}-image"))
+                    .id(format!("{KEY_PREFIX}-{id}-image-content"))
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
-                    .items_center()
-                    .justify_center()
-                    .role(Role::Group)
-                    .aria_label(format!(
-                        "Captured image, {} by {} pixels",
-                        self.image_width, self.image_height
-                    ))
-                    .child(image),
+                    .p(px(12.0))
+                    .child(image_viewport),
             )
             .child(floating_workspace::pointer_region(
                 resize_grip,
@@ -397,6 +1035,7 @@ impl AttachedFrame {
         let mount = self.mount;
         let title = self.title(cx);
         let body = self.body(cx);
+        let editor = self.editor.clone();
         floating_workspace::floating_frame(
             format!("{KEY_PREFIX}-{id}-floating-frame").into(),
             "Screenshot Editor",
@@ -407,6 +1046,35 @@ impl AttachedFrame {
             title,
             body,
         )
+        .key_context("ScreenshotEditor")
+        .track_focus(&self.focus)
+        .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+            if window.default_prevented() || window.has_active_dialog(cx) {
+                return;
+            }
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.alt {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            let command = modifiers.control || modifiers.platform;
+            let redo =
+                command && ((key == "y" && !modifiers.shift) || (key == "z" && modifiers.shift));
+            let undo = command && key == "z" && !modifiers.shift;
+            if !redo && !undo {
+                return;
+            }
+            let handled = editor.update(cx, |editor, cx| {
+                if !editor.open || !editor.focus.contains_focused(window, cx) {
+                    return false;
+                }
+                editor.apply_history(redo, window, cx);
+                true
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        }))
         .capture_any_mouse_down(cx.listener(|root, _, _, cx| {
             root.capture_root_pointer_down(cx);
         }))
@@ -439,8 +1107,9 @@ impl AttachedFrame {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RETAINED_IMAGE_PIXELS, bgra_for_render_image, dimensions_are_admissible,
-        retained_dimensions_are_admissible,
+        Bounds, ImageRect, MAX_RETAINED_IMAGE_PIXELS, Pos2, bgra_for_render_image,
+        dimensions_are_admissible, fitted_image_rect, map_pointer_to_image, point, px,
+        retained_dimensions_are_admissible, size,
     };
     use gpui_kit::RenderImage;
 
@@ -473,5 +1142,64 @@ mod tests {
 
         assert_eq!(source.as_raw(), &[10, 20, 30, 40]);
         assert_eq!(rendered.as_bytes(0), Some([30, 20, 10, 40].as_slice()));
+    }
+
+    #[test]
+    fn screenshot_pointer_mapping_uses_the_centered_aspect_fit_image_bounds() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(200.0), px(100.0)));
+        let image_rect = fitted_image_rect(bounds, 100, 100).unwrap();
+        assert_eq!(
+            image_rect,
+            ImageRect {
+                left: 50.0,
+                top: 0.0,
+                width: 100.0,
+                height: 100.0,
+            }
+        );
+        assert_eq!(
+            map_pointer_to_image(
+                point(px(60.0), px(20.0)),
+                bounds,
+                image_rect,
+                100,
+                100,
+                false
+            ),
+            Some(Pos2::new(0.0, 0.0))
+        );
+        assert_eq!(
+            map_pointer_to_image(
+                point(px(110.0), px(70.0)),
+                bounds,
+                image_rect,
+                100,
+                100,
+                false
+            ),
+            Some(Pos2::new(50.0, 50.0))
+        );
+        assert_eq!(
+            map_pointer_to_image(
+                point(px(50.0), px(70.0)),
+                bounds,
+                image_rect,
+                100,
+                100,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            map_pointer_to_image(
+                point(px(50.0), px(70.0)),
+                bounds,
+                image_rect,
+                100,
+                100,
+                true
+            ),
+            Some(Pos2::new(0.0, 50.0))
+        );
     }
 }
