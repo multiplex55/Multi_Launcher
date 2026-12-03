@@ -44,6 +44,7 @@ pub(super) fn scan_prepared(
     let left = open(&candidate.left_root)?;
     let right = open(&candidate.right_root)?;
     let mut runtime = FolderRuntime::default();
+    runtime.checked_sources = true;
     let left_root = RootIdentity::new(candidate.left_root.clone());
     let right_root = RootIdentity::new(candidate.right_root.clone());
     runtime.ensure_scans(&mut candidate, left_root, right_root);
@@ -144,6 +145,7 @@ impl FolderOperationFeedback {
 }
 
 pub struct FolderRuntime {
+    checked_sources: bool,
     pub left_scan: Option<ScanHandle>,
     pub right_scan: Option<ScanHandle>,
     pub generation: u64,
@@ -197,6 +199,7 @@ impl Default for FolderRuntime {
     fn default() -> Self {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
+            checked_sources: false,
             left_scan: None,
             right_scan: None,
             generation: 0,
@@ -235,7 +238,15 @@ impl FolderRuntime {
         rules: crate::diff::folder_scan::ScanRules,
         slot: ActivitySlot,
     ) -> ScanHandle {
-        if let Some(activity_center) = self.activity_center.as_ref() {
+        if self.checked_sources {
+            crate::diff::folder_scan::spawn_scan_with(
+                Arc::new(crate::diff::folder_scan::CheckedFileSystem),
+                root,
+                generation,
+                rules,
+                128,
+            )
+        } else if let Some(activity_center) = self.activity_center.as_ref() {
             crate::diff::folder_scan::spawn_scan_with_activity(
                 Arc::new(crate::diff::folder_scan::RealFileSystem),
                 root,
@@ -561,9 +572,10 @@ impl FolderRuntime {
             });
             let tx = self.result_tx.clone();
             let token = self.refinement_cancel.clone();
+            let checked_sources = self.checked_sources;
             std::thread::spawn(move || {
                 let activity = activity.map(FolderRefinementActivity::new);
-                let status = compare_job_cancellable(&job, &token);
+                let status = compare_job_cancellable(&job, &token, checked_sources);
                 if let Some(activity) = activity {
                     activity.finish(status, token.is_cancelled());
                 }
@@ -759,17 +771,25 @@ fn find_entry_mut<'a>(model: &'a mut FolderModel, path: &PathBuf) -> Option<&'a 
 
 #[cfg(test)]
 fn compare_job(job: &RefinementJob) -> FolderStatus {
-    compare_job_cancellable(job, &CancellationToken::default())
+    compare_job_cancellable(job, &CancellationToken::default(), false)
 }
 
-fn compare_job_cancellable(job: &RefinementJob, token: &CancellationToken) -> FolderStatus {
+fn compare_job_cancellable(
+    job: &RefinementJob,
+    token: &CancellationToken,
+    checked_sources: bool,
+) -> FolderStatus {
     if job.left_identity.size > MAX_CONTENT_BYTES || job.right_identity.size > MAX_CONTENT_BYTES {
         return FolderStatus::Error;
     }
     let load = |path: &PathBuf, identity: &EntryMetadata| {
-        let mut source = super::source::CheckedSource::open(path)?;
-        let current = EntryMetadata::from_fs(source.metadata(), identity.kind);
-        if current != *identity {
+        use super::source::CheckedSource;
+        let mut source = if checked_sources {
+            CheckedSource::open_folder_entry(path)?
+        } else {
+            CheckedSource::open(path)?
+        };
+        if !source.matches_folder_metadata(identity) {
             return Err(io::Error::other("File changed since the folder scan"));
         }
         let loaded = read_checked_text(&mut source, token)?;

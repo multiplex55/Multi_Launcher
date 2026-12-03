@@ -3588,3 +3588,7 @@ The stock Folder view delegates scan startup, bounded event delivery and content
 ## G08 P2.05 GPUI checked Folder view
 
 The coordinator connected checked background directory admission to the shared runtime and attached a virtualized Folder tree and status table. Independent review identified large-tree projection latency and cancellation overlap during blocked I/O. A focused launcher test and Windows replay verify ordered completed results, tree expansion, filtering and visible-difference navigation. Continue with checked file-row drilldown and retained Folder Back behavior. [Tests and replay](VALIDATION_LOG.md#g08-gpui-checked-folder-comparison) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 GPUI Folder file drilldown
+
+Folder file rows open through the existing Text and Binary models with the ordered snapshot and absent-side semantics. Review found scan-time identity and hidden-selection gaps, which the final replay and focused tests address. Back restores the retained parent presentation. Continue with the remaining primary Folder controls and rules/rescan. [Tests and replay](VALIDATION_LOG.md#g08-gpui-checked-folder-file-drilldown) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

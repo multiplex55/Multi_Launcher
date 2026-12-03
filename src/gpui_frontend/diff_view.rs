@@ -5,7 +5,8 @@ use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     diff::{
         model::{
-            DiffView as DomainView, DiffWorkspace, PreparedPaths, TextCompareOrigin, TextViewModel,
+            DiffView as DomainView, DiffWorkspace, FolderChildSource, PreparedPaths,
+            TextCompareOrigin, TextViewModel,
         },
         query::DiffOpenPayload,
         settings::DiffConfigV1,
@@ -97,7 +98,15 @@ fn load_paths(
     if cancellation.is_cancelled() {
         return Err("Comparison canceled.".into());
     }
-    let mut prepared = PreparedPaths::resolve(paths, &settings, cancellation)?;
+    let prepared = PreparedPaths::resolve(paths, &settings, cancellation)?;
+    load_prepared(prepared, settings, cancellation)
+}
+
+fn load_prepared(
+    mut prepared: PreparedPaths,
+    settings: DiffConfigV1,
+    cancellation: &CancellationToken,
+) -> Result<LoadedPaths, String> {
     let comparison = match prepared.view() {
         DomainView::TextCompare(_) => {
             let model = prepared.load_text(&settings, cancellation)?;
@@ -124,6 +133,12 @@ fn load_paths(
         prepared,
         comparison,
     })
+}
+
+#[derive(Clone)]
+enum PathTarget {
+    Draft([String; 2]),
+    FolderRow(FolderChildSource),
 }
 
 struct Comparison {
@@ -259,6 +274,72 @@ mod tests {
     }
 
     #[test]
+    fn checked_folder_child_retains_parent_and_refuses_stale_rows() {
+        use std::path::Path;
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        std::fs::write(left.join("left.txt"), "left only").unwrap();
+        std::fs::write(right.join("right.bin"), [0xff, 0, 42]).unwrap();
+        let paths = [&left, &right].map(|p| p.to_string_lossy().into_owned());
+        let cancellation = CancellationToken::default();
+        let settings = DiffConfigV1::default();
+        let loaded = load_paths(paths.clone(), settings.clone(), &cancellation).unwrap();
+        let mut workspace = DiffWorkspace::default();
+        let parent = workspace.adopt_prepared_paths(loaded.prepared);
+        let super::DomainView::FolderCompare(state) = &mut workspace.current_view.view else {
+            panic!("expected Folder parent")
+        };
+        let row = Path::new("left.txt");
+        state.primary_selection = Some(row.into());
+        state.scroll_anchor = Some(row.into());
+        let source = workspace.folder_child_source(row).unwrap();
+        let prepared =
+            super::PreparedPaths::resolve_folder_child(source.clone(), &cancellation).unwrap();
+        let text = super::load_prepared(prepared, settings.clone(), &cancellation).unwrap();
+        let super::LoadedComparison::Text { model, .. } = text.comparison else {
+            panic!("expected Text child")
+        };
+        assert_eq!(model.left.source(), "left only");
+        assert_eq!(model.right.source(), "");
+        assert_ne!(workspace.adopt_folder_child(text.prepared).unwrap(), parent);
+        assert!(workspace.back());
+        assert_eq!(workspace.current_view.id, parent);
+        let super::DomainView::FolderCompare(restored) = &workspace.current_view.view else {
+            panic!("expected restored Folder parent")
+        };
+        assert_eq!(restored.primary_selection.as_deref(), Some(row));
+        assert_eq!(restored.scroll_anchor.as_deref(), Some(row));
+
+        let binary = workspace
+            .folder_child_source(Path::new("right.bin"))
+            .unwrap();
+        let prepared = super::PreparedPaths::resolve_folder_child(binary, &cancellation).unwrap();
+        let binary = super::load_prepared(prepared, settings.clone(), &cancellation).unwrap();
+        assert!(matches!(
+            binary.comparison,
+            super::LoadedComparison::Binary(_)
+        ));
+        let replacement = load_paths(paths, settings, &cancellation).unwrap();
+        workspace.adopt_prepared_paths(replacement.prepared);
+        assert!(workspace.adopt_folder_child(binary.prepared).is_err());
+
+        let original = left.join("left.txt");
+        let modified = std::fs::metadata(&original).unwrap().modified().unwrap();
+        std::fs::rename(&original, left.join("retired.txt")).unwrap();
+        std::fs::write(&original, "different").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&original)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(super::PreparedPaths::resolve_folder_child(source, &cancellation).is_err());
+    }
+
+    #[test]
     fn diff_file_paths_load_exact_text_and_commit_only_on_success() {
         let directory = tempfile::tempdir().unwrap();
         let left = directory.path().join("left file.txt");
@@ -311,7 +392,7 @@ pub(super) struct DiffView {
     pub(super) resize_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
     paths: [Entity<InputState>; 2],
-    path_request: Option<([String; 2], CancellationToken)>,
+    path_request: Option<(PathTarget, CancellationToken)>,
     _path_subscriptions: [Subscription; 2],
     workspace: DiffWorkspace,
     pending: Option<u64>,
@@ -336,7 +417,10 @@ impl DiffView {
                     && view
                         .path_request
                         .as_ref()
-                        .is_some_and(|(expected, _)| *expected != view.path_draft(cx))
+                        .is_some_and(|(target, _)| match target {
+                            PathTarget::Draft(expected) => *expected != view.path_draft(cx),
+                            PathTarget::FolderRow(_) => true,
+                        })
                 {
                     view.cancel_paths();
                     cx.notify();
@@ -477,15 +561,36 @@ impl DiffView {
             cx.notify();
             return;
         }
+        self.start_paths(PathTarget::Draft(paths), cx);
+    }
+
+    fn open_folder_row(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if self.running.get() {
+            return;
+        }
+        let Some(source) = self.workspace.folder_child_source(path) else {
+            return;
+        };
+        self.start_paths(PathTarget::FolderRow(source), cx);
+    }
+
+    fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
         let cancellation = CancellationToken::default();
-        self.path_request = Some((paths.clone(), cancellation.clone()));
+        self.path_request = Some((target.clone(), cancellation.clone()));
         self.error = None;
         self.running.set(true);
         let settings = self.workspace.settings.clone();
         let worker_cancellation = cancellation.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { load_paths(paths, settings, &worker_cancellation) });
+        let task = cx.background_executor().spawn(async move {
+            match target {
+                PathTarget::Draft(paths) => load_paths(paths, settings, &worker_cancellation),
+                PathTarget::FolderRow(source) => {
+                    let prepared =
+                        PreparedPaths::resolve_folder_child(source, &worker_cancellation)?;
+                    load_prepared(prepared, settings, &worker_cancellation)
+                }
+            }
+        });
         let owner = cx.weak_entity();
         let root = self.root.clone();
         let running = self.running.clone();
@@ -511,7 +616,7 @@ impl DiffView {
                 let Some((expected, _)) = view.path_request.take() else {
                     return;
                 };
-                if expected != view.path_draft(cx) {
+                if matches!(&expected, PathTarget::Draft(paths) if *paths != view.path_draft(cx)) {
                     cx.notify();
                     return;
                 }
@@ -538,7 +643,7 @@ impl DiffView {
         &mut self,
         prepared: PreparedPaths,
         comparison: LoadedComparison,
-        sources: [String; 2],
+        target: PathTarget,
     ) {
         if let LoadedComparison::Text { model, .. } = &comparison
             && let Some(error) = &model.comparison_error
@@ -546,10 +651,21 @@ impl DiffView {
             self.error = Some(error.clone());
             return;
         }
-        let id = self.workspace.adopt_prepared_paths(prepared);
-        self.comparisons.clear();
-        self.binary.clear();
-        self.folders.clear();
+        let (id, sources) = match target {
+            PathTarget::Draft(sources) => {
+                self.comparisons.clear();
+                self.binary.clear();
+                self.folders.clear();
+                (self.workspace.adopt_prepared_paths(prepared), sources)
+            }
+            PathTarget::FolderRow(source) => match self.workspace.adopt_folder_child(prepared) {
+                Ok(id) => (id, source.labels()),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
+        };
         match comparison {
             LoadedComparison::Text { model, lines } => {
                 self.comparisons
@@ -603,7 +719,7 @@ impl DiffView {
         if let (Some(presentation), DomainView::FolderCompare(state)) =
             (self.folders.get(&id), &self.workspace.current_view.view)
         {
-            return Some(folder::render(presentation, state, id, cx));
+            return Some(folder::render(self, presentation, state, id, cx));
         }
         let comparison = self.comparisons.get(&id)?;
         let model = &comparison.model;
@@ -680,7 +796,14 @@ impl DiffView {
                 Some(
                     Label::new(format!(
                         "Left: {}   |   Right: {}",
-                        self.workspace.left_visible, self.workspace.right_visible
+                        state
+                            .left
+                            .as_ref()
+                            .map_or_else(|| "Absent".into(), |path| path.display().to_string()),
+                        state
+                            .right
+                            .as_ref()
+                            .map_or_else(|| "Absent".into(), |path| path.display().to_string()),
                     ))
                     .id("diff-compared-paths")
                     .truncate(),

@@ -177,6 +177,43 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 pub trait FileSystem: Send + Sync + 'static {
     fn read_dir(&self, p: &Path) -> io::Result<Vec<io::Result<PathBuf>>>;
     fn symlink_metadata(&self, p: &Path) -> io::Result<fs::Metadata>;
+    fn entry_metadata(
+        &self,
+        _path: &Path,
+        metadata: &fs::Metadata,
+        kind: EntryKind,
+    ) -> io::Result<EntryMetadata> {
+        Ok(EntryMetadata::from_fs(metadata, kind))
+    }
+}
+
+pub(super) struct CheckedFileSystem;
+
+impl FileSystem for CheckedFileSystem {
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<io::Result<PathBuf>>> {
+        RealFileSystem.read_dir(path)
+    }
+
+    fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        RealFileSystem.symlink_metadata(path)
+    }
+
+    fn entry_metadata(
+        &self,
+        path: &Path,
+        metadata: &fs::Metadata,
+        kind: EntryKind,
+    ) -> io::Result<EntryMetadata> {
+        let observed = EntryMetadata::from_fs(metadata, kind);
+        if kind != EntryKind::File {
+            return Ok(observed);
+        }
+        let source = super::source::CheckedSource::open_folder_entry(path)?;
+        if !source.matches_folder_metadata(&observed) {
+            return Err(io::Error::other("File changed during the folder scan"));
+        }
+        Ok(source.folder_metadata())
+    }
 }
 #[derive(Default)]
 pub struct RealFileSystem;
@@ -415,12 +452,16 @@ fn scan_inner(
                 continue;
             }
             visited += 1;
+            let (metadata, error) = match fs.entry_metadata(&path, &meta, kind) {
+                Ok(metadata) => (Some(metadata), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
             batch.push(DiscoveredEntry {
                 relative_path: rel,
                 side: EntrySide {
                     path: path.clone(),
-                    metadata: Some(EntryMetadata::from_fs(&meta, kind)),
-                    error: None,
+                    metadata,
+                    error,
                 },
             });
             if kind == EntryKind::Directory {
@@ -519,13 +560,13 @@ fn identity(_: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn is_reparse_point(_: &fs::Metadata) -> bool {
+pub(super) fn is_reparse_point(_: &fs::Metadata) -> bool {
     false
 }
 

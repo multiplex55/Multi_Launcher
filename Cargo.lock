@@ -5120,6 +5120,7 @@ dependencies = [
  "image 0.25.6",
  "ipconfig",
  "krilla",
+ "libc",
  "libloading",
  "lipsum",
  "log",

@@ -14,12 +14,20 @@ pub enum EntryKind {
     Symlink,
     Other,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryIdentity {
+    #[cfg(unix)]
+    Unix { device: u64, inode: u64 },
+    #[cfg(windows)]
+    Windows(crate::file_operations::NativeFileIdentity),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EntryMetadata {
     pub kind: EntryKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
-    pub identity: Option<(u64, u64)>,
+    pub identity: Option<EntryIdentity>,
 }
 impl EntryMetadata {
     pub fn from_fs(m: &fs::Metadata, kind: EntryKind) -> Self {
@@ -30,7 +38,10 @@ impl EntryMetadata {
                 kind,
                 size: m.len(),
                 modified: m.modified().ok(),
-                identity: Some((m.dev(), m.ino())),
+                identity: Some(EntryIdentity::Unix {
+                    device: m.dev(),
+                    inode: m.ino(),
+                }),
             }
         }
         #[cfg(not(unix))]

@@ -3,7 +3,7 @@ use super::*;
 use gpui_kit::ScrollStrategy;
 use gpui_kit::base::Selectable;
 use multi_launcher::diff::{
-    folder_compare::{FolderStatus, PathKeyPolicy, path_key, project_folder_rows},
+    folder_compare::{FolderStatus, project_folder_rows},
     model::{FolderCompareState, FolderDisplayFilter},
 };
 use std::path::PathBuf;
@@ -23,6 +23,11 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
             .with_alignment_overrides(&state.alignment_overrides)
     });
     let model = aligned.as_ref().unwrap_or(&state.model);
+    let by_path: HashMap<_, _> = model
+        .entries
+        .values()
+        .map(|entry| (entry.relative_path.as_path(), entry))
+        .collect();
     project_folder_rows(
         model,
         state.display_filter.clone(),
@@ -32,9 +37,7 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
     )
     .into_iter()
     .filter_map(|row| {
-        let entry = model
-            .entries
-            .get(&path_key(&row.path, PathKeyPolicy::Platform).ok()?)?;
+        let entry = by_path.get(row.path.as_path())?;
         Some(Row {
             path: row.path,
             depth: row.depth,
@@ -99,6 +102,7 @@ fn status_label(status: FolderStatus) -> &'static str {
 
 #[inline(never)]
 pub(super) fn render(
+    view: &DiffView,
     presentation: &FolderPresentation,
     state: &FolderCompareState,
     id: u64,
@@ -131,6 +135,28 @@ pub(super) fn render(
                 }))
         });
     let owner = cx.weak_entity();
+    let open_path = state.primary_selection.clone();
+    let can_open = open_path.as_ref().is_some_and(|path| {
+        presentation.rows.iter().any(|row| &row.path == path)
+            && view.workspace.folder_child_source(path).is_some()
+    });
+    let open_file = Button::new("diff-folder-open-file")
+        .label("Compare selected file")
+        .small()
+        .tab_stop(true)
+        .disabled(!can_open || view.running.get())
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if let Some(path) = &open_path
+                && view.workspace.current_view.id == id
+                && let DomainView::FolderCompare(state) = &view.workspace.current_view.view
+                && state.primary_selection.as_ref() == Some(path)
+                && view.folders.get(&id).is_some_and(|presentation| {
+                    presentation.rows.iter().any(|row| &row.path == path)
+                })
+            {
+                view.open_folder_row(path, cx);
+            }
+        }));
     let navigation = [("Previous difference", false), ("Next difference", true)]
         .into_iter()
         .enumerate()
@@ -286,7 +312,14 @@ pub(super) fn render(
                 .truncate(),
         )
         .child(div().flex().flex_wrap().gap_1().children(filters))
-        .child(div().flex().flex_wrap().gap_1().children(navigation))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(navigation)
+                .child(open_file),
+        )
         .child(
             div()
                 .flex()

@@ -507,9 +507,7 @@ impl DiffWorkspace {
         if left.is_none() && right.is_none() {
             return Err("A folder child must exist on at least one side".into());
         }
-        let next = RetainedView {
-            id: id(),
-            view: if paths_are_binary(left.as_deref(), right.as_deref()) {
+        let view = if paths_are_binary(left.as_deref(), right.as_deref()) {
                 DiffView::BinaryCompare(BinaryCompareState {
                     left,
                     right,
@@ -522,11 +520,42 @@ impl DiffWorkspace {
                     relative_path: Some(relative_path),
                     origin: TextCompareOrigin::FileBacked,
                 })
-            },
-        };
-        let old = std::mem::replace(&mut self.current_view, next);
-        self.navigation_stack.push(old);
+            };
+        self.push_child_view(view);
         Ok(())
+    }
+
+    fn push_child_view(&mut self, view: DiffView) -> u64 {
+        let next = RetainedView { id: id(), view };
+        let id = next.id;
+        self.navigation_stack.push(std::mem::replace(&mut self.current_view, next));
+        id
+    }
+
+    pub fn folder_child_source(&self, path: &Path) -> Option<FolderChildSource> {
+        use super::folder_compare::{EntryKind, PathKeyPolicy, path_key};
+        let DiffView::FolderCompare(state) = &self.current_view.view else { return None };
+        let aligned = (!state.alignment_overrides.is_empty())
+            .then(|| state.model.with_alignment_overrides(&state.alignment_overrides));
+        let entry = match aligned.as_ref() {
+            Some(model) => model.entries.values().find(|entry| entry.relative_path == path)?,
+            None => state.model.entries.get(&path_key(path, PathKeyPolicy::Platform).ok()?)?,
+        };
+        let sides = [entry.left.clone(), entry.right.clone()];
+        if sides.iter().flatten().any(|side| {
+            side.error.is_some() || !side.metadata.as_ref().is_some_and(|meta| meta.kind == EntryKind::File)
+        }) || sides.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(FolderChildSource { parent: self.current_view.id, path: entry.relative_path.clone(), sides })
+    }
+
+    pub fn adopt_folder_child(&mut self, prepared: PreparedPaths) -> Result<u64, String> {
+        let source = prepared.child.ok_or("Expected a prepared folder row.")?;
+        if self.folder_child_source(&source.path).as_ref() != Some(&source) {
+            return Err("The folder row changed. Select it again.".into());
+        }
+        Ok(self.push_child_view(prepared.view))
     }
     pub fn back(&mut self) -> bool {
         if let Some(previous) = self.navigation_stack.pop() {
@@ -716,7 +745,24 @@ pub struct PreparedPaths {
     visible: [String; 2],
     normalized: [PathBuf; 2],
     view: DiffView,
-    files: Option<[super::source::CheckedSource; 2]>,
+    files: Option<[Option<super::source::CheckedSource>; 2]>,
+    child: Option<FolderChildSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderChildSource {
+    parent: u64,
+    path: PathBuf,
+    sides: [Option<super::folder_compare::EntrySide>; 2],
+}
+
+impl FolderChildSource {
+    pub fn labels(&self) -> [String; 2] {
+        self.sides.each_ref().map(|side| side.as_ref().map_or_else(
+            || "Absent".into(),
+            |side| side.path.display().to_string(),
+        ))
+    }
 }
 
 impl PreparedPaths {
@@ -734,12 +780,43 @@ impl PreparedPaths {
             let mut right_source = open(right)?;
             let binary = checked_source_is_binary(&mut left_source)?
                 || checked_source_is_binary(&mut right_source)?;
-            (file_view(left, right, binary), Some([left_source, right_source]))
+            (file_view(left, right, binary), Some([Some(left_source), Some(right_source)]))
         } else {
             (folder_view(left, right, settings), None)
         };
         token.checkpoint().map_err(|_| "Comparison canceled.")?;
-        Ok(Self { visible, normalized, view, files })
+        Ok(Self { visible, normalized, view, files, child: None })
+    }
+
+    pub fn resolve_folder_child(
+        child: FolderChildSource,
+        token: &super::worker::CancellationToken,
+    ) -> Result<Self, String> {
+        use super::source::CheckedSource;
+        let mut files = [None, None];
+        let mut paths = [None, None];
+        let mut binary = false;
+        for (index, side) in child.sides.iter().enumerate() {
+            token.checkpoint().map_err(|_| "Comparison canceled.")?;
+            let Some(side) = side else { continue };
+            let err = |error: std::io::Error| format!("{}: {error}", side.path.display());
+            let mut source = CheckedSource::open_folder_entry(&side.path).map_err(err)?;
+            if !side.metadata.as_ref().is_some_and(|metadata| source.matches_folder_metadata(metadata)) {
+                return Err(format!("{} changed since the folder scan. Compare the folders again.", side.path.display()));
+            }
+            binary |= checked_source_is_binary(&mut source)?;
+            paths[index] = Some(side.path.clone());
+            files[index] = Some(source);
+        }
+        let normalized = paths.each_ref().map(|path| path.clone().unwrap_or_default());
+        let [left, right] = paths;
+        let relative_path = Some(child.path.clone());
+        let view = if binary {
+            DiffView::BinaryCompare(BinaryCompareState { left, right, relative_path })
+        } else {
+            DiffView::TextCompare(TextCompareState { left, right, relative_path, origin: TextCompareOrigin::FileBacked })
+        };
+        Ok(Self { visible: child.labels(), normalized, view, files: Some(files), child: Some(child) })
     }
 
     pub fn view(&self) -> &DiffView {
@@ -771,7 +848,7 @@ impl PreparedPaths {
         }
         let [left, right] = self.files.take().ok_or("Comparison sources have already been used.")?;
         super::binary_compare::BinaryViewModel::from_checked_sources(
-            Some(left), Some(right), splitter, token,
+            left, right, splitter, token,
         )
     }
 }
@@ -1722,17 +1799,30 @@ impl TextViewModel {
     fn from_checked_pair(
         state: &TextCompareState,
         settings: &DiffConfigV1,
-        [mut left_file, mut right_file]: [super::source::CheckedSource; 2],
+        [left_file, right_file]: [Option<super::source::CheckedSource>; 2],
         token: &super::worker::CancellationToken,
     ) -> Result<Self, String> {
         use crate::diff::text_file::read_checked_text;
         let error_at = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
-        let left_loaded = read_checked_text(&mut left_file, token).map_err(|error| error_at(left_file.path(), error))?;
-        let right_loaded = read_checked_text(&mut right_file, token).map_err(|error| error_at(right_file.path(), error))?;
-        left_file.recheck().map_err(|error| error_at(left_file.path(), error))?;
-        right_file.recheck().map_err(|error| error_at(right_file.path(), error))?;
-        let left_doc = TextDocument::from_loaded(&left_loaded).ok_or("Left file is binary.")?;
-        let right_doc = TextDocument::from_loaded(&right_loaded).ok_or("Right file is binary.")?;
+        let read = |file: &mut Option<super::source::CheckedSource>| {
+            file.as_mut().map(|file| {
+                read_checked_text(file, token).map_err(|error| error_at(file.path(), error))
+            }).transpose()
+        };
+        let (mut left_file, mut right_file) = (left_file, right_file);
+        let left_loaded = read(&mut left_file)?;
+        let right_loaded = read(&mut right_file)?;
+        for file in [left_file, right_file].into_iter().flatten() {
+            file.recheck().map_err(|error| error_at(file.path(), error))?;
+        }
+        let doc = |loaded: Option<crate::diff::text_file::LoadedTextFile>| {
+            loaded.map_or_else(
+                || Ok(TextDocument::empty()),
+                |loaded| TextDocument::from_loaded(&loaded).ok_or("File is binary."),
+            )
+        };
+        let left_doc = doc(left_loaded)?;
+        let right_doc = doc(right_loaded)?;
         token.checkpoint().map_err(|_| "Comparison canceled.")?;
         Self::from_documents(state, settings, left_doc, right_doc)
     }
