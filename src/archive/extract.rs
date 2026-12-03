@@ -86,6 +86,12 @@ impl ArchiveExtractSession {
         self.session.request_open(path).map_err(request_error_label)
     }
 
+    /// Catalog the observed file only if its admitted identity and metadata
+    /// still match. The underlying session never falls back to a path reopen.
+    pub fn open_exact(&mut self, expected: crate::file_transfer::EntrySnapshot) -> Result<(), &'static str> {
+        self.session.request_open_exact(expected).map_err(request_error_label)
+    }
+
     pub fn set_destination(&mut self, path: Option<PathBuf>) -> Result<(), &'static str> {
         self.session.select_destination(path.unwrap_or_default()).map_err(request_error_label)
     }

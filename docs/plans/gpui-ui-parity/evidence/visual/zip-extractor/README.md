@@ -24,3 +24,7 @@ The [docked partial report](gpui/extract-cancelled.jpg) follows explicit Cancel 
 ## GPUI Create ZIP
 
 December 3, 2026, dark disposable Windows profile, candidate `4A64ABD72D24BD8755AD38162FC5B8B0E0916416388E80C0A425945E7C387E1A` from the Create source batch atop `30db10d60`. Exact `zip` Search led to the retained Create tab and native Add files picker. The [native draft](gpui/create-native-draft.jpg) shows `renamed/source.txt` still unapplied, with validation and creation disabled. The [validated attached draft](gpui/create-validated.jpg) shows the applied member and chosen vacant output before publication. The final archive contained that one member with the exact source bytes. [Validation](../../../VALIDATION_LOG.md#g10-p204-gpui-create-zip)
+
+## GPUI folder input and active cancellation
+
+Same Windows candidate and disposable profile as GPUI Create ZIP. [Folder draft](gpui/create-folder-draft.jpg) shows the synthetic tree staged through Add folder. [Native active write](gpui/create-active.jpg) and [cancelled draft](gpui/create-cancelled.jpg) show the active write and its cancellation at 902 × 653 physical pixels. [Retained Extract preview](gpui/extract-retained-after-create.jpg) shows the original preview after Dock and the mode switch at 1516 × 937. [Validation](../../../VALIDATION_LOG.md#zip-native-create-cancellation-and-extract-retention)

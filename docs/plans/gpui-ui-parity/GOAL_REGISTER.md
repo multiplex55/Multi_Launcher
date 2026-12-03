@@ -1,6 +1,6 @@
 # Goal register
 
-Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) and required [Execution Strategy](EXECUTION_STRATEGY.md). G00–G07 have active or completed checkpoints. G10 has Folder Size, File Lock and Duplicate Finder work. G11 has the checked Downloads Triage Inspect route. G13 includes Clipboard History, Clipboard Modify, Snippets and Create Temp File. G14 covers JSON, XML and Regex workflows. G23 includes Toast Log and Activity Center.
+Follow the [mandatory startup and resumption sequence](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). Read the authoritative [User Priorities](USER_PRIORITIES.md), [Daily-Driver Windowing](DAILY_DRIVER_WINDOWING.md), [Plugin Maturity Register](PLUGIN_MATURITY_REGISTER.md), [Daily-Driver Readiness](DAILY_DRIVER_READINESS.md) and required [Execution Strategy](EXECUTION_STRATEGY.md). G00–G07 have active or completed checkpoints. G10 has Folder Size, File Lock, Duplicate Finder and retained ZIP work. G11 has checked Downloads Triage routes to Hash and ZIP, with the native ZIP route replay pending. G13 includes Clipboard History, Clipboard Modify, Snippets and Create Temp File. G14 covers JSON, XML and Regex workflows. G23 includes Toast Log and Activity Center.
 
 The goal resumed after the agent configuration update. Per-goal implementation and acceptance stages remain recorded below. [Resumption checkpoint](CHECKPOINTS.md#p018-retained-mouse-gestures-operation-settlement)
 
@@ -18,7 +18,7 @@ The initial program has 27 goals. All remain on **one migration branch** with a 
 | G07 | [File Search, previews, filters, and window modes](goals/G07-file-search.md) | G00–G05 | In implementation |
 | G08 | [Text, binary, and folder Diff with all child flows](goals/G08-diff.md) | G00–G05; G07 for search handoffs | Not started |
 | G09 | [Batch Rename and Search & Replace](goals/G09-rename-and-replace.md) | G00–G05; shared file contracts | Not started |
-| G10 | [ZIP, duplicate finding, folder size, and file locks](goals/G10-file-utilities.md) | G00–G05; G04 owns Hash Generator | In implementation for Folder Size, File Lock and Duplicate Finder |
+| G10 | [ZIP, duplicate finding, folder size, and file locks](goals/G10-file-utilities.md) | G00–G05; G04 owns Hash Generator | In implementation for Folder Size, File Lock, Duplicate Finder and ZIP |
 | G11 | [File Operations Center, Downloads Triage, and Explorer Tabs](goals/G11-file-workflows.md) | G00–G05; relevant G07–G10 handoffs | In implementation for Downloads Triage |
 | G12 | [Notes, Markdown Studio, links, export, and printing](goals/G12-notes-and-markdown.md) | G00–G05 | In implementation for retained Quick Notes and the existing-note editor |
 | G13 | [Clipboard history, Clipboard Modify, snippets, and prompts](goals/G13-clipboard-and-snippets.md) | G00–G05 | In implementation for Clipboard History, Clipboard Modify, Snippets and Create Temp File |

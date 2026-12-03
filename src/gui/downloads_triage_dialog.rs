@@ -1,5 +1,5 @@
 //! Retained Downloads Triage view. All file operations leave as typed intents.
-use crate::downloads_triage::{Category, Origin, Scan};
+use crate::downloads_triage::{Category, Origin, Scan, is_zip};
 use crate::file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, TransferLeaf};
 use crate::gui::{
     jump_mode::{
@@ -428,13 +428,6 @@ impl HostedUtilityDialog for DownloadsTriageDialog {
     fn test_button(_: &Actions) -> Option<(egui::Rect, egui::Rect, bool)> {
         None
     }
-}
-fn is_zip(entry: &EntrySnapshot) -> bool {
-    entry.metadata().kind == EntryKind::File
-        && entry
-            .path()
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
 }
 fn comparable(entries: &[EntrySnapshot]) -> bool {
     entries.len() == 2

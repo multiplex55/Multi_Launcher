@@ -2,7 +2,7 @@
 use super::*;
 use gpui_kit::base::Selectable;
 use multi_launcher::{
-    downloads_triage::{Scan, scan_profile},
+    downloads_triage::{Scan, is_zip, scan_profile},
     file_operations::ScanCancellation,
     file_transfer::{DownloadsScanCompletion, EntryKind, EntrySnapshot, recheck_source_metadata},
     platform::app_data::AppDataRoot,
@@ -53,9 +53,11 @@ pub(super) struct DownloadsTriageView {
     focus: FocusHandle,
     refresh_focus: FocusHandle,
     inspect_focus: FocusHandle,
+    zip_focus: FocusHandle,
     selection_revision: u64,
     inspect_cancel: Option<ScanCancellation>,
     inspect_error: Option<String>,
+    zip_error: Option<String>,
     generation: u64,
     cancellation: Option<ScanCancellation>,
     scan: Option<Arc<Scan>>,
@@ -81,9 +83,11 @@ impl DownloadsTriageView {
             focus: cx.focus_handle(),
             refresh_focus: cx.focus_handle(),
             inspect_focus: cx.focus_handle(),
+            zip_focus: cx.focus_handle(),
             selection_revision: 0,
             inspect_cancel: None,
             inspect_error: None,
+            zip_error: None,
             generation: 0,
             cancellation: None,
             scan: None,
@@ -115,6 +119,7 @@ impl DownloadsTriageView {
     fn retire_inspect(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1).max(1);
         self.inspect_error = None;
+        self.zip_error = None;
         if let Some(cancel) = self.inspect_cancel.take() {
             cancel.cancel();
         }
@@ -234,6 +239,21 @@ impl DownloadsTriageView {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn extract_zip(&mut self, receipt: InspectReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspect_cancel.is_some() || !window.is_window_active() || window.has_active_dialog(cx)
+            || !self.receipt_is_current(&receipt, cx.entity_id()) || !is_zip(&receipt.entry)
+        {
+            return;
+        }
+        self.zip_error = None;
+        self.zip_focus.focus(window, cx);
+        let root = self.root.clone();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| root.open_zip_from_triage(receipt, window, cx));
+        });
         cx.notify();
     }
 
@@ -363,6 +383,7 @@ impl Render for DownloadsTriageView {
             .is_none()
             .then(|| self.receipt(cx.entity_id()))
             .flatten();
+        let zip_receipt = inspect_receipt.as_ref().filter(|receipt| is_zip(&receipt.entry)).cloned();
         let range = self.visible();
         let count = self.scan.as_ref().map_or(0, |scan| scan.rows().len());
         let root = self
@@ -480,6 +501,18 @@ impl Render for DownloadsTriageView {
                             })),
                     )
                     .child(
+                        Button::new("downloads-triage-extract-zip")
+                            .track_focus(&self.zip_focus)
+                            .tab_stop(true)
+                            .label("Extract ZIP…")
+                            .disabled(zip_receipt.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(receipt) = zip_receipt.clone() {
+                                    this.extract_zip(receipt, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
                         Button::new("downloads-triage-close")
                             .tab_stop(true)
                             .label("Close")
@@ -491,6 +524,9 @@ impl Render for DownloadsTriageView {
                 self.inspect_error
                     .as_ref()
                     .map(|error| Label::new(error.clone()).id("downloads-triage-inspect-error")),
+            )
+            .children(
+                self.zip_error.as_ref().map(|error| Label::new(error.clone()).id("downloads-triage-zip-error")),
             )
             .when(self.inspect_cancel.is_some(), |pane| {
                 pane.child(
@@ -606,6 +642,32 @@ impl Render for DownloadsTriageView {
 }
 
 impl RootWindow {
+    pub(super) fn triage_zip_receipt_is_current(&self, receipt: &InspectReceipt, cx: &App) -> bool {
+        self.downloads_triage.as_ref().is_some_and(|view| {
+            let current = view.read(cx);
+            current.inspect_cancel.is_none() && current.receipt_is_current(receipt, view.entity_id()) && is_zip(&receipt.entry)
+        })
+    }
+
+    fn open_zip_from_triage(&mut self, receipt: InspectReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.triage_zip_receipt_is_current(&receipt, cx) { return; }
+        let Some(view) = self.downloads_triage.clone() else { return; };
+        let triage = view.read(cx);
+        if !triage.zip_focus.is_focused(window)
+            || self.root_window.is_none_or(|root| root.window_id() != window.window_handle().window_id())
+        {
+            return;
+        }
+        let suggestion = triage.scan.as_ref().and_then(|scan| scan.suggested_destination()).map(std::path::Path::to_path_buf);
+        let result = self.open_zip_extractor_from_downloads(receipt, suggestion, window, cx);
+        if let Err(error) = result {
+            view.update(cx, |view, cx| {
+                view.zip_error = Some(format!("Could not open ZIP Extractor: {error}"));
+                cx.notify();
+            });
+        }
+    }
+
     fn open_hash_from_downloads(
         &mut self,
         source: WeakEntity<DownloadsTriageView>,

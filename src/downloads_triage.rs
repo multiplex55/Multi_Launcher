@@ -52,6 +52,13 @@ pub struct Scan {
     pub(crate) rows: Vec<Row>,
     pub(crate) skipped: Vec<Skipped>,
     pub(crate) completion: DownloadsScanCompletion,
+    suggested_destination: Option<std::path::PathBuf>,
+}
+
+/// Extract is offered only for an observed regular ZIP file.
+pub fn is_zip(entry: &EntrySnapshot) -> bool {
+    entry.metadata().kind == EntryKind::File && Path::new(entry.leaf().as_os_str())
+        .extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
 }
 
 impl Row {
@@ -88,6 +95,10 @@ impl Scan {
     pub fn completion(&self) -> &DownloadsScanCompletion {
         &self.completion
     }
+
+    pub fn suggested_destination(&self) -> Option<&Path> {
+        self.suggested_destination.as_deref()
+    }
 }
 
 /// Read the canonical profile and scan on the calling thread. Call this from
@@ -101,7 +112,9 @@ pub fn scan_profile(
     let store = DownloadsStore::open(profile)?;
     let preferences = store.preferences();
     let root = proposed_root(preferences.root.as_deref())?;
-    Ok(scan(&root, cancellation, now)?)
+    let mut current = scan(&root, cancellation, now)?;
+    current.suggested_destination = preferences.destination;
+    Ok(current)
 }
 
 /// Use the explicit preference even when that location is unavailable.
@@ -181,6 +194,7 @@ fn classify(raw: DownloadsScan, now: SystemTime) -> Scan {
         rows,
         skipped,
         completion: raw.completion,
+        suggested_destination: None,
     }
 }
 fn classify_name(name: &str, kind: EntryKind) -> (Category, bool) {

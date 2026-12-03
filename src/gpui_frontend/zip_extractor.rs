@@ -5,6 +5,7 @@ mod create;
 pub(super) use floating::{KEY as FLOATING_KEY, DEFAULT_SIZE, MIN_SIZE, MAX_SIZE, render_current_frame};
 use super::*;
 use super::utility_host::ColdUtilityOrigin;
+use super::downloads_triage::InspectReceipt;
 use gpui_kit::EntityInputHandler;
 use multi_launcher::archive::create::{ArchiveCreateSession, CreateRevision};
 use multi_launcher::archive::{ArchiveCatalog, ArchiveEntryId, EntryKind, SelectionTarget};
@@ -13,6 +14,7 @@ use multi_launcher::archive::extract::{
     suggested_extract_destination,
 };
 use multi_launcher::commands::ZipExtractorCommand;
+use multi_launcher::file_transfer::EntrySnapshot;
 use multi_launcher::plugin::Plugin;
 use std::time::Instant;
 
@@ -50,6 +52,11 @@ enum Picked {
     Destination(PathBuf),
     CreateSources(Vec<PathBuf>),
     CreateOutput(PathBuf),
+}
+
+enum ArchiveOpen {
+    Path(PathBuf),
+    Observed { entry: EntrySnapshot, suggestion: Option<PathBuf> },
 }
 
 struct Inputs {
@@ -356,27 +363,55 @@ impl ZipExtractorView {
     }
 
     fn begin_open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(permit) = self.admission.admit() else { return; };
-        match self.session.open(path.clone()) {
-            Ok(()) => {
-                self.message = None;
-                self.acknowledged = None;
-                if self.suggestion_source.as_ref() != Some(&path) {
-                    match suggested_extract_destination(&path) {
-                        Ok(destination) => self.replace_destination(Some(destination), window, cx),
-                        Err(message) => {
-                            self.replace_destination(None, window, cx);
-                            self.message = Some(message.to_owned());
-                        }
-                    }
-                }
-                self.suggestion_source = Some(path.clone());
-                self.source = Some(path);
-                self.start_poll(permit, cx);
-            }
-            Err(message) => self.message = Some(message.to_owned()),
+        if let Err(message) = self.open_archive(ArchiveOpen::Path(path), window, cx) {
+            self.message = Some(message.to_owned());
         }
         cx.notify();
+    }
+
+    fn open_archive(&mut self, request: ArchiveOpen, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        if self.busy() || self.rehosting || !self.is_mounted_in(window.window_handle().window_id(), self.popout) {
+            return Err(WAIT);
+        }
+        let permit = self.admission.admit().ok_or("The launcher is closing.")?;
+        let (path, suggestion) = match request {
+            ArchiveOpen::Path(path) => {
+                self.session.open(path.clone())?;
+                let suggestion = (self.suggestion_source.as_ref() != Some(&path))
+                    .then(|| suggested_extract_destination(&path).map(Some));
+                (path, suggestion)
+            }
+            ArchiveOpen::Observed { entry, suggestion } => {
+                let path = entry.path();
+                self.session.open_exact(entry)?;
+                let destination = suggestion.or_else(|| suggested_extract_destination(&path).ok());
+                (path, Some(Ok(destination)))
+            }
+        };
+        if self.mode != Mode::Extract {
+            self.mode = Mode::Extract;
+            self.mode_epoch = self.mode_epoch.wrapping_add(1);
+        }
+        self.message = None;
+        self.acknowledged = None;
+        if let Some(suggestion) = suggestion {
+            match suggestion {
+                Ok(destination) => self.replace_destination(destination, window, cx),
+                Err(message) => {
+                    self.replace_destination(None, window, cx);
+                    self.message = Some(message.to_owned());
+                }
+            }
+        }
+        self.suggestion_source = Some(path.clone());
+        self.source = Some(path);
+        self.start_poll(permit, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    fn prefill_basis(&self) -> (u64, ExtractRevision, CreateRevision) {
+        (self.mode_epoch, self.session.snapshot().revision, self.creation.snapshot().revision)
     }
 
     fn begin_preview(&mut self, revision: ExtractRevision, cx: &mut Context<Self>) {
@@ -539,25 +574,21 @@ fn transfer_error(error: TextareaTransferError) -> String {
 }
 
 impl RootWindow {
-    pub(super) fn open_zip_extractor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) || !window.is_window_active()
-            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
-            || !self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { return; }
-        if self.zip_extractor_popup.is_some() {
-            self.reveal_zip_extractor_popup(window, cx);
-            return;
-        }
+    fn zip_open_origin_current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.restart_admission.is_fenced() && !window.has_active_dialog(cx) && window.is_window_active()
+            && self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+            && self.native_window.is_some_and(|native| current_foreground_identity() == Some(native.identity))
+    }
+
+    fn zip_extractor_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(Entity<ZipExtractorView>, bool), &'static str> {
         if self.zip_extractor_retiring.iter().any(|window| window.native_window.is_none_or(native_window_is_valid))
             || self.zip_extractor_view.as_ref().is_some_and(|view| !view.read(cx).open && view.read(cx).busy())
+            || (self.zip_extractor_popup.is_some() && self.zip_extractor_view.as_ref().is_none_or(|view| !view.read(cx).open))
         {
-            self.launcher_search_error = Some(WAIT.into());
-            cx.notify();
-            return;
+            return Err(WAIT);
         }
-        if self.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).open) {
-            self.raise_zip_extractor_workspace(window, cx);
-            cx.notify();
-            return;
+        if let Some(view) = self.zip_extractor_view.as_ref().filter(|view| view.read(cx).open) {
+            return Ok((view.clone(), false));
         }
         let root = cx.weak_entity();
         let native = self.native_window;
@@ -567,10 +598,14 @@ impl RootWindow {
         let view = cx.new(|cx| ZipExtractorView::new(window, cx, root, native, visibility, admission, profile));
         self.zip_extractor_view = Some(view.clone());
         self.query_history.reset();
+        Ok((view, true))
+    }
+
+    fn present_zip_extractor(&mut self, view: &Entity<ZipExtractorView>, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.raise_zip_extractor_workspace(window, cx);
         let key = multi_launcher::settings::UtilityToolKey::parse("zip-extractor").ok();
-        if key.and_then(|key| self.utility_presentations.preference(key)) == Some(multi_launcher::settings::RememberedPresentation::Popout)
-            && let Some(native) = native
+        if fresh && key.and_then(|key| self.utility_presentations.preference(key)) == Some(multi_launcher::settings::RememberedPresentation::Popout)
+            && let Some(native) = self.native_window
         {
             let (mount, focus) = view.update(cx, |view, cx| {
                 view.rehosting = true;
@@ -586,6 +621,56 @@ impl RootWindow {
         }
         cx.notify();
     }
+
+    pub(super) fn open_zip_extractor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.zip_open_origin_current(window, cx) { return; }
+        if self.zip_extractor_popup.is_some() {
+            self.reveal_zip_extractor_popup(window, cx);
+            return;
+        }
+        match self.zip_extractor_workspace(window, cx) {
+            Ok((view, fresh)) => self.present_zip_extractor(&view, fresh, window, cx),
+            Err(error) => { self.launcher_search_error = Some(error.into()); cx.notify(); }
+        }
+    }
+
+    pub(super) fn open_zip_extractor_from_downloads(
+        &mut self, receipt: InspectReceipt, suggestion: Option<PathBuf>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.zip_open_origin_current(window, cx) || !self.triage_zip_receipt_is_current(&receipt, cx) {
+            return Err("The selected ZIP is no longer current.");
+        }
+        let (view, fresh) = self.zip_extractor_workspace(window, cx)?;
+        if view.read(cx).busy() || view.read(cx).rehosting {
+            return Err(WAIT);
+        }
+        let request = ArchiveOpen::Observed { entry: receipt.entry.clone(), suggestion };
+        if self.zip_extractor_popup.is_some() {
+            let basis = view.read(cx).prefill_basis();
+            let scheduled = self.handoff_to_zip_extractor_popup(window, cx,
+                move |root, app| root.triage_zip_receipt_is_current(&receipt, app),
+                move |view, window, cx| {
+                    let contexts = window.context_stack();
+                    if view.prefill_basis() != basis
+                        || checked_native_window(window).ok().flatten() != view.native
+                        || context_stack_has_primary(&contexts, "PopupMenu")
+                        || context_stack_has_primary(&contexts, "Dialog")
+                        || context_stack_has_primary(&contexts, "AlertDialog")
+                    {
+                        return;
+                    }
+                    if let Err(error) = view.open_archive(request, window, cx) {
+                        view.message = Some(error.to_owned());
+                    }
+                    view.focus_host(window, cx);
+                });
+            return scheduled.then_some(()).ok_or("The existing ZIP Extractor window is unavailable.");
+        }
+        view.update(cx, |view, cx| view.open_archive(request, window, cx))?;
+        self.present_zip_extractor(&view, fresh, window, cx);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -593,8 +678,10 @@ mod tests {
     use multi_launcher::archive::SelectionTarget;
     use multi_launcher::archive::create::{ArchiveCreateSession, CreationPhase};
     use multi_launcher::archive::extract::{ArchiveExtractSession, suggested_extract_destination};
+    use multi_launcher::downloads_triage::{is_zip, scan_profile};
+    use multi_launcher::file_operations::ScanCancellation;
     use multi_launcher::platform::app_data::AppDataRoot;
-    use std::{fs, io::{Read, Write}, path::PathBuf, thread, time::{Duration, Instant}};
+    use std::{fs, io::{Read, Write}, os::windows::ffi::OsStrExt, path::PathBuf, thread, time::{Duration, Instant, SystemTime}};
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
     fn settle(session: &mut ArchiveExtractSession) {
@@ -697,6 +784,49 @@ mod tests {
         assert!(!destination.join("alpha.txt").exists());
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(session.confirm(current_review).is_err(), "confirmation cannot be replayed");
+    }
+
+    #[test]
+    fn downloads_zip_handoff_catalogs_only_the_exact_scanned_archive() {
+        let (fixture, source) = archive_fixture();
+        let profile_dir = tempfile::tempdir().unwrap();
+        let profile = AppDataRoot::from_settings_path(profile_dir.path().join("settings.json")).unwrap();
+        let destination = suggested_extract_destination(&source).unwrap();
+        let preference_file = profile_dir.path().join("downloads_triage.json");
+        let preferences = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "root": fixture.path().as_os_str().encode_wide().collect::<Vec<_>>(),
+            "destination": destination.as_os_str().encode_wide().collect::<Vec<_>>(),
+            "reviewed": [],
+        })).unwrap();
+        fs::write(&preference_file, &preferences).unwrap();
+        let scan = scan_profile(&profile, &ScanCancellation::new(), SystemTime::now()).unwrap();
+        assert_eq!(scan.suggested_destination(), Some(destination.as_path()));
+        let entry = scan.rows().iter().find(|row| is_zip(row.entry())).unwrap().entry().clone();
+        assert_eq!(entry.leaf().as_os_str(), "sample.zip");
+        let original = fs::read(&source).unwrap();
+        let mut session = ArchiveExtractSession::new(profile);
+        session.open_exact(entry.clone()).unwrap();
+        session.set_destination(scan.suggested_destination().map(std::path::Path::to_path_buf)).unwrap();
+        settle(&mut session);
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.catalog.as_ref().unwrap().entries().len(), 2);
+        assert!(snapshot.preview.is_none(), "handoff opens the catalog without preview or extraction");
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+        session.close();
+
+        let mut replacement = ZipWriter::new(fs::File::create(&source).unwrap());
+        replacement.start_file("different.txt", SimpleFileOptions::default()).unwrap();
+        replacement.write_all(b"different valid ZIP at the same path").unwrap();
+        replacement.finish().unwrap();
+        session.open_exact(entry).unwrap();
+        settle(&mut session);
+        let stale = session.snapshot();
+        assert!(stale.catalog.is_none(), "a stale row must not reopen the replacement by path");
+        assert_eq!(stale.failure, Some("The selected file could not be admitted as a safe archive source."));
+        assert!(!destination.exists());
+        assert_eq!(fs::read(preference_file).unwrap(), preferences);
     }
 
     fn settle_create(session: &mut ArchiveCreateSession) {
