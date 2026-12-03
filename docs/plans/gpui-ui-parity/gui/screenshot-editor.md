@@ -11,3 +11,5 @@ G18 owns `screenshot-editor`. An accepted capture opens the retained annotation 
 Select `screenshot_redaction_drag_captures_effects_and_history_shortcuts`, `screenshot_redaction_apply_edits_crops_after_effect_and_saved_png_matches`, `screenshot_marker_canvas_click_is_single_shot_zoomed_and_matches_preview_export`, `screenshot_redaction_render_error_never_displays_stale_pixels_or_retries_idle` and `screenshot_chrome_scaled_toolbar_controls_remain_reachable_without_editing_image`. Existing generated RGBA `ScreenshotEditor::new` fixtures avoid desktop capture. Native and GPUI evidence are pending.
 
 GPUI replay verified Rectangle, Arrow, Pen, focused Undo/Redo, and Close without output on the existing captured image. The retained RGBA and shared history underpin the remaining tools and export. [Checkpoint](../CHECKPOINTS.md#g18-p113-basic-screenshot-markup)
+
+Windows replay also verified Highlight, click Marker, and Solid/Blur/Pixelate with focused history. The source-pixel operations use the shared compositor. Text, zoom, crop, export, and broader native verification remain open. [Checkpoint](../CHECKPOINTS.md#g18-p113-screenshot-highlight-marker-and-redact)

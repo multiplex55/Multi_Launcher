@@ -1,7 +1,8 @@
 use eframe::egui::{Color32, Pos2, Rect};
 use image::RgbaImage;
 use multi_launcher::gui::{
-    MarkupArrow, MarkupHistory, MarkupLayer, MarkupRect, MarkupStroke, render_markup_layers,
+    MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke,
+    render_markup_layers,
 };
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::screenshot::ScreenshotPlugin;
@@ -97,4 +98,31 @@ fn markup_history_undo_redo() {
     assert_eq!(history.layers().len(), 2);
     assert_eq!(history.layers()[0], layer_a);
     assert_eq!(history.layers()[1], layer_b);
+}
+
+#[test]
+fn screenshot_marker_number_follows_retained_history() {
+    let mut history = MarkupHistory::default();
+    let marker = |number| {
+        MarkupLayer::Marker(MarkupMarker {
+            center: Pos2::new(5.0, 5.0),
+            number,
+            color: Color32::RED,
+            size: 18.0,
+        })
+    };
+    assert_eq!(history.next_marker_number(), Some(1));
+    history.push(marker(1));
+    history.push(marker(2));
+    assert_eq!(history.next_marker_number(), Some(3));
+    assert!(!history.can_redo());
+    assert!(history.undo());
+    assert_eq!(history.next_marker_number(), Some(2));
+    assert!(history.can_redo());
+    assert!(history.redo());
+    assert_eq!(history.next_marker_number(), Some(3));
+    assert!(!history.can_redo());
+    assert!(history.undo());
+    history.push(marker(2));
+    assert!(!history.can_redo());
 }

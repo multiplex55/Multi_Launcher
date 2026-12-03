@@ -1,8 +1,15 @@
 use super::*;
 use eframe::egui::{Color32, Pos2, Rect};
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use multi_launcher::annotation::redaction::{
+    DEFAULT_BLUR_RADIUS, DEFAULT_PIXEL_BLOCK_SIZE, MAX_BLUR_RADIUS, MAX_PIXEL_BLOCK_SIZE,
+    MIN_BLUR_RADIUS, MIN_PIXEL_BLOCK_SIZE, RedactionBounds, RedactionEffect, RedactionMode,
+    RedactionOperation,
+};
 use multi_launcher::gui::{
-    MarkupArrow, MarkupHistory, MarkupLayer, MarkupRect, MarkupStroke, render_markup_layers,
+    MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke,
+    render_markup_layers,
 };
 
 const KEY_PREFIX: &str = "screenshot-editor";
@@ -26,6 +33,9 @@ enum ActiveTool {
     Pen,
     Arrow,
     Rectangle,
+    Highlight,
+    Marker,
+    Redact,
 }
 
 #[derive(Clone)]
@@ -36,6 +46,9 @@ struct ActiveMarkup {
     points: Vec<Pos2>,
     color: Color32,
     thickness: f32,
+    marker_number: Option<u64>,
+    marker_size: f32,
+    redaction_effect: Option<RedactionEffect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +72,17 @@ pub(super) struct ScreenshotEditor {
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
+    marker_size: f32,
+    redaction_mode: RedactionMode,
+    redaction_color_index: usize,
+    blur_radius: u8,
+    pixel_block_size: u8,
+    blur_slider: Entity<SliderState>,
+    pixel_block_slider: Entity<SliderState>,
+    marker_size_slider: Entity<SliderState>,
+    _blur_subscription: Subscription,
+    _pixel_block_subscription: Subscription,
+    _marker_size_subscription: Subscription,
     focus: FocusHandle,
     resize: FocusHandle,
 }
@@ -72,6 +96,54 @@ impl ScreenshotEditor {
         image_height: u32,
         cx: &mut Context<Self>,
     ) -> Self {
+        let blur_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(MIN_BLUR_RADIUS))
+                .max(f32::from(MAX_BLUR_RADIUS))
+                .step(1.0)
+                .default_value(f32::from(DEFAULT_BLUR_RADIUS))
+        });
+        let pixel_block_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(MIN_PIXEL_BLOCK_SIZE))
+                .max(f32::from(MAX_PIXEL_BLOCK_SIZE))
+                .step(1.0)
+                .default_value(f32::from(DEFAULT_PIXEL_BLOCK_SIZE))
+        });
+        let marker_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(6.0)
+                .max(48.0)
+                .step(1.0)
+                .default_value(18.0)
+        });
+        let blur_subscription = cx.subscribe(
+            &blur_slider,
+            |editor: &mut Self, _, event: &SliderEvent, cx| {
+                if let Some(value) = slider_event_value(event) {
+                    editor.blur_radius = value.round() as u8;
+                    cx.notify();
+                }
+            },
+        );
+        let pixel_block_subscription = cx.subscribe(
+            &pixel_block_slider,
+            |editor: &mut Self, _, event: &SliderEvent, cx| {
+                if let Some(value) = slider_event_value(event) {
+                    editor.pixel_block_size = value.round() as u8;
+                    cx.notify();
+                }
+            },
+        );
+        let marker_size_subscription = cx.subscribe(
+            &marker_size_slider,
+            |editor: &mut Self, _, event: &SliderEvent, cx| {
+                if let Some(value) = slider_event_value(event) {
+                    editor.marker_size = value.round();
+                    cx.notify();
+                }
+            },
+        );
         Self {
             open: true,
             mount,
@@ -85,6 +157,17 @@ impl ScreenshotEditor {
             tool: ActiveTool::Rectangle,
             color_index: 0,
             thickness: 4.0,
+            marker_size: 18.0,
+            redaction_mode: RedactionMode::Solid,
+            redaction_color_index: 0,
+            blur_radius: DEFAULT_BLUR_RADIUS,
+            pixel_block_size: DEFAULT_PIXEL_BLOCK_SIZE,
+            blur_slider,
+            pixel_block_slider,
+            marker_size_slider,
+            _blur_subscription: blur_subscription,
+            _pixel_block_subscription: pixel_block_subscription,
+            _marker_size_subscription: marker_size_subscription,
             focus: cx.focus_handle(),
             resize: cx.focus_handle(),
         }
@@ -111,7 +194,29 @@ impl ScreenshotEditor {
             [155, 89, 182],
         ];
         let [red, green, blue] = PALETTE[self.color_index];
-        Color32::from_rgb(red, green, blue)
+        if self.tool == ActiveTool::Highlight {
+            Color32::from_rgba_unmultiplied(red, green, blue, 96)
+        } else {
+            Color32::from_rgb(red, green, blue)
+        }
+    }
+
+    fn selected_redaction_effect(&self) -> Option<RedactionEffect> {
+        const REDACTION_PALETTE: [[u8; 3]; 6] = [
+            [0, 0, 0],
+            [231, 76, 60],
+            [241, 196, 15],
+            [46, 204, 113],
+            [52, 152, 219],
+            [155, 89, 182],
+        ];
+        match self.redaction_mode {
+            RedactionMode::Solid => Some(RedactionEffect::solid(
+                REDACTION_PALETTE[self.redaction_color_index],
+            )),
+            RedactionMode::Blur => RedactionEffect::blur(self.blur_radius).ok(),
+            RedactionMode::Pixelate => RedactionEffect::pixelate(self.pixel_block_size).ok(),
+        }
     }
 
     fn update_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
@@ -164,6 +269,21 @@ impl ScreenshotEditor {
             return;
         };
         self.focus.focus(window, cx);
+        let marker_number = if self.tool == ActiveTool::Marker {
+            self.history.next_marker_number()
+        } else {
+            None
+        };
+        let redaction_effect = if self.tool == ActiveTool::Redact {
+            self.selected_redaction_effect()
+        } else {
+            None
+        };
+        if (self.tool == ActiveTool::Marker && marker_number.is_none())
+            || (self.tool == ActiveTool::Redact && redaction_effect.is_none())
+        {
+            return;
+        }
         self.active_markup = Some(ActiveMarkup {
             tool: self.tool,
             start,
@@ -171,6 +291,9 @@ impl ScreenshotEditor {
             points: vec![start],
             color: self.selected_color(),
             thickness: self.thickness,
+            marker_number,
+            marker_size: self.marker_size,
+            redaction_effect,
         });
         cx.notify();
     }
@@ -208,6 +331,29 @@ impl ScreenshotEditor {
                 thickness: drag.thickness,
             })),
             ActiveTool::Pen => None,
+            ActiveTool::Highlight => Some(MarkupLayer::Highlight(MarkupRect {
+                rect: Rect::from_two_pos(drag.start, drag.current),
+                color: drag.color,
+                thickness: drag.thickness,
+            })),
+            ActiveTool::Marker => drag.marker_number.map(|number| {
+                MarkupLayer::Marker(MarkupMarker {
+                    center: drag.start,
+                    number,
+                    color: drag.color,
+                    size: drag.marker_size,
+                })
+            }),
+            ActiveTool::Redact => drag.redaction_effect.and_then(|effect| {
+                redaction_operation_from_drag(
+                    drag.start,
+                    drag.current,
+                    self.image_width,
+                    self.image_height,
+                    effect,
+                )
+                .map(MarkupLayer::Redaction)
+            }),
         };
         let Some(layer) = layer else {
             cx.notify();
@@ -269,6 +415,21 @@ impl ScreenshotEditor {
             cx.notify();
         }
     }
+
+    fn set_redaction_mode(&mut self, mode: RedactionMode, cx: &mut Context<Self>) {
+        if self.redaction_mode != mode {
+            self.redaction_mode = mode;
+            self.active_markup = None;
+            cx.notify();
+        }
+    }
+
+    fn set_redaction_color(&mut self, color_index: usize, cx: &mut Context<Self>) {
+        if self.redaction_color_index != color_index {
+            self.redaction_color_index = color_index;
+            cx.notify();
+        }
+    }
 }
 
 fn render_shared_preview(
@@ -281,6 +442,42 @@ fn render_shared_preview(
     Ok(Arc::new(RenderImage::new(vec![image_025::Frame::new(
         bgra,
     )])))
+}
+
+fn slider_event_value(event: &SliderEvent) -> Option<f32> {
+    match event {
+        SliderEvent::Change(SliderValue::Single(value))
+        | SliderEvent::Release(SliderValue::Single(value)) => Some(*value),
+        SliderEvent::Change(SliderValue::Range(_, _))
+        | SliderEvent::Release(SliderValue::Range(_, _)) => None,
+    }
+}
+
+fn redaction_operation_from_drag(
+    first: Pos2,
+    second: Pos2,
+    image_width: u32,
+    image_height: u32,
+    effect: RedactionEffect,
+) -> Option<RedactionOperation> {
+    if image_width == 0 || image_height == 0 {
+        return None;
+    }
+    let clip = |value: f32, extent: u32| {
+        if value.is_finite() {
+            value.clamp(0.0, extent as f32)
+        } else {
+            f32::NAN
+        }
+    };
+    let bounds = RedactionBounds::from_corners(
+        clip(first.x, image_width),
+        clip(first.y, image_height),
+        clip(second.x, image_width),
+        clip(second.y, image_height),
+    )
+    .ok()?;
+    Some(RedactionOperation::new(bounds, effect))
 }
 
 fn fitted_image_rect(
@@ -386,7 +583,7 @@ fn paint_active_markup(
     let from = screen_point(drag.start, bounds, image_rect, image_width, image_height);
     let to = screen_point(drag.current, bounds, image_rect, image_width, image_height);
     match drag.tool {
-        ActiveTool::Rectangle => {
+        ActiveTool::Rectangle | ActiveTool::Highlight | ActiveTool::Redact => {
             let top_left = screen_point(
                 Pos2::new(
                     drag.start.x.min(drag.current.x),
@@ -407,6 +604,16 @@ fn paint_active_markup(
                 image_width,
                 image_height,
             );
+            if drag.tool == ActiveTool::Highlight {
+                let fill_bounds = Bounds::new(
+                    point(px(top_left.0), px(top_left.1)),
+                    size(
+                        px((bottom_right.0 - top_left.0).max(0.0)),
+                        px((bottom_right.1 - top_left.1).max(0.0)),
+                    ),
+                );
+                window.paint_quad(gpui_kit::fill(fill_bounds, color));
+            }
             paint_line(
                 window,
                 top_left,
@@ -466,6 +673,7 @@ fn paint_active_markup(
                 paint_line(window, from, to, thickness, color);
             }
         }
+        ActiveTool::Marker => {}
     }
 }
 
@@ -634,7 +842,16 @@ pub(super) fn render_frames(
                 tool,
                 color_index,
                 thickness,
+                marker_size,
+                redaction_mode,
+                redaction_color_index,
+                blur_radius,
+                pixel_block_size,
+                blur_slider,
+                pixel_block_slider,
+                marker_size_slider,
                 can_undo,
+                can_redo,
                 open,
             ) = {
                 let editor = editor.read(cx);
@@ -648,7 +865,16 @@ pub(super) fn render_frames(
                     editor.tool,
                     editor.color_index,
                     editor.thickness,
+                    editor.marker_size,
+                    editor.redaction_mode,
+                    editor.redaction_color_index,
+                    editor.blur_radius,
+                    editor.pixel_block_size,
+                    editor.blur_slider.clone(),
+                    editor.pixel_block_slider.clone(),
+                    editor.marker_size_slider.clone(),
                     !editor.history.layers().is_empty(),
+                    editor.history.can_redo(),
                     editor.open,
                 )
             };
@@ -683,7 +909,16 @@ pub(super) fn render_frames(
                     tool,
                     color_index,
                     thickness,
+                    marker_size,
+                    redaction_mode,
+                    redaction_color_index,
+                    blur_radius,
+                    pixel_block_size,
+                    blur_slider,
+                    pixel_block_slider,
+                    marker_size_slider,
                     can_undo,
+                    can_redo,
                     fitted,
                     movement,
                     resize_capture,
@@ -710,7 +945,16 @@ struct AttachedFrame {
     tool: ActiveTool,
     color_index: usize,
     thickness: f32,
+    marker_size: f32,
+    redaction_mode: RedactionMode,
+    redaction_color_index: usize,
+    blur_radius: u8,
+    pixel_block_size: u8,
+    blur_slider: Entity<SliderState>,
+    pixel_block_slider: Entity<SliderState>,
+    marker_size_slider: Entity<SliderState>,
     can_undo: bool,
+    can_redo: bool,
     fitted: floating_workspace::FittedFloatingRect,
     movement: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
@@ -758,6 +1002,37 @@ impl AttachedFrame {
             .into_any_element()
     }
 
+    fn redaction_mode_button(
+        &self,
+        mode: RedactionMode,
+        label: &'static str,
+        cx: &mut Context<RootWindow>,
+    ) -> AnyElement {
+        let editor = self.editor.clone();
+        let selected = self.redaction_mode == mode;
+        let button =
+            Button::new(format!("{KEY_PREFIX}-{}-redaction-{label}", self.id)).label(if selected {
+                format!("{label} ✓")
+            } else {
+                label.to_owned()
+            });
+        let button = match mode {
+            RedactionMode::Blur => button.tooltip(
+                "Blur is a visual obscuring effect, not guaranteed removal of sensitive information.",
+            ),
+            RedactionMode::Pixelate => button.tooltip(
+                "Pixelation is a visual obscuring effect, not guaranteed removal of sensitive information.",
+            ),
+            RedactionMode::Solid => button,
+        };
+        button
+            .tab_stop(true)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.set_redaction_mode(mode, cx));
+            }))
+            .into_any_element()
+    }
+
     #[inline(never)]
     fn toolbar(&self, cx: &mut Context<RootWindow>) -> AnyElement {
         let id = self.id;
@@ -782,6 +1057,78 @@ impl AttachedFrame {
             .collect();
         let decrease_editor = editor.clone();
         let increase_editor = editor;
+        let redaction_controls = if self.tool == ActiveTool::Redact {
+            let mut controls = div().flex().flex_wrap().items_center().gap_2();
+            controls = controls
+                .child(Label::new("Redaction"))
+                .child(self.redaction_mode_button(RedactionMode::Solid, "Solid", cx))
+                .child(self.redaction_mode_button(RedactionMode::Blur, "Blur", cx))
+                .child(self.redaction_mode_button(RedactionMode::Pixelate, "Pixelate", cx));
+            match self.redaction_mode {
+                RedactionMode::Solid => {
+                    let names = [
+                        "Black fill",
+                        "Red fill",
+                        "Yellow fill",
+                        "Green fill",
+                        "Blue fill",
+                        "Purple fill",
+                    ];
+                    let colors: Vec<_> = names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, name)| {
+                            let editor = self.editor.clone();
+                            Button::new(format!("{KEY_PREFIX}-{id}-solid-{index}"))
+                                .label(if index == self.redaction_color_index {
+                                    format!("● {name} ✓")
+                                } else {
+                                    format!("● {name}")
+                                })
+                                .accessibility_label(name)
+                                .tab_stop(true)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let _ = editor.update(cx, |editor, cx| {
+                                        editor.set_redaction_color(index, cx);
+                                    });
+                                }))
+                        })
+                        .collect();
+                    controls = controls.children(colors);
+                }
+                RedactionMode::Blur => {
+                    controls = controls
+                        .child(Label::new(format!(
+                            "Blur radius (image px): {}",
+                            self.blur_radius
+                        )))
+                        .child(Slider::new(&self.blur_slider).w(px(160.0)));
+                }
+                RedactionMode::Pixelate => {
+                    controls = controls
+                        .child(Label::new(format!(
+                            "Pixel block size (image px): {}",
+                            self.pixel_block_size
+                        )))
+                        .child(Slider::new(&self.pixel_block_slider).w(px(160.0)));
+                }
+            }
+            controls.into_any_element()
+        } else if self.tool == ActiveTool::Marker {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(Label::new(format!(
+                    "Marker size {}",
+                    self.marker_size as u8
+                )))
+                .child(Slider::new(&self.marker_size_slider).w(px(160.0)))
+                .into_any_element()
+        } else {
+            Empty.into_any_element()
+        };
         div()
             .id(format!("{KEY_PREFIX}-{id}-toolbar"))
             .flex()
@@ -792,6 +1139,9 @@ impl AttachedFrame {
             .child(self.tool_button(ActiveTool::Pen, "Pen", cx))
             .child(self.tool_button(ActiveTool::Arrow, "Arrow", cx))
             .child(self.tool_button(ActiveTool::Rectangle, "Rect", cx))
+            .child(self.tool_button(ActiveTool::Highlight, "Highlight", cx))
+            .child(self.tool_button(ActiveTool::Marker, "Marker", cx))
+            .child(self.tool_button(ActiveTool::Redact, "Redact", cx))
             .child(Label::new("Color"))
             .children(colors)
             .child(Label::new(format!("Thickness {}", self.thickness as i32)))
@@ -828,12 +1178,14 @@ impl AttachedFrame {
             .child(
                 Button::new(format!("{KEY_PREFIX}-{id}-redo"))
                     .label("Redo")
+                    .disabled(!self.can_redo)
                     .tab_stop(true)
                     .on_click(cx.listener(move |_, _, window, cx| {
                         let _ = redo_editor
                             .update(cx, |editor, cx| editor.apply_history(true, window, cx));
                     })),
             )
+            .child(redaction_controls)
             .into_any_element()
     }
 
@@ -1109,9 +1461,12 @@ mod tests {
     use super::{
         Bounds, ImageRect, MAX_RETAINED_IMAGE_PIXELS, Pos2, bgra_for_render_image,
         dimensions_are_admissible, fitted_image_rect, map_pointer_to_image, point, px,
-        retained_dimensions_are_admissible, size,
+        redaction_operation_from_drag, retained_dimensions_are_admissible, size,
     };
+    use eframe::egui::Color32;
     use gpui_kit::RenderImage;
+    use multi_launcher::annotation::redaction::RedactionEffect;
+    use multi_launcher::gui::{MarkupHistory, MarkupLayer, MarkupMarker};
 
     #[test]
     fn retained_screenshot_image_dimensions_are_nonempty_and_bounded() {
@@ -1201,5 +1556,49 @@ mod tests {
             ),
             Some(Pos2::new(0.0, 50.0))
         );
+    }
+
+    #[test]
+    fn redaction_drag_bounds_are_clipped_in_source_image_pixels() {
+        let operation = redaction_operation_from_drag(
+            Pos2::new(-4.0, 3.0),
+            Pos2::new(12.0, 10.0),
+            8,
+            8,
+            RedactionEffect::solid_black(),
+        )
+        .expect("a clipped drag with positive area produces a redaction operation");
+
+        assert_eq!(operation.bounds().min(), [0.0, 3.0]);
+        assert_eq!(operation.bounds().max(), [8.0, 8.0]);
+        assert_eq!(operation.effect(), RedactionEffect::solid_black());
+        assert!(
+            redaction_operation_from_drag(
+                Pos2::new(2.0, 2.0),
+                Pos2::new(2.0, 5.0),
+                8,
+                8,
+                RedactionEffect::solid_black(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn marker_numbers_follow_retained_history_after_undo_and_redo() {
+        let mut history = MarkupHistory::default();
+        assert_eq!(history.next_marker_number(), Some(1));
+        history.push(MarkupLayer::Marker(MarkupMarker {
+            center: Pos2::new(4.0, 7.0),
+            number: 1,
+            color: Color32::WHITE,
+            size: 18.0,
+        }));
+        assert_eq!(history.next_marker_number(), Some(2));
+
+        assert!(history.undo());
+        assert_eq!(history.next_marker_number(), Some(1));
+        assert!(history.redo());
+        assert_eq!(history.next_marker_number(), Some(2));
     }
 }

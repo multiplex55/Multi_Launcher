@@ -6,6 +6,10 @@ Enter `ss` and activate **Screenshot active window** with the owned launcher in 
 
 [Initial editor](egui/active-window-editor.jpg) · [Redaction controls](egui/redact-tools.jpg)
 
+A follow-up run of stock egui from candidate `442434BA2402A33986E80674AE4709905E6BA9CD8754A1E837E42948ED5079E1` applied a black Solid redaction across the owned capture. Blur radius and Pixel block size each defaulted to 8 image pixels. The applied Solid layer remained as the operator switched between the effect controls. Close produced zero PNGs and the process exited 0.
+
+[Applied Solid fill](egui/solid-redaction-applied.jpg) · [Blur radius](egui/blur-settings.jpg) · [Pixel block size](egui/pixelate-settings.jpg)
+
 ## GPUI active-window preview
 
 Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53F2F` used the same visible launcher bounds and output settings. Search `ss` offered the active-window editor entry. The protected route refused capture while the controller's two full-display cursor overlay windows were above the fixture. After raising only the disposable launcher above those windows and invoking the exact Search result through UI Automation, the attached frame displayed the owned launcher at the source's 1530 × 944 capture dimensions. That source includes the earlier refusal message. Close retired the frame, the fixture emitted zero PNG files, and the launcher exited 0.
@@ -17,3 +21,9 @@ Candidate SHA-256 `6D4F8F7C3EDD833E385916B09764D5E53153CA417A28154402E1FC9272E53
 Candidate SHA-256 `442434BA2402A33986E80674AE4709905E6BA9CD8754A1E837E42948ED5079E1` used the same profile. The covered attempt reported a foreign window obstruction. After raising only the fixture, the owned capture opened with Rectangle and thickness 4. A canvas drag rendered the red outline, Ctrl+Z removed it, and Ctrl+Y restored it. Arrow and Pen added visible strokes in the same editor. Close retired the frame, produced zero PNGs, and the launcher exited 0.
 
 [Rectangle](gpui/markup-rectangle.jpg) · [Undo](gpui/markup-undo.jpg) · [Redo](gpui/markup-redo.jpg) · [Three tools](gpui/markup-three-tools.jpg)
+
+## GPUI Highlight, Marker and Redact
+
+Candidate SHA-256 `F33BFD551CBE374B29D23A6546C3CD16003F02C8C9DB1751783F5C112B2D629C` used the same owned profile. Highlight and two single-click markers used the current image. Black Solid filled the rectangle, and Blur and Pixelate processed selected source pixels on release with their stock 8-pixel defaults. Ctrl+Z removed the last Pixelate operation and Ctrl+Y restored it. Close produced zero PNGs and the process exited 0.
+
+[Highlight and markers](gpui/highlight-markers.jpg) · [Solid](gpui/solid-redaction-applied.jpg) · [Blur](gpui/blur-applied.jpg) · [Pixelate](gpui/pixelate-applied.jpg) · [Pixelate undone](gpui/pixelate-undo.jpg)

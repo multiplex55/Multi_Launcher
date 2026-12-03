@@ -101,6 +101,22 @@ impl MarkupHistory {
         &self.layers
     }
 
+    pub fn next_marker_number(&self) -> Option<u64> {
+        self.layers
+            .iter()
+            .filter_map(|layer| match layer {
+                MarkupLayer::Marker(marker) => Some(marker.number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
     fn revision(&self) -> u64 {
         self.revision
     }
@@ -828,21 +844,8 @@ impl ScreenshotEditor {
         self.history.redo();
     }
 
-    fn next_marker_number(&self) -> Option<u64> {
-        self.history
-            .layers()
-            .iter()
-            .filter_map(|layer| match layer {
-                MarkupLayer::Marker(marker) => Some(marker.number),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-    }
-
     fn place_marker(&mut self, center: Pos2) -> bool {
-        let Some(number) = self.next_marker_number() else {
+        let Some(number) = self.history.next_marker_number() else {
             return false;
         };
         self.push_layer(MarkupLayer::Marker(MarkupMarker {
@@ -3001,7 +3004,7 @@ mod tests {
         );
         editor.color_index = 1;
         editor.text_size = 24.0;
-        assert_eq!(editor.next_marker_number(), Some(1));
+        assert_eq!(editor.history.next_marker_number(), Some(1));
         assert!(editor.place_marker(Pos2::new(5.0, 5.0)));
         let first = marker_layers(&editor.history)[0].clone();
         assert_eq!(first.number, 1);
@@ -3015,7 +3018,7 @@ mod tests {
         assert!(editor.place_marker(Pos2::new(10.0, 5.0)));
         assert_eq!(marker_layers(&editor.history)[1].number, 2);
         editor.undo();
-        assert_eq!(editor.next_marker_number(), Some(2));
+        assert_eq!(editor.history.next_marker_number(), Some(2));
         editor.redo();
         assert_eq!(marker_layers(&editor.history)[1].number, 2);
 
@@ -3032,7 +3035,7 @@ mod tests {
         editor.undo();
         editor.undo();
         editor.undo();
-        assert_eq!(editor.next_marker_number(), Some(3));
+        assert_eq!(editor.history.next_marker_number(), Some(3));
         editor.color_index = 2;
         editor.text_size = 18.0;
         assert!(editor.place_marker(Pos2::new(30.0, 10.0)));
@@ -3055,7 +3058,7 @@ mod tests {
             false,
             MarkupTool::Marker,
         );
-        assert_eq!(fresh.next_marker_number(), Some(1));
+        assert_eq!(fresh.history.next_marker_number(), Some(1));
     }
 
     #[test]

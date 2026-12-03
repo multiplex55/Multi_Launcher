@@ -226,8 +226,8 @@ pub use qa_framebuffer::QaFramebufferRequest;
 pub use qr_dialog::QrDialogState;
 pub use regex_tester_dialog::RegexTesterDialogState;
 pub use screenshot_editor::{
-    MarkupArrow, MarkupHistory, MarkupLayer, MarkupRect, MarkupStroke, MarkupText, MarkupTool,
-    ScreenshotEditor, render_markup_layers,
+    MarkupArrow, MarkupHistory, MarkupLayer, MarkupMarker, MarkupRect, MarkupStroke, MarkupText,
+    MarkupTool, ScreenshotEditor, render_markup_layers,
 };
 pub use shell_cmd_dialog::ShellCmdDialog;
 pub use snippet_dialog::SnippetDialog;

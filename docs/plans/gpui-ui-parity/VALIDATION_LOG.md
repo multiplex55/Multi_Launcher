@@ -1338,3 +1338,9 @@ Windows replay showed the exact active-window Search result, protected refusal u
 Locked single-job `fast-dev` Nextest run `2ba49c1c-a1bb-4d83-984b-f059575f908b` passed all 34 selected tests, with 969 skipped. The final compilation took 2m 15s and the tests 3.365s. Coverage included image-fit coordinate mapping, image bounds and display bytes, screenshot history and compositor, capture cancellation, Search and floating workspace.
 
 Owned Windows replay at 1516 × 937 and 100% scaling verified the exact foreign-coverage error, then captured after raising the fixture above the controller overlays. Rectangle drag, focused Ctrl+Z and Ctrl+Y, Arrow and Pen changed the visible image as expected. Close produced zero PNGs and the launcher exited 0. Clipboard, export, other markup tools, and mixed-DPI editing remain open. [Captures](evidence/visual/screenshot/README.md#gpui-basic-markup)
+
+## G18 P1.13 Screenshot Highlight Marker and Redact
+
+Locked single-job `fast-dev` Nextest run `0599b891-a88b-4198-a15d-7859721cc187` passed 37 tests with 969 skipped. Compilation took 3m 50s and tests took 3.299s. Coverage includes bounded source-pixel redaction, marker numbering after Undo/Redo in the shared model, and existing markup, capture, Search and floating workspace coverage.
+
+The matched Windows fixture used a 1516 × 937 launcher with both Paste Sequence shortcuts and automatic Screenshot output disabled. An owned capture showed Highlight and two markers and rendered committed Solid, Blur and Pixelate at the stock defaults. Pixelate was removed and reapplied using editor keyboard history. Close yielded zero PNGs and exit 0. [Paired evidence](evidence/visual/screenshot/README.md#gpui-highlight-marker-and-redact)

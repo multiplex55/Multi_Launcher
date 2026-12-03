@@ -3418,3 +3418,7 @@ The normal `ss` provider publishes the typed active-window editor route. The sha
 ### G18 P1.13 basic Screenshot markup
 
 The retained editor keeps the source RGBA, uses actual aspect-fit bounds to map pointer coordinates, and commits Rectangle, Arrow, and Pen to shared markup history. Undo and Redo recompose the source and retire the previous GPUI texture. The Windows capture guard reports recorded obstruction before interpreting the enumeration result. Luna Max implemented the editor, with one compiler correction and no escalation. Weekly allowance was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-basic-screenshot-markup)
+
+### G18 P1.13 Screenshot Highlight Marker and Redact
+
+The GPUI editor applies Highlight, Marker and all three redaction effects through the shared compositor. Marker numbering follows retained history in both frontends and the Redo button reflects history availability. Each operation captures its effect and constrains coordinates to source pixels. A compositor failure preserves the previously accepted image and history. Windows replay verified rendered effects and Undo/Redo for Pixelate. Luna Max handled the GPUI source and the parent shared the stock marker and history accessors. One grouped build passed with no corrective build or escalation. Weekly allowance measurement was unavailable. [Validation](VALIDATION_LOG.md#g18-p113-screenshot-highlight-marker-and-redact)
