@@ -26,6 +26,7 @@ struct Values {
     note_interactive_checkboxes: bool,
     note_collapsible_sections: bool,
     note_remember_collapsed_sections: bool,
+    note_callouts: bool,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -49,6 +50,7 @@ impl Values {
         self.note_interactive_checkboxes = source.note_interactive_checkboxes;
         self.note_collapsible_sections = source.note_collapsible_sections;
         self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
+        self.note_callouts = source.note_callouts;
     }
     fn playback_chords(&self) -> [Option<String>; 2] {
         [self.paste_next_chord.clone(), self.paste_cancel_chord.clone()]
@@ -66,6 +68,7 @@ impl Values {
             note_interactive_checkboxes: settings.note.interactive_checkboxes_enabled,
             note_collapsible_sections: settings.note.collapsible_sections_enabled,
             note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
+            note_callouts: settings.note.callouts_enabled,
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -90,6 +93,7 @@ impl Values {
             (Field::NoteInteractiveCheckboxesEnabled, Value::Bool(self.note_interactive_checkboxes), Value::Bool(desired.note_interactive_checkboxes)),
             (Field::NoteCollapsibleSectionsEnabled, Value::Bool(self.note_collapsible_sections), Value::Bool(desired.note_collapsible_sections)),
             (Field::NoteCollapsedSectionsPersist, Value::Bool(self.note_remember_collapsed_sections), Value::Bool(desired.note_remember_collapsed_sections)),
+            (Field::NoteCalloutsEnabled, Value::Bool(self.note_callouts), Value::Bool(desired.note_callouts)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -219,6 +223,7 @@ impl ActionsSettings {
             Field::NoteInteractiveCheckboxesEnabled,
             Field::NoteCollapsibleSectionsEnabled,
             Field::NoteCollapsedSectionsPersist,
+            Field::NoteCalloutsEnabled,
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
@@ -307,7 +312,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -351,6 +356,7 @@ impl ActionsSettings {
             NoteInteractiveCheckboxes => (0, self.checkbox_focus.get(&Field::NoteInteractiveCheckboxesEnabled).cloned()),
             NoteCollapsibleSections => (0, self.checkbox_focus.get(&Field::NoteCollapsibleSectionsEnabled).cloned()),
             NoteRememberCollapsedSections => (0, self.checkbox_focus.get(&Field::NoteCollapsedSectionsPersist).cloned()),
+            NoteCallouts => (0, self.checkbox_focus.get(&Field::NoteCalloutsEnabled).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
@@ -1089,7 +1095,7 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
 fn is_note_field(field: Field) -> bool {
     matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
-        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist)
+        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled)
 }
 
 fn apply_acknowledged_note_preview(
@@ -1105,6 +1111,7 @@ fn apply_acknowledged_note_preview(
             (Field::NoteInteractiveCheckboxesEnabled, Value::Bool(value)) => settings.interactive_checkboxes_enabled = *value,
             (Field::NoteCollapsibleSectionsEnabled, Value::Bool(value)) => settings.collapsible_sections_enabled = *value,
             (Field::NoteCollapsedSectionsPersist, Value::Bool(value)) => settings.collapsed_sections_persist = *value,
+            (Field::NoteCalloutsEnabled, Value::Bool(value)) => settings.callouts_enabled = *value,
             _ => {}
         }
     }
@@ -1418,6 +1425,7 @@ fn section_checkbox(
                         Field::NoteInteractiveCheckboxesEnabled => draft.note_interactive_checkboxes = value,
                         Field::NoteCollapsibleSectionsEnabled => draft.note_collapsible_sections = value,
                         Field::NoteCollapsedSectionsPersist => draft.note_remember_collapsed_sections = value,
+                        Field::NoteCalloutsEnabled => draft.note_callouts = value,
                         _ => return,
                     }
                     view.status = None;
@@ -1524,6 +1532,7 @@ impl RenderOnce for NotesSettings {
             let interactive_checkboxes = draft.note_interactive_checkboxes;
             let collapsible_sections = draft.note_collapsible_sections;
             let remember_collapsed_sections = draft.note_remember_collapsed_sections;
+            let callouts = draft.note_callouts;
             let dirty = view.baseline.as_ref().is_some_and(|base| base.changes(draft).iter().any(|change| is_note_field(change.field)));
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
@@ -1537,6 +1546,8 @@ impl RenderOnce for NotesSettings {
                     "Enable collapsible sections", collapsible_sections, cx))
                 .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
                     "Enable split view", split_view, cx))
+                .child(section_checkbox(view, Field::NoteCalloutsEnabled, "notes-callouts",
+                    "Enable callouts", callouts, cx))
                 .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
                     "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(div().child("Legacy note options"))
@@ -1818,6 +1829,30 @@ mod tests {
 #[cfg(test)]
 mod notes_preference_tests {
     use super::{Change, Field, Settings, Value, Values, ack_matches, apply_acknowledged_note_preview, is_note_field};
+
+    #[test]
+    fn note_callouts_save_and_ack_preserve_other_note_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"callouts_enabled":true,"task_lists_enabled":false,"opaque":{"keep":7}}}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_callouts = false;
+        desired.preserve = !baseline.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter()
+            .filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes.iter().map(|change| change.field).collect::<Vec<_>>(), [Field::NoteCalloutsEnabled]);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        let mut live = loaded.note;
+        assert!(apply_acknowledged_note_preview(&mut live, &ack));
+        assert!(!live.callouts_enabled && !live.task_lists_enabled);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["callouts_enabled"], false);
+        assert_eq!(saved["note"]["opaque"]["keep"], 7);
+        assert!(saved.get("preserve_command").is_none());
+    }
 
     #[test]
     fn note_task_and_fold_settings_save_and_ack_only_the_four_nested_values() {

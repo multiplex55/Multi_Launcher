@@ -3121,7 +3121,11 @@ mod tests {
         assert!(ranges.contains(&(source.len() - 1..source.len())), "{ranges:?}");
         assert!(ranges.iter().all(|range| range.start == 0 || range.start == source.len() - 1));
         root.read_with(cx, |root, cx| {
-            assert!(root.0.read(cx).rendered_text().as_str().contains("ref"));
+            let rendered = root.0.read(cx).rendered_text();
+            assert!(rendered.as_str().contains("ref"));
+            assert!(rendered.has_source_root_quote(&(0..body_end)));
+            assert!(rendered.has_source_root_quote(&(source.len() - 1..source.len())));
+            assert!(!rendered.has_source_root_quote(&(0..body_end - 1)));
         });
     }
 

@@ -120,6 +120,7 @@ pub enum ScopedSetting {
     NoteInteractiveCheckboxesEnabled,
     NoteCollapsibleSectionsEnabled,
     NoteCollapsedSectionsPersist,
+    NoteCalloutsEnabled,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -257,6 +258,7 @@ impl ScopedSetting {
             Self::NoteInteractiveCheckboxesEnabled => ("note", Some("interactive_checkboxes_enabled")),
             Self::NoteCollapsibleSectionsEnabled => ("note", Some("collapsible_sections_enabled")),
             Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
+            Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -301,6 +303,7 @@ impl ScopedSetting {
             Self::NoteInteractiveCheckboxesEnabled => Bool(settings.note.interactive_checkboxes_enabled),
             Self::NoteCollapsibleSectionsEnabled => Bool(settings.note.collapsible_sections_enabled),
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
+            Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -339,7 +342,8 @@ impl ScopedSetting {
                 | Self::NoteTaskListsEnabled
                 | Self::NoteInteractiveCheckboxesEnabled
                 | Self::NoteCollapsibleSectionsEnabled
-                | Self::NoteCollapsedSectionsPersist,
+                | Self::NoteCollapsedSectionsPersist
+                | Self::NoteCalloutsEnabled,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -1126,7 +1130,8 @@ impl Settings {
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
-            ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist]
+            ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
+            ScopedSetting::NoteCalloutsEnabled]
             .into_iter().find(|field| seen.contains(field));
         let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
             .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field);

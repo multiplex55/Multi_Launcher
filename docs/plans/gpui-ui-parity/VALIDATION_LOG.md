@@ -2095,3 +2095,7 @@ The Windows MSVC launcher now reserves 4 MiB for its main thread. The locked fas
 ### P0.09 Note Editor callout cards
 
 Locked fast-dev launcher Nextest run `b1da38fd-f45b-4a77-86c1-c83ae47cda83` passed all 11 selected cases. They cover title-only and adjacent prose boundaries, CRLF, exact Unicode body ranges, shared references, image ranges, quoted fenced code, and the disabled preference. The isolated Kit test verified exact root quote ranges and a card with an empty quote anchor. Review found a quoted code case susceptible to rewriting. The corrected projection requires the header to belong to a paragraph directly inside an original root quote. Exact header Find and Copy treatment, live Settings and paired Windows replay remain open. [Note Editor](gui/note-editor.md#callout-cards)
+
+### P0.09 Note Editor callout Find and live setting
+
+Locked fast-dev library and launcher Nextest run `ce207fc6-f087-43f0-b671-bcfe386dacb6` passed all 15 selected cases, including the stock egui regression for a match after the callout. They cover canonical parser compatibility, literal title and recognized kind ranges, body and neighboring paragraph ownership, stale receipts, and scoped save and search routing for Enable callouts. The isolated Kit test verified the exact visible root-quote predicate for regular and title-only cards and refusal of partial spans. Independent review found no actionable regression. Header selection and Copy and paired Windows replay are pending. [Note Editor](gui/note-editor.md#callout-cards)

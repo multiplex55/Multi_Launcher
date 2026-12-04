@@ -70,6 +70,24 @@ fn visible_match_ranges(
     (rendered.as_str().get(range.clone()) == Some(source_text)).then_some((projected, range))
 }
 
+fn callout_quote_for_match(
+    found: &Range<usize>,
+    visible: Option<&Range<usize>>,
+    map: &super::image_upload::PreviewSourceMap,
+    is_visible_quote: impl FnOnce(&Range<usize>) -> bool,
+) -> Option<Range<usize>> {
+    let contains = |outer: &Range<usize>, inner: &Range<usize>| {
+        !inner.is_empty() && outer.start <= inner.start && inner.end <= outer.end
+    };
+    let index = map.callouts.partition_point(|card| card.source.end <= found.start);
+    let card = map.callouts.get(index)?;
+    if !contains(&card.source, found) { return None; }
+    let displayed = contains(&card.title_source, found)
+        || card.kind_source.as_ref().is_some_and(|kind| contains(kind, found))
+        || visible.is_some_and(|body| contains(&card.quote, body));
+    (displayed && is_visible_quote(&card.quote)).then(|| card.quote.clone())
+}
+
 pub(super) struct FindOwner {
     pub(super) model: NoteFindState,
     pub(super) query: Entity<InputState>,
@@ -267,25 +285,35 @@ impl NoteEditor {
                 let _ = preview.locate_source_block(heading, on_locate, cx);
             });
             self.find.preview_match = Some(PreviewMatch::Collapsed(key));
-        } else if let Some((projected, range)) = visible_match_ranges(&source, found.clone(), &self.preview_projection, &rendered, &self.preview_source_map) {
-            let task_marker = self.preview_tasks.marker_for_visible_match(&found, &projected);
+        } else {
+            let visible = visible_match_ranges(&source, found.clone(), &self.preview_projection, &rendered, &self.preview_source_map);
+            let quote = callout_quote_for_match(&found, visible.as_ref().map(|(projected, _)| projected),
+                &self.preview_source_map, |quote| rendered.has_source_root_quote(quote));
             let palette = super::super::appearance::current(cx).palette;
             let background = super::super::appearance::to_hsla(palette.selection_fill);
             let mut fill = background;
             fill.a *= 0.15;
             let stroke = super::super::appearance::to_hsla(palette.selection_border);
-            self.preview.update(cx, |preview, cx| {
-                if task_marker.is_some_and(|marker| {
-                    preview.set_source_task_row_overlay(marker, fill, stroke, on_locate.clone(), cx)
-                }) { return; }
-                if !preview.set_source_block_overlay(projected, fill, stroke, on_locate, cx) {
-                    let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
-                    let _ = preview.reveal_range(range, cx);
-                }
+            let card_located = quote.is_some_and(|quote| self.preview.update(cx, |preview, cx| {
+                preview.set_source_block_overlay(quote, fill, stroke, on_locate.clone(), cx)
+            }));
+            self.find.preview_match = Some(if card_located {
+                PreviewMatch::Visible(key)
+            } else if let Some((projected, range)) = visible {
+                let task_marker = self.preview_tasks.marker_for_visible_match(&found, &projected);
+                self.preview.update(cx, |preview, cx| {
+                    if task_marker.is_some_and(|marker| {
+                        preview.set_source_task_row_overlay(marker, fill, stroke, on_locate.clone(), cx)
+                    }) { return; }
+                    if !preview.set_source_block_overlay(projected, fill, stroke, on_locate, cx) {
+                        let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
+                        let _ = preview.reveal_range(range, cx);
+                    }
+                });
+                PreviewMatch::Visible(key)
+            } else {
+                PreviewMatch::SourceOnly(key)
             });
-            self.find.preview_match = Some(PreviewMatch::Visible(key));
-        } else {
-            self.find.preview_match = Some(PreviewMatch::SourceOnly(key));
         }
         cx.notify();
     }
@@ -485,6 +513,32 @@ mod tests {
     use super::{byte_offset_for_char, preview_reveal_current, receipt_current, PreviewFindReceipt, PreviewMatch, Receipt};
 
     #[test]
+    fn callout_find_distinguishes_literal_headers_body_and_neighbor_matches() {
+        use super::callout_quote_for_match;
+        use super::super::image_upload;
+        let source = "  > [! tIp ] **題**\r\n> repeated\r\nrepeated\r\n\r\n> [!CUSTOM] Later 題";
+        let (_, map) = image_upload::project_rich_note_preview(source, "note", false, true, true);
+        let first = map.callouts[0].quote.clone();
+        let second = map.callouts[1].quote.clone();
+        let reach = |word: &str, nth| {
+            let (start, _) = source.match_indices(word).nth(nth).unwrap();
+            start..start + word.len()
+        };
+        for (word, nth, expected) in [("tIp", 0, &first), ("**題**", 0, &first), ("題", 1, &second)] {
+            let found = reach(word, nth);
+            assert_eq!(callout_quote_for_match(&found, None, &map, |quote| quote == expected), Some(expected.clone()));
+            assert_eq!(callout_quote_for_match(&found, None, &map, |_| false), None);
+        }
+        for (word, nth) in [("CUSTOM", 0), ("! tIp", 0), ("repeated", 1)] {
+            let found = reach(word, nth);
+            assert_eq!(callout_quote_for_match(&found, map.project(found.clone()).as_ref(), &map, |_| true), None);
+        }
+        let body = reach("repeated", 0);
+        assert_eq!(callout_quote_for_match(&body, None, &map, |_| true), None);
+        assert_eq!(callout_quote_for_match(&body, map.project(body.clone()).as_ref(), &map, |_| true), Some(first));
+    }
+
+    #[test]
     fn preview_find_reveal_rejects_stale_navigation_rehost_and_hidden_match() {
         let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, parse_revision: 4, fold_revision: 5, content: 6, query: 7, navigation: 8 };
         let visible = PreviewMatch::Visible(issued.clone());
@@ -503,6 +557,9 @@ mod tests {
         assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
         stale = issued.clone();
         stale.parse_revision += 1;
+        assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
+        stale = issued.clone();
+        stale.revision += 1;
         assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
         stale = issued.clone();
         stale.fold_revision += 1;

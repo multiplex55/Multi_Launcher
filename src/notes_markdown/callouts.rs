@@ -2,6 +2,7 @@ use super::{
     MarkdownCallout,
     parse::{LineSpan, leading_spaces, line_spans},
 };
+use std::ops::Range;
 
 const KNOWN_CALLOUT_KINDS: &[&str] = &[
     "note",
@@ -31,7 +32,7 @@ pub(crate) fn parse_callouts_from_lines(
             idx += 1;
             continue;
         }
-        if let Some((kind, title)) = callout_header(lines[idx].text) {
+        if let Some(header) = parse_header(lines[idx].text) {
             let start = idx;
             idx += 1;
             let mut body = Vec::new();
@@ -45,8 +46,10 @@ pub(crate) fn parse_callouts_from_lines(
             }
             let end = idx;
             out.push(MarkdownCallout {
-                kind,
-                title,
+                kind: header.kind,
+                title: header.title,
+                kind_byte_range: header.kind_range.map(|range| lines[start].start + range.start..lines[start].start + range.end),
+                title_byte_range: lines[start].start + header.title_range.start..lines[start].start + header.title_range.end,
                 line_range: start..end,
                 byte_range: lines[start].start..lines[end.saturating_sub(1)].end,
                 body: body.join("\n"),
@@ -59,6 +62,18 @@ pub(crate) fn parse_callouts_from_lines(
 }
 
 pub(crate) fn callout_header(line: &str) -> Option<(String, String)> {
+    let header = parse_header(line)?;
+    Some((header.kind, header.title))
+}
+
+struct Header {
+    kind: String,
+    title: String,
+    kind_range: Option<Range<usize>>,
+    title_range: Range<usize>,
+}
+
+fn parse_header(line: &str) -> Option<Header> {
     let text = blockquote_text(line)?;
     let rest = text.strip_prefix("[!")?;
     let close = rest.find(']')?;
@@ -67,12 +82,17 @@ pub(crate) fn callout_header(line: &str) -> Option<(String, String)> {
         return None;
     }
     let normalized = raw_kind.to_ascii_lowercase();
-    let kind = if KNOWN_CALLOUT_KINDS.contains(&normalized.as_str()) {
-        normalized
-    } else {
-        "note".to_string()
-    };
-    Some((kind, rest[close + 1..].trim().to_string()))
+    let known = KNOWN_CALLOUT_KINDS.contains(&normalized.as_str());
+    let kind_start = line.len() - rest.len() + close - rest[..close].trim_start().len();
+    let suffix = &rest[close + 1..];
+    let title = suffix.trim();
+    let title_start = line.len() - suffix.trim_start().len();
+    Some(Header {
+        kind: if known { normalized } else { "note".into() },
+        title: title.into(),
+        kind_range: known.then_some(kind_start..kind_start + raw_kind.len()),
+        title_range: title_start..title_start + title.len(),
+    })
 }
 
 fn blockquote_text(line: &str) -> Option<&str> {

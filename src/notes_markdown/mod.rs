@@ -81,6 +81,9 @@ pub struct MarkdownTaskItem {
 pub struct MarkdownCallout {
     pub kind: String,
     pub title: String,
+    /// Authored bytes for a recognized kind. Unknown kinds display as NOTE.
+    pub kind_byte_range: Option<std::ops::Range<usize>>,
+    pub title_byte_range: std::ops::Range<usize>,
     pub line_range: std::ops::Range<usize>,
     pub byte_range: std::ops::Range<usize>,
     pub body: String,

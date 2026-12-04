@@ -45,6 +45,7 @@ pub(super) enum Target {
     NoteInteractiveCheckboxes,
     NoteCollapsibleSections,
     NoteRememberCollapsedSections,
+    NoteCallouts,
 }
 
 impl Target {
@@ -90,6 +91,7 @@ impl Target {
             "notes.interactive_checkboxes" => Self::NoteInteractiveCheckboxes,
             "notes.collapsible_sections" => Self::NoteCollapsibleSections,
             "notes.collapsed_sections_persist" => Self::NoteRememberCollapsedSections,
+            "notes.callouts" => Self::NoteCallouts,
             _ => return None,
         })
     }
@@ -115,7 +117,7 @@ impl Target {
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
-            | Self::NoteRememberCollapsedSections => Some(MainSection::Notes),
+            | Self::NoteRememberCollapsedSections | Self::NoteCallouts => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -731,6 +733,7 @@ mod tests {
             ("task lists", "notes.task_lists", Target::NoteTaskLists),
             ("interactive checkboxes", "notes.interactive_checkboxes", Target::NoteInteractiveCheckboxes),
             ("collapsible sections", "notes.collapsible_sections", Target::NoteCollapsibleSections),
+            ("callouts", "notes.callouts", Target::NoteCallouts),
             ("remember collapsed sections", "notes.collapsed_sections_persist", Target::NoteRememberCollapsedSections),
         ] {
             let entry = catalog.search(query).into_iter()

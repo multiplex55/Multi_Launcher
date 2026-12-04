@@ -2064,16 +2064,16 @@ impl NoteEditor {
         let tasks_were_interactive = self.settings.can_render_interactive_tasks();
         let sections_were_enabled = self.settings.collapsible_sections_enabled;
         let task_lists_changed = self.settings.task_lists_enabled != settings.task_lists_enabled;
+        let callouts_changed = self.settings.callouts_enabled != settings.callouts_enabled;
         self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
         self.settings.split_view_enabled = settings.split_view_enabled;
         self.settings.task_lists_enabled = settings.task_lists_enabled;
         self.settings.interactive_checkboxes_enabled = settings.interactive_checkboxes_enabled;
         self.settings.collapsible_sections_enabled = settings.collapsible_sections_enabled;
         self.settings.collapsed_sections_persist = settings.collapsed_sections_persist;
+        self.settings.callouts_enabled = settings.callouts_enabled;
         let tasks_are_interactive = self.settings.can_render_interactive_tasks();
-        if task_lists_changed {
-            self.link_revision.fetch_add(1, Ordering::AcqRel);
-        } else if tasks_were_interactive != tasks_are_interactive {
+        if task_lists_changed || callouts_changed || tasks_were_interactive != tasks_are_interactive {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
         }
         if sections_were_enabled && !self.settings.collapsible_sections_enabled {
@@ -2093,7 +2093,7 @@ impl NoteEditor {
             }
             Some(disappearing_focus)
         } else { None };
-        if task_lists_changed {
+        if task_lists_changed || callouts_changed {
             self.update_projected_preview(cx);
         } else {
             self.sync_preview_sections(cx);

@@ -35,6 +35,9 @@ pub(super) struct PreviewCallout {
     pub(super) quote: Range<usize>,
     pub(super) kind: SharedString,
     pub(super) title: SharedString,
+    pub(super) source: Range<usize>,
+    pub(super) kind_source: Option<Range<usize>>,
+    pub(super) title_source: Range<usize>,
 }
 
 struct PreviewRewrite {
@@ -366,6 +369,9 @@ pub(super) fn project_rich_note_preview(
             quote: quote_start..quote_span_end,
             kind: card.kind.to_ascii_uppercase().into(),
             title: card.title.into(),
+            source: card.byte_range,
+            kind_source: card.kind_byte_range,
+            title_source: card.title_byte_range,
         });
         cursor = whole.end;
     }

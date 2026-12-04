@@ -126,6 +126,14 @@ impl RenderedText {
         })
     }
 
+    /// Whether this exact source range belongs to a visible root quote.
+    pub fn has_source_root_quote(&self, range: &Range<usize>) -> bool {
+        self.document.visible_blocks().any(|block| {
+            matches!(block, BlockNode::Blockquote { span: Some(span), .. }
+                if span.start == range.start && span.end == range.end)
+        })
+    }
+
     /// The range of this text rendered from `source`, a UTF-8 byte range of
     /// [`Self::source`].
     ///
