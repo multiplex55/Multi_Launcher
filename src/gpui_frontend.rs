@@ -11863,6 +11863,7 @@ impl RootWindow {
             {
                 unused_note_assets::open(
                     unused_note_assets::Host::new(native, window, self.root_visibility.clone(), self.restart_admission.clone(), None, false),
+                    Some(self.query.focus_handle(cx)),
                     window,
                     cx,
                 );

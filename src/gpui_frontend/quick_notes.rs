@@ -2117,6 +2117,7 @@ impl QuickNotesView {
                 native, window, self.visibility.clone(), self.admission.clone(),
                 Some(self.mount.clone()), self.popout,
             ),
+            None,
             window,
             cx,
         );

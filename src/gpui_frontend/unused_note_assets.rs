@@ -94,7 +94,12 @@ struct UnusedAssets {
     message: Option<String>,
 }
 
-pub(super) fn open<T: 'static>(host: Host, window: &mut Window, cx: &mut Context<T>) {
+pub(super) fn open<T: 'static>(
+    host: Host,
+    return_focus: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
     if window.has_active_dialog(cx) || !host.authority_current() {
         return;
     }
@@ -118,6 +123,9 @@ pub(super) fn open<T: 'static>(host: Host, window: &mut Window, cx: &mut Context
         });
     })
     .detach();
+    if let Some(focus) = return_focus {
+        focus.focus(window, cx);
+    }
     window.open_dialog(cx, move |dialog, _, app| {
         let view = assets.read(app);
         let pending = view.pending;
