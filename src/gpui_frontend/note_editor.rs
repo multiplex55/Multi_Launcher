@@ -547,6 +547,19 @@ struct PreparedPresentation {
     recovery_warning: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum MarkdownInsertion {
+    Checkbox,
+    Timestamp,
+}
+
+struct MarkdownMenu {
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    mount: utility_mount::MountReceipt,
+    _dismiss: Subscription,
+}
+
 pub(super) struct NoteEditor {
     pub(super) open: bool,
     root: WeakEntity<RootWindow>,
@@ -572,6 +585,7 @@ pub(super) struct NoteEditor {
     save_reservations: SaveReservationRegistry,
     save_attempt: u64,
     body: Entity<TextareaState>,
+    markdown_menu: Option<MarkdownMenu>,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
@@ -1269,7 +1283,7 @@ impl NoteEditor {
             return Err("Finish the active Note Editor operation before changing windows.".to_owned());
         }
         let content = self.body.read(cx).value().to_string();
-        let body = cx.new(|cx| TextareaState::new(target_window, cx).default_value(content).auto_grow(8, 24));
+        let body = cx.new(|cx| TextareaState::new(target_window, cx).context_menu(false).default_value(content).auto_grow(8, 24));
         let body_receipt = if transfer_state {
             Some(self.body.read(cx).preflight_transfer_to(&body.read(cx)).map_err(transfer_error_feedback)?)
         } else {
@@ -1542,7 +1556,7 @@ impl NoteEditor {
         let Destination { note, identity, .. } = destination;
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
-        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(8, 24));
+        let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(8, 24));
         body.update(cx, |body, cx| {
             body.set_value(note.content.clone(), window, cx)
         });
@@ -1597,6 +1611,7 @@ impl NoteEditor {
             identity,
             baseline,
             mode,
+            markdown_menu: None,
             presentation_epoch: 1,
             settings,
             native_initial_size,
@@ -1656,6 +1671,132 @@ impl NoteEditor {
             Identity::NewDraft(target) => target.as_str(),
         })
     }
+    fn markdown_menu_available(&self) -> bool {
+        self.open && !self.pending && !self.transition_pending && self.decision.is_none()
+            && matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split)
+    }
+
+    fn open_markdown_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.markdown_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx) {
+            return false;
+        }
+        let body = self.body.clone();
+        let input = body.read(cx);
+        let source = input.value();
+        let selection = input.selected_range();
+        let reversed = input.is_selection_reversed();
+        let mount = self.mount.clone();
+        let action = Rc::new(std::cell::Cell::new(None));
+        let checkbox = action.clone();
+        let timestamp = action.clone();
+        let return_focus = body.focus_handle(cx);
+        let action_context = return_focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            menu.action_context(action_context)
+                .item(PopupMenuItem::new("Add Checkbox").on_click(move |_, _, _| {
+                    checkbox.set(Some(MarkdownInsertion::Checkbox));
+                }))
+                .item(PopupMenuItem::new("Insert Timestamp").on_click(move |_, _, _| {
+                    timestamp.set(Some(MarkdownInsertion::Timestamp));
+                }))
+        });
+        let popup_focus = menu.focus_handle(cx);
+        let owner = cx.weak_entity();
+        let source_mount = mount.clone();
+        let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !view.markdown_menu.as_ref().is_some_and(|open| open.menu == dismissed) {
+                    return;
+                }
+                view.markdown_menu = None;
+                cx.notify();
+                let owner = cx.weak_entity();
+                let action = action.take();
+                let body = body.clone();
+                let source = source.clone();
+                let selection = selection.clone();
+                let return_focus = return_focus.clone();
+                let popup_focus = popup_focus.clone();
+                let mount = source_mount.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if !view.markdown_menu_available() || view.markdown_menu.is_some()
+                            || !mount.matches(&view.mount) || !mount.is_current()
+                            || !window.is_window_active() || view.body != body
+                            || window.focused(cx).is_some_and(|focus| focus != return_focus && !popup_focus.contains(&focus, window))
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                        let Some(action) = action else { return; };
+                        if !view.current(window, cx) { return; }
+                        body.update(cx, |input, cx| {
+                            if input.value() != source || input.marked_text_range(window, cx).is_some()
+                                || !source.is_char_boundary(selection.start) || !source.is_char_boundary(selection.end)
+                            {
+                                return;
+                            }
+                            let (range, text) = match action {
+                                MarkdownInsertion::Checkbox => {
+                                    let caret = if reversed { selection.start } else { selection.end };
+                                    (caret..caret, "- [ ] ".to_owned())
+                                }
+                                MarkdownInsertion::Timestamp => (
+                                    selection,
+                                    chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string(),
+                                ),
+                            };
+                            input.set_selected_range_with_direction(range, reversed, cx);
+                            input.replace(text, window, cx);
+                        });
+                    });
+                });
+            });
+        });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, _dismiss: dismiss });
+        menu.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    #[inline(never)]
+    fn markdown_source(&self, cx: &mut Context<Self>) -> AnyElement {
+        div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
+            .child(Textarea::new(&self.body).h(relative(1.0)).min_h(px(0.0))
+                .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
+            .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                if view.open_markdown_menu(event.position, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !event.is_held && event.keystroke.key == "f10" && modifiers.shift
+                    && !modifiers.control && !modifiers.alt && !modifiers.platform
+                    && view.body.focus_handle(cx).is_focused(window)
+                {
+                    let position = view.body.read(cx).input_bounds().origin;
+                    if view.open_markdown_menu(position, window, cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            })).into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_markdown_menu(&mut self) -> Option<AnyElement> {
+        let menu = self.markdown_menu.as_ref()?;
+        if !self.markdown_menu_available() || !menu.mount.matches(&self.mount) || !menu.mount.is_current() {
+            self.markdown_menu = None;
+            return None;
+        }
+        Some(deferred(anchored().position(menu.position).snap_to_window_with_margin(px(8.0))
+            .anchor(Anchor::TopLeft).child(menu.menu.clone()))
+            .with_priority(gpui_kit::base::POPUP_PRIORITY).into_any_element())
+    }
+
     pub(super) fn handle_escape(
         &mut self,
         window: &mut Window,
@@ -2693,7 +2834,7 @@ impl Render for NoteEditor {
             }))
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if view.owns_focus(window, cx) {
+                    if view.markdown_menu.is_none() && view.owns_focus(window, cx) {
                         let root = view.root.clone();
                         let latched = root
                             .update(cx, |root, _| {
@@ -2718,20 +2859,7 @@ impl Render for NoteEditor {
             .w_full()
             .overflow_hidden();
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            content = content.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .child(
-                        Textarea::new(&self.body)
-                            .h(relative(1.0))
-                            .min_h(px(0.0))
-                            .readonly(self.pending || self.transition_pending)
-                            .aria_label("Note Markdown"),
-                    ),
-            );
+            content = content.child(self.markdown_source(cx));
         }
         if matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split) {
             if self.settings.rich_preview_enabled() {
@@ -2788,7 +2916,7 @@ impl Render for NoteEditor {
         if let Some(message) = &self.message {
             panel = panel.child(Label::new(message.clone()));
         }
-        self.render_footer(panel, cx)
+        self.render_footer(panel, cx).children(self.render_markdown_menu())
     }
 }
 

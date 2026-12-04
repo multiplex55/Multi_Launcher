@@ -1798,3 +1798,7 @@ The locked fast-dev launcher build passed in 1m 20s, SHA-256 `CDA6D2A554C14EE854
 ### Notes Search new-note suggestion
 
 The locked fast-dev build passed in 1m 08s for the initial replay. Selecting `weekly` from `note templates week` displayed the stock bare `note new` suggestion in GPUI. The same replay showed that entering the template delete review with Cancel focused caused a Windows stack overflow when pressing Enter. Deferring dismissal also reproduced the exit. The focus experiment was removed and the final locked launcher check passed in 15.13s. The fixture `weekly.md` retained SHA-256 `849E508D245A636609ADD9895F07C0B869B2C3560254C013351B44C2E09FAFB9`. Keyboard Cancel focus remains open. The egui provider emits template management rows, but the typed parser has no corresponding command handlers.
+
+### Note Editor Markdown insertion menu
+
+The focused launcher check and locked fast-dev build passed. The build took 1m 33s, SHA-256 `9E62E5B7CB2F2B5FF2030A874BA2A727F96202DB692C809C529D6CFE86398FE9`. Windows attached Edit replay opened the source menu by right-click and by Shift+F10. Add Checkbox inserted the Markdown prefix at the caret; Insert Timestamp inserted the stock compact millisecond format. Escape dismissed the popup and left the editor open. Undo reverted both edits, and closing the draft created no note file. Remaining stock menu actions and native and Split replay are open.
