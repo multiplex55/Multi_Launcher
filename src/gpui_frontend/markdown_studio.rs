@@ -14,6 +14,7 @@ use multi_launcher::markdown_studio::{
 };
 
 mod authoring;
+mod export;
 mod floating;
 mod outline;
 pub(super) use floating::{
@@ -90,6 +91,7 @@ pub(super) struct Studio {
     preview_image_task: Option<gpui::Task<()>>,
     print_preview: Option<PreviewHost>,
     print_revision: Arc<AtomicU64>,
+    export: Option<Arc<std::sync::atomic::AtomicBool>>,
     source_subscription: Subscription,
     _source_observer: Subscription,
     authoring_menu: Option<AuthoringMenu>,
@@ -147,6 +149,7 @@ impl Studio {
             preview_image_task: None,
             print_preview: None,
             print_revision: Arc::new(AtomicU64::new(0)),
+            export: None,
             mode: ViewMode::Split,
             open: true,
             popout: false,
@@ -1031,6 +1034,7 @@ impl Studio {
     }
 
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.cancel_export();
         self.close_print_preview(cx);
         self.mount_owner.retire();
         self.preview_image_revision.fetch_add(1, Ordering::AcqRel);
@@ -1057,10 +1061,12 @@ impl Studio {
         };
         match document.request_close() {
             Ok(MarkdownTransitionOutcome::Applied) => {
+                self.cancel_export();
                 self.close_print_preview(cx);
                 true
             }
             Ok(_) => {
+                self.cancel_export();
                 cx.notify();
                 false
             }
@@ -1144,11 +1150,15 @@ impl Studio {
         };
         match document.request_new() {
             Ok(MarkdownTransitionOutcome::Applied) => {
+                self.cancel_export();
                 self.document_epoch = self.document_epoch.wrapping_add(1).max(1);
                 self.close_print_preview(cx);
                 self.install_source(false, window, cx);
             }
-            Ok(_) => cx.notify(),
+            Ok(_) => {
+                self.cancel_export();
+                cx.notify();
+            }
             Err(error) => {
                 self.message = Some(error.to_string());
                 cx.notify();
@@ -1185,6 +1195,9 @@ impl Studio {
     }
 
     fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export.is_some() {
+            return;
+        }
         if !self.input_owner_current(window, cx) || self.busy() {
             return;
         }
@@ -1408,6 +1421,7 @@ impl Render for Studio {
         let pending = self.pending();
         let busy = self.busy();
         let locked = pending || busy;
+        let file_locked = locked || self.export.is_some();
         let path = self
             .document
             .as_ref()
@@ -1452,18 +1466,13 @@ impl Render for Studio {
                 .map(|(id, label, action)| {
                     Button::new(id)
                         .label(label)
-                        .disabled(locked)
+                        .disabled(file_locked)
                         .on_click(cx.listener(move |studio, _, window, cx| {
                             studio.file_action(action, window, cx)
                         }))
                 }),
             )
-            .child(
-                Button::new("studio-print")
-                    .label("Export / Print")
-                    .disabled(locked)
-                    .on_click(cx.listener(|studio, _, window, cx| studio.open_print(window, cx))),
-            )
+            .child(self.render_export_menu(locked, cx))
             .child(
                 Button::new("studio-close")
                     .label("Close")
@@ -1805,15 +1814,16 @@ impl Render for Studio {
                                 ]
                                 .into_iter()
                                 .map(|(id, label, decision)| {
-                                    Button::new(id).label(label).disabled(busy).on_click(
-                                        cx.listener(move |studio, _, window, cx| {
+                                    Button::new(id)
+                                        .label(label)
+                                        .disabled(busy || self.export.is_some())
+                                        .on_click(cx.listener(move |studio, _, window, cx| {
                                             studio.file_action(
                                                 FileAction::Resolve(decision),
                                                 window,
                                                 cx,
                                             )
-                                        }),
-                                    )
+                                        }))
                                 }),
                             ),
                         ),

@@ -1981,3 +1981,7 @@ The locked fast-dev launcher check passed. The final focused Nextest run `2481b9
 ### GPUI Markdown Studio Outline
 
 The focused locked fast-dev launcher Nextest run `f02db87b-1a6c-48c9-b851-d494c95b5fa5` passed nine Studio tests after a 29.55s build. Four Outline cases verify instant move and undo, duplicate-anchor review and cancellation, confirmed move as one undoable edit, and stale owner and revision refusal. The collapsible Outline uses revision-cached headings, offers heading navigation and sibling moves, and shares the document edit, preview and print refresh paths. Source review prompted deriving the drop target from the current release position and using an allocation-free exact draft check. Native heading navigation, drag, move review and focus replay remain open.
+
+### GPUI Markdown Studio Markdown and Static HTML export
+
+The locked fast-dev launcher check passed. The final focused Nextest run `034f709a-cf76-4b0d-8afa-1bff3e4fdb5b` passed eleven Studio tests after a 1m 30s build. Two export tests cover the current dirty draft and retained path and undo history, stale publication, occupied and active destinations, and saved-relative versus unsaved HTML images. Source review prompted serializing export and file chooser admission. The menu uses the shared no-clobber publisher and exact Studio host and draft checks. Native menu, chooser ownership and cancellation replay remain open.

@@ -33,6 +33,11 @@ impl StudioLocalAssets {
     pub fn load_for_print(base: Option<&Path>, source: &str, cancel: impl FnMut() -> bool) -> Self {
         Self::load_cancellable(base, source, LoadPolicy::Print, cancel)
     }
+
+    /// Resolve the document-relative assets for a checked Studio HTML export.
+    pub fn load_for_export(base: Option<&Path>, source: &str, cancel: impl FnMut() -> bool) -> Self {
+        Self::load_cancellable(base, source, LoadPolicy::Preview, cancel)
+    }
     /// Predecode the bounded local preview set before handing pixels to a UI.
     pub fn decode_preview(
         base: Option<&Path>,
@@ -41,7 +46,7 @@ impl StudioLocalAssets {
     ) -> Vec<(String, crate::notes_markdown::print_layout::PrintRaster)> {
         use crate::notes_markdown::print_layout::decode_local_raster;
 
-        let local = Self::load_cancellable(base, source, LoadPolicy::Preview, &mut cancel);
+        let local = Self::load_for_export(base, source, &mut cancel);
         let mut charged = 0;
         let mut rasters = Vec::new();
         for asset in local.0 {
