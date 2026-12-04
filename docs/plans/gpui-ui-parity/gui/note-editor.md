@@ -19,6 +19,10 @@ Select `open_note_panel_reuses_existing_panel_for_same_slug`, `native_notes_and_
 
 Find and Replace stays open across Edit, Render, and Split. The original Markdown remains the source of truth for matching and replacement. Rich Render and Split map the current match through wiki and image rewrites. The preview outlines and centers the matching ordinary top-level segment, including whole lists and quotes. A source-only match offers Reveal in Edit. In Render, Undo and Redo apply to tagged Find replacements at the top of the editor's history. Ordinary edits invalidate the Render replacement boundaries, including when the user later undoes the ordinary edit in Edit. Stock task and callout segment bounds, collapsed-section behavior, renderer error fallback and paired Windows interaction replay remain open.
 
+## Rich Markdown and Split view settings
+
+GPUI Notes Settings exposes Enable rich Markdown and Enable split view through the checked Save action. Disabling rich Markdown moves Render and Split to Edit. Disabling Split alone moves a Split editor to Render. The editor retains its draft, undo history and Find state. Existing editors keep their normalized mode when a capability is enabled again. New editors use the persisted default subject to the enabled modes. Editing the default through GPUI Settings remains open. Paired Windows replay still needs to verify focus when a pane disappears, including during Dock and Pop Out.
+
 The rendered-image context menu uses one width field for live numeric editing and drag resizing. It follows the stock movement threshold, drag direction, Shift fine adjustment and DPI-aware rounding. Successive edits carry the same checked Markdown image range. Paired Windows replay remains open for mouse drag, keyboard editing, Escape and focus return in both editor presentations. [Focused evidence](../VALIDATION_LOG.md#p009-note-editor-rendered-image-width-control)
 
 ## Custom Markdown table form

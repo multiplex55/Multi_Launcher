@@ -20,6 +20,8 @@ enum SaveSection { Actions, Playback, Notes }
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
     note_images_as_links: bool,
+    note_rich_markdown: bool,
+    note_split_view: bool,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -45,6 +47,8 @@ impl Values {
     fn from_settings(settings: &Settings) -> Self {
         Self {
             note_images_as_links: settings.note_images_as_links,
+            note_rich_markdown: settings.note.rich_markdown_enabled,
+            note_split_view: settings.note.split_view_enabled,
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -63,6 +67,8 @@ impl Values {
     fn changes(&self, desired: &Self) -> Vec<Change> {
         [
             (Field::NoteImagesAsLinks, Value::Bool(self.note_images_as_links), Value::Bool(desired.note_images_as_links)),
+            (Field::NoteRichMarkdownEnabled, Value::Bool(self.note_rich_markdown), Value::Bool(desired.note_rich_markdown)),
+            (Field::NoteSplitViewEnabled, Value::Bool(self.note_split_view), Value::Bool(desired.note_split_view)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -186,6 +192,8 @@ impl ActionsSettings {
         });
         let checkbox_focus = [
             Field::NoteImagesAsLinks,
+            Field::NoteRichMarkdownEnabled,
+            Field::NoteSplitViewEnabled,
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
@@ -274,7 +282,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -312,13 +320,15 @@ impl ActionsSettings {
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
             NoteImagesAsLinks => (0, self.checkbox_focus.get(&Field::NoteImagesAsLinks).cloned()),
+            NoteRichMarkdown => (0, self.checkbox_focus.get(&Field::NoteRichMarkdownEnabled).cloned()),
+            NoteSplitView => (0, self.checkbox_focus.get(&Field::NoteSplitViewEnabled).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
             return false;
         };
-        if !matches!(target, PasteSequences | NoteImagesAsLinks) {
+        if !matches!(target, PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView) {
             self.scroll.scroll_to_top_of_item(index);
         }
         focus.focus(window, cx);
@@ -703,9 +713,9 @@ impl ActionsSettings {
         }
         let changes: Vec<_> = baseline.changes(&desired).into_iter()
             .filter(|change| match section {
-                SaveSection::Actions => !is_playback_field(change.field) && change.field != Field::NoteImagesAsLinks,
+                SaveSection::Actions => !is_playback_field(change.field) && !is_note_field(change.field),
                 SaveSection::Playback => is_playback_field(change.field),
-                SaveSection::Notes => change.field == Field::NoteImagesAsLinks,
+                SaveSection::Notes => is_note_field(change.field),
             })
             .collect();
         let chord_change = paste_only && baseline.playback_chords() != desired.playback_chords();
@@ -849,12 +859,16 @@ impl ActionsSettings {
                         } else if section == SaveSection::Notes {
                             if let Some(baseline) = &mut view.baseline {
                                 baseline.note_images_as_links = desired.note_images_as_links;
+                                baseline.note_rich_markdown = desired.note_rich_markdown;
+                                baseline.note_split_view = desired.note_split_view;
                             }
                             view.status = Some("Notes Settings saved.".into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
                             desired.paste_escape = baseline.paste_escape;
                             desired.note_images_as_links = baseline.note_images_as_links;
+                            desired.note_rich_markdown = baseline.note_rich_markdown;
+                            desired.note_split_view = baseline.note_split_view;
                             desired.set_playback_chords(baseline.playback_chords());
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
@@ -908,6 +922,9 @@ impl ActionsSettings {
                         if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
                             root.search_catalog.note_images_as_links = *enabled;
                             root.note_editors.set_images_as_links(*enabled, cx);
+                        }
+                        if apply_acknowledged_note_modes(&mut root.search_catalog.note_settings, &ack) {
+                            root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
                         }
                         apply_if_acknowledged(
                             &mut root.external_launch_preferences,
@@ -1042,6 +1059,25 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
                 .iter()
                 .any(|(field, value)| *field == change.field && *value == change.desired)
         })
+}
+
+fn is_note_field(field: Field) -> bool {
+    matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled)
+}
+
+fn apply_acknowledged_note_modes(
+    settings: &mut multi_launcher::settings::NoteSettings,
+    ack: &ScopedSettingsAcknowledgement,
+) -> bool {
+    let old = (settings.rich_markdown_enabled, settings.split_view_enabled);
+    for (field, value) in &ack.values {
+        match (field, value) {
+            (Field::NoteRichMarkdownEnabled, Value::Bool(value)) => settings.rich_markdown_enabled = *value,
+            (Field::NoteSplitViewEnabled, Value::Bool(value)) => settings.split_view_enabled = *value,
+            _ => {}
+        }
+    }
+    old != (settings.rich_markdown_enabled, settings.split_view_enabled)
 }
 
 fn is_playback_field(field: Field) -> bool {
@@ -1345,6 +1381,8 @@ fn section_checkbox(
                         Field::PasteSequencesEscapeCancelEnabled => draft.paste_escape = value,
                         Field::PasteSequencesKeepDialogVisible => draft.paste_keep_visible = value,
                         Field::NoteImagesAsLinks => draft.note_images_as_links = value,
+                        Field::NoteRichMarkdownEnabled => draft.note_rich_markdown = value,
+                        Field::NoteSplitViewEnabled => draft.note_split_view = value,
                         _ => return,
                     }
                     view.status = None;
@@ -1445,8 +1483,15 @@ impl RenderOnce for NotesSettings {
                 return div().p_2().child(view.status.clone().unwrap_or_else(|| "Reading Notes Settings…".into()));
             };
             let enabled = draft.note_images_as_links;
-            let dirty = view.baseline.as_ref().is_some_and(|base| base.note_images_as_links != enabled);
+            let rich_markdown = draft.note_rich_markdown;
+            let split_view = draft.note_split_view;
+            let dirty = view.baseline.as_ref().is_some_and(|base| base.changes(draft).iter().any(|change| is_note_field(change.field)));
             div().p_2().flex().flex_col().gap_2()
+                .child(div().child("Notes / Markdown"))
+                .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
+                    "Enable rich Markdown", rich_markdown, cx))
+                .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
+                    "Enable split view", split_view, cx))
                 .child(div().child("Legacy note options"))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
@@ -1725,7 +1770,52 @@ mod tests {
 
 #[cfg(test)]
 mod notes_preference_tests {
-    use super::{Change, Field, Settings, Value};
+    use super::{Change, Field, Settings, Value, Values, ack_matches, apply_acknowledged_note_modes, is_note_field};
+
+    #[test]
+    fn note_view_settings_save_preserves_default_and_applies_only_acknowledged_modes() {
+        use multi_launcher::settings::NoteViewMode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"default_view_mode":"split","templates_enabled":false,"opaque":{"keep":7}}}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        assert_eq!(loaded.note.default_view_mode, NoteViewMode::Split);
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_rich_markdown = false;
+        desired.note_split_view = false;
+        desired.preserve = !desired.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter()
+            .filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes.len(), 2);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        let mut live = loaded.note;
+        assert!(apply_acknowledged_note_modes(&mut live, &ack));
+        assert!(!live.rich_markdown_enabled && !live.split_view_enabled);
+        assert_eq!(live.default_view_mode, NoteViewMode::Split);
+        assert!(!live.templates_enabled);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["default_view_mode"], "split");
+        assert_eq!(saved["note"]["opaque"]["keep"], 7);
+        assert!(saved.get("preserve_command").is_none());
+    }
+
+    #[test]
+    fn note_view_settings_save_rejects_duplicate_opaque_note_members() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let malformed = br#"{"note":{"opaque":1,"opaque":2}}"#;
+        std::fs::write(&path, malformed).unwrap();
+        let result = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field: Field::NoteRichMarkdownEnabled,
+            baseline: Value::Bool(true),
+            desired: Value::Bool(false),
+        }]);
+        assert!(matches!(result, Err(super::ScopedSettingsError::Store(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+    }
 
     #[test]
     fn note_images_as_links_write_preserves_other_preferences() {

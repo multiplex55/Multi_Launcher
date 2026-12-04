@@ -2049,3 +2049,7 @@ All 11 `input::undo_manager::tests` passed with the vendored dependency copied o
 ### P0.09 Note Editor Find segment outline
 
 Locked fast-dev launcher Nextest run `b7425941-4b26-4e65-801d-f330f167423d` passed all 15 selected cases. Both `source_block` tests passed from the isolated locked Kit copy with `test-support`. They cover selecting the top-level list by source position, rejecting a cross-block range, and receiving the actual laid-out list bounds once. Source review checked parse-revision fencing, block payload spacing, and a paint layer without a hit box. Task and callout segment bounds, collapsed sections, renderer error fallback, and paired Windows replay remain open.
+
+### P0.09 Note Editor Rich Markdown and Split view settings
+
+Locked fast-dev launcher Nextest run `668029b7-b589-4339-b0bc-e694928634b9` passed all 13 selected cases. The cases cover supported current and default modes, retained content focus mapping, exact settings search targets, nested saves and duplicate refusal, Find receipts, and Dock and Pop Out receipt checks. Independent source review found two timing gaps around Dock focus. The final source reconciles only the exact previously focused prepared pane at both the positive reveal acknowledgement and the host commit. Windows interaction replay is pending for mode changes in attached and native editors, including when a Dock or Pop Out is in progress. [Note Editor](gui/note-editor.md#rich-markdown-and-split-view-settings)

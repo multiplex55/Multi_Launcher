@@ -18215,19 +18215,16 @@ impl RootWindow {
     fn note_dock_focus_is_current(
         &self,
         reveal: &note_editor_host::DockTarget,
-        window: &Window,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut App,
     ) -> bool {
         self.note_dock_candidate_current(reveal, window, cx)
             && self.note_editors.editor_by_window_key(
                 floating_workspace::FloatingWindowKey::NoteEditor(reveal.receipt.key),
                 cx,
-            ).is_some_and(|editor| editor.read(cx).pending_focus_is_exact(
-                reveal.receipt,
-                reveal.focus,
-                window,
-                cx,
-            ))
+            ).is_some_and(|editor| editor.update(cx, |view, cx| {
+                view.reconcile_pending_focus(reveal.receipt, reveal.focus, window, cx)
+            }))
     }
 
     fn note_focus_target_current(

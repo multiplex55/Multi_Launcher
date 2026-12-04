@@ -114,6 +114,8 @@ pub enum ScopedSetting {
     ColorPickerColor,
     CalculatorSaveOnEnter,
     NoteImagesAsLinks,
+    NoteRichMarkdownEnabled,
+    NoteSplitViewEnabled,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -245,6 +247,8 @@ impl ScopedSetting {
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
             Self::NoteImagesAsLinks => ("note_images_as_links", None),
+            Self::NoteRichMarkdownEnabled => ("note", Some("rich_markdown_enabled")),
+            Self::NoteSplitViewEnabled => ("note", Some("split_view_enabled")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -283,6 +287,8 @@ impl ScopedSetting {
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
             Self::NoteImagesAsLinks => Bool(settings.note_images_as_links),
+            Self::NoteRichMarkdownEnabled => Bool(settings.note.rich_markdown_enabled),
+            Self::NoteSplitViewEnabled => Bool(settings.note.split_view_enabled),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -315,7 +321,9 @@ impl ScopedSetting {
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
                 | Self::CalculatorSaveOnEnter
-                | Self::NoteImagesAsLinks,
+                | Self::NoteImagesAsLinks
+                | Self::NoteRichMarkdownEnabled
+                | Self::NoteSplitViewEnabled,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -1100,10 +1108,13 @@ impl Settings {
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
-        let note_images_group = seen.contains(&ScopedSetting::NoteImagesAsLinks);
+        let note_field = [ScopedSetting::NoteImagesAsLinks, ScopedSetting::NoteRichMarkdownEnabled,
+            ScopedSetting::NoteSplitViewEnabled].into_iter().find(|field| seen.contains(field));
+        let note_modes_group = seen.contains(&ScopedSetting::NoteRichMarkdownEnabled)
+            || seen.contains(&ScopedSetting::NoteSplitViewEnabled);
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_images_group || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_field.is_some() || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1114,8 +1125,8 @@ impl Settings {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
-        } else if note_images_group {
-            ScopedSetting::NoteImagesAsLinks
+        } else if let Some(field) = note_field {
+            field
         } else if let Some(field) = paste_field {
             field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
@@ -1152,13 +1163,18 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (paste_field.is_some() || note_images_group || seen.contains(&ScopedSetting::PreserveCommand)
+        if (paste_field.is_some() || note_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
-            && positional.is_none()
             && !bytes.iter().all(u8::is_ascii_whitespace)
         {
-            super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
-                .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            let root = if let Some(root) = &positional_root { root.clone() } else {
+                super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
+            };
+            if note_modes_group && let Some(note) = root.get("note") {
+                super::omni_preferences::unique_object(note.get())
+                    .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
+            }
         }
         if clipboard_group {
             let root = if let Some(root) = &positional_root { root.clone() }
@@ -1266,7 +1282,7 @@ impl Settings {
             let (key, member) = change.field.keys();
             if let Some(member) = member {
                 let mut nested: RawSettingsObject = match root.get(key) {
-                    Some(value) if key == "paste_sequence" => super::omni_preferences::unique_object(value.get())
+                    Some(value) if matches!(key, "paste_sequence" | "note") => super::omni_preferences::unique_object(value.get())
                         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?,
                     Some(value) => match serde_json::from_str(value.get()) {
                         Ok(object) => object,

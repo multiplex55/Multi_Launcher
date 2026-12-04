@@ -39,6 +39,8 @@ pub(super) enum Target {
     ColorPickerColor,
     CalculatorSaveOnEnter,
     NoteImagesAsLinks,
+    NoteRichMarkdown,
+    NoteSplitView,
 }
 
 impl Target {
@@ -78,6 +80,8 @@ impl Target {
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
             "notes.images_as_links" => Self::NoteImagesAsLinks,
+            "notes.markdown" => Self::NoteRichMarkdown,
+            "notes.split_view" => Self::NoteSplitView,
             _ => return None,
         })
     }
@@ -101,7 +105,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
-            Self::NoteImagesAsLinks => Some(MainSection::Notes),
+            Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -708,14 +712,20 @@ mod tests {
     use super::{DeliverySerial, MainSection, Target, current_provider, navigation_receipt_current};
 
     #[test]
-    fn notes_image_preference_routes_to_notes_settings() {
+    fn notes_preview_preferences_route_to_notes_settings() {
         let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
-        let entry = catalog.search("display images as links").into_iter()
-            .find(|entry| entry.id.as_str() == "notes.images_as_links")
-            .expect("the stock Notes Settings search entry is registered");
-        let target = Target::from_id(entry.id.as_str());
-        assert_eq!(target, Some(Target::NoteImagesAsLinks));
-        assert_eq!(target.and_then(Target::main_section), Some(MainSection::Notes));
+        for (query, id, expected) in [
+            ("display images as links", "notes.images_as_links", Target::NoteImagesAsLinks),
+            ("rich markdown", "notes.markdown", Target::NoteRichMarkdown),
+            ("split view", "notes.split_view", Target::NoteSplitView),
+        ] {
+            let entry = catalog.search(query).into_iter()
+                .find(|entry| entry.id.as_str() == id)
+                .expect("the stock Notes Settings search entry is registered");
+            let target = Target::from_id(entry.id.as_str());
+            assert_eq!(target, Some(expected));
+            assert_eq!(target.and_then(Target::main_section), Some(MainSection::Notes));
+        }
     }
     use multi_launcher::plugin::Plugin;
     use multi_launcher::settings_editor::catalog::ids;

@@ -288,9 +288,13 @@ impl NoteEditor {
     }
     pub(super) fn sync_find_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.find.model.is_open() { return; }
+        self.refresh_find_presentation(cx);
+        self.select_current_find(window, cx);
+    }
+    pub(super) fn refresh_find_presentation(&mut self, cx: &mut Context<Self>) {
+        if !self.find.model.is_open() { return; }
         let focus = (self.mode != NoteViewMode::Preview).then(|| self.focus.clone());
         self.body.update(cx, |body, cx| body.set_selection_focus(focus, cx));
-        self.select_current_find(window, cx);
         self.sync_find_preview(cx);
     }
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

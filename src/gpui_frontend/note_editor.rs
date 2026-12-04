@@ -150,6 +150,16 @@ fn close_policy(dirty: bool, save_on_close: bool, confirm_discard: bool, is_new:
     }
 }
 
+fn supported_view_mode(settings: &NoteSettings, mode: NoteViewMode) -> NoteViewMode {
+    if !settings.rich_preview_enabled() {
+        return NoteViewMode::Edit;
+    }
+    match mode {
+        NoteViewMode::Split if !settings.can_use_split() => NoteViewMode::Preview,
+        mode => mode,
+    }
+}
+
 fn preview_source(text: &str) -> &str {
     const LIMIT: usize = 128 * 1024;
     if text.len() <= LIMIT {
@@ -597,6 +607,14 @@ pub(super) enum EditorFocus {
     Pane,
 }
 
+fn visible_editor_focus(mode: NoteViewMode, requested: Option<EditorFocus>) -> EditorFocus {
+    match (mode, requested) {
+        (NoteViewMode::Preview, None | Some(EditorFocus::Body)) => EditorFocus::Preview,
+        (NoteViewMode::Edit, Some(EditorFocus::Preview)) | (_, None) => EditorFocus::Body,
+        (_, Some(focus)) => focus,
+    }
+}
+
 struct PreparedPresentation {
     target_window: WindowId,
     target_host: AnyWindowHandle,
@@ -758,6 +776,12 @@ impl Owner {
                 view.update_projected_preview(cx);
                 cx.notify();
             });
+        }
+    }
+
+    pub(super) fn apply_view_settings(&self, settings: &NoteSettings, cx: &mut App) {
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| view.apply_view_settings(settings, cx));
         }
     }
 
@@ -1312,14 +1336,14 @@ impl NoteEditor {
     }
 
     fn focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
-        match focus {
+        match visible_editor_focus(self.mode, Some(focus)) {
             EditorFocus::Body => Some(self.body.focus_handle(cx)),
             EditorFocus::FindQuery => Some(self.find.query.focus_handle(cx)),
             EditorFocus::FindReplacement => Some(self.find.replacement.focus_handle(cx)),
             EditorFocus::FindControl(index) => self.find.controls.get(index).cloned(),
-            EditorFocus::Preview if self.settings.rich_preview_enabled() => Some(self.preview.read(cx).focus_handle().clone()),
+            EditorFocus::Preview => Some(self.preview.read(cx).focus_handle().clone()),
             EditorFocus::Resize => Some(self.resize_focus.clone()),
-            EditorFocus::Pane | EditorFocus::Preview => Some(self.focus.clone()),
+            EditorFocus::Pane => Some(self.focus.clone()),
         }
     }
 
@@ -1337,18 +1361,19 @@ impl NoteEditor {
     }
 
     fn pending_focus_handle(&self, focus: Option<EditorFocus>, cx: &App) -> Option<FocusHandle> {
+        self.pending_focus_handle_for(visible_editor_focus(self.mode, focus), cx)
+    }
+
+    fn pending_focus_handle_for(&self, focus: EditorFocus, cx: &App) -> Option<FocusHandle> {
         let prepared = self.pending_presentation.as_ref()?;
-        Some(match focus.unwrap_or_else(|| match self.mode {
-            NoteViewMode::Edit | NoteViewMode::Split => EditorFocus::Body,
-            NoteViewMode::Preview => EditorFocus::Preview,
-        }) {
+        Some(match focus {
             EditorFocus::Body => prepared.body.focus_handle(cx),
             EditorFocus::FindQuery => prepared.find.query.focus_handle(cx),
             EditorFocus::FindReplacement => prepared.find.replacement.focus_handle(cx),
             EditorFocus::FindControl(index) => prepared.find.controls.get(index)?.clone(),
-            EditorFocus::Preview if self.settings.rich_preview_enabled() => self.preview.read(cx).focus_handle().clone(),
+            EditorFocus::Preview => self.preview.read(cx).focus_handle().clone(),
             EditorFocus::Resize => prepared.resize_focus.clone(),
-            EditorFocus::Pane | EditorFocus::Preview => prepared.focus.clone(),
+            EditorFocus::Pane => prepared.focus.clone(),
         })
     }
 
@@ -1393,7 +1418,7 @@ impl NoteEditor {
         self.pending_focus_is_exact(receipt, focus, window, cx)
     }
 
-    pub(super) fn pending_focus_is_exact(
+    fn pending_focus_is_exact(
         &self,
         receipt: note_editor_host::TransitionReceipt,
         focus: Option<EditorFocus>,
@@ -1402,6 +1427,26 @@ impl NoteEditor {
     ) -> bool {
         self.pending_transition_current(receipt, window.window_handle().window_id())
             && self.pending_focus_handle(focus, cx).is_some_and(|handle| handle.is_focused(window))
+    }
+
+    pub(super) fn reconcile_pending_focus(
+        &self,
+        receipt: note_editor_host::TransitionReceipt,
+        focus: Option<EditorFocus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_focus_is_exact(receipt, focus, window, cx) { return true; }
+        let hidden = match self.mode {
+            NoteViewMode::Edit => EditorFocus::Preview,
+            NoteViewMode::Preview => EditorFocus::Body,
+            NoteViewMode::Split => return false,
+        };
+        // The initial focus delivery may have preceded a checked settings save.
+        // Repair it only while that exact prepared content still owns focus.
+        focus.is_none_or(|focus| focus == hidden)
+            && self.pending_focus_handle_for(hidden, cx).is_some_and(|handle| handle.is_focused(window))
+            && self.focus_pending_destination(receipt, focus, window, cx)
     }
 
     fn begin_transition(
@@ -1739,6 +1784,7 @@ impl NoteEditor {
             0
         };
         self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.refresh_find_presentation(cx);
         if let Some(host) = &self.print_preview {
             host.view.update(cx, |preview, cx| {
                 preview.invalidate_output();
@@ -1810,14 +1856,12 @@ impl NoteEditor {
     pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             self.body.focus_handle(cx).focus(window, cx);
-        } else if self.settings.rich_preview_enabled() {
+        } else {
             self.preview
                 .read(cx)
                 .focus_handle()
                 .clone()
                 .focus(window, cx);
-        } else {
-            self.focus.focus(window, cx);
         }
     }
     pub(super) fn focus_attached_window(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1871,7 +1915,7 @@ impl NoteEditor {
         let subscription = Self::subscribe_body_changes(&body, window, cx);
         let find = find::FindOwner::new(window, cx);
         let baseline = note.content.clone();
-        let mode = settings.effective_default_view_mode();
+        let mode = supported_view_mode(&settings, settings.default_view_mode);
         Self {
             open: true,
             root,
@@ -1967,6 +2011,70 @@ impl NoteEditor {
             self.preview.read(cx).rendered_text().source(), &self.preview_projection,
         );
         self.sync_find_preview(cx);
+    }
+
+    fn apply_view_settings(&mut self, settings: &NoteSettings, cx: &mut Context<Self>) {
+        self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
+        self.settings.split_view_enabled = settings.split_view_enabled;
+        let mode = supported_view_mode(&self.settings, self.mode);
+        if mode != self.mode {
+            let disappearing_focus = if mode == NoteViewMode::Edit {
+                self.preview.read(cx).focus_handle().clone()
+            } else {
+                self.body.focus_handle(cx)
+            };
+            self.mode = mode;
+            let revision = self.link_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
+                self.markdown_menu = None;
+            }
+            self.refresh_find_presentation(cx);
+
+            let editor = cx.entity().downgrade();
+            let host = self.host;
+            let mount = self.mount.clone();
+            cx.defer(move |app| {
+                let _ = host.update(app, |_, window, app| {
+                    let Some(editor) = editor.upgrade() else { return; };
+                    if window.has_active_dialog(app) { return; }
+                    let should_refocus = {
+                        let view = editor.read(app);
+                        mount.is_current() && mount.matches(&view.mount)
+                            && view.link_revision.load(Ordering::Acquire) == revision
+                            && view.mode == mode
+                            && disappearing_focus.contains_focused(window, app)
+                            && view.view_settings_focus_host_current(editor.entity_id(), window, app)
+                    };
+                    if should_refocus {
+                        // This updates GPUI's local focus without activating the native host.
+                        editor.update(app, |view, cx| view.focus_content(window, cx));
+                    }
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    fn view_settings_focus_host_current(&self, editor: EntityId, window: &Window, cx: &App) -> bool {
+        if !self.open || self.transition_pending || self.pending || self.decision.is_some()
+            || self.admission.is_fenced() || self.host.window_id() != window.window_handle().window_id()
+        { return false; }
+        let Some(native) = self.native.filter(|native| native_window_is_valid(*native)) else { return false; };
+        let Some(root) = self.root.upgrade() else { return false; };
+        let root = root.read(cx);
+        if root.note_editors.editor_by_entity_id(editor).is_none() { return false; }
+        if let Some(host) = self.host_receipt() {
+            self.native_host_liveness.as_ref().is_some_and(|(issued, live)| {
+                *issued == host && live.load(Ordering::Acquire)
+            }) && root.inherited_note_host_current(note_editor_host::InheritedSource {
+                key: host.key, native, host,
+            }, cx)
+        } else {
+            self.presentation == note_editor_host::Presentation::Docked
+                && root.native_window == Some(native)
+                && root.root_window.is_some_and(|host| host.window_id() == self.host.window_id())
+                && root.floating_workspace.is_mounted(self.floating_key, self.floating_mount)
+        }
     }
     fn dirty(&self, cx: &App) -> bool {
         self.committed_quick_notes_wrap.is_none()
@@ -3360,15 +3468,16 @@ impl NoteEditor {
             ("Render", NoteViewMode::Preview),
             ("Split", NoteViewMode::Split),
         ] {
-            if mode == NoteViewMode::Split && !self.settings.can_use_split() {
+            if mode == self.mode || mode == NoteViewMode::Split && !self.settings.can_use_split() {
                 continue;
             }
             toolbar = toolbar.child(
                 Button::new(SharedString::from(format!("note-mode-{label}")))
                     .label(label)
-                    .selected(self.mode == mode)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if view.current(window, cx) && !view.pending && view.decision.is_none() {
+                        if view.current(window, cx) && !view.pending && view.decision.is_none()
+                            && supported_view_mode(&view.settings, mode) == mode
+                        {
                             if view.mode != mode {
                                 view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
                             }
@@ -3640,19 +3749,6 @@ impl Render for NoteEditor {
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
                         .child(text),
-                );
-            } else {
-                content = content.child(
-                    div()
-                        .id(SharedString::from(format!("note-plain-scroll-{floating_suffix}")))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.preview_scroll)
-                        .child(Label::new(
-                            preview_source(self.body.read(cx).value().as_str()).to_owned(),
-                        )),
                 );
             }
         }
@@ -4449,7 +4545,12 @@ impl RootWindow {
                                 return Err("The Note Editor Dock request was superseded before the host switch.".to_owned());
                             }
                             let floating_mount = root.note_editors.allocate_mount();
-                            let committed = editor_for_task.update(cx, |view, cx| {
+                            update_kit_window_content(root_window, &editor_for_task, cx, |view, window, cx| {
+                                if window.has_active_dialog(cx)
+                                    || !view.reconcile_pending_focus(receipt, source_focus, window, cx)
+                                {
+                                    return Err("The checked Note Editor Dock focus changed before the host switch.".to_owned());
+                                }
                                 view.commit_transition(
                                     receipt,
                                     note_editor_host::Presentation::Docked,
@@ -4460,8 +4561,7 @@ impl RootWindow {
                                     true,
                                     cx,
                                 )
-                            });
-                            if let Err(error) = committed { return Err(error); }
+                            }).map_err(|error| format!("The Note Editor Dock window changed before the host switch: {error}"))??;
                             root.floating_workspace.mount(
                                 floating_workspace::FloatingWindowKey::NoteEditor(key),
                                 floating_mount,
@@ -5870,6 +5970,48 @@ mod tests {
         fresh_note_child_uses_popout,
         rekey_window_identity,
     };
+
+    #[test]
+    fn note_view_settings_normalize_current_and_default_modes_without_restoring_a_mode() {
+        use super::{NoteSettings, NoteViewMode::*, supported_view_mode};
+
+        let mut settings = NoteSettings { default_view_mode: Split, ..NoteSettings::default() };
+        assert_eq!(supported_view_mode(&settings, settings.default_view_mode), Split);
+        settings.split_view_enabled = false;
+        let current = supported_view_mode(&settings, Split);
+        assert_eq!(current, Preview);
+        assert_eq!(supported_view_mode(&settings, Edit), Edit);
+        assert_eq!(supported_view_mode(&settings, settings.default_view_mode), Preview);
+
+        settings.rich_markdown_enabled = false;
+        let current = supported_view_mode(&settings, current);
+        assert_eq!(current, Edit);
+        assert_eq!(supported_view_mode(&settings, settings.default_view_mode), Edit);
+        assert_eq!(supported_view_mode(&settings, Preview), Edit);
+        settings.rich_markdown_enabled = true;
+        settings.split_view_enabled = true;
+        assert_eq!(supported_view_mode(&settings, current), Edit);
+        assert_eq!(settings.default_view_mode, Split);
+        assert_eq!(supported_view_mode(&settings, settings.default_view_mode), Split);
+    }
+
+    #[test]
+    fn note_view_settings_rebind_only_content_focus_for_current_mode() {
+        use super::{EditorFocus::*, NoteViewMode::{Edit, Split}, visible_editor_focus};
+        let render = super::NoteViewMode::Preview;
+
+        assert_eq!(visible_editor_focus(Edit, Some(Preview)), Body);
+        assert_eq!(visible_editor_focus(render, Some(Body)), Preview);
+        assert_eq!(visible_editor_focus(Split, Some(Preview)), Preview);
+        assert_eq!(visible_editor_focus(Split, Some(Body)), Body);
+        assert_eq!(visible_editor_focus(render, None), Preview);
+        assert_eq!(visible_editor_focus(Edit, None), Body);
+        for mode in [Edit, render, Split] {
+            for focus in [FindQuery, FindReplacement, FindControl(2), Resize, Pane] {
+                assert_eq!(visible_editor_focus(mode, Some(focus)), focus);
+            }
+        }
+    }
     #[test]
     fn inline_selection_adapter_preserves_unicode_crlf_and_exact_source() {
         use multi_launcher::notes_markdown::MarkdownInlineFormat;
