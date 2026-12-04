@@ -50,7 +50,7 @@ pub(super) fn current_provider(
 }
 
 #[derive(Clone)]
-pub(super) struct Host {
+struct Host {
     native: NativeWindow,
     window: WindowId,
     visibility: RootVisibility,
@@ -61,7 +61,7 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub(super) fn new(
+    fn new(
         native: NativeWindow,
         window: &Window,
         visibility: RootVisibility,
@@ -94,13 +94,6 @@ impl Host {
             )
             && current_foreground_identity() == Some(self.native.identity)
     }
-
-    fn current(&self, window: &mut Window, cx: &mut App) -> bool {
-        window.window_handle().window_id() == self.window
-            && window.is_window_active()
-            && window.has_active_dialog(cx)
-            && self.authority_current()
-    }
 }
 
 #[derive(Default)]
@@ -112,41 +105,6 @@ pub(super) struct UnusedAssets {
     message: Option<String>,
     presentation_error: Option<String>,
     geometry_error: Option<String>,
-}
-
-pub(super) fn open<T: 'static>(
-    host: Host,
-    return_focus: Option<FocusHandle>,
-    window: &mut Window,
-    cx: &mut Context<T>,
-) {
-    if window.has_active_dialog(cx) || !host.authority_current() {
-        return;
-    }
-    let assets = cx.new(|_| UnusedAssets {
-        pending: true,
-        ..Default::default()
-    });
-    load_inventory(&assets, cx);
-    if let Some(focus) = return_focus {
-        focus.focus(window, cx);
-    }
-    window.open_dialog(cx, move |dialog, _, app| {
-        let pending = assets.read(app).pending;
-        dialog
-            .title("Unused Note Assets")
-            .close_button(false)
-            .overlay_closable(false)
-            .keyboard(!pending)
-            .child(render_inventory(
-                &assets,
-                assets.read(app),
-                &host,
-                None,
-                |_, window, app| window.close_dialog(app),
-                app,
-            ))
-    });
 }
 
 fn load_inventory<T: 'static>(assets: &Entity<UnusedAssets>, cx: &mut Context<T>) {
@@ -329,14 +287,10 @@ fn render_inventory_footer(
 
 impl UnusedAssets {
     fn delete_selected(&mut self, host: &Host, window: &mut Window, cx: &mut Context<Self>) {
-        let host_current = if self.attached.is_some() {
-            !window.has_active_dialog(cx)
-                && window.window_handle().window_id() == host.window
-                && window.is_window_active()
-                && host.authority_current()
-        } else {
-            host.current(window, cx)
-        };
+        let host_current = !window.has_active_dialog(cx)
+            && window.window_handle().window_id() == host.window
+            && window.is_window_active()
+            && host.authority_current();
         if self.close_blocked(cx) || self.selected.is_empty() || !host_current {
             return;
         }
@@ -387,7 +341,30 @@ impl UnusedAssets {
     }
 }
 
+#[derive(Clone)]
+struct NativeBrowseOrigin {
+    host: AnyWindowHandle,
+    authority: Host,
+    focus: FocusHandle,
+}
+
+impl NativeBrowseOrigin {
+    fn retained(&self, root: &RootWindow) -> bool {
+        self.authority
+            .parent
+            .as_ref()
+            .is_some_and(utility_mount::MountReceipt::is_current)
+            && root.quick_notes_popup.as_ref().is_some_and(|popup| {
+                popup.window.window_id() == self.host.window_id()
+                    && popup.native == Some(self.authority.native)
+            })
+            && !root.restart_admission.is_fenced()
+            && checked_hash_popup_visible(self.authority.native)
+    }
+}
+
 struct Attached {
+    native_browse_origin: Option<NativeBrowseOrigin>,
     root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
     native: Option<NativeWindow>,
@@ -457,11 +434,12 @@ impl UnusedAssets {
 }
 
 impl RootWindow {
-    pub(super) fn open_attached_unused_note_assets(
+    pub(super) fn open_unused_note_assets(
         &mut self,
         native: NativeWindow,
         return_focus: FocusHandle,
         return_mount: Option<utility_mount::MountReceipt>,
+        from_native_browse: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -471,23 +449,46 @@ impl RootWindow {
             self.root_visibility.clone(),
             self.restart_admission.clone(),
             return_mount.clone(),
-            false,
+            from_native_browse,
         );
         if window.has_active_dialog(cx) || !host.authority_current() {
             return;
         }
-        if let Some(view) = &self.unused_note_assets {
-            if view.read(cx).popout() {
+        let browse_origin = from_native_browse.then(|| NativeBrowseOrigin {
+            host: window.window_handle(),
+            authority: host.clone(),
+            focus: return_focus.clone(),
+        });
+        if let Some(origin) = &browse_origin
+            && !origin.retained(self)
+        {
+            return;
+        }
+        if let Some(view) = self.unused_note_assets.clone() {
+            if let Some(origin) = browse_origin {
+                origin.focus.focus(window, cx);
+                if view.read(cx).popout() {
+                    self.reveal_unused_assets_from_native_browse(&view, &origin, cx);
+                } else if !view.read(cx).close_blocked(cx) {
+                    view.update(cx, |view, cx| view.start_native_browse_popout(origin, cx));
+                }
+            } else if view.read(cx).popout() {
                 self.reveal_unused_assets_popup(window, cx);
-                return;
-            }
-            if let Some(mount) = view.read(cx).mount() {
+            } else if let Some(mount) = view.read(cx).mount() {
                 self.raise_floating_workspace_window(KEY, mount, window, cx);
             }
             return;
         }
+        let (Some(window_handle), Some(root_native)) = (self.root_window, self.native_window)
+        else {
+            return;
+        };
         let root = cx.weak_entity();
-        let window_handle = window.window_handle();
+        let (return_focus, return_mount) = if from_native_browse {
+            (self.query.focus_handle(cx), None)
+        } else {
+            (return_focus, return_mount)
+        };
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
         let prefers_popout = UtilityToolKey::parse(<UnusedAssets as HostedUtility>::KEY)
@@ -495,23 +496,25 @@ impl RootWindow {
             .is_some_and(|key| {
                 self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
             });
-        let origin = prefers_popout.then(|| utility_host::ColdUtilityOrigin {
-            host: window_handle,
-            native,
-            focus: return_focus.clone(),
-            revision: host.revision,
-        });
+        let origin =
+            (prefers_popout && !from_native_browse).then(|| utility_host::ColdUtilityOrigin {
+                host: window_handle,
+                native,
+                focus: return_focus.clone(),
+                revision: host.revision,
+            });
         let view = cx.new(|cx| {
             let owner = utility_mount::MountOwner::default();
             UnusedAssets {
                 attached: Some(Attached {
+                    native_browse_origin: None,
                     root,
                     host: window_handle,
-                    native: Some(native),
+                    native: Some(root_native),
                     visibility,
                     admission,
                     popout: false,
-                    rehosting: prefers_popout,
+                    rehosting: origin.is_some(),
                     receipt: owner.attach(),
                     owner,
                     focus: cx.focus_handle(),
@@ -527,7 +530,13 @@ impl RootWindow {
             return;
         };
         self.unused_note_assets = Some(view.clone());
-        if let Some(origin) = origin {
+        if let Some(browse_origin) = browse_origin {
+            browse_origin.focus.focus(window, cx);
+            self.floating_workspace.mount_preserving_focus(KEY, mount);
+            view.update(cx, |view, cx| {
+                view.start_native_browse_popout(browse_origin, cx)
+            });
+        } else if let Some(origin) = origin {
             origin.focus.focus(window, cx);
             self.floating_workspace.mount_preserving_focus(KEY, mount);
             let receipt = view.read(cx).receipt();
@@ -544,6 +553,34 @@ impl RootWindow {
         }
         load_inventory(&view, cx);
         cx.notify();
+    }
+
+    fn reveal_unused_assets_from_native_browse(
+        &mut self,
+        view: &Entity<UnusedAssets>,
+        origin: &NativeBrowseOrigin,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(popup) = &self.unused_assets_popup else {
+            return;
+        };
+        let Some(native) = popup.native else {
+            return;
+        };
+        let host = popup.window;
+        let view = view.read(cx);
+        if view.rehosting()
+            || !view.mounted(host.window_id(), true)
+            || !origin.authority.authority_current()
+            || !checked_hash_popup_visible(native)
+        {
+            return;
+        }
+        if activate_native_window(native).is_ok()
+            && current_foreground_identity() == Some(native.identity)
+        {
+            cx.notify();
+        }
     }
 
     fn close_unused_note_assets(
@@ -589,6 +626,9 @@ pub(super) fn render_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let mount = root.unused_note_assets.as_ref()?.read(cx).mount()?;
+    if !root.floating_workspace.is_mounted(KEY, mount) {
+        root.floating_workspace.mount_preserving_focus(KEY, mount);
+    }
     Some(
         AttachedFrame {
             root: cx.weak_entity(),
@@ -770,6 +810,28 @@ fn host_button(view: &Entity<UnusedAssets>, assets: &UnusedAssets, popout: bool)
 }
 
 impl UnusedAssets {
+    fn start_native_browse_popout(&mut self, origin: NativeBrowseOrigin, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.attached else {
+            return;
+        };
+        let gesture = hash_dock::Gesture {
+            source: origin.authority.native,
+            foreground_authorized: true,
+            visibility_revision: origin.authority.revision,
+        };
+        state.native_browse_origin = Some(origin);
+        state.rehosting = true;
+        let root = state.root.clone();
+        let receipt = state.receipt.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_unused_assets_rehost(true, gesture, receipt, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn request_rehost(&mut self, popout: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_blocked(cx) {
             return;
@@ -972,6 +1034,45 @@ impl HostedUtility for UnusedAssets {
     fn rehosting(&self) -> bool {
         self.attached.as_ref().is_some_and(|state| state.rehosting)
     }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        if let Some(origin) = self.attached.as_ref()?.native_browse_origin.as_ref() {
+            origin.retained(root).then_some((origin.host, true))
+        } else {
+            Some((root.root_window?, false))
+        }
+    }
+
+    fn transfer_source_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        cx: &App,
+        modal: bool,
+    ) -> bool {
+        self.attached
+            .as_ref()
+            .and_then(|state| state.native_browse_origin.as_ref())
+            .is_none_or(|origin| {
+                !modal
+                    && origin.retained(root)
+                    && origin.host.window_id() == window.window_handle().window_id()
+                    && window.focused(cx).as_ref() == Some(&origin.focus)
+            })
+    }
+
+    fn transfer_commit_current(&self, root: &RootWindow, _: &App) -> bool {
+        self.attached
+            .as_ref()
+            .and_then(|state| state.native_browse_origin.as_ref())
+            .is_none_or(|origin| origin.retained(root))
+    }
+
+    fn transfer_requires_activation(&self) -> bool {
+        self.attached
+            .as_ref()
+            .is_some_and(|state| state.native_browse_origin.is_some())
+    }
+
     fn close_blocked(&self, _: &App) -> bool {
         self.pending || self.rehosting()
     }
@@ -1020,6 +1121,9 @@ impl HostedUtility for UnusedAssets {
     fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
         if let Some(state) = &mut self.attached {
             state.rehosting = value;
+            if !value {
+                state.native_browse_origin = None;
+            }
         }
         cx.notify();
     }

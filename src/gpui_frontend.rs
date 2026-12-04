@@ -11885,7 +11885,7 @@ impl RootWindow {
             } else if unused_note_assets::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 && let Some(native) = self.native_window
             {
-                self.open_attached_unused_note_assets(native, self.query.focus_handle(cx), None, window, cx);
+                self.open_unused_note_assets(native, self.query.focus_handle(cx), None, false, window, cx);
             }
             return;
         }

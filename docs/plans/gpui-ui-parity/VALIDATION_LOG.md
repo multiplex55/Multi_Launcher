@@ -1774,3 +1774,7 @@ A first candidate popped out with selection intact and rolled back when Dock lac
 ### Unused Assets remembered presentation
 
 The locked fast-dev build passed in 1m 02s, SHA-256 `E6239F988A3C222AD7BAC6127B58DB225EDCBAB63D0285002F48C57078413779`. Windows replay saved Pop Out in the disposable profile, restarted the process, and verified a fresh native inventory through `notes unused`. Closing the native window and opening from attached Quick Notes Browse also restored Pop Out. Dock, Close, and opening again from Browse restored the attached window. The separately hosted Browse entry point and deletion remain open.
+
+### Unused Assets from native Quick Notes Browse
+
+The locked fast-dev launcher build passed in 42.95s, SHA-256 `645DD506BB554271EA61D4BD2ADE541A52B6A57C89507CB28902702B374F2C10`. With the inventory preference docked, opening from native Quick Notes created a separate inventory and showed only the orphan. Reopening from Browse raised the same native window with the selection intact. Dock moved the inventory into the launcher while Browse remained separate. Opening from native Browse popped the same selected inventory out again. Close returned to Quick Notes. Both fixture assets retained their original hashes. Deletion and comparison of nondefault geometry across the round trip remain open.
