@@ -168,6 +168,17 @@ pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut
 pub(crate) type TaskToggleLabelFn = dyn Fn(&TaskToggleEvent) -> Option<SharedString> + Send + Sync;
 pub(crate) type TaskRowStyleFn = dyn Fn(Range<usize>) -> Option<TaskRowStyle> + Send + Sync;
 
+/// Header and colors for an opt-in card around a fit-content root quote.
+#[derive(Clone)]
+pub struct QuoteCard {
+    pub kind: SharedString,
+    pub title: SharedString,
+    pub fill: gpui::Hsla,
+    pub stroke: gpui::Hsla,
+}
+
+pub(crate) type QuoteCardFn = dyn Fn(Range<usize>) -> Option<QuoteCard> + Send + Sync;
+
 /// Optional geometry for one parsed task checkbox and its label row.
 #[derive(Clone, Copy)]
 pub struct TaskRowStyle {
@@ -285,6 +296,7 @@ pub struct TextView {
     link_tooltip: Option<Arc<LinkTooltipFn>>,
     task_toggle_handler: Option<TaskToggleHandler>,
     task_row_style: Option<Arc<TaskRowStyleFn>>,
+    quote_cards: Option<Arc<QuoteCardFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     image_width: Option<Arc<ImageWidthFn>>,
     image_context: Option<Arc<ImageContextFn>>,
@@ -342,6 +354,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             task_row_style: None,
+            quote_cards: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -376,6 +389,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             task_row_style: None,
+            quote_cards: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -410,6 +424,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             task_row_style: None,
+            quote_cards: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -689,6 +704,14 @@ impl TextView {
         mut self, style: impl Fn(Range<usize>) -> Option<TaskRowStyle> + Send + Sync + 'static,
     ) -> Self {
         self.task_row_style = Some(Arc::new(style));
+        self
+    }
+
+    /// Decorates root quotes at their parsed source range in a fit-content view.
+    pub fn quote_cards(
+        mut self, cards: impl Fn(Range<usize>) -> Option<QuoteCard> + Send + Sync + 'static,
+    ) -> Self {
+        self.quote_cards = Some(Arc::new(cards));
         self
     }
 
@@ -1023,6 +1046,7 @@ impl Element for TextView {
             state.link_tooltip = self.link_tooltip.clone();
             state.task_toggle_handler = self.task_toggle_handler.clone();
             state.task_row_style = self.task_row_style.clone();
+            state.quote_cards = self.quote_cards.clone();
             state.image_source = self.image_source.clone();
             state.image_width = self.image_width.clone();
             state.image_context = self.image_context.clone();
@@ -3063,6 +3087,42 @@ mod tests {
         assert!(!events[2].checked());
         assert_eq!(events[2].marker_range(), nested..nested + 3);
         assert_eq!(container_clicks.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn quote_cards_receive_exact_root_ranges_including_an_empty_anchor(cx: &mut TestAppContext) {
+        use super::QuoteCard;
+        use std::{ops::Range, sync::Mutex};
+
+        struct QuoteRoot(Entity<TextViewState>, Arc<Mutex<Vec<Range<usize>>>>);
+        impl Render for QuoteRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let quotes = self.1.clone();
+                div().w(px(300.)).child(TextView::new(&self.0).quote_cards(move |span| {
+                    quotes.lock().unwrap().push(span);
+                    Some(QuoteCard { kind: "NOTE".into(), title: "Title".into(),
+                        fill: gpui::transparent_black(), stroke: gpui::transparent_black() })
+                }))
+            }
+        }
+
+        cx.update(crate::init);
+        let source = ">\r\n> [ref][id]\r\n\r\n[id]: https://example.test\r\n\r\n- nested\r\n\r\n  > skipped\r\n\r\n>";
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let observed = ranges.clone();
+        let (root, cx) = cx.add_window_view(move |_, cx| QuoteRoot(
+            cx.new(|cx| TextViewState::markdown(source, cx)), observed,
+        ));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let ranges = ranges.lock().unwrap();
+        let body_end = source.find("[id]\r\n").unwrap() + "[id]".len();
+        assert!(ranges.contains(&(0..body_end)), "{ranges:?}");
+        assert!(ranges.contains(&(source.len() - 1..source.len())), "{ranges:?}");
+        assert!(ranges.iter().all(|range| range.start == 0 || range.start == source.len() - 1));
+        root.read_with(cx, |root, cx| {
+            assert!(root.0.read(cx).rendered_text().as_str().contains("ref"));
+        });
     }
 
     #[gpui::test]

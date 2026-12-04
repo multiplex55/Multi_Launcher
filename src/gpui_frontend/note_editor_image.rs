@@ -1,6 +1,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
+use multi_launcher::notes_markdown::callouts::parse_callouts;
 use multi_launcher::notes_markdown::links::project_wiki_links_with_rewrites;
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
 use multi_launcher::notes_markdown::task_list::parse_task_items;
@@ -26,6 +27,14 @@ pub(super) struct PreviewSourceMap {
     image_rewrites: Vec<PreviewRewrite>,
     wiki_rewrites: Vec<PreviewRewrite>,
     task_rewrites: Vec<PreviewRewrite>,
+    callout_rewrites: Vec<PreviewRewrite>,
+    pub(super) callouts: Arc<[PreviewCallout]>,
+}
+
+pub(super) struct PreviewCallout {
+    pub(super) quote: Range<usize>,
+    pub(super) kind: SharedString,
+    pub(super) title: SharedString,
 }
 
 struct PreviewRewrite {
@@ -80,7 +89,8 @@ impl PreviewSourceMap {
         let project_boundary = |position| {
             let image = project_rewrite_boundary(&self.image_rewrites, position)?;
             let wiki = project_rewrite_boundary(&self.wiki_rewrites, image)?;
-            project_rewrite_boundary(&self.task_rewrites, wiki)
+            let task = project_rewrite_boundary(&self.task_rewrites, wiki)?;
+            project_rewrite_boundary(&self.callout_rewrites, task)
         };
         Some(project_boundary(source.start)?..project_boundary(end)?)
     }
@@ -89,7 +99,9 @@ impl PreviewSourceMap {
 fn project_rewrite_boundary(rewrites: &[PreviewRewrite], position: usize) -> Option<usize> {
     let next = rewrites.partition_point(|rewrite| rewrite.source.end < position);
     if let Some(rewrite) = rewrites.get(next) && rewrite.source.start <= position {
-        return if position == rewrite.source.start {
+        return if rewrite.source.is_empty() {
+            Some(rewrite.output.end)
+        } else if position == rewrite.source.start {
             Some(rewrite.output.start)
         } else {
             (position == rewrite.source.end).then_some(rewrite.output.end)
@@ -280,6 +292,93 @@ pub(super) fn project_note_preview_with_tasks(
     let (text, map) = project_note_preview_with_source_map(source, slug, images_as_links);
     if !task_lists { return (text, map); }
     promote_missed_task_rows(source, text, map, images_as_links)
+}
+
+pub(super) fn project_rich_note_preview(
+    source: &str, slug: &str, images_as_links: bool, task_lists: bool, callouts: bool,
+) -> (String, PreviewSourceMap) {
+    let (text, mut map) = project_note_preview_with_tasks(source, slug, images_as_links, task_lists);
+    if !callouts { return (text, map); }
+    let capped = preview_source(source);
+    let canonical = parse_callouts(capped);
+    if canonical.is_empty() { return (text, map); }
+    // Refuse an opener that the Markdown parser owns as code, HTML or an
+    // inner quote inside another container. Splitting it would affect that
+    // container even when the eventual root-quote lookup failed.
+    let mut depth = 0usize;
+    let mut root_is_quote = false;
+    let mut quoted_paragraphs = Vec::new();
+    for (event, span) in Parser::new_ext(&text, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    root_is_quote = matches!(tag, Tag::BlockQuote(_));
+                } else if depth == 1 && root_is_quote && matches!(tag, Tag::Paragraph) {
+                    quoted_paragraphs.push(span);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    let mut projected = PreviewProjection {
+        source: &text, text: String::with_capacity(text.len()), copied: Vec::new(), rewrites: Vec::new(),
+    };
+    let mut cursor = 0;
+    let mut cards = Vec::new();
+    for card in canonical {
+        if card.byte_range.end == capped.len() && capped.len() < source.len() { continue; }
+        let authored = &source[card.byte_range.clone()];
+        let header_end = card.byte_range.start + authored.find('\n').map_or(authored.len(), |end| end + 1);
+        let Some(whole) = map.project_section_range(source, card.byte_range.clone()) else { continue; };
+        let Some(header) = map.project_section_range(source, card.byte_range.start..header_end) else { continue; };
+        if whole.start != header.start || header.end > whole.end || whole.start < cursor { continue; }
+        let line = &text[whole.start..header.end];
+        let Some(body) = line.trim_start_matches(' ').strip_prefix('>') else { continue; };
+        let body = body.strip_prefix(' ').unwrap_or(body);
+        if !body.starts_with("[!") { continue; }
+        let marker = whole.start + line.len() - body.len();
+        let owner = quoted_paragraphs.partition_point(|range| range.end <= marker);
+        if !quoted_paragraphs.get(owner).is_some_and(|range| range.contains(&marker)) { continue; }
+        let newline = if source[card.byte_range.start..header_end].ends_with("\r\n") { "\r\n" } else { "\n" };
+        projected.copy(cursor..whole.start);
+        let header_output = projected.text.len();
+        pad_task_boundary(&mut projected.text, newline);
+        let quote_start = projected.text.len();
+        projected.text.push('>');
+        if authored.contains('\n') { projected.text.push_str(newline); }
+        projected.record_rewrite(header.clone(), header_output);
+        projected.copy(header.end..whole.end);
+        let quote_end = projected.text.len();
+        let quote_span_end = projected.text[..quote_end].trim_end_matches(['\r', '\n']).len();
+        if whole.end < text.len() {
+            // The suffix belongs to the quote boundary, so ranges for the
+            // following block start after the generated separator.
+            pad_task_boundary(&mut projected.text, newline);
+            if let Some(rewrite) = projected.rewrites.last_mut().filter(|rewrite| rewrite.source.end == whole.end) {
+                rewrite.output.end = projected.text.len();
+            } else {
+                projected.rewrites.push(PreviewRewrite { source: whole.end..whole.end, output: quote_end..projected.text.len() });
+            }
+        }
+        cards.push(PreviewCallout {
+            quote: quote_start..quote_span_end,
+            kind: card.kind.to_ascii_uppercase().into(),
+            title: card.title.into(),
+        });
+        cursor = whole.end;
+    }
+    if cards.is_empty() { return (text, map); }
+    projected.copy(cursor..text.len());
+    let earlier = std::mem::take(&mut map.copied);
+    let mut first = 0;
+    for (copied, output) in projected.copied {
+        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
+    }
+    map.callouts = cards.into();
+    map.callout_rewrites = projected.rewrites;
+    (projected.text, map)
 }
 
 pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, images_as_links: bool) -> (String, PreviewSourceMap) {
@@ -555,9 +654,52 @@ mod tests {
     use super::{
         ImageSizeTarget, ImageWidthDrag, edited_image_width, image_preview_link_range,
         preview_image_source, preview_image_width, project_note_preview, project_note_preview_with_tasks,
-        project_note_preview_with_source_map, wheel_image_width,
+        project_note_preview_with_source_map, project_rich_note_preview, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
+
+    #[test]
+    fn rich_callout_projection_isolates_the_card_and_preserves_body_provenance() {
+        let source = "before\r\n  > [!CUSTOM] **題**\r\n> [[頁]] ![絵](a.png) [ref][id]\r\nafter\r\n\r\n[id]: https://example.test\r\n\r\n> [!TIP] Last";
+        let (preview, map) = project_rich_note_preview(source, "current", true, true, true);
+        assert_eq!(map.callouts.len(), 2);
+        let card = &map.callouts[0];
+        assert_eq!(card.kind.as_ref(), "NOTE");
+        assert_eq!(card.title.as_ref(), "**題**");
+        assert!(preview[card.quote.clone()].starts_with(">\r\n> [頁]"));
+        assert!(preview[card.quote.clone()].ends_with("[ref][id]"));
+        assert!(preview.starts_with("before\r\n\r\n>\r\n"));
+        assert!(preview.contains("[ref][id]\r\n\r\nafter"));
+        assert!(preview.contains("[id]: https://example.test"));
+        assert_eq!(&preview[map.callouts[1].quote.clone()], ">");
+        for visible in ["頁", "絵", "after"] {
+            let start = source.find(visible).unwrap();
+            assert_eq!(&preview[map.project(start..start + visible.len()).unwrap()], visible);
+        }
+        let title = source.find('題').unwrap();
+        assert!(map.project(title..title + '題'.len_utf8()).is_none());
+        let disabled = project_rich_note_preview(source, "current", true, true, false);
+        assert!(disabled.1.callouts.is_empty());
+        assert!(disabled.0.contains("[!CUSTOM] **題**"));
+    }
+
+    #[test]
+    fn rich_callout_projection_keeps_ordinary_quotes_and_html_ownership() {
+        let source = "> ordinary\nlazy follow-up\n\n<div>\n> [!TIP] literal\n</div>\n\n> also ordinary\n";
+        let (preview, map) = project_rich_note_preview(source, "current", false, false, true);
+        assert_eq!(preview, source);
+        assert!(map.callouts.is_empty());
+    }
+
+    #[test]
+    fn rich_callout_projection_preserves_a_callout_lookalike_inside_quoted_code() {
+        let quote = "> ```\n> [!TIP] example\n> body\n> ```\n";
+        let source = format!("{quote}\n> [!NOTE] Actual");
+        let (preview, map) = project_rich_note_preview(&source, "current", false, false, true);
+        assert_eq!(preview, format!("{quote}\n>"));
+        assert_eq!(map.callouts.len(), 1);
+        assert_eq!(map.callouts[0].title.as_ref(), "Actual");
+    }
 
     #[test]
     fn find_projection_preserves_exact_repeated_unicode_after_wiki_and_image_rewrites() {

@@ -33,6 +33,10 @@ Stock renderer-error fallback handles a panic within one egui preview fragment. 
 
 Render and Split allow pointer and keyboard activation when the current Notes settings enable interactive task checkboxes. An eligible activation edits the original three-byte task marker through normal source undo history and keeps the draft’s caret and selection. Checked Save for Enable task lists and Enable interactive checkboxes refreshes open editors. When Task lists is enabled, isolated four-space-indented task lines can use the task preview and keep exact original marker and label ranges. Some lines still keep their ordinary Markdown rendering to preserve surrounding structure or image-as-link behavior. Checked task rows use authored indentation and a 4 px checkbox gap. Find keeps the whole-block fallback when a parsed task paragraph spans multiple authored lines. Stock literal inline text, exact multiline bounds and paired Windows replay remain open.
 
+## Callout cards
+
+Rich Render and Split display a card for a recognized callout whose header belongs to a root quote paragraph. The card uses the literal kind and title and retains the parsed body, including links and images. A title-only callout still renders a card. The preview keeps reference definitions available and keeps quoted fenced code and adjacent prose intact. The persisted Callouts preference controls this projection. Editing the preference live in GPUI Settings, exact Find and Copy treatment for card headers, and paired Windows replay remain open.
+
 The rendered-image context menu uses one width field for live numeric editing and drag resizing. It follows the stock movement threshold, drag direction, Shift fine adjustment and DPI-aware rounding. Successive edits carry the same checked Markdown image range. Paired Windows replay remains open for mouse drag, keyboard editing, Escape and focus return in both editor presentations. [Focused evidence](../VALIDATION_LOG.md#p009-note-editor-rendered-image-width-control)
 
 ## Custom Markdown table form

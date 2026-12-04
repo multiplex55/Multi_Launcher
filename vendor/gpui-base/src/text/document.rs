@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::text::{
-    SelectionFormat,
+    QuoteCardFn, SelectionFormat,
     node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection},
 };
 
@@ -436,6 +436,7 @@ impl ParsedDocument {
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
         heading_control: Option<&SourceHeadingControl>,
+        quote_cards: Option<&QuoteCardFn>,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
@@ -447,6 +448,9 @@ impl ParsedDocument {
                 let heading = if let Some(control) = heading_control
                     && let BlockNode::Heading { span: Some(span), .. } = node
                 { control(span.start, window, cx) } else { None };
+                let quote_card = if let Some(cards) = quote_cards
+                    && let BlockNode::Blockquote { span: Some(span), .. } = node
+                { cards(span.start..span.end) } else { None };
                 node.render_block_with_overlay(
                     NodeRenderOptions {
                         ix,
@@ -458,6 +462,7 @@ impl ParsedDocument {
                     node_cx,
                     overlay.filter(|overlay| overlay.index == ix),
                     heading,
+                    quote_card,
                     window,
                     cx,
                 )

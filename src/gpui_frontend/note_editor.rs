@@ -25,7 +25,7 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
 use note_print::PreviewParent;
-use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, QuoteCard, TextView, TextViewState};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
@@ -1910,8 +1910,8 @@ impl NoteEditor {
             settings.collapsible_sections_enabled && settings.collapsed_sections_persist
                 && matches!(identity, Identity::Existing(_)),
         );
-        let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_tasks(
-            &preview_source, &note.slug, images_as_links, settings.task_lists_enabled,
+        let (initial_preview, preview_source_map) = image_upload::project_rich_note_preview(
+            &preview_source, &note.slug, images_as_links, settings.task_lists_enabled, settings.callouts_enabled,
         );
         let preview_tasks = Arc::new(if settings.task_lists_enabled {
             tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
@@ -2022,13 +2022,30 @@ impl NoteEditor {
             }
         })
     }
+    #[inline(never)]
+    fn preview_quote_cards(&self, text: TextView, ready: bool, cx: &App) -> TextView {
+        if !ready || self.preview_source_map.callouts.is_empty() { return text; }
+        let cards = self.preview_source_map.callouts.clone();
+        let palette = super::appearance::current(cx).palette;
+        let fill = super::appearance::to_hsla(palette.panel_surface);
+        let stroke = super::appearance::to_hsla(palette.control_border);
+        text.quote_cards(move |quote| {
+            let index = cards.binary_search_by_key(&quote.start, |card| card.quote.start).ok()?;
+            let card = &cards[index];
+            (card.quote == quote).then(|| QuoteCard {
+                kind: card.kind.clone(), title: card.title.clone(), fill, stroke,
+            })
+        })
+    }
+
     fn update_projected_preview(&mut self, cx: &mut Context<Self>) {
         self.clear_find_preview(cx);
         let source = self.body.read(cx).value();
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
-        let (projected, map) = image_upload::project_note_preview_with_tasks(
+        let (projected, map) = image_upload::project_rich_note_preview(
             &self.preview_source, &self.note.slug, self.images_as_links, self.settings.task_lists_enabled,
+            self.settings.callouts_enabled,
         );
         self.preview_tasks = Arc::new(if self.settings.task_lists_enabled {
             tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
@@ -3802,6 +3819,7 @@ impl Render for NoteEditor {
                             }
                         });
                     });
+                let text = self.preview_quote_cards(text, render_ready, cx);
                 content = content.child(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))

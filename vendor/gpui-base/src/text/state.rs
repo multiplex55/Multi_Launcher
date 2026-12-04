@@ -25,7 +25,7 @@ use crate::{
     input::{self, SelectAll},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskRowStyleFn, TaskToggleHandler,
+        QuoteCardFn, RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskRowStyleFn, TaskToggleHandler,
         TextViewStyle,
         document::{ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
         format,
@@ -148,6 +148,7 @@ pub struct TextViewState {
     pub(super) link_tooltip_target: Option<((usize, Bounds<gpui::Pixels>), SharedString)>,
     pub(super) task_toggle_handler: Option<TaskToggleHandler>,
     pub(super) task_row_style: Option<Arc<TaskRowStyleFn>>,
+    pub(super) quote_cards: Option<Arc<QuoteCardFn>>,
     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
 
     pub(super) is_selecting: bool,
@@ -263,6 +264,7 @@ impl TextViewState {
             link_tooltip_target: None,
             task_toggle_handler: None,
             task_row_style: None,
+            quote_cards: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -1399,6 +1401,7 @@ impl Render for TextViewState {
                         (self.max_lines.is_none() && *parse == self.committed_revision
                             && *projection == self.projection_revision).then_some(factory.as_ref())
                     }),
+                    self.quote_cards.as_deref(),
                     window,
                     cx,
                 )),

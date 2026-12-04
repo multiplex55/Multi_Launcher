@@ -16,7 +16,7 @@ use gpui::{
 use markdown::mdast;
 
 use crate::{
-    GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex,
+    GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex, v_flex,
     scrollable_mask::horizontal_scroll_area,
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
@@ -3570,6 +3570,32 @@ fn rule_space(body_font_size: Pixels) -> Pixels {
     body_font_size * 1.6
 }
 
+#[inline(never)]
+fn render_quote_card(
+    children: &[BlockNode],
+    card: crate::text::QuoteCard,
+    options: NodeRenderOptions,
+    node_cx: &NodeContext,
+    overlay: Option<&SourceBlockOverlay>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let header = h_flex().flex_wrap().gap(px(4.)).items_start()
+        .child(div().font_weight(FontWeight::BOLD).child(card.kind))
+        .when(!card.title.is_empty(), |header| header.child(div().min_w_0().child(card.title)));
+    let mut body = v_flex().w_full().gap(px(2.)).child(header);
+    if children.iter().any(|child| !child.draws_nothing()) {
+        body = body.child(div().w_full().children(children.iter().enumerate().map(|(index, child)| {
+            let (is_first, prev) = flow_position(children, index);
+            child.render_block(NodeRenderOptions {
+                is_first, prev, ..options.is_last(index + 1 == children.len())
+            }, node_cx, window, cx)
+        })));
+    }
+    decorate_block(body.p(px(8.)).rounded(px(6.)).bg(card.fill).border_1()
+        .border_color(card.stroke).into_any_element(), overlay)
+}
+
 /// The gap below a block: a paragraph gap, unless nothing follows it.
 fn block_gap(options: &NodeRenderOptions, style: &TextViewStyle) -> Rems {
     if options.in_list || options.is_last {
@@ -4234,6 +4260,7 @@ impl BlockNode {
                                         node_cx,
                                         task_overlay,
                                         None,
+                                        None,
                                         window,
                                         cx,
                                     )));
@@ -4641,7 +4668,7 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.render_block_with_overlay(options, node_cx, None, None, window, cx)
+        self.render_block_with_overlay(options, node_cx, None, None, None, window, cx)
     }
 
     pub(super) fn render_block_with_overlay(
@@ -4650,6 +4677,7 @@ impl BlockNode {
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
         heading: Option<(Pixels, AnyElement)>,
+        quote_card: Option<crate::text::QuoteCard>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -4739,7 +4767,11 @@ impl BlockNode {
                     .child(decorate_block(label, overlay))
                     .into_any_element()
             }
-            BlockNode::Blockquote { children, .. } => gapped(
+            BlockNode::Blockquote { children, .. } => {
+                if let Some(card) = quote_card {
+                    return gapped(render_quote_card(children, card, options, node_cx, overlay, window, cx), mb);
+                }
+                gapped(
                 decorate_block(div()
                     .w_full()
                     .text_color(node_cx.style.muted_foreground())
@@ -4772,7 +4804,8 @@ impl BlockNode {
                     })
                     .into_any_element(), overlay),
                 mb,
-            ),
+                )
+            }
             BlockNode::Surface { name, children, .. } => {
                 if children.iter().all(Self::draws_nothing) {
                     // Nothing to hold, as when a stream has only sent the marker.
