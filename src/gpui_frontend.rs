@@ -2038,6 +2038,10 @@ fn query_set_outcome_text(outcome: &CommandOutcome) -> Option<&str> {
     .then_some(query)
 }
 
+fn quick_notes_template_query_outcome() -> CommandOutcome {
+    CommandOutcome::query("note templates".to_owned())
+}
+
 fn classify_installed_search_command(
     command: &Command,
     source: ActivationSource,
@@ -12566,6 +12570,79 @@ impl RootWindow {
         cx.notify();
     }
 
+    fn quick_notes_template_query_source_is_current(
+        &self,
+        source: &quick_notes::NoteTemplatesQueryReveal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        check_view: bool,
+    ) -> bool {
+        let Some(native) = self.native_window else {
+            return false;
+        };
+        self.root_window.is_some_and(|root| {
+            root.window_id() == window.window_handle().window_id()
+        })
+            && native_window_is_valid(native)
+            && (!source.popout && source.source_native == native || source.popout)
+            && source.popout == check_view
+            && source.source_is_current()
+            && Arc::ptr_eq(&source.host_authority, &self.quick_notes_host_authority)
+            && self.quick_notes_host_authority.current(&source.host, source.host.window)
+            && self.search_catalog.note_settings.templates_enabled
+            && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
+            && multi_launcher::settings::provider_search_capability_enabled(
+                self.enabled_capabilities.as_ref(),
+                "notes",
+            )
+            && !self.restart_admission.is_fenced()
+            && !window.has_active_dialog(cx)
+            && self.gesture_query_destination_available(window, cx)
+            && (!check_view || self.quick_notes_view.as_ref().is_some_and(|view| {
+                view.entity_id() == source.view
+                    && view.read(cx).note_templates_query_source_is_current(source, cx)
+            }))
+    }
+
+    fn apply_quick_notes_template_query(
+        &mut self,
+        source: &quick_notes::NoteTemplatesQueryReveal,
+        visible_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(native) = self.native_window else {
+            return false;
+        };
+        if !self.root_visibility.is_current_visible_revision(visible_revision, native)
+            || current_foreground_identity() != Some(native.identity)
+            || !window.is_window_active()
+            || !self.quick_notes_template_query_source_is_current(
+                source,
+                window,
+                cx,
+                source.popout,
+            )
+        {
+            return false;
+        }
+        let Some(operation) = self.restart_admission.admit() else {
+            return false;
+        };
+        if let Err(error) = self.apply_query_set_outcome(
+            quick_notes_template_query_outcome(),
+            operation,
+            window,
+            cx,
+        ) {
+            self.launcher_search_error = Some(error);
+            cx.notify();
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     fn apply_query_set_outcome(
         &mut self,
         outcome: CommandOutcome,
@@ -17797,6 +17874,7 @@ enum RootVisibilityRequest {
     DockNote(note_editor_host::DockReveal),
     DockCalculationPad(calculation_pad_host::DockReveal),
     FocusNote(note_editor_host::FocusReveal),
+    QuickNotesTemplateQuery(quick_notes::NoteTemplatesQueryReveal),
     HideAfterExternalLaunch(u64),
     HideAfterPaste(paste_sequences::runtime::HideRequest),
     HideAfterWindowSwitch(u64, ForegroundIdentity, Arc<str>),
@@ -18324,6 +18402,9 @@ impl RootVisibilityRequest {
                 reveal.visibility_revision,
                 revision,
             ) && !newer_pending,
+            Self::QuickNotesTemplateQuery(reveal) => {
+                reveal.is_current(revision, current_foreground_identity()) && !newer_pending
+            }
             Self::HideAfterPaste(request) => request.edge_current(revision, visible, newer_pending),
             Self::HideAfterExternalLaunch(expected) | Self::HideAfterWindowSwitch(expected, _, _)
                 | Self::HideAfterWindowClose(expected, _, _, _)
@@ -18334,7 +18415,7 @@ impl RootVisibilityRequest {
     }
 
     fn superseded_by_hotkey(&self, take_hotkey: impl FnOnce() -> bool) -> bool {
-        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
+        matches!(self, Self::GestureQuery(_) | Self::GestureToggle(_) | Self::FocusNote(_) | Self::QuickNotesTemplateQuery(_) | Self::HideAfterExternalLaunch(_) | Self::HideAfterPaste(_) | Self::HideAfterWindowSwitch(_, _, _) | Self::HideAfterWindowClose(_, _, _, _) | Self::HideAfterClipboardUndo(_, _, _, _, _, _, _)) && take_hotkey()
     }
 }
 
@@ -18571,6 +18652,12 @@ impl RootVisibility {
         });
         self.queue_visible(request).then_some((signal, accepted_revision))
     }
+    fn request_quick_notes_template_query(
+        &self,
+        reveal: quick_notes::NoteTemplatesQueryReveal,
+    ) -> bool {
+        self.queue_visible(RootVisibilityRequest::QuickNotesTemplateQuery(reveal))
+    }
     fn request_utility_visible(&self, kind: utility_mount::UtilityKind, gesture: hash_dock::Gesture, mount: utility_mount::MountReceipt) -> Option<(Arc<HashWakeSignal>, Arc<AtomicU64>)> {
         let receiver = Arc::new(HashWakeSignal::default());
         let accepted = Arc::new(AtomicU64::new(0));
@@ -18617,6 +18704,15 @@ impl RootVisibility {
             RootVisibilityRequest::DockNote(_) => true,
             RootVisibilityRequest::DockCalculationPad(_) => true,
             RootVisibilityRequest::FocusNote(_) => true,
+            RootVisibilityRequest::QuickNotesTemplateQuery(reveal) => {
+                if !reveal.is_current(
+                    self.request_revision.load(Ordering::Acquire),
+                    current_foreground_identity(),
+                ) {
+                    return None;
+                }
+                true
+            }
             RootVisibilityRequest::HideAfterExternalLaunch(_) => false,
             RootVisibilityRequest::HideAfterPaste(request) => {
                 if !request.foreground_current() { return None; }
@@ -20510,11 +20606,33 @@ pub(crate) fn run_foundation_window(
                         );
                     }
 
-                    let was_visible = if matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::GestureQuery(_) | RootVisibilityRequest::GestureToggle(_))) {
-                        visibility.current_visible_revision(native_window).is_some()
-                    } else { visibility.visible.load(Ordering::Acquire) };
                     let hotkey_for_conditional = requested_visible.as_ref()
                         .is_some_and(|request| request.superseded_by_hotkey(|| turn.take()));
+                    let quick_notes_template_candidate = requested_visible.as_ref().and_then(|request| match request {
+                        RootVisibilityRequest::QuickNotesTemplateQuery(reveal) => Some(reveal.clone()),
+                        _ => None,
+                    });
+                    let quick_notes_template_source_current = quick_notes_template_candidate.as_ref().is_none_or(|reveal| {
+                        reveal.is_current(
+                            visibility.request_revision.load(Ordering::Acquire),
+                            current_foreground_identity(),
+                        ) && update_kit_window_content(
+                            root_window,
+                            &root_view,
+                            &mut *cx,
+                            |root, window, cx| {
+                                root.quick_notes_template_query_source_is_current(
+                                    reveal,
+                                    window,
+                                    cx,
+                                    true,
+                                )
+                            },
+                        ).unwrap_or(false)
+                    });
+                    let was_visible = if !hotkey_for_conditional && matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::DockUtility(_, _) | RootVisibilityRequest::DockNote(_) | RootVisibilityRequest::DockCalculationPad(_) | RootVisibilityRequest::FocusNote(_) | RootVisibilityRequest::QuickNotesTemplateQuery(_) | RootVisibilityRequest::GestureQuery(_) | RootVisibilityRequest::GestureToggle(_))) {
+                        visibility.current_visible_revision(native_window).is_some()
+                    } else { visibility.visible.load(Ordering::Acquire) };
                     let gesture_toggle = matches!(requested_visible.as_ref(), Some(RootVisibilityRequest::GestureToggle(_)));
                     let gesture_request = requested_visible.as_ref().and_then(RootVisibilityRequest::gesture).cloned();
                     let gesture_outcome = gesture_request.as_ref().and_then(|request| request.outcome());
@@ -20626,7 +20744,7 @@ pub(crate) fn run_foundation_window(
                                 && root.utility_dock_focus_available(window, app)
                         }).unwrap_or(false)
                     });
-                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current {
+                    let accepted_visible = if !turn.current() || hotkey_for_conditional || !gesture_current || !switch_query_current || !close_current || !undo_current || !paste_current || !dock_current || !note_dock_current || !calculation_pad_dock_current || !note_focus_current || !utility_destination_current || !quick_notes_template_source_current {
                         None
                     } else {
                         requested_visible.as_ref().and_then(|request| visibility.accept_requested_visible(request))
@@ -20635,6 +20753,10 @@ pub(crate) fn run_foundation_window(
                     dock_note_reveal = accepted_visible.is_some().then_some(dock_note_reveal).flatten();
                     dock_calculation_pad_reveal = accepted_visible.is_some().then_some(dock_calculation_pad_reveal).flatten();
                     focus_note_reveal = accepted_visible.is_some().then_some(focus_note_reveal).flatten();
+                    let quick_notes_template_reveal = accepted_visible
+                        .is_some()
+                        .then_some(quick_notes_template_candidate)
+                        .flatten();
                     let gesture_request = accepted_visible.is_some().then_some(gesture_request).flatten();
                     let switch_hide = accepted_visible.is_some().then_some(switch_hide).flatten();
                     let paste_hide = accepted_visible.is_some().then_some(paste_hide).flatten();
@@ -20660,6 +20782,9 @@ pub(crate) fn run_foundation_window(
                         } else {
                             continue;
                         };
+                    let quick_notes_template_prior_state = quick_notes_template_reveal
+                        .as_ref()
+                        .and_then(|_| gesture_query::prior_window_state(native_window));
                     let (foreground, snippet_origin) = if let Some(request) = &gesture_request {
                         let source = Some(request.source());
                         (source, (gesture_toggle && desired_visible).then(|| capture_snippet_origin(source)).flatten())
@@ -20672,6 +20797,8 @@ pub(crate) fn run_foundation_window(
                             note_editor_host::FocusSource::Popup(source) => Some(source.native.identity),
                             note_editor_host::FocusSource::ClosedHost { expected_foreground, .. } => expected_foreground,
                         }, None)
+                    } else if let Some(reveal) = &quick_notes_template_reveal {
+                        (Some(reveal.source_native.identity), None)
                     } else if let Some((gesture, _, _)) = &dock_reveal {
                         (gesture.foreground_authorized.then_some(gesture.source.identity), None)
                     } else if desired_visible {
@@ -20688,6 +20815,8 @@ pub(crate) fn run_foundation_window(
                     let checked_hotkey_reveal = hotkey_toggle && desired_visible && !was_visible;
                     let checked_gesture_reveal = desired_visible && gesture_request.is_some();
                     let checked_gesture_query = checked_gesture_reveal && !gesture_toggle;
+                    let checked_quick_notes_template_reveal = desired_visible
+                        && quick_notes_template_reveal.is_some();
                     let gesture_still_current = || turn.current() && gesture_request.as_ref().is_none_or(|request| {
                         visibility.is_current(revision, desired_visible) && request.owner.is_current(&request.release) && request.root == native_window
                             && native_window_is_valid(native_window)
@@ -20702,17 +20831,47 @@ pub(crate) fn run_foundation_window(
                             visibility.revert_if_current(revision, desired_visible);
                         }
                     };
+                    let rollback_quick_notes_template = || {
+                        let _ = reconcile_aborted_gesture_show(
+                            &visibility,
+                            revision,
+                            native_window,
+                            was_visible,
+                        );
+                    };
+                    let settle_failed_quick_notes_template = || {
+                        settle_failed_gesture_show(
+                            &visibility,
+                            revision,
+                            native_window,
+                            quick_notes_template_prior_state,
+                            was_visible,
+                        );
+                    };
+                    let quick_notes_template_foreground_current = || {
+                        quick_notes_template_reveal.as_ref().is_none_or(|reveal| {
+                            foreground == Some(reveal.source_native.identity)
+                                && current_foreground_identity()
+                                    == Some(reveal.source_native.identity)
+                                && reveal.source_is_current()
+                        })
+                    };
                     if gesture_request.is_some() && !gesture_still_current() {
                         rollback_gesture();
                         continue;
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
-                    if checked_hotkey_reveal || checked_gesture_reveal {
+                    if checked_quick_notes_template_reveal && turn.pending() {
+                        rollback_quick_notes_template();
+                        continue;
+                    }
+                    if checked_hotkey_reveal || checked_gesture_reveal || checked_quick_notes_template_reveal {
                         if let Some(expected) = foreground.filter(|identity| *identity != native_window.identity) {
                             let worker_visibility = visibility.clone();
                             let worker_turn = turn.clone();
                             let worker_admission = restart_admission_for_hotkey.clone();
                             let worker_gesture = gesture_request.clone();
+                            let worker_quick_notes_reveal = quick_notes_template_reveal.clone();
                             let request = multi_launcher::window_activation::CheckedRootDesktop {
                                 identity: multi_launcher::window_catalog::WindowNativeIdentity {
                                     hwnd: native_window.identity.hwnd,
@@ -20726,6 +20885,11 @@ pub(crate) fn run_foundation_window(
                                         && current_foreground_identity() == Some(expected)
                                         && worker_gesture.as_ref().is_none_or(|request| request.owner.is_current(&request.release))
                                         && worker_gesture.as_ref().is_none_or(|_| !worker_visibility.has_current_established_request())
+                                        && worker_quick_notes_reveal.as_ref().is_none_or(|reveal| {
+                                            foreground == Some(reveal.source_native.identity)
+                                                && expected == reveal.source_native.identity
+                                                && reveal.source_is_current()
+                                        })
                                 }),
                             };
                             let result = cx.background_executor().spawn(async move {
@@ -20734,7 +20898,18 @@ pub(crate) fn run_foundation_window(
                             if let Err(error) = result {
                                 // Keep the pending-edge observation and rollback ordered against
                                 // listener publication. A second press remains queued for its own toggle.
-                                let reverted = if checked_gesture_reveal { reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible) } else { turn.rollback(&visibility, revision) };
+                                let reverted = if checked_gesture_reveal {
+                                    reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible)
+                                } else if checked_quick_notes_template_reveal {
+                                    reconcile_aborted_gesture_show(
+                                        &visibility,
+                                        revision,
+                                        native_window,
+                                        was_visible,
+                                    )
+                                } else {
+                                    turn.rollback(&visibility, revision)
+                                };
                                 if reverted && gesture_request.as_ref().is_none_or(|request| request.owner.is_current(&request.release)) {
                                     let _ = root_view.update(&mut *cx, |root, cx| {
                                         root.launcher_search_error = Some(format!("Could not show launcher on the current desktop: {error}"));
@@ -20746,6 +20921,29 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
+                    if checked_quick_notes_template_reveal && turn.pending() {
+                        rollback_quick_notes_template();
+                        continue;
+                    }
+                    if checked_quick_notes_template_reveal
+                        && (!quick_notes_template_foreground_current()
+                            || !update_kit_window_content(
+                                root_window,
+                                &root_view,
+                                &mut *cx,
+                                |root, window, cx| quick_notes_template_reveal.as_ref().is_some_and(|reveal| {
+                                    root.quick_notes_template_query_source_is_current(
+                                        reveal,
+                                        window,
+                                        cx,
+                                        true,
+                                    )
+                                }),
+                            ).unwrap_or(false))
+                    {
+                        rollback_quick_notes_template();
+                        continue;
+                    }
                     if checked_gesture_reveal && !gesture_still_current() { let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue; }
                     if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
@@ -20757,6 +20955,8 @@ pub(crate) fn run_foundation_window(
                                 && (!checked_hotkey_reveal || (!turn.pending()
                                     && foreground.is_none_or(|expected| current_foreground_identity() == Some(expected)
                                         && native_window_is_valid(NativeWindow { identity: expected }))))
+                                && (!checked_quick_notes_template_reveal
+                                    || quick_notes_template_foreground_current())
                                 && gesture_still_current()
                         }) {
                             tracing::warn!(%error, "could not apply saved launcher placement");
@@ -20770,13 +20970,43 @@ pub(crate) fn run_foundation_window(
                             && !restart_admission_for_hotkey.is_fenced() && native_window_is_valid(native_window)
                             && foreground.is_none_or(|expected| current_foreground_identity() == Some(expected)
                                 && native_window_is_valid(NativeWindow { identity: expected }))
+                    )) && (!checked_quick_notes_template_reveal || (
+                        reveal_edge_is_current(visibility.is_current(revision, true), turn.pending())
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && native_window_is_valid(native_window)
+                            && quick_notes_template_foreground_current()
                     ));
                     if !reveal_current() {
-                        if gesture_request.is_some() { rollback_gesture(); } else { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() {
+                            rollback_gesture();
+                        } else if checked_quick_notes_template_reveal {
+                            rollback_quick_notes_template();
+                        } else {
+                            turn.rollback(&visibility, revision);
+                        }
                         continue;
                     }
                     if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
+                    }
+                    if checked_quick_notes_template_reveal
+                        && (!quick_notes_template_foreground_current()
+                            || !update_kit_window_content(
+                                root_window,
+                                &root_view,
+                                &mut *cx,
+                                |root, window, cx| quick_notes_template_reveal.as_ref().is_some_and(|reveal| {
+                                    root.quick_notes_template_query_source_is_current(
+                                        reveal,
+                                        window,
+                                        cx,
+                                        true,
+                                    )
+                                }),
+                            ).unwrap_or(false))
+                    {
+                        rollback_quick_notes_template();
+                        continue;
                     }
                     let switch_hide_accepted = switch_hide.is_some();
                     let guarded_hide = switch_hide_accepted || close_hide.is_some() || undo_hide.is_some() || paste_hide.is_some();
@@ -21241,16 +21471,47 @@ pub(crate) fn run_foundation_window(
                         }
                     }
                     if !reveal_current() {
-                        if gesture_request.is_some() { rollback_gesture(); } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) { turn.rollback(&visibility, revision); }
+                        if gesture_request.is_some() {
+                            rollback_gesture();
+                        } else if checked_quick_notes_template_reveal {
+                            rollback_quick_notes_template();
+                        } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) {
+                            turn.rollback(&visibility, revision);
+                        }
                         continue;
                     }
                     if checked_gesture_query && !update_kit_window_content(root_window, &root_view, &mut *cx, |root, window, cx| root.gesture_query_destination_available(window, cx)).unwrap_or(false) {
                         let _ = reconcile_aborted_gesture_show(&visibility, revision, native_window, was_visible); continue;
                     }
+                    if checked_quick_notes_template_reveal
+                        && (!quick_notes_template_foreground_current()
+                            || !update_kit_window_content(
+                                root_window,
+                                &root_view,
+                                &mut *cx,
+                                |root, window, cx| quick_notes_template_reveal.as_ref().is_some_and(|reveal| {
+                                    root.quick_notes_template_query_source_is_current(
+                                        reveal,
+                                        window,
+                                        cx,
+                                        true,
+                                    )
+                                }),
+                            ).unwrap_or(false))
+                    {
+                        rollback_quick_notes_template();
+                        continue;
+                    }
                     if checked_hotkey_reveal && turn.pending() { continue; }
+                    if checked_quick_notes_template_reveal && turn.pending() {
+                        rollback_quick_notes_template();
+                        continue;
+                    }
                     if let Err(error) = set_native_window_visible(native_window, desired_visible) {
                         if checked_gesture_reveal {
                             settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible);
+                        } else if checked_quick_notes_template_reveal {
+                            settle_failed_quick_notes_template();
                         } else if checked_hotkey_reveal {
                             turn.rollback(&visibility, revision);
                         } else if paste_hide.as_ref().is_none_or(|request| request.was_visible) {
@@ -21283,9 +21544,16 @@ pub(crate) fn run_foundation_window(
                     }
                     if !turn.current() {
                         if checked_gesture_reveal { settle_failed_gesture_show(&visibility, revision, native_window, gesture_prior_state, was_visible); }
+                        if checked_quick_notes_template_reveal {
+                            settle_failed_quick_notes_template();
+                        }
                         continue;
                     }
                     if checked_hotkey_reveal && turn.pending() { continue; }
+                    if checked_quick_notes_template_reveal && turn.pending() {
+                        settle_failed_quick_notes_template();
+                        continue;
+                    }
                     if desired_visible && !checked_gesture_reveal && !(was_visible && (dock_reveal.as_ref().is_some_and(|(_, _, mount)| mount.is_some()) || dock_note_reveal.is_some())) {
                         return_target = foreground
                             .filter(|captured| Some(*captured) == foreground_before_transition)
@@ -21619,8 +21887,11 @@ pub(crate) fn run_foundation_window(
                         let expected_foreground = foreground_after_transition;
                         let visibility = visibility.clone();
                         let activation_turn = turn.clone();
-                        let guard_activation_pending = checked_hotkey_reveal || (gesture_toggle && gesture_request.is_some());
+                        let guard_activation_pending = checked_hotkey_reveal
+                            || (gesture_toggle && gesture_request.is_some())
+                            || quick_notes_template_reveal.is_some();
                         let gesture_return = gesture_request.as_ref().filter(|_| gesture_toggle && !desired_visible).cloned();
+                        let quick_notes_template_reveal = quick_notes_template_reveal.clone();
                         let restart_admission = restart_admission_for_hotkey.clone();
                         root_activation_accepted = cx.background_executor()
                             .spawn(async move {
@@ -21638,10 +21909,45 @@ pub(crate) fn run_foundation_window(
                                             && !visibility.has_current_established_request()
                                             && native_window_is_valid(request.root)
                                             && native_window_is_valid(NativeWindow { identity: request.source() })
-                                    }),
+                                    })
+                                        && quick_notes_template_reveal.as_ref().is_none_or(|reveal| {
+                                            reveal.source_is_current()
+                                        }),
                                 )
                             })
                             .await;
+                    }
+                    if checked_quick_notes_template_reveal && !root_activation_accepted {
+                        settle_failed_quick_notes_template();
+                    }
+                    if let Some(RootVisibilityRequest::QuickNotesTemplateQuery(reveal)) = requested_visible.take() {
+                        let current = desired_visible
+                            && root_activation_accepted
+                            && show_request_is_current
+                            && foreground_before_transition == Some(reveal.source_native.identity)
+                            && turn.current()
+                            && !turn.pending()
+                            && visibility.is_current_visible_revision(revision, native_window)
+                            && !visibility.has_current_established_request()
+                            && current_foreground_identity() == Some(native_window.identity)
+                            && !restart_admission_for_hotkey.is_fenced()
+                            && reveal.source_is_current();
+                        let delivered = current && update_kit_window_content(
+                                root_window,
+                                &root_view,
+                                &mut *cx,
+                                |root, window, app| {
+                                    root.apply_quick_notes_template_query(
+                                        &reveal,
+                                        revision,
+                                        window,
+                                        app,
+                                    )
+                                },
+                            ).unwrap_or(false);
+                        if !delivered {
+                            settle_failed_quick_notes_template();
+                        }
                     }
                     if desired_visible && turn.current() && !turn.pending() && visibility.is_current(revision, true) {
                         if root_activation_accepted && show_request_is_current && !was_visible
@@ -23836,6 +24142,17 @@ mod tests {
             action: action.into(),
             args: args.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn quick_notes_template_query_keeps_stock_show_restore_and_focus_semantics() {
+        let outcome = super::quick_notes_template_query_outcome();
+
+        assert_eq!(query_set_outcome_text(&outcome), Some("note templates"));
+        assert_eq!(outcome.visibility, super::VisibilityPolicy::Show);
+        assert!(outcome.restore);
+        assert!(outcome.focus);
+        assert!(outcome.move_cursor_end);
     }
 
     #[test]

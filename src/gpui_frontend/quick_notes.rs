@@ -118,15 +118,72 @@ pub(super) struct BrowseNoteReceipt {
 }
 
 #[derive(Clone)]
+pub(super) struct NoteTemplatesQueryReveal {
+    pub(super) view: EntityId,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) host: quick_notes_host::HostReceipt,
+    pub(super) host_authority: Arc<quick_notes_host::HostAuthority>,
+    pub(super) source_native: NativeWindow,
+    pub(super) source_visibility_revision: u64,
+    pub(super) version: u64,
+    pub(super) filter: String,
+    pub(super) note: Note,
+    pub(super) popout: bool,
+    pub(super) projection_generation: Arc<AtomicU64>,
+    pub(super) issued_projection_generation: u64,
+}
+
+impl NoteTemplatesQueryReveal {
+    pub(super) fn source_is_current(&self) -> bool {
+        self.mount.is_current()
+            && self.host.mount.matches(&self.mount)
+            && self.host_authority.current(&self.host, self.host.window)
+            && native_window_is_valid(self.source_native)
+            && note::note_version() == self.version
+            && self.projection_generation.load(Ordering::Acquire)
+                == self.issued_projection_generation
+    }
+
+    pub(super) fn is_current(
+        &self,
+        revision: u64,
+        foreground: Option<ForegroundIdentity>,
+    ) -> bool {
+        self.source_visibility_revision == revision
+            && foreground == Some(self.source_native.identity)
+            && self.source_is_current()
+    }
+}
+
+#[derive(Clone)]
 enum BrowseNoteAction {
     Open,
     Edit,
     OpenExternally,
     CopyLink,
     CopySlug,
+    ManageAliases,
+    CreateNoteFromTemplate,
     WrapLinks,
     Remove,
     LinkTodo(TodoEntry),
+}
+
+fn browse_menu_optional_actions(
+    aliases_enabled: bool,
+    templates_enabled: bool,
+) -> Vec<(&'static str, BrowseNoteAction)> {
+    let mut actions = Vec::with_capacity(2);
+    if aliases_enabled {
+        actions.push(("Manage aliases", BrowseNoteAction::ManageAliases));
+    }
+    if templates_enabled {
+        actions.push((
+            "Create note from template",
+            BrowseNoteAction::CreateNoteFromTemplate,
+        ));
+    }
+    actions
 }
 
 struct QuickNotesMenu {
@@ -1546,6 +1603,30 @@ impl QuickNotesView {
             )
     }
 
+    pub(super) fn note_templates_query_source_is_current(
+        &self,
+        source: &NoteTemplatesQueryReveal,
+        cx: &App,
+    ) -> bool {
+        self.popout == source.popout
+            && self.native == Some(source.source_native)
+            && self.mount.matches(&source.mount)
+            && self.host_receipt.as_ref().is_some_and(|host| host.matches(&source.host))
+            && Arc::ptr_eq(&self.host_authority, &source.host_authority)
+            && self.host_authority.current(&source.host, source.host.window)
+            && Arc::ptr_eq(&self.projection_generation, &source.projection_generation)
+            && self.projection_generation.load(Ordering::Acquire)
+                == source.issued_projection_generation
+            && source.source_is_current()
+            && self.open_receipt_current(
+                &source.mount,
+                source.version,
+                &source.filter,
+                &source.note,
+                cx,
+            )
+    }
+
     pub(super) fn begin_native_note_open_receipt(
         &mut self,
         note: Note,
@@ -1895,6 +1976,15 @@ impl QuickNotesView {
         {
             return;
         }
+        if matches!(action, BrowseNoteAction::ManageAliases) && !self.note_settings.aliases_enabled {
+            return;
+        }
+        if matches!(action, BrowseNoteAction::CreateNoteFromTemplate) {
+            if self.note_settings.templates_enabled {
+                self.open_note_templates_query(receipt, window, cx);
+            }
+            return;
+        }
         if matches!(action, BrowseNoteAction::Remove) {
             let root = self.root.clone();
             let view = cx.weak_entity();
@@ -1917,7 +2007,7 @@ impl QuickNotesView {
                 self.begin_edit(Some(note), window, cx);
                 return;
             }
-            BrowseNoteAction::Open => {}
+            BrowseNoteAction::Open | BrowseNoteAction::ManageAliases => {}
             _ => {
                 self.run_browse_note_effect(note, version, action, window, cx);
                 return;
@@ -1950,6 +2040,58 @@ impl QuickNotesView {
         }
     }
 
+    fn open_note_templates_query(
+        &mut self,
+        receipt: BrowseNoteReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(native), Some(host)) = (self.native, self.host_receipt.clone()) else {
+            return;
+        };
+        let source = NoteTemplatesQueryReveal {
+            view: cx.entity_id(),
+            mount: receipt.mount,
+            host,
+            host_authority: Arc::clone(&self.host_authority),
+            source_native: native,
+            source_visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            version: receipt.version,
+            filter: receipt.filter,
+            note: receipt.note,
+            popout: self.popout,
+            projection_generation: Arc::clone(&self.projection_generation),
+            issued_projection_generation: self.projection_generation.load(Ordering::Acquire),
+        };
+        if self.popout {
+            if !self.visibility.request_quick_notes_template_query(source) {
+                self.message = Some("The Quick Notes host changed before Note Templates could open.".into());
+                cx.notify();
+            }
+            return;
+        }
+
+        let result = self.root.update(cx, |root, cx| {
+            root.apply_quick_notes_template_query(
+                &source,
+                source.source_visibility_revision,
+                window,
+                cx,
+            )
+        });
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                self.message = Some("The Quick Notes host changed before Note Templates could open.".into());
+                cx.notify();
+            }
+            Err(error) => {
+                self.message = Some(format!("Could not open Note Templates: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
     fn run_browse_note_effect(
         &mut self,
         note: Note,
@@ -1967,7 +2109,8 @@ impl QuickNotesView {
             BrowseNoteAction::CopyLink => Some(format!("[[{}]]", note.slug)),
             BrowseNoteAction::CopySlug => Some(note.slug.clone()),
             BrowseNoteAction::OpenExternally | BrowseNoteAction::WrapLinks | BrowseNoteAction::LinkTodo(_) => None,
-            BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::Remove => return,
+            BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::ManageAliases
+                | BrowseNoteAction::CreateNoteFromTemplate | BrowseNoteAction::Remove => return,
         };
         let wrap_links = matches!(action, BrowseNoteAction::WrapLinks);
         if wrap_links {
@@ -2159,6 +2302,8 @@ impl QuickNotesView {
         let clicked = selected.clone();
         let menu_focus_context = return_focus.clone();
         let todos = load_todos_or_last_good(TODO_FILE).into_iter().take(8);
+        let aliases_enabled = self.note_settings.aliases_enabled;
+        let templates_enabled = self.note_settings.templates_enabled;
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let item = move |label: SharedString, action: BrowseNoteAction| {
                 let clicked = clicked.clone();
@@ -2168,13 +2313,16 @@ impl QuickNotesView {
             };
             let todo_item = item.clone();
             let remove = item("Remove Note".into(), BrowseNoteAction::Remove);
-            let menu = menu.action_context(menu_focus_context)
+            let mut menu = menu.action_context(menu_focus_context)
                 .item(item("Open".into(), BrowseNoteAction::Open))
                 .item(item("Edit".into(), BrowseNoteAction::Edit))
                 .item(item("Open externally".into(), BrowseNoteAction::OpenExternally))
                 .item(item("Copy link".into(), BrowseNoteAction::CopyLink))
-                .item(item("Copy slug".into(), BrowseNoteAction::CopySlug))
-                .submenu("Meta", window, cx, move |menu, _, _| {
+                .item(item("Copy slug".into(), BrowseNoteAction::CopySlug));
+            for (label, action) in browse_menu_optional_actions(aliases_enabled, templates_enabled) {
+                menu = menu.item(item(label.into(), action));
+            }
+            let menu = menu.submenu("Meta", window, cx, move |menu, _, _| {
                     menu.item(item("Wrap links in note".into(), BrowseNoteAction::WrapLinks))
                 })
                 .item(remove)
@@ -3324,10 +3472,28 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_provider, draft_blocks, notes_owner_needed, notes_wake_reprojects,
-        row_receipt_current, stage_list_scroll,
+        browse_menu_optional_actions, current_provider, draft_blocks, notes_owner_needed,
+        notes_wake_reprojects, row_receipt_current, stage_list_scroll,
     };
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn browse_menu_optional_actions_follow_stock_enablement_and_order() {
+        let labels = |aliases_enabled, templates_enabled| {
+            browse_menu_optional_actions(aliases_enabled, templates_enabled)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(labels(false, false), Vec::<&str>::new());
+        assert_eq!(labels(true, false), ["Manage aliases"]);
+        assert_eq!(labels(false, true), ["Create note from template"]);
+        assert_eq!(
+            labels(true, true),
+            ["Manage aliases", "Create note from template"]
+        );
+    }
 
     #[test]
     fn staged_list_scroll_does_not_share_prepaint_clamping_with_source() {

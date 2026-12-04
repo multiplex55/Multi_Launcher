@@ -1997,3 +1997,7 @@ The final grouped locked fast-dev launcher Nextest run `489f5df6-c669-4a68-a487-
 ### GPUI Markdown Studio preview work coalescing
 
 Focused locked fast-dev launcher Nextest run `b1955d17-bb21-4e33-8a2c-9552586d1155` passed all 20 Markdown and Diagram Studio tests after a 23.32s build. Two cases verify that one worker holds the lane while later requests collapse to the latest draft and base directory, stale completions cannot install, and a closed queue cannot restart. Markdown text still updates immediately and retires the old images and fence actions. Native preview and input responsiveness replay remain open.
+
+### P0.09 Quick Notes Browse aliases and template chooser
+
+Locked fast-dev launcher Nextest run `43cf193b-7c01-49d7-b36f-8aa676e18fcb` passed all 15 selected tests. The new cases cover stock menu order, each feature gate and the template Search outcome's show, restore and focus behavior. The remaining cases cover Quick Notes row, projection and host receipts. Source review checked visibility acceptance, the original foreground window, hotkey supersession and recovery of prior root presentation. Matched Windows interaction replay remains open.

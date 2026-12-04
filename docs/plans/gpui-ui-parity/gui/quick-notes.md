@@ -30,3 +30,5 @@ Browse now implements right-click **Open** and **Edit** on the exact row. See th
 Browse now includes **Open externally**, **Copy link**, and **Copy slug** in stock order. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-browse-external-open-and-copy-actions)
 
 **Remove Note** now uses the shared reviewed removal flow. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-browse-remove-note)
+
+**Manage aliases** and **Create note from template** follow Copy slug and precede Meta. Each follows its own Notes setting. Manage aliases opens the exact row's Note Editor through the same checked route as Open. Create note from template opens the stock `note templates` chooser in launcher Search. The popped-out path keeps Quick Notes mounted and checks its original foreground window, row, projection, and host before handing off. Paired Windows replay remains open for the attached and popped-out routes, including a foreground change while the launcher reveal is pending.
