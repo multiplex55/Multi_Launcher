@@ -21,6 +21,7 @@ pub(super) struct Sections {
     collapsed: HashSet<String>,
     revision: u64,
     preview_receipt: Option<Receipt>,
+    applied_mask: Option<AppliedMask>,
     reported_persistence_error: bool,
 }
 
@@ -29,6 +30,33 @@ struct HeadingControl {
     label: String,
     collapsed: bool,
     indent: Pixels,
+}
+
+struct FoldTarget {
+    body: Range<usize>,
+    projected_body: Range<usize>,
+    projected_heading: Range<usize>,
+}
+
+struct AppliedMask {
+    receipt: Receipt,
+    targets: Vec<FoldTarget>,
+}
+
+impl AppliedMask {
+    fn from_projection(receipt: Receipt, targets: Vec<FoldTarget>, applied: bool) -> Option<Self> {
+        (applied && !targets.is_empty()).then_some(Self { receipt, targets })
+    }
+
+    fn heading_for_match(&self, current: Receipt, range: &Range<usize>) -> Option<Range<usize>> {
+        if self.receipt != current || !current.enabled || range.is_empty() { return None; }
+        // Section ranges are in heading order and are disjoint or nested. A
+        // hidden containing heading would itself be inside an earlier fold
+        // that also covers the match, so the first one is the visible ancestor.
+        self.targets.iter().find(|target| {
+            target.body.start <= range.start && range.end <= target.body.end
+        }).map(|target| target.projected_heading.clone())
+    }
 }
 
 impl Sections {
@@ -45,6 +73,7 @@ impl Sections {
             collapsed,
             revision: 0,
             preview_receipt: None,
+            applied_mask: None,
             reported_persistence_error: warning.is_some(),
         }, warning)
     }
@@ -89,10 +118,11 @@ impl Sections {
         source: &str,
         map: &image_upload::PreviewSourceMap,
         snapshot: &gpui_kit::base::text::RenderedText,
-    ) -> (BTreeMap<usize, HeadingControl>, Vec<Range<usize>>) {
+    ) -> (BTreeMap<usize, HeadingControl>, Vec<FoldTarget>) {
         let headings: Vec<_> = snapshot.source_root_heading_ranges().collect();
         let mut controls = BTreeMap::new();
         let mut hidden = Vec::new();
+        let cap = preview_source(source).len();
         for section in &self.entries {
             let Some(projected) = map.project_section_range(source, section.heading.byte_range.clone()) else { continue; };
             let first = headings.partition_point(|heading| heading.start < projected.start);
@@ -100,7 +130,11 @@ impl Sections {
             let key = collapsed_section_key(&note.slug, section);
             let is_collapsed = self.collapsed.contains(&key);
             if is_collapsed && let Some(body) = map.project_section_range(source, section.body_byte_range.clone()) {
-                hidden.push(body);
+                hidden.push(FoldTarget {
+                    body: section.body_byte_range.start..section.body_byte_range.end.min(cap),
+                    projected_body: body,
+                    projected_heading: heading.clone(),
+                });
             }
             let action = if is_collapsed { "Expand" } else { "Collapse" };
             controls.insert(heading.start, HeadingControl {
@@ -115,6 +149,12 @@ impl Sections {
 }
 
 impl NoteEditor {
+    pub(super) fn section_projection_revision(&self) -> u64 { self.sections.revision }
+
+    pub(super) fn collapsed_heading_for_match(&self, range: &Range<usize>, cx: &App) -> Option<Range<usize>> {
+        self.sections.applied_mask.as_ref()?.heading_for_match(self.section_preview_receipt(cx), range)
+    }
+
     fn section_preview_receipt(&self, cx: &App) -> Receipt {
         Receipt {
             revision: self.sections.revision,
@@ -136,11 +176,12 @@ impl NoteEditor {
         let mount = self.mount.clone();
         let host = self.host.window_id();
         self.sections.preview_receipt = Some(receipt);
-        let changed = self.preview.update(cx, |preview, cx| {
-            if preview.set_hidden_source_blocks(&initial, hidden, cx).is_err() {
+        let (changed, applied) = self.preview.update(cx, |preview, cx| {
+            let bodies = hidden.iter().map(|target| target.projected_body.clone());
+            if preview.set_hidden_source_blocks(&initial, bodies, cx).is_err() {
                 let _ = preview.set_hidden_source_blocks(&initial, [], cx);
                 preview.clear_source_heading_controls(cx);
-                return preview.rendered_text() != initial;
+                return (preview.rendered_text() != initial, false);
             }
             let visible = preview.rendered_text();
             if controls.is_empty() {
@@ -172,8 +213,9 @@ impl NoteEditor {
                     Some((control.indent, button.into_any_element()))
                 }, cx);
             }
-            visible != initial
+            (visible != initial, true)
         });
+        self.sections.applied_mask = AppliedMask::from_projection(receipt, hidden, applied);
         if changed {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
             if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
@@ -227,7 +269,7 @@ impl NoteEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, Sections, collapsed_section_key};
+    use super::{AppliedMask, FoldTarget, Note, Receipt, Sections, collapsed_section_key};
     use multi_launcher::note_ui_state;
     use std::{collections::HashSet, path::PathBuf};
 
@@ -278,5 +320,27 @@ mod tests {
         let saved = note_ui_state::load(&path).unwrap();
         assert_eq!(saved.collapsed_sections_for("project"), sections.collapsed);
         assert!(saved.collapsed_sections_for("draft").is_empty());
+    }
+
+    #[test]
+    fn collapsed_find_locates_outer_visible_ancestor_and_rejects_unapplied_ranges() {
+        let current = Receipt { revision: 1, presentation: 2, parse: 3, enabled: true };
+        let outer = || FoldTarget {
+            body: 9..40, projected_body: 10..43, projected_heading: 0..8,
+        };
+        let inner = || FoldTarget {
+            body: 22..40, projected_body: 25..43, projected_heading: 12..23,
+        };
+        assert!(AppliedMask::from_projection(current, vec![outer()], false).is_none());
+        assert!(AppliedMask::from_projection(current, vec![], true).is_none());
+        let both = AppliedMask::from_projection(current, vec![outer(), inner()], true).unwrap();
+        assert_eq!(both.heading_for_match(current, &(25..29)), Some(0..8));
+        assert_eq!(both.heading_for_match(current, &(39..42)), None);
+        assert_eq!(both.heading_for_match(Receipt { revision: 2, ..current }, &(25..29)), None);
+        assert_eq!(both.heading_for_match(Receipt { parse: 4, ..current }, &(25..29)), None);
+        assert_eq!(both.heading_for_match(Receipt { presentation: 5, ..current }, &(25..29)), None);
+        let inner = AppliedMask::from_projection(current, vec![inner()], true).unwrap();
+        assert_eq!(inner.heading_for_match(current, &(25..29)), Some(12..23));
+        assert_eq!(inner.heading_for_match(current, &(15..20)), None);
     }
 }

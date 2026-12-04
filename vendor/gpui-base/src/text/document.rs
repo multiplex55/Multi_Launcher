@@ -57,14 +57,14 @@ pub(super) type SourceHeadingControl = dyn Fn(usize, &mut Window, &mut App) -> O
 pub(super) struct SourceBlockOverlay {
     pub(super) parse_revision: usize,
     pub(super) index: usize,
-    pub(super) fill: Hsla,
-    pub(super) stroke: Hsla,
+    pub(super) colors: Option<(Hsla, Hsla)>,
     pub(super) on_locate: Rc<RefCell<Option<BlockLocated>>>,
 }
 
 pub(super) fn decorate_block(block: AnyElement, overlay: Option<&SourceBlockOverlay>) -> AnyElement {
     let Some(overlay) = overlay else { return block; };
-    let (fill, stroke) = (overlay.fill, overlay.stroke);
+    let colors = overlay.colors;
+    if colors.is_none() && overlay.on_locate.borrow().is_none() { return block; }
     let on_locate = overlay.on_locate.clone();
     div()
         .relative()
@@ -76,14 +76,16 @@ pub(super) fn decorate_block(block: AnyElement, overlay: Option<&SourceBlockOver
                 if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
                     return;
                 }
-                window.paint_quad(PaintQuad {
-                    bounds,
-                    border_widths: Edges::all(px(2.)),
-                    border_color: stroke,
-                    background: fill.into(),
-                    corner_radii: Corners::all(px(3.)),
-                    border_style: Default::default(),
-                });
+                if let Some((fill, stroke)) = colors {
+                    window.paint_quad(PaintQuad {
+                        bounds,
+                        border_widths: Edges::all(px(2.)),
+                        border_color: stroke,
+                        background: fill.into(),
+                        corner_radii: Corners::all(px(3.)),
+                        border_style: Default::default(),
+                    });
+                }
                 let on_locate = on_locate.borrow_mut().take();
                 if let Some(on_locate) = on_locate {
                     on_locate(bounds, window, cx);

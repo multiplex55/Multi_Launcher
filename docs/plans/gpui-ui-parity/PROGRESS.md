@@ -2,7 +2,7 @@
 
 ## Current resume point
 
-The G12 Note Editor now renders and persists collapsible headings through the checked Kit projection. Continue with Find’s collapsed-section notice, one-shot heading centering and exact Reveal in Edit. The live Settings controls, stock literal heading treatment and paired Windows interaction replay remain open. [Collapsible headings](gui/note-editor.md#collapsible-headings) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+The G12 Note Editor renders and persists collapsible headings through the checked Kit projection. Find’s collapsed-section notice, one-shot heading centering and exact Reveal in Edit use the applied fold state. Continue with checked interactive task markers before matching the stock task row and its Find bounds. Live fold Settings controls, stock literal heading text, callout segments and paired Windows interaction replay remain open. [Note Editor](gui/note-editor.md#find-in-render-and-split) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
 
 The Kit now supports hiding complete blocks from an already parsed Markdown preview. The focused layout and Copy cases and the launcher check passed. Continue with the Note Editor heading controls and per-note fold persistence, then the fold-aware Find behavior. [Kit evidence](VALIDATION_LOG.md#p009-kit-support-for-collapsible-markdown-sections) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
 

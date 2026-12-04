@@ -23,6 +23,7 @@ pub(super) struct PreviewFindReceipt {
     presentation: u64,
     revision: u64,
     parse_revision: usize,
+    fold_revision: u64,
     content: u64,
     query: u64,
     navigation: u64,
@@ -30,13 +31,22 @@ pub(super) struct PreviewFindReceipt {
 
 enum PreviewMatch {
     Visible(PreviewFindReceipt),
+    Collapsed(PreviewFindReceipt),
     SourceOnly(PreviewFindReceipt),
     Missing(PreviewFindReceipt),
 }
 
 impl PreviewMatch {
     fn receipt(&self) -> &PreviewFindReceipt {
-        match self { Self::Visible(receipt) | Self::SourceOnly(receipt) | Self::Missing(receipt) => receipt }
+        match self { Self::Visible(receipt) | Self::Collapsed(receipt) | Self::SourceOnly(receipt) | Self::Missing(receipt) => receipt }
+    }
+
+    fn reveal_in_edit_notice(&self) -> Option<&'static str> {
+        match self {
+            Self::Collapsed(_) => Some("Match is in a collapsed section."),
+            Self::SourceOnly(_) => Some("Source match is not displayed in Preview."),
+            Self::Visible(_) | Self::Missing(_) => None,
+        }
     }
 }
 fn receipt_current(open: bool, issued: &Receipt, current: &Receipt) -> bool { open && issued == current }
@@ -170,6 +180,7 @@ impl NoteEditor {
             presentation: self.presentation_epoch,
             revision: self.link_revision.load(Ordering::Acquire),
             parse_revision: self.preview.read(cx).committed_parse_revision(),
+            fold_revision: self.section_projection_revision(),
             content: self.find.model.content_revision(),
             query: self.find.model.query_revision(),
             navigation: self.find.model.navigation_revision(),
@@ -179,7 +190,7 @@ impl NoteEditor {
     pub(super) fn preview_find_reveal_receipt(&self) -> Option<PreviewFindReceipt> {
         match self.find.preview_match.as_ref()? {
             PreviewMatch::Visible(receipt) => Some(receipt.clone()),
-            PreviewMatch::SourceOnly(_) | PreviewMatch::Missing(_) => None,
+            PreviewMatch::Collapsed(_) | PreviewMatch::SourceOnly(_) | PreviewMatch::Missing(_) => None,
         }
     }
 
@@ -204,7 +215,7 @@ impl NoteEditor {
     }
 
     pub(super) fn clear_find_preview(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.find.preview_match.take(), Some(PreviewMatch::Visible(_))) {
+        if matches!(self.find.preview_match.take(), Some(PreviewMatch::Visible(_) | PreviewMatch::Collapsed(_))) {
             self.preview.update(cx, |preview, cx| {
                 preview.cancel_range_reveal();
                 preview.clear_range_highlights(cx);
@@ -236,23 +247,31 @@ impl NoteEditor {
         };
         let rendered = self.preview.read(cx).rendered_text();
         if rendered.source() != self.preview_projection.as_ref() { return; }
-        let ranges = visible_match_ranges(&source, found, &self.preview_projection, &rendered, &self.preview_source_map);
-        if let Some((projected, range)) = ranges {
+        let owner = cx.entity().downgrade();
+        let receipt = key.clone();
+        let mount = self.mount.clone();
+        let on_locate = move |bounds, window: &mut Window, app: &mut App| {
+            window.defer(app, move |window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if mount.is_current() && mount.matches(&view.mount) {
+                        view.preview_find_center(&receipt, bounds, window, cx);
+                    }
+                });
+            });
+        };
+        if let Some(heading) = self.collapsed_heading_for_match(&found, cx) {
+            self.preview.update(cx, |preview, cx| {
+                let _ = preview.locate_source_block(heading, on_locate, cx);
+            });
+            self.find.preview_match = Some(PreviewMatch::Collapsed(key));
+        } else if let Some((projected, range)) = visible_match_ranges(&source, found, &self.preview_projection, &rendered, &self.preview_source_map) {
             let palette = super::super::appearance::current(cx).palette;
             let background = super::super::appearance::to_hsla(palette.selection_fill);
             let mut fill = background;
             fill.a *= 0.15;
             let stroke = super::super::appearance::to_hsla(palette.selection_border);
-            let owner = cx.entity().downgrade();
-            let receipt = key.clone();
             self.preview.update(cx, |preview, cx| {
-                if !preview.set_source_block_overlay(projected, fill, stroke, move |bounds, window, app| {
-                    window.defer(app, move |window, app| {
-                        let _ = owner.update(app, |view, cx| {
-                            view.preview_find_center(&receipt, bounds, window, cx);
-                        });
-                    });
-                }, cx) {
+                if !preview.set_source_block_overlay(projected, fill, stroke, on_locate, cx) {
                     let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
                     let _ = preview.reveal_range(range, cx);
                 }
@@ -416,17 +435,29 @@ impl NoteEditor {
         let mut first = div().flex().gap_2().items_center().child(Input::new(&self.find.query).readonly(blocked).aria_label("Find note text")).child(Label::new(format!("{current} / {count}")));
         let mut second = div().flex().gap_2().items_center().child(Input::new(&self.find.replacement).readonly(blocked).aria_label("Replace note text"));
         let mut notice = None;
+        let reveal_notice = self.find.preview_match.as_ref().and_then(PreviewMatch::reveal_in_edit_notice);
         for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find"), (5, FindAction::ToggleReplace, "Replace"), (6, FindAction::Reveal, "Reveal in Edit")] {
             let captured = receipt.clone();
+            let reveal = if action == FindAction::Reveal {
+                self.find.preview_match.as_ref().map(|status| status.receipt().clone())
+            } else { None };
             let button = Button::new(SharedString::from(format!("note-find-{index}-{}-{}-{}-{}-{}", receipt.epoch, receipt.presentation, receipt.content, receipt.query, receipt.navigation)))
                 .label(label).track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked
                     || (matches!(action, FindAction::Previous | FindAction::Next | FindAction::ReplaceAll) && count == 0)
                     || (action == FindAction::ReplaceCurrent && current == 0))
-                .on_click(cx.listener(move |view, _, window, cx| view.find_action(&captured, action, window, cx)));
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if action != FindAction::Reveal || reveal.as_ref().is_some_and(|issued| {
+                        *issued == view.preview_find_key(cx) && view.find.preview_match.as_ref().is_some_and(|status| {
+                            status.receipt() == issued && status.reveal_in_edit_notice().is_some()
+                        })
+                    }) {
+                        view.find_action(&captured, action, window, cx);
+                    }
+                }));
             match action {
                 FindAction::ReplaceCurrent | FindAction::ReplaceAll => second = second.child(button),
-                FindAction::Reveal => if matches!(self.find.preview_match, Some(PreviewMatch::SourceOnly(_))) {
-                    notice = Some(div().flex().items_center().gap_2().child(Label::new("Source match is not displayed in Preview.")).child(button));
+                FindAction::Reveal => if let Some(message) = reveal_notice {
+                    notice = Some(div().flex().items_center().gap_2().child(Label::new(message)).child(button));
                 },
                 _ => first = first.child(button),
             }
@@ -439,7 +470,7 @@ impl NoteEditor {
 fn preview_reveal_current(
     issued: &PreviewFindReceipt, current: &PreviewFindReceipt, shown: Option<&PreviewMatch>,
 ) -> bool {
-    issued == current && matches!(shown, Some(PreviewMatch::Visible(active)) if active == issued)
+    issued == current && matches!(shown, Some(PreviewMatch::Visible(active) | PreviewMatch::Collapsed(active)) if active == issued)
 }
 
 #[cfg(test)]
@@ -448,9 +479,12 @@ mod tests {
 
     #[test]
     fn preview_find_reveal_rejects_stale_navigation_rehost_and_hidden_match() {
-        let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, parse_revision: 4, content: 5, query: 6, navigation: 7 };
+        let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, parse_revision: 4, fold_revision: 5, content: 6, query: 7, navigation: 8 };
         let visible = PreviewMatch::Visible(issued.clone());
         assert!(preview_reveal_current(&issued, &issued, Some(&visible)));
+        let collapsed = PreviewMatch::Collapsed(issued.clone());
+        assert!(preview_reveal_current(&issued, &issued, Some(&collapsed)));
+        assert_eq!(collapsed.reveal_in_edit_notice(), Some("Match is in a collapsed section."));
         let missing = PreviewMatch::SourceOnly(issued.clone());
         assert!(!preview_reveal_current(&issued, &issued, Some(&missing)));
         assert!(!preview_reveal_current(&issued, &issued, None));
@@ -463,6 +497,9 @@ mod tests {
         stale = issued.clone();
         stale.parse_revision += 1;
         assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
+        stale = issued.clone();
+        stale.fold_revision += 1;
+        assert!(!preview_reveal_current(&issued, &stale, Some(&collapsed)));
     }
     #[test]
     fn incremental_query_reselects_current_exact_match() {

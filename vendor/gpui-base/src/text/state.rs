@@ -865,13 +865,33 @@ impl TextViewState {
         on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.set_source_block_target(source_range, Some((fill, stroke)), on_locate, cx)
+    }
+
+    /// Report the visible block's laid-out payload once, with no decoration.
+    /// Uses the same fit-content block bounds as [`Self::set_source_block_overlay`].
+    pub fn locate_source_block(
+        &mut self,
+        source_range: Range<usize>,
+        on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.set_source_block_target(source_range, None, on_locate, cx)
+    }
+
+    fn set_source_block_target(
+        &mut self,
+        source_range: Range<usize>,
+        colors: Option<(Hsla, Hsla)>,
+        on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let document = &self.parsed_content.document;
         let Some(index) = document.source_block(source_range) else { return false; };
         let next = SourceBlockOverlay {
             parse_revision: self.committed_revision,
             index,
-            fill,
-            stroke,
+            colors,
             on_locate: Rc::new(RefCell::new(Some(Box::new(on_locate)))),
         };
         if let Some(previous) = self.source_block_overlay.replace(next) {
@@ -3653,6 +3673,29 @@ mod tests {
             assert!(list.size.height >= next.size.height * 2.);
             assert!(list.bottom() < next.top(), "the outline excludes inter-block spacing");
             assert_eq!(calls.get(), 2);
+        }
+
+        #[gpui::test]
+        fn locate_source_block_reports_visible_heading_once_without_overlay(cx: &mut TestAppContext) {
+            use std::cell::Cell;
+
+            let source = "# Heading\n\nHidden match.";
+            let (state, cx) = window(source, Container::Fixed, cx);
+            let calls = Rc::new(Cell::new(0));
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                state.set_hidden_source_blocks(&snapshot, [11..source.len()], cx).unwrap();
+                assert!(!state.locate_source_block(11..17, |_, _, _| panic!("folded block located"), cx));
+                let calls = calls.clone();
+                assert!(state.locate_source_block(0..9, move |bounds, _, _| {
+                    assert!(bounds.size.height > px(0.));
+                    calls.set(calls.get() + 1);
+                }, cx));
+                assert!(state.source_block_overlay.as_ref().unwrap().colors.is_none());
+            });
+            draw(cx);
+            draw(cx);
+            assert_eq!(calls.get(), 1);
         }
 
         /// Asks to reveal the first occurrence of `needle`, then runs `then`
