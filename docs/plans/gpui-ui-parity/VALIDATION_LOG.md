@@ -1685,3 +1685,5 @@ Editable Text conflict decisions, native Folder-child watcher replay and formal 
 ## P0.09 Quick Notes draft timestamp context action
 
 `cargo check --locked --profile fast-dev --bin multi_launcher` passed on Windows in 2m 39s. The draft menu uses the shared egui timestamp format. The action checks the active mount, draft generation, textarea identity and captured source before inserting at the selection head. This is compile evidence. The matched native reference and GPUI replay, Shift+F10, focus restoration and Browse menu remain open.
+
+The follow-up pointer/Shift+F10 menu and Escape routing built with cargo build --locked --profile fast-dev --bin multi_launcher in 1m 44s. Candidate SHA-256: 6963D2304E694336C012483A0FF40419200832B80BD2715321C00582F4655DF6. Matched native interaction remains pending.

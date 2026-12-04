@@ -22,3 +22,5 @@ The egui Browse note header in `src/gui/notes_dialog.rs` owns Open, Edit, Open e
 The separate full Note Editor menus in `src/gui/note_panel.rs` also require reconciliation. Its text menu is selection- and document-bound, and rendered images have their own width/reset menu. Track those separately from Quick Notes and the launcher Search result menu.
 
 The draft now has a GPUI right-click **Insert timestamp** action. The source inventory above describes the gap at its starting checkpoint. Verify right-click selection head, Unicode, undo, Escape and host transfers against egui. Keyboard invocation and the Browse header menu are outstanding. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-draft-timestamp-context-action)
+
+The keyboard follow-up now routes Shift+F10 and right-click through one draft popup and guards Quick Notes pane Escape while the popup is open. Replay both entry points, keyboard choice, Escape focus return and rehost against stock. Browse header and full Note Editor menus remain open.
