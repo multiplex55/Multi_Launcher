@@ -2682,6 +2682,9 @@ impl RootWindow {
     pub(super) fn start_unused_assets_rehost(&mut self, popout: bool, gesture: hash_dock::Gesture, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
         self.start_hosted_rehost::<unused_note_assets::UnusedAssets>(popout, Some(gesture), source, None, None, cx);
     }
+    pub(super) fn start_unused_assets_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<unused_note_assets::UnusedAssets>(true, None, source, None, Some(origin), cx);
+    }
     pub(super) fn reveal_unused_assets_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_hosted_popup::<unused_note_assets::UnusedAssets>(window, cx);
     }

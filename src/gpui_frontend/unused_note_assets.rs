@@ -490,6 +490,17 @@ impl RootWindow {
         let window_handle = window.window_handle();
         let visibility = self.root_visibility.clone();
         let admission = self.restart_admission.clone();
+        let prefers_popout = UtilityToolKey::parse(<UnusedAssets as HostedUtility>::KEY)
+            .ok()
+            .is_some_and(|key| {
+                self.utility_presentations.preference(key) == Some(RememberedPresentation::Popout)
+            });
+        let origin = prefers_popout.then(|| utility_host::ColdUtilityOrigin {
+            host: window_handle,
+            native,
+            focus: return_focus.clone(),
+            revision: host.revision,
+        });
         let view = cx.new(|cx| {
             let owner = utility_mount::MountOwner::default();
             UnusedAssets {
@@ -500,7 +511,7 @@ impl RootWindow {
                     visibility,
                     admission,
                     popout: false,
-                    rehosting: false,
+                    rehosting: prefers_popout,
                     receipt: owner.attach(),
                     owner,
                     focus: cx.focus_handle(),
@@ -516,8 +527,21 @@ impl RootWindow {
             return;
         };
         self.unused_note_assets = Some(view.clone());
-        self.floating_workspace.mount(KEY, mount);
-        self.raise_floating_workspace_window(KEY, mount, window, cx);
+        if let Some(origin) = origin {
+            origin.focus.focus(window, cx);
+            self.floating_workspace.mount_preserving_focus(KEY, mount);
+            let receipt = view.read(cx).receipt();
+            let root = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    root.start_unused_assets_cold_rehost(receipt, origin, cx);
+                });
+            })
+            .detach();
+        } else {
+            self.floating_workspace.mount(KEY, mount);
+            self.raise_floating_workspace_window(KEY, mount, window, cx);
+        }
         load_inventory(&view, cx);
         cx.notify();
     }

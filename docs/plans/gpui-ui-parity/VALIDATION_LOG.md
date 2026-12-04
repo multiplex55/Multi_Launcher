@@ -1770,3 +1770,7 @@ The locked fast-dev launcher build passed in 1m 38s (SHA-256 `9F760A2BE63F97523D
 ### Unused Assets native host round trip
 
 A first candidate popped out with selection intact and rolled back when Dock lacked a launcher focus acknowledgment. The next candidate exposed a main-thread stack overflow during Dock. Splitting inventory rendering and the Dock focus callback resolved that replay without changing the stack reserve. The final locked fast-dev build passed in 1m 11s, SHA-256 `68BD4A35BECBE4032171D4BB759F77D01DB58D55124668F5B6DC7DE9A5CB44EA`. Windows replay opened from Search, selected `orphan.png`, popped out, docked, and closed. Selection survived both transfers and Close restored Search focus. Both fixture assets retained their original hashes. Separately hosted Browse still opens the modal, and remembered presentation, a nondefault geometry round trip, and deletion remain open.
+
+### Unused Assets remembered presentation
+
+The locked fast-dev build passed in 1m 02s, SHA-256 `E6239F988A3C222AD7BAC6127B58DB225EDCBAB63D0285002F48C57078413779`. Windows replay saved Pop Out in the disposable profile, restarted the process, and verified a fresh native inventory through `notes unused`. Closing the native window and opening from attached Quick Notes Browse also restored Pop Out. Dock, Close, and opening again from Browse restored the attached window. The separately hosted Browse entry point and deletion remain open.
