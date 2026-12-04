@@ -34,6 +34,7 @@ mod zip_extractor;
 mod quick_notes;
 mod quick_notes_host;
 mod markdown_studio;
+mod diagram_studio;
 mod note_editor;
 mod note_editor_host;
 mod note_image_viewer;
@@ -1980,6 +1981,7 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
 #[derive(Clone, Debug, PartialEq)]
 enum InstalledSearchRoute {
     MarkdownStudio,
+    DiagramStudio,
     HashOpen,
     QuerySet(CommandOutcome),
     Settings,
@@ -2061,6 +2063,7 @@ fn classify_installed_search_command(
         Command::Dialog(DialogCommand::Help) => Ok(InstalledSearchRoute::Help),
         Command::Dialog(DialogCommand::Activity) => Ok(InstalledSearchRoute::Activity),
         Command::Dialog(DialogCommand::MarkdownStudio) => Ok(InstalledSearchRoute::MarkdownStudio),
+        Command::Dialog(DialogCommand::DiagramStudio) => Ok(InstalledSearchRoute::DiagramStudio),
         Command::Dialog(DialogCommand::RegexTester) => Ok(InstalledSearchRoute::RegexTester),
         Command::Screenshot(ScreenshotCommand::Capture {
             mode, destination, markup, compatibility: ScreenshotCompatibility::Shared,
@@ -2783,6 +2786,7 @@ struct RootWindow {
     mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     markdown_studio: Option<Entity<markdown_studio::Studio>>,
+    diagram_studio: Option<Entity<diagram_studio::DiagramStudio>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
@@ -2841,7 +2845,9 @@ struct RootWindow {
     timer_finished: timer_finished::State,
     note_open_epoch: Arc<AtomicU64>,
     markdown_studio_popup: Option<utility_mount::UtilityPopup>,
+    diagram_studio_popup: Option<utility_mount::UtilityPopup>,
     markdown_studio_retiring: Vec<RetiringHashWindow>,
+    diagram_studio_retiring: Vec<RetiringHashWindow>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
     unused_assets_popup: Option<utility_mount::UtilityPopup>,
     duplicate_finder_popup: Option<utility_mount::UtilityPopup>,
@@ -4184,6 +4190,7 @@ enum RootCloseBlocker {
     LegacyMacrosWrite,
     FolderSize,
     MarkdownStudio,
+    DiagramStudio,
     FileLock,
     DuplicateFinder,
     #[cfg(windows)]
@@ -6002,6 +6009,8 @@ impl RootWindow {
                     .folder_size_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 markdown_studio::FLOATING_KEY => self
                     .markdown_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                diagram_studio::FLOATING_KEY => self
+                    .diagram_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_lock::FLOATING_KEY => self
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 duplicate_finder::FLOATING_KEY => self
@@ -6360,6 +6369,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                diagram_studio::FLOATING_KEY => {
+                    if let Some(view) = &self.diagram_studio {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 file_lock::FLOATING_KEY => {
                     if let Some(view) = &self.file_lock_view {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6463,6 +6477,7 @@ impl RootWindow {
                 | file_search::FLOATING_KEY
                 | folder_size::FLOATING_KEY
                 | markdown_studio::FLOATING_KEY
+                | diagram_studio::FLOATING_KEY
                 | file_lock::FLOATING_KEY
                 | duplicate_finder::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
@@ -6595,6 +6610,11 @@ impl RootWindow {
             }
             markdown_studio::FLOATING_KEY => {
                 if let Some(view) = &self.markdown_studio {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            diagram_studio::FLOATING_KEY => {
+                if let Some(view) = &self.diagram_studio {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6919,6 +6939,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            diagram_studio::FLOATING_KEY => {
+                if let Some(view) = &self.diagram_studio {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -7202,6 +7227,11 @@ impl RootWindow {
                 markdown_studio::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, markdown_studio::DEFAULT_SIZE),
             )),
+            diagram_studio::FLOATING_KEY => Some((
+                diagram_studio::MIN_SIZE,
+                diagram_studio::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, diagram_studio::DEFAULT_SIZE),
+            )),
             file_lock::FLOATING_KEY => Some((
                 file_lock::MIN_SIZE,
                 file_lock::MAX_SIZE,
@@ -7376,6 +7406,8 @@ impl RootWindow {
                 .folder_size_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             markdown_studio::FLOATING_KEY => self
                 .markdown_studio.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            diagram_studio::FLOATING_KEY => self
+                .diagram_studio.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_lock::FLOATING_KEY => self
                 .file_lock_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             duplicate_finder::FLOATING_KEY => self
@@ -7438,6 +7470,7 @@ impl RootWindow {
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
                 markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(preferred, cx),
+                diagram_studio::FLOATING_KEY => self.save_diagram_studio_attached_size(preferred, cx),
                 file_lock::FLOATING_KEY => self.save_file_lock_attached_size(preferred, cx),
                 duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(preferred, cx),
                 #[cfg(windows)]
@@ -7525,6 +7558,7 @@ impl RootWindow {
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
                         markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(size, cx),
+                        diagram_studio::FLOATING_KEY => self.save_diagram_studio_attached_size(size, cx),
                         file_lock::FLOATING_KEY => self.save_file_lock_attached_size(size, cx),
                         duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(size, cx),
                         #[cfg(windows)]
@@ -7583,6 +7617,7 @@ impl RootWindow {
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
             | markdown_studio::FLOATING_KEY
+            | diagram_studio::FLOATING_KEY
             | file_lock::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
@@ -7724,6 +7759,11 @@ impl RootWindow {
             }
             Some(markdown_studio::FLOATING_KEY) => {
                 if let Some(view) = &self.markdown_studio {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(diagram_studio::FLOATING_KEY) => {
+                if let Some(view) = &self.diagram_studio {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -8479,6 +8519,7 @@ impl RootWindow {
         if self.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(zip_extractor::WAIT.into()); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(quick_notes::WAIT.into()); }
         if self.markdown_studio_blocks_close(cx) { return Err(markdown_studio::CLOSE_REQUIRED.into()); }
+        if self.diagram_studio_blocks_close(cx) { return Err(diagram_studio::CLOSE_REQUIRED.into()); }
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
         if !self.note_retiring_windows.is_empty() { return Err("A Note Editor native window has not retired.".into()); }
         if !allow_multi_manager_save
@@ -8586,6 +8627,7 @@ impl RootWindow {
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
         self.drain_markdown_studio_geometry(cx, false);
+        self.drain_diagram_studio_geometry(cx, false);
         self.drain_regex_native_geometry(cx, false);
         self.drain_file_search_geometry(cx, false);
         self.drain_mkmacro_geometry(cx, false);
@@ -9390,6 +9432,7 @@ impl RootWindow {
         if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         self.retire_json_workspace(cx);
         self.drain_markdown_studio_geometry(cx, true);
+        self.drain_diagram_studio_geometry(cx, true);
         self.drain_regex_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -12462,6 +12505,7 @@ impl RootWindow {
             }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
             InstalledSearchRoute::MarkdownStudio => { drop(operation); self.open_markdown_studio(window, cx); }
+            InstalledSearchRoute::DiagramStudio => { drop(operation); self.open_diagram_studio(window, cx); }
             InstalledSearchRoute::RegexTester => { drop(operation); self.open_regex_tester(window, cx); }
             InstalledSearchRoute::ScreenshotCapture(mode, destination, markup) => {
                 let result = if mode == multi_launcher::commands::ScreenshotMode::Region {
@@ -14755,6 +14799,7 @@ impl RootWindow {
             Some(RootCloseBlocker::LegacyMacrosWrite) => { self.restart_status = Some("Wait for Macros to finish updating.".into()); }
             Some(RootCloseBlocker::FolderSize) => { self.restart_status = Some(folder_size::WAIT.to_owned()); }
             Some(RootCloseBlocker::MarkdownStudio) => { self.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); }
+            Some(RootCloseBlocker::DiagramStudio) => { self.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
             #[cfg(windows)]
@@ -14842,7 +14887,9 @@ impl RootWindow {
             || !self.timer_retiring.is_empty()
             || self.xml_view.is_some()
             || self.markdown_studio_popup.is_some()
+            || self.diagram_studio_popup.is_some()
             || !self.markdown_studio_retiring.is_empty()
+            || !self.diagram_studio_retiring.is_empty()
             || self.file_lock_popup.is_some()
             || self.unused_assets_popup.is_some()
             || self.duplicate_finder_popup.is_some()
@@ -14916,6 +14963,7 @@ impl RootWindow {
         if let Some(view) = &self.file_search { view.read(cx).retire_explorer(); }
         self.retire_json_workspace(cx);
         self.drain_markdown_studio_geometry(cx, true);
+        self.drain_diagram_studio_geometry(cx, true);
         self.drain_regex_native_geometry(cx, true);
         self.drain_file_search_geometry(cx, true);
         self.drain_mkmacro_geometry(cx, true);
@@ -15020,8 +15068,11 @@ impl RootWindow {
         #[cfg(windows)]
         retiring_search.extend(std::mem::take(&mut self.zip_extractor_retiring));
         if let Some(popup) = self.markdown_studio_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.diagram_studio_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         retiring_search.extend(std::mem::take(&mut self.markdown_studio_retiring));
+        retiring_search.extend(std::mem::take(&mut self.diagram_studio_retiring));
         self.shutdown_markdown_studio(cx);
+        self.shutdown_diagram_studio(cx);
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -15126,6 +15177,7 @@ impl RootWindow {
             return Some(RootCloseBlocker::CalculationPad);
         }
         if self.markdown_studio_blocks_close(cx) { return Some(RootCloseBlocker::MarkdownStudio); }
+        if self.diagram_studio_blocks_close(cx) { return Some(RootCloseBlocker::DiagramStudio); }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
@@ -15919,6 +15971,7 @@ impl Render for RootWindow {
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
         let mut floating_markdown_studio = markdown_studio::render_current_frame(self, cx, metrics, palette);
+        let mut floating_diagram_studio = diagram_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_file_lock = file_lock::render_current_frame(self, cx, metrics, palette);
         let mut floating_duplicate_finder = duplicate_finder::render_current_frame(self, cx, metrics, palette);
         #[cfg(windows)]
@@ -16393,6 +16446,7 @@ impl Render for RootWindow {
             || floating_file_search_frame.is_some()
             || floating_folder_size.is_some()
             || floating_markdown_studio.is_some()
+            || floating_diagram_studio.is_some()
             || floating_file_lock.is_some()
             || floating_duplicate_finder.is_some()
             || zip_has_frame
@@ -16602,6 +16656,8 @@ impl Render for RootWindow {
             } else if key == folder_size::FLOATING_KEY && let Some(frame) = floating_folder_size.take() {
                 workspace = workspace.child(frame);
             } else if key == markdown_studio::FLOATING_KEY && let Some(frame) = floating_markdown_studio.take() {
+                workspace = workspace.child(frame);
+            } else if key == diagram_studio::FLOATING_KEY && let Some(frame) = floating_diagram_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == file_lock::FLOATING_KEY && let Some(frame) = floating_file_lock.take() {
                 workspace = workspace.child(frame);
@@ -18133,6 +18189,7 @@ impl RootWindow {
         match kind {
             utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
             utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
+            utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
@@ -19087,6 +19144,7 @@ pub(crate) fn run_foundation_window(
                     if let Some(view) = root.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     root.retire_json_workspace(cx);
                     root.drain_markdown_studio_geometry(cx, true);
+                    root.drain_diagram_studio_geometry(cx, true);
                     root.drain_regex_native_geometry(cx, true);
                     root.drain_clipboard_native_geometry(cx, true);
                     root.drain_clipboard_modify_geometry(cx, true);
@@ -19401,6 +19459,7 @@ pub(crate) fn run_foundation_window(
                 file_search: None,
                 folder_size_view: None,
                 markdown_studio: None,
+                diagram_studio: None,
                 file_lock_view: None,
                 diff_view: None,
                 unused_note_assets: None,
@@ -19460,7 +19519,9 @@ pub(crate) fn run_foundation_window(
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
                 markdown_studio_popup: None,
+                diagram_studio_popup: None,
                 markdown_studio_retiring: Vec::new(),
+                diagram_studio_retiring: Vec::new(),
                 file_lock_popup: None,
                 unused_assets_popup: None,
                 duplicate_finder_popup: None,
@@ -20042,6 +20103,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::LegacyMacrosWrite) => false,
                     Some(RootCloseBlocker::FolderSize) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(folder_size::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::MarkdownStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::DiagramStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
                     #[cfg(windows)]
@@ -20195,6 +20257,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
                         root.drain_markdown_studio_geometry(cx, false);
+                        root.drain_diagram_studio_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
                         root.drain_paste_sequences_geometry(cx, false);
                         root.drain_file_search_geometry(cx, false);
@@ -20783,6 +20846,7 @@ pub(crate) fn run_foundation_window(
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
 
                                 let studio_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MarkdownStudio).map(|(receipt, _)| receipt);
+                                let diagram_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramStudio).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
@@ -20849,6 +20913,9 @@ pub(crate) fn run_foundation_window(
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
+                                } else if let Some(receipt) = diagram_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_diagram_studio_dock(receipt, window, cx);
                                 } else if let Some(receipt) = note_print_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_print_dock_destination(receipt, window, cx);

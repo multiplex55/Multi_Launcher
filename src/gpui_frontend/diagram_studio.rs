@@ -1,0 +1,989 @@
+//! Retained GPUI presentation of the shared Diagram Studio Mermaid document.
+use super::*;
+use gpui_kit::base::Selectable as _;
+use multi_launcher::diagram::{
+    DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, RasterSize,
+    RenderDocumentIdentity, RenderKey, RenderOptions, TransitionDecision, TransitionOutcome,
+};
+use preview::{Preview, PreviewKey, Request};
+
+mod floating;
+mod preview;
+pub(super) use floating::{
+    DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
+};
+
+const KEY: &str = "diagram-studio";
+pub(super) const CLOSE_REQUIRED: &str =
+    "Save or close Diagram Studio before quitting or restarting Multi Launcher.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Source,
+    Split,
+    Visual,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Open,
+    Save,
+    SaveAs,
+    Resolve(TransitionDecision),
+    ResolveSaveAs,
+}
+
+pub(super) struct DiagramStudio {
+    pub(super) root: WeakEntity<RootWindow>,
+    host: AnyWindowHandle,
+    pub(super) native: Option<NativeWindow>,
+    pub(super) admission: Arc<RestartAdmission>,
+    mount_owner: utility_mount::MountOwner,
+    pub(super) mount: utility_mount::MountReceipt,
+    document: Option<DiagramDocumentController>,
+    identity: RenderDocumentIdentity,
+    source: Entity<TextareaState>,
+    source_subscription: Subscription,
+    preview: Preview,
+    mode: ViewMode,
+    pub(super) open: bool,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
+    pub(super) message: Option<String>,
+    pub(super) geometry_error: Option<String>,
+    focus: FocusHandle,
+    preview_focus: FocusHandle,
+    resize_focus: FocusHandle,
+    attached_width: f32,
+}
+
+impl DiagramStudio {
+    fn new(
+        root: WeakEntity<RootWindow>,
+        admission: Arc<RestartAdmission>,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let document = DiagramDocumentController::new();
+        let source = cx.new(|cx| TextareaState::new(window, cx));
+        if let Some(session) = document.session() {
+            source.update(cx, |input, cx| input.set_value(session.draft(), window, cx));
+        }
+        let source_subscription = Self::observe_source(&source, cx);
+        let mount_owner = utility_mount::MountOwner::default();
+        let mount = mount_owner.attach();
+        let mut studio = Self {
+            root,
+            host: window.window_handle(),
+            native,
+            admission,
+            mount_owner,
+            mount,
+            document: Some(document),
+            identity: RenderDocumentIdentity::fresh(),
+            source,
+            source_subscription,
+            preview: Preview::default(),
+            mode: ViewMode::Split,
+            open: true,
+            popout: false,
+            rehosting: false,
+            message: None,
+            geometry_error: None,
+            focus: cx.focus_handle(),
+            preview_focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            attached_width: DEFAULT_SIZE.width,
+        };
+        studio.refresh_preview(cx);
+        studio
+    }
+
+    fn observe_source(source: &Entity<TextareaState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(source, |studio, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && input == studio.source {
+                studio.sync_source(cx);
+            }
+        })
+    }
+
+    fn sync_source(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(document) = self.document.as_mut() else {
+            return false;
+        };
+        if document.authoring_kind() == Some(DiagramAuthoringKind::Visual) {
+            return true;
+        }
+        let source = self.source.read(cx).value();
+        if document
+            .session()
+            .is_some_and(|session| session.draft() == source.as_str())
+        {
+            return true;
+        }
+        match document.replace_source(source.as_str()) {
+            Ok(_) => {
+                self.message = None;
+                self.refresh_preview(cx);
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.preview.clear(false);
+                self.message = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .document
+            .as_ref()
+            .and_then(DiagramDocumentController::session)
+        else {
+            self.preview.clear(true);
+            return;
+        };
+        if session.draft().trim().is_empty() {
+            self.preview.clear(true);
+            return;
+        }
+        let Ok(size) = RasterSize::new(960, 720) else {
+            return;
+        };
+        self.preview.request(Request {
+            key: PreviewKey {
+                render: RenderKey::new(
+                    self.identity.clone(),
+                    session.revision(),
+                    RenderOptions::default(),
+                ),
+                size,
+            },
+            source: session.draft().to_owned(),
+        });
+        self.start_preview(cx);
+    }
+
+    fn start_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.preview.start() else {
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            let result = request.render();
+            (request.key, result)
+        });
+        cx.spawn(async move |owner, cx| {
+            let (key, result) = job.await;
+            let _ = owner.update(cx, |studio, cx| {
+                studio.preview.complete(key, result);
+                if studio.open {
+                    studio.start_preview(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn replace_mount(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.source.read(cx);
+        let value = input.value();
+        let selection = input.selected_range();
+        let reversed = input.is_selection_reversed();
+        let replacement = cx.new(|cx| TextareaState::new(window, cx));
+        replacement.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.set_selected_range_with_direction(selection, reversed, cx);
+        });
+        self.source_subscription = Self::observe_source(&replacement, cx);
+        self.source = replacement;
+        self.host = host;
+        self.native = native;
+        self.mount = self.mount_owner.attach();
+    }
+    pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open && self.popout == popout && self.host.window_id() == id && self.mount.is_current()
+    }
+
+    fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.open
+            && (self.focus.contains_focused(window, cx) || self.resize_focus.is_focused(window))
+    }
+
+    pub(super) fn focus_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mounted(window.window_handle().window_id(), self.popout) {
+            if self.document.as_ref().is_some_and(|document| {
+                document.authoring_kind() == Some(DiagramAuthoringKind::Visual)
+            }) {
+                self.focus.focus(window, cx);
+            } else if self.mode == ViewMode::Visual {
+                self.preview_focus.focus(window, cx);
+            } else {
+                self.source.focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
+    fn input_owner_current(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && !self.rehosting
+            && !self.admission.is_fenced()
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && checked_native_window(window).ok().flatten() == self.native
+            && self
+                .native
+                .is_some_and(|native| current_foreground_identity() == Some(native.identity))
+            && (self.popout
+                || self.root.upgrade().is_some_and(|root| {
+                    root.read(cx).floating_workspace.focused_window() == Some(FLOATING_KEY)
+                }))
+    }
+
+    pub(super) fn accepts_dock(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+    ) -> bool {
+        self.rehosting && self.mount.matches(receipt) && self.mounted(window, false)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.document.is_none() || self.rehosting
+    }
+
+    fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.rehost(target, self.input_owner_current(window, cx), cx);
+    }
+
+    fn rehost(&mut self, target: bool, authorized: bool, cx: &mut Context<Self>) {
+        if !authorized || self.busy() || self.popout == target || self.pending() {
+            return;
+        }
+        let Some(root) = self.root.upgrade() else {
+            return;
+        };
+        let source = self.source.read(cx);
+        if source.preflight_transfer_to(source).is_err() {
+            self.message = Some("Finish editing the source before moving Diagram Studio.".into());
+            cx.notify();
+            return;
+        }
+        let visibility_revision = root
+            .read(cx)
+            .root_visibility
+            .request_revision
+            .load(Ordering::Acquire);
+        let gesture = self.native.map(|source| hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision,
+        });
+        if !self.sync_source(cx) {
+            return;
+        }
+        self.rehosting = true;
+
+        let mount = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_diagram_studio_rehost(target, gesture, mount, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restore_focus = self.owns_focus(window, cx);
+        self.shutdown(cx);
+        let root = self.root.clone();
+        if self.popout {
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    if root.diagram_studio_popup.as_ref().is_some_and(|popup| {
+                        popup.window.window_id() == window.window_handle().window_id()
+                    }) {
+                        root.drain_diagram_studio_geometry(cx, true);
+                    }
+                });
+                window.remove_window();
+            });
+            return;
+        }
+        let owner = cx.entity_id();
+        window.defer(cx, move |window, app| {
+            let _ = root.update(app, |root, cx| {
+                if root
+                    .diagram_studio
+                    .as_ref()
+                    .is_some_and(|view| view.entity_id() == owner && !view.read(cx).open)
+                {
+                    root.floating_workspace.unmount(FLOATING_KEY);
+                    if restore_focus && window.is_window_active() && !window.has_active_dialog(cx) {
+                        root.query.focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|document| document.pending_transition().is_some())
+    }
+
+    fn blocks_root_close(&self, cx: &App) -> bool {
+        self.open
+            && (self.busy()
+                || self.pending()
+                || self.document.as_ref().is_some_and(|document| {
+                    document.is_dirty()
+                        || document.session().is_some_and(|session| {
+                            session.draft() != self.source.read(cx).value().as_str()
+                        })
+                }))
+    }
+
+    pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.mount_owner.retire();
+        self.preview.clear(true);
+        self.open = false;
+        cx.notify();
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_owner_current(window, cx) && self.request_close(cx) {
+            self.finish_close(window, cx);
+        }
+    }
+
+    pub(super) fn request_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy() || self.pending() || !self.sync_source(cx) {
+            return false;
+        }
+        let Some(document) = &mut self.document else {
+            return false;
+        };
+        match document.request_close() {
+            Ok(TransitionOutcome::Applied) => true,
+            Ok(_) => {
+                cx.notify();
+                false
+            }
+            Err(error) => {
+                self.message = Some(error.to_string());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn install_document(&mut self, replaced: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if replaced {
+            self.identity = RenderDocumentIdentity::fresh();
+            self.preview.clear(true);
+        }
+        let Some(session) = self
+            .document
+            .as_ref()
+            .and_then(DiagramDocumentController::session)
+        else {
+            self.preview.clear(true);
+            cx.notify();
+            return;
+        };
+        if self.source.read(cx).value().as_str() != session.draft() {
+            self.source
+                .update(cx, |input, cx| input.set_value(session.draft(), window, cx));
+        }
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn edit_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_owner_current(window, cx)
+            || self.busy()
+            || self.pending()
+            || !self.sync_source(cx)
+        {
+            return;
+        }
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        if document.authoring_kind() != Some(DiagramAuthoringKind::Mermaid) {
+            return;
+        }
+        match if redo {
+            document.redo()
+        } else {
+            document.undo()
+        } {
+            Ok(true) => self.install_document(false, window, cx),
+            Ok(false) => {}
+            Err(error) => {
+                self.message = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_owner_current(window, cx)
+            || self.busy()
+            || self.pending()
+            || !self.sync_source(cx)
+        {
+            return;
+        }
+        let Some(document) = &mut self.document else {
+            return;
+        };
+        match document.request_new() {
+            Ok(TransitionOutcome::Applied) => self.install_document(true, window, cx),
+            Ok(_) => cx.notify(),
+            Err(error) => {
+                self.message = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn document_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_focus(window, cx) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let primary = if cfg!(target_os = "macos") {
+            modifiers.platform && !modifiers.control
+        } else {
+            modifiers.control && !modifiers.platform
+        };
+        if key == "escape" {
+            if self.pending() {
+                self.file_action(FileAction::Resolve(TransitionDecision::Cancel), window, cx);
+            } else {
+                self.close(window, cx);
+            }
+        } else if primary && !modifiers.alt && !modifiers.function {
+            match (key, modifiers.shift) {
+                ("n", false) => self.new_document(window, cx),
+                ("o", false) if !self.pending() => self.file_action(FileAction::Open, window, cx),
+                ("s", false) if !self.pending() => self.file_action(FileAction::Save, window, cx),
+                ("s", true) if !self.pending() => self.file_action(FileAction::SaveAs, window, cx),
+                ("w", false) => self.close(window, cx),
+                ("z", false) => self.edit_history(false, window, cx),
+                ("z", true) | ("y", false) => self.edit_history(true, window, cx),
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || !self.input_owner_current(window, cx) || !self.sync_source(cx) {
+            return;
+        }
+        if self.document.as_ref().is_some_and(|document| {
+            document.authoring_kind() == Some(DiagramAuthoringKind::Visual)
+                && matches!(
+                    action,
+                    FileAction::Save
+                        | FileAction::SaveAs
+                        | FileAction::ResolveSaveAs
+                        | FileAction::Resolve(TransitionDecision::Save)
+                )
+        }) {
+            return;
+        }
+        let Some(native) = self.native else {
+            return;
+        };
+        let Some(permit) = self.admission.admit() else {
+            return;
+        };
+        let Some(mut document) = self.document.take() else {
+            return;
+        };
+        let mount = self.mount.clone();
+        let worker_mount = mount.clone();
+        let host = self.host;
+        let choose = matches!(
+            action,
+            FileAction::Open | FileAction::SaveAs | FileAction::ResolveSaveAs
+        ) || action == FileAction::Save && document.path().is_none();
+        let picker = choose.then(|| {
+            let mut picker = rfd::FileDialog::new()
+                .set_parent(&*window)
+                .add_filter("Diagram Studio document", &[NATIVE_EXTENSION]);
+            if let Some(path) = document.path() {
+                if let Some(directory) = path.parent() {
+                    picker = picker.set_directory(directory);
+                }
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    picker = picker.set_file_name(name);
+                }
+            } else if action != FileAction::Open {
+                picker = picker.set_file_name(format!("Untitled.{NATIVE_EXTENSION}"));
+            }
+            picker
+        });
+        let task = cx.background_executor().spawn(async move {
+            let _permit = permit;
+            let valid = || worker_mount.is_current() && native_window_is_valid(native);
+            let outcome = if valid() {
+                run_file_action(&mut document, action, picker, native, valid)
+            } else {
+                Ok(TransitionOutcome::Cancelled)
+            };
+            (document, outcome)
+        });
+        cx.spawn(async move |view, cx| {
+            let (document, outcome) = task.await;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = view.update(app, |studio, cx| {
+                    if !studio.open || !studio.mount.matches(&mount) {
+                        return;
+                    }
+                    let empty = !document.has_active_document();
+                    studio.document = Some(document);
+                    match outcome {
+                        Ok(TransitionOutcome::Applied) if empty => studio.finish_close(window, cx),
+                        Ok(TransitionOutcome::Applied) => {
+                            studio.message = None;
+                            let replaced = !matches!(action, FileAction::Save | FileAction::SaveAs);
+                            studio.install_document(replaced, window, cx);
+                        }
+                        Err(DiagramDocumentError::SaveAsRequired)
+                            if action == FileAction::Resolve(TransitionDecision::Save) =>
+                        {
+                            studio.file_action(FileAction::ResolveSaveAs, window, cx);
+                        }
+                        Err(error) => studio.message = Some(error.to_string()),
+                        Ok(_) => {}
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+const NATIVE_EXTENSION: &str = "mld";
+
+fn run_file_action(
+    document: &mut DiagramDocumentController,
+    action: FileAction,
+    picker: Option<rfd::FileDialog>,
+    native: NativeWindow,
+    current: impl Fn() -> bool,
+) -> Result<TransitionOutcome, DiagramDocumentError> {
+    if let Some(picker) = picker {
+        if current_foreground_identity() != Some(native.identity) {
+            return Ok(TransitionOutcome::Cancelled);
+        }
+        let selected = if action == FileAction::Open {
+            picker.pick_file()
+        } else {
+            picker.save_file()
+        };
+        let Some(path) = selected.filter(|_| current()) else {
+            return Ok(TransitionOutcome::Cancelled);
+        };
+        if action == FileAction::Open {
+            return document.request_open(path);
+        }
+        let path =
+            multi_launcher::notes_markdown::publication::ensure_extension(path, NATIVE_EXTENSION);
+        if action == FileAction::ResolveSaveAs {
+            return document.resolve_pending_save_as(path);
+        }
+        document.save_as(path)?;
+        return Ok(TransitionOutcome::Applied);
+    }
+    match action {
+        FileAction::Save => document.save().map(|()| TransitionOutcome::Applied),
+        FileAction::Resolve(decision) => document.resolve_pending(decision),
+        _ => Ok(TransitionOutcome::Cancelled),
+    }
+}
+impl Render for DiagramStudio {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.busy() || self.pending();
+        let is_mermaid = self
+            .document
+            .as_ref()
+            .and_then(DiagramDocumentController::session)
+            .is_some();
+        let visual_document = self
+            .document
+            .as_ref()
+            .filter(|document| document.authoring_kind() == Some(DiagramAuthoringKind::Visual))
+            .map(|document| {
+                document
+                    .path()
+                    .map_or_else(|| "Untitled".into(), |path| path.display().to_string())
+            });
+        let owner = cx.weak_entity();
+        let menu_mount = self.mount.clone();
+        let menu_identity = self.identity.clone();
+        let file = Button::new("diagram-studio-file")
+            .label("File")
+            .disabled(locked)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, action) in [
+                    ("New Mermaid", None),
+                    ("Open…", Some(FileAction::Open)),
+                    ("Save", Some(FileAction::Save)),
+                    ("Save As…", Some(FileAction::SaveAs)),
+                ] {
+                    if !is_mermaid && matches!(action, Some(FileAction::Save | FileAction::SaveAs))
+                    {
+                        continue;
+                    }
+                    let owner = owner.clone();
+                    let menu_mount = menu_mount.clone();
+                    let menu_identity = menu_identity.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                        let owner = owner.clone();
+                        let mount = menu_mount.clone();
+                        let identity = menu_identity.clone();
+                        window.defer(app, move |window, app| {
+                            let _ = owner.update(app, |studio, cx| {
+                                if !studio.mount.matches(&mount) || studio.identity != identity {
+                                    return;
+                                }
+                                match action {
+                                    Some(action) => studio.file_action(action, window, cx),
+                                    None => studio.new_document(window, cx),
+                                }
+                            });
+                        });
+                    }));
+                }
+                menu
+            });
+        let modes = [
+            ("diagram-source-mode", "Source", ViewMode::Source),
+            ("diagram-split-mode", "Split", ViewMode::Split),
+            ("diagram-visual-mode", "Visual", ViewMode::Visual),
+        ];
+        let toolbar = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .child(file)
+            .children(modes.map(|(id, label, mode)| {
+                Button::new(id)
+                    .label(label)
+                    .selected(self.mode == mode)
+                    .disabled(locked || !is_mermaid)
+                    .on_click(cx.listener(move |studio, _, window, cx| {
+                        if studio.input_owner_current(window, cx) {
+                            studio.mode = mode;
+                            studio.focus_host(window, cx);
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .child(
+                Button::new("diagram-studio-undo")
+                    .label("Undo")
+                    .disabled(
+                        locked
+                            || !is_mermaid
+                            || !self
+                                .document
+                                .as_ref()
+                                .is_some_and(DiagramDocumentController::can_undo),
+                    )
+                    .on_click(
+                        cx.listener(|studio, _, window, cx| studio.edit_history(false, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("diagram-studio-redo")
+                    .label("Redo")
+                    .disabled(
+                        locked
+                            || !is_mermaid
+                            || !self
+                                .document
+                                .as_ref()
+                                .is_some_and(DiagramDocumentController::can_redo),
+                    )
+                    .on_click(
+                        cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("diagram-studio-presentation")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(locked)
+                    .on_click(cx.listener(|studio, _, window, cx| {
+                        studio.request_rehost(!studio.popout, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("diagram-studio-close")
+                    .label("Close")
+                    .disabled(locked)
+                    .on_click(cx.listener(|studio, _, window, cx| studio.close(window, cx))),
+            );
+        let mut panes = div().flex().flex_1().min_h_0().min_w_0().gap_2();
+        if let Some(name) = visual_document {
+            panes = panes.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Label::new(name))
+                    .child(Label::new("Visual document · Read only")),
+            );
+        }
+        let width = if self.popout {
+            window.viewport_size().width
+        } else {
+            px(self.attached_width)
+        };
+        if width < px(700.) {
+            panes = panes.flex_col();
+        }
+        if is_mermaid && self.mode != ViewMode::Visual {
+            panes = panes.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(Label::new("Source"))
+                    .child(Textarea::new(&self.source).disabled(locked).h_full()),
+            );
+        }
+        if is_mermaid && self.mode != ViewMode::Source {
+            let frame = self.preview.frame();
+            panes = panes.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .track_focus(&self.preview_focus)
+                    .child(Label::new("Visual"))
+                    .when(self.preview.pending(), |pane| {
+                        pane.child(Label::new("Rendering preview…"))
+                    })
+                    .when_some(self.preview.error().map(str::to_owned), |pane, error| {
+                        pane.child(Label::new(error))
+                    })
+                    .when(
+                        frame.is_none()
+                            && !self.preview.pending()
+                            && self.preview.error().is_none(),
+                        |pane| {
+                            pane.child(Label::new("Enter Mermaid source to preview the diagram."))
+                        },
+                    )
+                    .when_some(frame, |pane, (frame, stale)| {
+                        pane.when(stale, |pane| {
+                            pane.child(Label::new("Showing last good preview"))
+                        })
+                        .child(
+                            div()
+                                .id("diagram-studio-preview-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_scroll()
+                                .child(
+                                    gpui::img(frame.image.clone())
+                                        .w(px(frame.width as f32))
+                                        .h(px(frame.height as f32)),
+                                ),
+                        )
+                    }),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::document_shortcut))
+            .child(toolbar)
+            .when(self.pending(), |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Label::new("Save changes to the current diagram?"))
+                        .child(
+                            div().flex().gap_1().children(
+                                [
+                                    ("diagram-dirty-save", "Save", TransitionDecision::Save),
+                                    (
+                                        "diagram-dirty-discard",
+                                        "Discard",
+                                        TransitionDecision::Discard,
+                                    ),
+                                    ("diagram-dirty-cancel", "Cancel", TransitionDecision::Cancel),
+                                ]
+                                .map(|(id, label, decision)| {
+                                    Button::new(id).label(label).on_click(cx.listener(
+                                        move |studio, _, window, cx| {
+                                            studio.file_action(
+                                                FileAction::Resolve(decision),
+                                                window,
+                                                cx,
+                                            )
+                                        },
+                                    ))
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .when_some(self.message.clone(), |panel, message| {
+                panel.child(Label::new(message))
+            })
+            .when_some(self.geometry_error.clone(), |panel, error| {
+                panel.child(Label::new(error))
+            })
+            .child(panes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpui_frontend::{InstalledSearchRoute, classify_installed_search_command};
+    use multi_launcher::actions::Action;
+    use multi_launcher::commands::{ActivationSource, Command, DialogCommand, parse_command};
+
+    #[test]
+    fn diagram_studio_typed_action_uses_the_installed_dialog_route() {
+        let action = Action {
+            label: "Diagram Studio".into(),
+            desc: String::new(),
+            action: "diagram:studio".into(),
+            args: None,
+        };
+        let invocation = parse_command(action, None, ActivationSource::Click).unwrap();
+        assert!(matches!(
+            invocation.command,
+            Command::Dialog(DialogCommand::DiagramStudio)
+        ));
+        assert!(matches!(
+            classify_installed_search_command(&invocation.command, ActivationSource::Click),
+            Ok(InstalledSearchRoute::DiagramStudio)
+        ));
+    }
+}
+impl RootWindow {
+    pub(super) fn open_diagram_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restart_admission.is_fenced() {
+            return;
+        }
+        if let Some(view) = self
+            .diagram_studio
+            .clone()
+            .filter(|view| view.read(cx).open)
+        {
+            if let Some(popup) = self.diagram_studio_popup.as_ref() {
+                let host = popup.window;
+                let _ = host.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    view.update(cx, |studio, cx| studio.focus_host(window, cx));
+                });
+            } else {
+                self.raise_diagram_studio_workspace(window, cx);
+            }
+            return;
+        }
+        let root = cx.weak_entity();
+        let admission = self.restart_admission.clone();
+        let native = self.native_window;
+        let view = cx.new(|cx| DiagramStudio::new(root, admission, native, window, cx));
+        self.diagram_studio = Some(view.clone());
+        self.raise_diagram_studio_workspace(window, cx);
+        let remembered = multi_launcher::settings::UtilityToolKey::parse(KEY)
+            .ok()
+            .is_some_and(|key| {
+                self.utility_presentations.preference(key)
+                    == Some(multi_launcher::settings::RememberedPresentation::Popout)
+            });
+        if remembered {
+            window.defer(cx, move |window, app| {
+                view.update(app, |studio, cx| studio.request_rehost(true, window, cx));
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn focus_diagram_studio_dock(
+        &mut self,
+        receipt: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.diagram_studio.clone() else {
+            return false;
+        };
+        if !view
+            .read(cx)
+            .accepts_dock(receipt, window.window_handle().window_id())
+        {
+            return false;
+        }
+        self.raise_diagram_studio_workspace(window, cx);
+        view.update(cx, |view, cx| view.focus_host(window, cx));
+        true
+    }
+
+    pub(super) fn diagram_studio_blocks_close(&self, cx: &App) -> bool {
+        self.diagram_studio
+            .as_ref()
+            .is_some_and(|view| view.read(cx).blocks_root_close(cx))
+    }
+
+    pub(super) fn diagram_studio_focus_is_active(&self, window: &Window, cx: &App) -> bool {
+        self.diagram_studio
+            .as_ref()
+            .is_some_and(|view| view.read(cx).owns_focus(window, cx))
+    }
+
+    pub(super) fn shutdown_diagram_studio(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.diagram_studio.take() {
+            view.update(cx, |studio, cx| studio.shutdown(cx));
+        }
+        self.floating_workspace.unmount(FLOATING_KEY);
+    }
+}

@@ -43,6 +43,7 @@ pub(super) enum FloatingWindowKey {
     XmlToolkit,
     RegexTester,
     MarkdownStudio,
+    DiagramStudio,
     ScreenshotEditor(u64),
     ImageCrop,
     PasteSequences,

@@ -1985,3 +1985,7 @@ The focused locked fast-dev launcher Nextest run `f02db87b-1a6c-48c9-b851-d494c9
 ### GPUI Markdown Studio Markdown and Static HTML export
 
 The locked fast-dev launcher check passed. The final focused Nextest run `034f709a-cf76-4b0d-8afa-1bff3e4fdb5b` passed eleven Studio tests after a 1m 30s build. Two export tests cover the current dirty draft and retained path and undo history, stale publication, occupied and active destinations, and saved-relative versus unsaved HTML images. Source review prompted serializing export and file chooser admission. The menu uses the shared no-clobber publisher and exact Studio host and draft checks. Native menu, chooser ownership and cancellation replay remain open.
+
+### Retained GPUI Diagram Studio Mermaid workspace
+
+The locked fast-dev launcher check passed. Nextest run `2e28cd20-3961-404a-aa9f-a3e6e3371f70` passed four focused Diagram tests after a 22.67s build. Coverage includes typed route classification, the single pending-render slot, stale results after document replacement, and the shared Mermaid render into a GPUI raster. Nextest marked the passing raster test as leaky in the group. The isolated rerun `0f178be1-84cc-4cf1-b84e-a585c6f9b116` passed without that marker. The retained workspace uses the shared document controller and checked attached/native host. Source review prompted working Escape cancellation and an explicit read-only state for Visual files with safe lifecycle controls. Fit and camera, native Visual editing, companion viewer, source-copy handoff, and Windows lifecycle replay remain open.

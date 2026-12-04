@@ -31,6 +31,7 @@ pub(super) enum UtilityKind {
     NoteImageViewer,
     NotePrint,
     MarkdownStudio,
+    DiagramStudio,
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,
