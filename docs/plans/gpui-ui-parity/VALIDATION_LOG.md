@@ -1701,3 +1701,7 @@ Locked fast-dev launcher check passed in 12.16s and build in 47.94s. Windows art
 ## P0.09 Quick Notes Browse external-open and copy actions
 
 Locked fast-dev launcher check passed in 17.13s. Browse now adds Open externally, Copy link and Copy slug after Open and Edit. The actions resolve the selected row receipt after menu dismissal and recheck the mount, projection, foreground and effect lease before writing or requesting the registered Windows association. Clipboard writes use the existing checked launcher backend. This checkpoint has compile evidence. Native association and exact clipboard payload replay remain pending.
+
+## P0.09 Quick Notes draft layout and keyboard replay
+
+Locked fast-dev Windows build passed in 39.31s, SHA-256 `A96D30F0EEC382854100E7408B092398DF9958A0BC6E2116E824E809F95A1D28`. The disposable 1516 × 937 dark launcher showed Pop Out above Search in Browse, and Edit note plus Save, Cancel and Pop Out in the attached draft. Shift+F10, Down and Enter appended the timestamp at the initial end caret as in the earlier stock replay. Pop Out preserved content and caret. Shift+F10 opened the native-window draft menu, Escape returned focus to the draft, and Dock retained the timestamp and caret. Cancel returned to Browse. Remaining Browse actions and full menu and geometry reconciliation stay open.

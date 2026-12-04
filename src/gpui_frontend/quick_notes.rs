@@ -1842,8 +1842,11 @@ impl QuickNotesView {
         let baseline = original
             .as_ref()
             .map_or_else(String::new, |note| note.content.clone());
-        self.body
-            .update(cx, |body, cx| body.set_value(baseline.clone(), window, cx));
+        self.body.update(cx, |body, cx| {
+            let end = baseline.len();
+            body.set_value(baseline.clone(), window, cx);
+            body.set_selected_range_with_direction(end..end, false, cx);
+        });
         self.draft = Some(Draft { original, baseline });
         self.advance_open_projection_generation();
         self.body.focus_handle(cx).focus(window, cx);
@@ -2329,7 +2332,6 @@ pub(super) fn floating_frame(
     let resize_mouse_down = resize_payload.clone();
     let resize_drag = resize_payload;
     let close_button = view.update(cx, |view, cx| view.floating_close_button(key, mount, cx));
-    let popout_button = view.update(cx, |view, cx| view.request_popout_button(key, mount, cx));
     let title_bar = div()
         .id("quick-notes-floating-titlebar")
         .role(Role::Group)
@@ -2367,7 +2369,6 @@ pub(super) fn floating_frame(
                 .on_drag(title_drag, |_, _, _, cx| cx.new(|_| Empty))
                 .child(Label::new("Quick Notes").text_size(px(metrics.heading_text_size))),
         )
-        .child(popout_button)
         .child(close_button);
     let resize_handle = div()
         .id("quick-notes-floating-resize-handle")
@@ -2512,17 +2513,11 @@ impl Render for QuickNotesView {
             .min_w(px(0.0))
             .p_3()
             .overflow_hidden();
-        if self.popout {
-            let dock = self.native_dock_button(cx);
-            panel = panel.child(
-                div()
-                    .id("quick-notes-native-actions")
-                    .flex()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .child(dock),
-            );
-        }
+        let presentation_action = if self.popout {
+            self.native_dock_button(cx)
+        } else {
+            self.request_popout_button(self.floating_workspace_key(), self.floating_mount_identity(), cx)
+        };
         if let Some(message) = &self.message {
             panel = panel.child(
                 div()
@@ -2539,6 +2534,7 @@ impl Render for QuickNotesView {
         }
         if self.draft.is_some() {
             panel = panel
+                .child(Label::new("Edit note").id("quick-notes-edit-heading"))
                 .child(self.draft_textarea(&body, cx))
                 .child(
                     div()
@@ -2567,7 +2563,8 @@ impl Render for QuickNotesView {
                                         cx.notify();
                                     }
                                 })),
-                        ),
+                        )
+                        .child(presentation_action),
                 );
         } else {
             let rows = self.rows.clone();
@@ -2586,6 +2583,7 @@ impl Render for QuickNotesView {
                             .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
                     ),
                 )
+                .child(div().flex().flex_shrink_0().child(presentation_action))
                 .child(
                     div().flex().flex_shrink_0().items_center().gap_2()
                         .child(Label::new("Search"))
