@@ -1,9 +1,11 @@
 //! Retained Find controls backed by the shared Notes literal model.
 use super::*;
+use gpui_kit::base::input::EditHistoryTag;
 use multi_launcher::plugins::note::find::{NoteFindState, NoteReplacementOutcome};
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FindAction { Previous, Next, ReplaceCurrent, ReplaceAll, Close }
+enum FindAction { Previous, Next, ToggleReplace, ReplaceCurrent, ReplaceAll, Reveal, Close }
 
 #[derive(Clone, PartialEq, Eq)]
 struct Receipt {
@@ -14,9 +16,46 @@ struct Receipt {
     navigation: u64,
     replacement: String,
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PreviewFindReceipt {
+    epoch: u64,
+    presentation: u64,
+    revision: u64,
+    content: u64,
+    query: u64,
+    navigation: u64,
+}
+
+enum PreviewMatch {
+    Visible(PreviewFindReceipt),
+    SourceOnly(PreviewFindReceipt),
+    Missing(PreviewFindReceipt),
+}
+
+impl PreviewMatch {
+    fn receipt(&self) -> &PreviewFindReceipt {
+        match self { Self::Visible(receipt) | Self::SourceOnly(receipt) | Self::Missing(receipt) => receipt }
+    }
+}
 fn receipt_current(open: bool, issued: &Receipt, current: &Receipt) -> bool { open && issued == current }
 fn byte_offset_for_char(text: &str, index: usize) -> usize {
     text.char_indices().nth(index).map_or(text.len(), |(offset, _)| offset)
+}
+
+fn visible_match_range(
+    original: &str,
+    source_range: Range<usize>,
+    projection: &str,
+    rendered: &gpui_kit::base::text::RenderedText,
+    map: &super::image_upload::PreviewSourceMap,
+) -> Option<Range<usize>> {
+    if rendered.source() != projection { return None; }
+    let source_text = original.get(source_range.clone())?;
+    let range = rendered.range_for_source(map.project(source_range)?)?;
+    // Kit includes partial source overlaps. A hidden piece of a literal match
+    // does not make the whole match visible in the preview.
+    (rendered.as_str().get(range.clone()) == Some(source_text)).then_some(range)
 }
 
 pub(super) struct FindOwner {
@@ -25,8 +64,11 @@ pub(super) struct FindOwner {
     pub(super) replacement: Entity<InputState>,
     pub(super) _query_sub: Subscription,
     pub(super) _replacement_sub: Subscription,
-    pub(super) controls: [FocusHandle; 5],
+    pub(super) controls: [FocusHandle; 7],
     pub(super) epoch: u64,
+    replace_open: bool,
+    preview_match: Option<PreviewMatch>,
+    replacement_history: EditHistoryTag,
 }
 
 pub(super) struct PreparedInputs {
@@ -35,7 +77,7 @@ pub(super) struct PreparedInputs {
     pub transfer_receipts: Option<(InputTransferReceipt, InputTransferReceipt)>,
     pub query_sub: Subscription,
     pub replacement_sub: Subscription,
-    pub controls: [FocusHandle; 5],
+    pub controls: [FocusHandle; 7],
 }
 
 impl FindOwner {
@@ -52,13 +94,14 @@ impl FindOwner {
                 {
                     view.select_current_find(window, cx);
                 }
+                view.sync_find_preview(cx);
                 cx.notify();
             }
         });
         let replacement_sub = cx.subscribe_in(&replacement, window, |_: &mut NoteEditor, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) { cx.notify(); }
         });
-        Self { model: NoteFindState::default(), query, replacement, _query_sub: query_sub, _replacement_sub: replacement_sub, controls: std::array::from_fn(|_| cx.focus_handle()), epoch: 0 }
+        Self { model: NoteFindState::default(), query, replacement, _query_sub: query_sub, _replacement_sub: replacement_sub, controls: std::array::from_fn(|_| cx.focus_handle()), epoch: 0, replace_open: false, preview_match: None, replacement_history: EditHistoryTag::default() }
     }
 
     pub(super) fn prepare_inputs(
@@ -93,6 +136,7 @@ impl FindOwner {
                 {
                     view.select_current_find(window, cx);
                 }
+                view.sync_find_preview(cx);
                 cx.notify();
             }
         });
@@ -118,13 +162,98 @@ impl FindOwner {
     }
 }
 impl NoteEditor {
+    fn preview_find_key(&self) -> PreviewFindReceipt {
+        PreviewFindReceipt {
+            epoch: self.find.epoch,
+            presentation: self.presentation_epoch,
+            revision: self.link_revision.load(Ordering::Acquire),
+            content: self.find.model.content_revision(),
+            query: self.find.model.query_revision(),
+            navigation: self.find.model.navigation_revision(),
+        }
+    }
+
+    pub(super) fn preview_find_reveal_receipt(&self) -> Option<PreviewFindReceipt> {
+        match self.find.preview_match.as_ref()? {
+            PreviewMatch::Visible(receipt) => Some(receipt.clone()),
+            PreviewMatch::SourceOnly(_) | PreviewMatch::Missing(_) => None,
+        }
+    }
+
+    pub(super) fn preview_find_center(
+        &self, receipt: &PreviewFindReceipt, line: Bounds<Pixels>, window: &mut Window,
+    ) {
+        if !self.open || !self.mount.is_current() || self.transition_pending
+            || self.admission.is_fenced() || self.pending || self.decision.is_some()
+            || self.host.window_id() != window.window_handle().window_id()
+            || !self.find.model.is_open() || !self.preview_ready || self.mode == NoteViewMode::Edit
+            || !preview_reveal_current(receipt, &self.preview_find_key(), self.find.preview_match.as_ref())
+        { return; }
+        let scroll = &self.preview_scroll;
+        let viewport = scroll.bounds();
+        let offset = scroll.offset();
+        let dy = viewport.center().y - line.center().y;
+        let next = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
+        if next != offset.y {
+            scroll.set_offset(point(offset.x, next));
+            window.refresh();
+        }
+    }
+
+    pub(super) fn clear_find_preview(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.find.preview_match.take(), Some(PreviewMatch::Visible(_))) {
+            self.preview.update(cx, |preview, cx| {
+                preview.cancel_range_reveal();
+                preview.clear_range_highlights(cx);
+            });
+        }
+    }
+
+    pub(super) fn sync_find_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.open || !self.mount.is_current() || !self.find.model.is_open()
+            || !self.preview_ready || self.mode == NoteViewMode::Edit
+            || !self.settings.rich_preview_enabled() || self.transition_pending
+        {
+            self.clear_find_preview(cx);
+            return;
+        }
+        let key = self.preview_find_key();
+        if self.find.preview_match.as_ref().is_some_and(|status| status.receipt() == &key) { return; }
+        let source = self.body.read(cx).value();
+        if source != self.preview_source {
+            self.clear_find_preview(cx);
+            return;
+        }
+        let found = self.find.model.current_match(&source).map(|m| m.byte_range.clone());
+        let key = self.preview_find_key();
+        self.clear_find_preview(cx);
+        let Some(found) = found else {
+            self.find.preview_match = Some(PreviewMatch::Missing(key));
+            return;
+        };
+        let rendered = self.preview.read(cx).rendered_text();
+        if rendered.source() != self.preview_projection.as_ref() { return; }
+        let range = visible_match_range(&source, found, &self.preview_projection, &rendered, &self.preview_source_map);
+        if let Some(range) = range {
+            let background = gpui_kit::base::Theme::global(cx).tokens.colors.selection;
+            self.preview.update(cx, |preview, cx| {
+                let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
+                let _ = preview.reveal_range(range, cx);
+            });
+            self.find.preview_match = Some(PreviewMatch::Visible(key));
+        } else {
+            self.find.preview_match = Some(PreviewMatch::SourceOnly(key));
+        }
+    }
+
     pub(super) fn suspend_find(&mut self, cx: &mut Context<Self>) {
         self.find.epoch = self.find.epoch.wrapping_add(1);
         self.find.model.close();
         self.body.update(cx, |body, cx| body.set_selection_focus(None, cx));
+        self.clear_find_preview(cx);
     }
     fn find_available(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) && !self.pending && self.decision.is_none()
+        !self.pending && self.decision.is_none()
             && self.focus.contains_focused(window, cx) && self.current(window, cx)
     }
     pub(super) fn find_composing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -133,25 +262,34 @@ impl NoteEditor {
             || self.find.replacement.update(cx, |input, cx| input.marked_text_range(window, cx).is_some())
     }
     fn select_current_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == NoteViewMode::Preview { return; }
         let content = self.body.read(cx).value();
         if let Some(found) = self.find.model.current_match(content.as_str()).cloned() {
             self.body.update(cx, |body, cx| body.set_selected_range(found.byte_range, cx));
         }
+    }
+    pub(super) fn sync_find_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find.model.is_open() { return; }
+        let focus = (self.mode != NoteViewMode::Preview).then(|| self.focus.clone());
+        self.body.update(cx, |body, cx| body.set_selection_focus(focus, cx));
+        self.select_current_find(window, cx);
+        self.sync_find_preview(cx);
     }
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.find_available(window, cx) || self.find_composing(window, cx) { return false; }
         let was_open = self.find.model.is_open();
         self.find.epoch = self.find.epoch.wrapping_add(1);
         self.find.model.open();
-        let focus = self.focus.clone();
-        self.body.update(cx, |body, cx| body.set_selection_focus(Some(focus), cx));
-        if !was_open && !self.find.model.query().is_empty() { self.select_current_find(window, cx); }
-        self.find.query.focus_handle(cx).focus(window, cx);
+        if !was_open { self.sync_find_mode(window, cx); } else { self.sync_find_preview(cx); }
+        self.find.query.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         cx.notify(); true
     }
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.suspend_find(cx);
-        self.body.focus_handle(cx).focus(window, cx);
+        self.focus_content(window, cx);
         cx.notify();
     }
     pub(super) fn find_enter(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -159,12 +297,33 @@ impl NoteEditor {
             || event.keystroke.modifiers.control || event.keystroke.modifiers.alt || event.keystroke.modifiers.platform
             || !self.find.model.is_open() || !self.find_available(window, cx) || self.find_composing(window, cx)
             || self.find.query.read(cx).value().as_str() != self.find.model.query() { return false; }
-        self.navigate_find(!event.keystroke.modifiers.shift, cx); true
+        self.navigate_find(!event.keystroke.modifiers.shift, window, cx); true
     }
-    fn navigate_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn preview_source_history(
+        &mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if self.mode != NoteViewMode::Preview
+            || !modifiers.control || modifiers.platform || modifiers.alt
+            || self.find.query.focus_handle(cx).is_focused(window)
+            || self.find.replacement.focus_handle(cx).is_focused(window)
+        { return false; }
+        let undo = match (event.keystroke.key.as_str(), modifiers.shift) {
+            ("z", false) => true,
+            ("z", true) | ("y", false) => false,
+            _ => return false,
+        };
+        if !self.find_available(window, cx) || self.find_composing(window, cx) { return false; }
+        self.body.update(cx, |body, cx| body.replay_tagged_edit(undo, &self.find.replacement_history, window, cx))
+    }
+    fn navigate_find(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.body.read(cx).value();
         let matched = if forward { self.find.model.next(content.as_str()) } else { self.find.model.previous(content.as_str()) }.cloned();
-        if let Some(matched) = matched { self.body.update(cx, |body, cx| body.set_selected_range(matched.byte_range, cx)); }
+        if let Some(matched) = matched && self.mode != NoteViewMode::Preview {
+            self.body.update(cx, |body, cx| body.set_selected_range(matched.byte_range, cx));
+        }
+        self.sync_find_preview(cx);
+        self.find.query.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
     fn find_receipt(&self, cx: &App) -> Receipt {
@@ -178,6 +337,7 @@ impl NoteEditor {
             });
             self.body.update(cx, |body, cx| body.set_selected_range(selection, cx));
         }
+        self.sync_find_preview(cx);
         cx.notify();
     }
     fn find_action(&mut self, receipt: &Receipt, action: FindAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -185,7 +345,18 @@ impl NoteEditor {
             || self.find_composing(window, cx) || self.find.query.read(cx).value().as_str() != self.find.model.query() { return; }
         match action {
             FindAction::Close => { self.close_find(window, cx); return; }
-            FindAction::Previous | FindAction::Next => { self.navigate_find(action == FindAction::Next, cx); return; }
+            FindAction::Previous | FindAction::Next => { self.navigate_find(action == FindAction::Next, window, cx); return; }
+            FindAction::ToggleReplace => { self.find.replace_open = !self.find.replace_open; cx.notify(); return; }
+            FindAction::Reveal => {
+                if self.mode != NoteViewMode::Edit {
+                    self.presentation_epoch = self.presentation_epoch.wrapping_add(1).max(1);
+                    self.mode = NoteViewMode::Edit;
+                    self.sync_find_mode(window, cx);
+                    self.find.query.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
+                return;
+            }
             _ => {}
         }
         let source = self.body.read(cx).value().to_string();
@@ -194,10 +365,14 @@ impl NoteEditor {
         let prepared = if action == FindAction::ReplaceCurrent { self.find.model.prepare_replace_current(&source, &replacement) } else { self.find.model.prepare_replace_all(&source, &replacement) };
         let Some(prepared) = prepared else { return; };
         let Ok(mut outcome) = self.find.model.apply_prepared_replacement(&source, prepared) else { return; };
+        self.find.query.focus_handle(cx).focus(window, cx);
         if !outcome.changed { self.settle_find_replacement(&mut outcome, cx); return; }
         self.body.update(cx, |body, cx| {
             body.set_selected_range(range.unwrap_or(0..source.len()), cx);
-            body.replace(if action == FindAction::ReplaceCurrent { replacement } else { outcome.content.clone() }, window, cx);
+            body.replace_tagged(
+                if action == FindAction::ReplaceCurrent { replacement } else { outcome.content.clone() },
+                &self.find.replacement_history, window, cx,
+            );
         });
         let weak = cx.entity().downgrade(); let mount = self.mount.clone(); let receipt = receipt.clone();
         window.defer(cx, move |_, app| {
@@ -210,6 +385,7 @@ impl NoteEditor {
     }
     pub(super) fn find_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.find.model.is_open() { return None; }
+        self.sync_find_preview(cx);
         let source = self.body.read(cx).value();
         let count = self.find.model.results(source.as_str()).len();
         let current = self.find.model.current_index(source.as_str()).map_or(0, |index| index + 1);
@@ -217,20 +393,52 @@ impl NoteEditor {
         let blocked = self.pending || self.transition_pending || self.decision.is_some();
         let mut first = div().flex().gap_2().items_center().child(Input::new(&self.find.query).readonly(blocked).aria_label("Find note text")).child(Label::new(format!("{current} / {count}")));
         let mut second = div().flex().gap_2().items_center().child(Input::new(&self.find.replacement).readonly(blocked).aria_label("Replace note text"));
-        for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find")] {
+        let mut notice = None;
+        for (index, action, label) in [(0, FindAction::Previous, "Previous"), (1, FindAction::Next, "Next"), (2, FindAction::ReplaceCurrent, "Replace Current"), (3, FindAction::ReplaceAll, "Replace All"), (4, FindAction::Close, "Close Find"), (5, FindAction::ToggleReplace, "Replace"), (6, FindAction::Reveal, "Reveal in Edit")] {
             let captured = receipt.clone();
             let button = Button::new(SharedString::from(format!("note-find-{index}-{}-{}-{}-{}-{}", receipt.epoch, receipt.presentation, receipt.content, receipt.query, receipt.navigation)))
-                .label(label).track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked)
+                .label(label).track_focus(&self.find.controls[index]).tab_stop(true).disabled(blocked
+                    || (matches!(action, FindAction::Previous | FindAction::Next | FindAction::ReplaceAll) && count == 0)
+                    || (action == FindAction::ReplaceCurrent && current == 0))
                 .on_click(cx.listener(move |view, _, window, cx| view.find_action(&captured, action, window, cx)));
-            if index == 2 || index == 3 { second = second.child(button); } else { first = first.child(button); }
+            match action {
+                FindAction::ReplaceCurrent | FindAction::ReplaceAll => second = second.child(button),
+                FindAction::Reveal => if matches!(self.find.preview_match, Some(PreviewMatch::SourceOnly(_))) {
+                    notice = Some(div().flex().items_center().gap_2().child(Label::new("Source match is not displayed in Preview.")).child(button));
+                },
+                _ => first = first.child(button),
+            }
         }
-        Some(div().id("note-find").flex().flex_col().gap_2().child(first).child(second).into_any_element())
+        Some(div().id("note-find").flex().flex_col().gap_2().child(first)
+            .when(self.find.replace_open, |panel| panel.child(second)).children(notice).into_any_element())
     }
+}
+
+fn preview_reveal_current(
+    issued: &PreviewFindReceipt, current: &PreviewFindReceipt, shown: Option<&PreviewMatch>,
+) -> bool {
+    issued == current && matches!(shown, Some(PreviewMatch::Visible(active)) if active == issued)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_offset_for_char, receipt_current, Receipt};
+    use super::{byte_offset_for_char, preview_reveal_current, receipt_current, PreviewFindReceipt, PreviewMatch, Receipt};
+
+    #[test]
+    fn preview_find_reveal_rejects_stale_navigation_rehost_and_hidden_match() {
+        let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, content: 4, query: 5, navigation: 6 };
+        let visible = PreviewMatch::Visible(issued.clone());
+        assert!(preview_reveal_current(&issued, &issued, Some(&visible)));
+        let missing = PreviewMatch::SourceOnly(issued.clone());
+        assert!(!preview_reveal_current(&issued, &issued, Some(&missing)));
+        assert!(!preview_reveal_current(&issued, &issued, None));
+        let mut stale = issued.clone();
+        stale.navigation += 1;
+        assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
+        stale = issued.clone();
+        stale.presentation += 1;
+        assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
+    }
     #[test]
     fn incremental_query_reselects_current_exact_match() {
         let mut model = super::NoteFindState::default();

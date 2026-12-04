@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
-use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
+use multi_launcher::notes_markdown::links::{project_wiki_links, project_wiki_links_with_source_map, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{
@@ -18,6 +18,51 @@ const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
 const IMAGE_LINK_PREFIX: &str = "note-image://open/";
 
+#[derive(Default)]
+pub(super) struct PreviewSourceMap(Vec<(Range<usize>, usize)>);
+
+impl PreviewSourceMap {
+    fn push(&mut self, source: Range<usize>, output: usize) {
+        if source.is_empty() { return; }
+        if let Some((previous, start)) = self.0.last_mut()
+            && previous.end == source.start && *start + previous.len() == output
+        {
+            previous.end = source.end;
+        } else {
+            self.0.push((source, output));
+        }
+    }
+
+    pub(super) fn project(&self, source: Range<usize>) -> Option<Range<usize>> {
+        if source.is_empty() { return None; }
+        let mut cursor = source.start;
+        let mut begin = None;
+        for (copied, output) in &self.0[self.0.partition_point(|(range, _)| range.end <= cursor)..] {
+            if copied.start > cursor { break; }
+            let start = output + (cursor - copied.start);
+            let begin = *begin.get_or_insert(start);
+            if copied.end >= source.end {
+                return Some(begin..output + (source.end - copied.start));
+            }
+            cursor = copied.end;
+        }
+        None
+    }
+}
+
+struct PreviewProjection<'a> {
+    source: &'a str,
+    text: String,
+    map: PreviewSourceMap,
+}
+
+impl PreviewProjection<'_> {
+    fn copy(&mut self, range: Range<usize>) {
+        self.map.push(range.clone(), self.text.len());
+        self.text.push_str(&self.source[range]);
+    }
+}
+
 fn image_markup(source: &str, range: Range<usize>) -> Option<(&str, &str)> {
     source.get(range)?.strip_prefix("![")?.strip_suffix(')')?.split_once("](")
 }
@@ -25,25 +70,32 @@ fn image_markup(source: &str, range: Range<usize>) -> Option<(&str, &str)> {
 struct PreviewImageLink<'a> {
     span: Range<usize>,
     label: &'a str,
+    label_start: usize,
 }
 
 impl<'a> PreviewImageLink<'a> {
     fn new(source: &'a str, span: Range<usize>) -> Option<Self> {
         let (alt, target) = image_markup(source, span.clone())?;
         let (path, _) = split_note_image_target(target);
-        (!path.is_empty()).then_some(Self { span, label: if alt.is_empty() { path } else { alt } })
+        let (label, label_start) = if alt.is_empty() {
+            (path, span.start + 4 + target.len() - target.trim_start().len())
+        } else {
+            (alt, span.start + 2)
+        };
+        (!path.is_empty()).then_some(Self { span, label, label_start })
     }
 
-    fn push_to(self, projected: &mut String) {
-        projected.push('[');
-        for ch in self.label.chars() {
+    fn push_to(self, projected: &mut PreviewProjection<'_>) {
+        projected.text.push('[');
+        for (offset, ch) in self.label.char_indices() {
             if ch.is_ascii_punctuation() {
-                projected.push('\\');
+                projected.text.push('\\');
             }
-            projected.push(ch);
+            let start = self.label_start + offset;
+            projected.copy(start..start + ch.len_utf8());
         }
         let _ = write!(
-            projected, "]({IMAGE_LINK_PREFIX}{}/{})", self.span.start, self.span.end,
+            projected.text, "]({IMAGE_LINK_PREFIX}{}/{})", self.span.start, self.span.end,
         );
     }
 }
@@ -76,7 +128,7 @@ impl<'a> LinkLabelFormat<'a> {
 }
 
 impl EnclosingPreviewLink<'_> {
-    fn project(self, source: &str, projected: &mut String, cursor: &mut usize) {
+    fn project(self, source: &str, projected: &mut PreviewProjection<'_>, cursor: &mut usize) {
         if self.images.is_empty() {
             return;
         }
@@ -90,7 +142,7 @@ impl EnclosingPreviewLink<'_> {
         } else {
             return;
         };
-        projected.push_str(&source[*cursor..self.span.start]);
+        projected.copy(*cursor..self.span.start);
         let mut label_cursor = self.span.start + 1;
         for image in self.images {
             Self::push_link_segment(projected, source, label_cursor..image.span.start, &suffix, &self.formats);
@@ -102,7 +154,7 @@ impl EnclosingPreviewLink<'_> {
     }
 
     fn push_link_segment(
-        projected: &mut String, source: &str, mut segment: Range<usize>, suffix: &str,
+        projected: &mut PreviewProjection<'_>, source: &str, mut segment: Range<usize>, suffix: &str,
         formats: &[LinkLabelFormat<'_>],
     ) {
         // Drop delimiters when this segment has no text inside their span.
@@ -119,33 +171,41 @@ impl EnclosingPreviewLink<'_> {
         let prefix = formats.iter().filter(|format| format.span.start < segment.start && segment.start < format.span.end);
         let postfix = formats.iter().rev().filter(|format| format.span.start < segment.end && segment.end < format.span.end);
         if prefix.clone().next().is_none() && postfix.clone().next().is_none() {
-            projected.push('[');
-            projected.push_str(label);
-            projected.push_str(suffix);
+            projected.text.push('[');
+            projected.copy(segment);
+            projected.text.push_str(suffix);
             return;
         }
         let trimmed_start = label.trim_start();
         let trimmed = trimmed_start.trim_end();
         if trimmed.is_empty() {
-            projected.push_str(label);
+            projected.copy(segment);
             return;
         }
-        projected.push_str(&label[..label.len() - trimmed_start.len()]);
-        projected.push('[');
-        for format in prefix { projected.push_str(format.marker); }
-        projected.push_str(trimmed);
-        for format in postfix { projected.push_str(format.marker); }
-        projected.push_str(suffix);
-        projected.push_str(&trimmed_start[trimmed.len()..]);
+        let trimmed_start = segment.start + label.len() - trimmed_start.len();
+        let trimmed_end = trimmed_start + trimmed.len();
+        projected.copy(segment.start..trimmed_start);
+        projected.text.push('[');
+        for format in prefix { projected.text.push_str(format.marker); }
+        projected.copy(trimmed_start..trimmed_end);
+        for format in postfix { projected.text.push_str(format.marker); }
+        projected.text.push_str(suffix);
+        projected.copy(trimmed_end..segment.end);
     }
 }
 
 pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bool) -> String {
+    project_note_preview_with_source_map(source, slug, images_as_links).0
+}
+
+pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, images_as_links: bool) -> (String, PreviewSourceMap) {
     let source = preview_source(source);
+    let mut map = PreviewSourceMap::default();
     if !images_as_links {
-        return project_wiki_links(source, slug);
+        let text = project_wiki_links_with_source_map(source, slug, |source, output| map.push(source, output));
+        return (text, map);
     }
-    let mut projected = String::with_capacity(source.len());
+    let mut projected = PreviewProjection { source, text: String::with_capacity(source.len()), map: PreviewSourceMap::default() };
     let mut cursor = 0;
     let mut enclosing: Option<EnclosingPreviewLink<'_>> = None;
     let mut image_depth = 0usize;
@@ -192,13 +252,26 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
                 link.images.push(image);
             }
         } else if let Some(image) = image && image.span.start >= cursor {
-            projected.push_str(&source[cursor..image.span.start]);
+            projected.copy(cursor..image.span.start);
             cursor = image.span.end;
             image.push_to(&mut projected);
         }
     }
-    projected.push_str(&source[cursor..]);
-    project_wiki_links(&projected, slug)
+    projected.copy(cursor..source.len());
+    let mut first = 0;
+    let text = project_wiki_links_with_source_map(&projected.text, slug, |copied, output| {
+        while let Some((original, intermediate)) = projected.map.0.get(first) {
+            let end = intermediate + original.len();
+            if end <= copied.start { first += 1; continue; }
+            if *intermediate >= copied.end { break; }
+            let a = copied.start.max(*intermediate);
+            let b = copied.end.min(end);
+            map.push(original.start + (a - intermediate)..original.start + (b - intermediate), output + (a - copied.start));
+            if end > copied.end { break; }
+            first += 1;
+        }
+    });
+    (text, map)
 }
 
 pub(super) fn image_preview_link_range(destination: &str) -> Option<Range<usize>> {
@@ -317,10 +390,34 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 mod tests {
     use super::{
         ImageSizeTarget, ImageWidthDrag, edited_image_width, image_preview_link_range,
-        preview_image_source, preview_image_width, project_note_preview, wheel_image_width,
+        preview_image_source, preview_image_width, project_note_preview,
+        project_note_preview_with_source_map, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
     use multi_launcher::notes_markdown::links::project_wiki_links;
+
+    #[test]
+    fn find_projection_preserves_exact_repeated_unicode_after_wiki_and_image_rewrites() {
+        let source = "[[検索]] ![検索!](assets/pic.png) [before ![検索](assets/other.png) 検索](https://example.test) 検索";
+        let (text, map) = project_note_preview_with_source_map(source, "current", true);
+        let original = source.match_indices("検索").map(|(start, word)| start..start + word.len());
+        let mapped: Vec<_> = original.map(|range| map.project(range).unwrap()).collect();
+        assert_eq!(mapped, text.match_indices("検索").map(|(start, word)| start..start + word.len()).collect::<Vec<_>>());
+        let hidden = source.find("assets/pic.png").unwrap();
+        assert_eq!(map.project(hidden..hidden + "assets/pic.png".len()), None);
+        let alt = source.find("検索!").unwrap();
+        let escaped = map.project(alt..alt + "検索!".len()).unwrap();
+        assert_eq!(&text[escaped], "検索\\!");
+    }
+
+    #[test]
+    fn find_projection_excludes_cap_tail_and_wiki_markup() {
+        let source = format!("[[検索]]{}検索", "a".repeat(256 * 1024));
+        let (text, map) = project_note_preview_with_source_map(&source, "current", false);
+        assert_eq!(&text[map.project(2..2 + "検索".len()).unwrap()], "検索");
+        assert_eq!(map.project(0..2), None);
+        assert_eq!(map.project(source.len() - "検索".len()..source.len()), None);
+    }
     use std::path::Path;
 
     #[test]

@@ -2,9 +2,20 @@ use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
 use super::cursor::CursorSelection;
+use std::sync::Arc;
 
 const MAX_UNDO_TRANSACTIONS: usize = 1000;
 const MAX_CHANGES_PER_TRANSACTION: usize = 1000;
+
+/// An owner identity for edits whose history may be replayed explicitly.
+#[derive(Clone, Debug, Default)]
+pub struct EditHistoryTag(Arc<()>);
+
+impl EditHistoryTag {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditIntent {
@@ -17,6 +28,7 @@ pub(crate) enum EditIntent {
 #[derive(Debug)]
 struct UndoTransaction {
     intent: EditIntent,
+    tag: Option<EditHistoryTag>,
     changes: Vec<Change>,
     /// How many changes the most recently appended batch contributed. A batch
     /// is one logical edit with one change per cursor. Only a following batch
@@ -70,6 +82,7 @@ pub(crate) struct UndoManager {
     transaction_depth: usize,
     pending: Option<PendingTransaction>,
     pending_intent: Option<EditIntent>,
+    pending_tag: Option<EditHistoryTag>,
     coalescing_boundary: bool,
 }
 
@@ -82,6 +95,7 @@ impl UndoManager {
             transaction_depth: 0,
             pending: None,
             pending_intent: None,
+            pending_tag: None,
             coalescing_boundary: false,
         }
     }
@@ -95,6 +109,16 @@ impl UndoManager {
     /// Request the intent to record the next change with.
     pub(super) fn set_pending_intent(&mut self, intent: EditIntent) {
         self.pending_intent = Some(intent);
+    }
+
+    pub(super) fn set_pending_tag(&mut self, tag: Option<EditHistoryTag>) {
+        self.pending_tag = tag;
+    }
+
+    pub(super) fn top_matches_tag(&self, undo: bool, tag: &EditHistoryTag) -> bool {
+        self.transaction_depth == 0
+            && (if undo { &self.undo_transactions } else { &self.redo_transactions })
+                .last().and_then(|entry| entry.tag.as_ref()).is_some_and(|top| top.matches(tag))
     }
 
     pub(super) fn record_transaction(&mut self, change: Change, intent: EditIntent) -> bool {
@@ -186,10 +210,11 @@ impl UndoManager {
         }
 
         self.redo_transactions.clear();
-        let can_coalesce = !self.coalescing_boundary
+        let tag = self.pending_tag.take();
+        let can_coalesce = tag.is_none() && !self.coalescing_boundary
             && intent != EditIntent::Atomic
             && self.undo_transactions.last().is_some_and(|previous| {
-                previous.intent == intent
+                previous.tag.is_none() && previous.intent == intent
                     && previous.last_batch_len == changes.len()
                     && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
                     && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
@@ -224,6 +249,7 @@ impl UndoManager {
         }
         self.undo_transactions.push(UndoTransaction {
             intent,
+            tag,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
             changes,
@@ -335,6 +361,7 @@ impl UndoManager {
         self.transaction_depth = 0;
         self.pending = None;
         self.pending_intent = None;
+        self.pending_tag = None;
         self.coalescing_boundary = false;
     }
 
@@ -469,6 +496,25 @@ mod tests {
     fn typing_change(offset: usize, text: &str) -> Change {
         let end = offset + text.len();
         Change::new(offset..offset, "", offset..end, text)
+    }
+
+    #[test]
+    fn tagged_history_matches_only_the_actual_top_edit() {
+        let mut manager = UndoManager::new();
+        let tag = EditHistoryTag::default();
+        manager.set_pending_tag(Some(tag.clone()));
+        manager.record_transaction(typing_change(0, "replace"), EditIntent::Atomic);
+        assert!(manager.top_matches_tag(true, &tag));
+        assert!(!manager.top_matches_tag(true, &EditHistoryTag::default()));
+        manager.record_transaction(typing_change(7, "typing"), EditIntent::Typing);
+        assert!(!manager.top_matches_tag(true, &tag));
+        manager.undo().unwrap();
+        assert!(manager.top_matches_tag(true, &tag));
+        manager.undo().unwrap();
+        assert!(manager.top_matches_tag(false, &tag));
+        manager.redo().unwrap();
+        assert!(!manager.top_matches_tag(false, &tag));
+        assert!(manager.top_matches_tag(true, &tag));
     }
 
     #[test]

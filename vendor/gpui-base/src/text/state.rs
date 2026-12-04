@@ -759,6 +759,11 @@ impl TextViewState {
         }
     }
 
+    /// Cancel an outstanding reveal before changing the application selection.
+    pub fn cancel_range_reveal(&mut self) {
+        self.pending_reveal = None;
+    }
+
     /// Carry the range highlights over to `new`, the document the update of
     /// `revision` parsed, before it replaces the current one.
     ///

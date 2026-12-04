@@ -685,6 +685,8 @@ pub(super) struct NoteEditor {
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
     preview_projection: Arc<str>,
+    preview_source: SharedString,
+    preview_source_map: image_upload::PreviewSourceMap,
     preview_ready: bool,
     _preview_observer: Subscription,
     link_revision: Arc<AtomicU64>,
@@ -753,14 +755,7 @@ impl Owner {
                 view.images_as_links = enabled;
                 view.markdown_menu = None;
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
-                let projected = image_upload::project_note_preview(
-                    view.body.read(cx).value().as_str(), &view.note.slug, enabled,
-                );
-                view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
-                view.preview_projection = projected.into();
-                view.preview_ready = preview_projection_current(
-                    view.preview.read(cx).rendered_text().source(), &view.preview_projection,
-                );
+                view.update_projected_preview(cx);
                 cx.notify();
             });
         }
@@ -1294,17 +1289,7 @@ impl NoteEditor {
         });
         self.baseline = replacement;
         self.link_revision.fetch_add(1, Ordering::AcqRel);
-        let projected = image_upload::project_note_preview(
-            self.body.read(cx).value().as_str(),
-            &self.note.slug,
-            self.images_as_links,
-        );
-        self.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
-        self.preview_projection = projected.into();
-        self.preview_ready = preview_projection_current(
-            self.preview.read(cx).rendered_text().source(),
-            &self.preview_projection,
-        );
+        self.update_projected_preview(cx);
         cx.notify();
         true
     }
@@ -1867,13 +1852,20 @@ impl NoteEditor {
         body.update(cx, |body, cx| {
             body.set_value(note.content.clone(), window, cx)
         });
-        let initial_preview = image_upload::project_note_preview(&note.content, &note.slug, images_as_links);
+        let preview_source = body.read(cx).value();
+        let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_source_map(
+            &preview_source, &note.slug, images_as_links,
+        );
         let preview = cx.new(|cx| TextViewState::markdown(&initial_preview, cx));
         let preview_projection: Arc<str> = initial_preview.into();
         let preview_ready = preview_projection_current(preview.read(cx).rendered_text().source(), &preview_projection);
         let preview_observer = cx.observe(&preview, |view: &mut Self, preview, cx| {
             let ready = preview_projection_current(preview.read(cx).rendered_text().source(), &view.preview_projection);
-            if ready != view.preview_ready { view.preview_ready = ready; cx.notify(); }
+            if ready != view.preview_ready {
+                view.preview_ready = ready;
+                view.sync_find_preview(cx);
+                cx.notify();
+            }
         });
         let link_revision = Arc::new(AtomicU64::new(0));
         let subscription = Self::subscribe_body_changes(&body, window, cx);
@@ -1909,6 +1901,8 @@ impl NoteEditor {
             preview,
             preview_scroll: ScrollHandle::new(),
             preview_projection,
+            preview_source,
+            preview_source_map,
             preview_ready,
             _preview_observer: preview_observer,
             link_revision,
@@ -1951,18 +1945,28 @@ impl NoteEditor {
             if matches!(event, InputEvent::Change) {
                 view.find.model.content_changed();
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
-                let content = view.body.read(cx).value().to_string();
-                let slug = view.note.slug.clone();
-                let projected = image_upload::project_note_preview(&content, &slug, view.images_as_links);
-                view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
-                view.preview_projection = projected.into();
-                view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                view.update_projected_preview(cx);
                 if let Some(host) = &view.print_preview {
-                    host.view.update(cx, |preview, cx| preview.replace_source(content.into(), cx));
+                    let content = view.preview_source.clone();
+                    host.view.update(cx, |preview, cx| preview.replace_source(content, cx));
                 }
                 cx.notify();
             }
         })
+    }
+    fn update_projected_preview(&mut self, cx: &mut Context<Self>) {
+        self.clear_find_preview(cx);
+        self.preview_source = self.body.read(cx).value();
+        let (projected, map) = image_upload::project_note_preview_with_source_map(
+            &self.preview_source, &self.note.slug, self.images_as_links,
+        );
+        self.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
+        self.preview_projection = projected.into();
+        self.preview_source_map = map;
+        self.preview_ready = preview_projection_current(
+            self.preview.read(cx).rendered_text().source(), &self.preview_projection,
+        );
+        self.sync_find_preview(cx);
     }
     fn dirty(&self, cx: &App) -> bool {
         self.committed_quick_notes_wrap.is_none()
@@ -2979,10 +2983,7 @@ impl NoteEditor {
                             view.body.update(cx, |body, cx| body.set_readonly(false, cx));
                             view.baseline = saved_input;
                             view.link_revision.fetch_add(1, Ordering::AcqRel);
-                            let projected = image_upload::project_note_preview(view.body.read(cx).value().as_str(), &view.note.slug, view.images_as_links);
-                            view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
-                            view.preview_projection = projected.into();
-                            view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                            view.update_projected_preview(cx);
                         }
                         cx.notify();
                         true
@@ -3317,7 +3318,7 @@ impl NoteEditor {
                     })),
             );
         }
-        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+        {
             let receipt = self.mount.clone();
             let epoch = self.presentation_epoch;
             let disabled = self.pending || self.transition_pending || self.decision.is_some();
@@ -3329,6 +3330,10 @@ impl NoteEditor {
                     }
                 })));
 
+        }
+        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+            let epoch = self.presentation_epoch;
+            let disabled = self.pending || self.transition_pending || self.decision.is_some();
             let anchor = Rc::new(std::cell::Cell::new(None));
             let measured = anchor.clone();
             let receipt = self.mount.clone();
@@ -3366,9 +3371,9 @@ impl NoteEditor {
                         if view.current(window, cx) && !view.pending && view.decision.is_none() {
                             if view.mode != mode {
                                 view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
-                                if mode == NoteViewMode::Preview { view.suspend_find(cx); }
                             }
                             view.mode = mode;
+                            view.sync_find_mode(window, cx);
                             view.focus_content(window, cx);
                             cx.notify();
                         }
@@ -3529,7 +3534,10 @@ impl Render for NoteEditor {
                 if view.open_find(window, cx) { cx.stop_propagation(); }
             }))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.find_enter(event, window, cx) { window.prevent_default(); cx.stop_propagation(); }
+                if view.find_enter(event, window, cx) || view.preview_source_history(event, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
             }))
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
@@ -3570,11 +3578,26 @@ impl Render for NoteEditor {
                 let render_path = self.note.path.clone();
                 let render_mount = self.mount.clone();
                 let image_owner = weak.clone();
+                let find_owner = weak.clone();
+                let find_reveal = self.preview_find_reveal_receipt();
                 let image_mount = render_mount.clone();
                 let assets = note::notes_dir().join("assets");
                 let text = TextView::new(&self.preview)
                     .selectable(true)
                     .markdown_extensions(MarkdownExtensions::default().raw_html(false))
+                    .on_locate_reveal(move |line, window, app| {
+                        if let Some(receipt) = &find_reveal {
+                            window.defer(app, {
+                                let find_owner = find_owner.clone();
+                                let receipt = receipt.clone();
+                                move |window, app| {
+                                    let _ = find_owner.update(app, |view, _| {
+                                        view.preview_find_center(&receipt, line, window);
+                                    });
+                                }
+                            });
+                        }
+                    })
                     .on_link_click(move |href, event, window, cx| {
                         let allowed = match event {
                             ClickEvent::Mouse(click) => matches!(click.up.button, MouseButton::Left | MouseButton::Middle),

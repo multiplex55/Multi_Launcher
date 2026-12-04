@@ -37,6 +37,7 @@ use super::{
     mode::LayoutMode,
     undo_manager::{EditIntent, UndoManager},
 };
+pub use super::undo_manager::EditHistoryTag;
 use crate::actions::{SelectDown, SelectLeft, SelectRight, SelectUp};
 use crate::input::blink_cursor::CURSOR_WIDTH;
 use crate::input::movement::MoveDirection;
@@ -1440,6 +1441,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             let end = this.active_selection().end;
             this.set_cursor_to(end);
         });
+    }
+
+    /// Replace the selection as an atomic edit owned by `tag`.
+    pub fn replace_tagged(
+        &mut self,
+        text: impl Into<SharedString>,
+        tag: &EditHistoryTag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_manager.set_pending_tag(Some(tag.clone()));
+        self.replace(text, window, cx);
+        self.undo_manager.set_pending_tag(None);
     }
 
     fn replace_text(
@@ -3527,9 +3541,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replay_history(false, window, cx);
     }
 
-    fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Replay history without focus only when the top transaction belongs to `tag`.
+    pub fn replay_tagged_edit(&mut self, undo: bool, tag: &EditHistoryTag, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.undo_manager.top_matches_tag(undo, tag) && self.replay_history(undo, window, cx)
+    }
+
+    fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.is_editable() {
-            return;
+            return false;
         }
         let replay = if undo {
             self.undo_manager.undo()
@@ -3537,7 +3556,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.undo_manager.redo()
         };
         let Some(replay) = replay else {
-            return;
+            return false;
         };
         let token_aware = self.inline_tokens.is_some()
             || replay
@@ -3580,6 +3599,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
         cx.notify();
+        true
     }
 
     /// Restore a set of selections captured in a transaction, clamping offsets

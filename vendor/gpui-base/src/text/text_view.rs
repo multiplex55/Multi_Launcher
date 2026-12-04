@@ -270,6 +270,7 @@ pub struct TextView {
     image_width: Option<Arc<ImageWidthFn>>,
     image_context: Option<Arc<ImageContextFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
+    locate_reveal: bool,
     markdown_extensions: Arc<MarkdownExtensions>,
     motion: Option<TextViewMotion>,
 }
@@ -325,6 +326,7 @@ impl TextView {
             image_width: None,
             image_context: None,
             reveal_handler: None,
+            locate_reveal: false,
             markdown_extensions: Arc::default(),
             motion: None,
         }
@@ -357,6 +359,7 @@ impl TextView {
             image_width: None,
             image_context: None,
             reveal_handler: None,
+            locate_reveal: false,
             markdown_extensions: Arc::default(),
             motion: None,
         }
@@ -389,6 +392,7 @@ impl TextView {
             image_width: None,
             image_context: None,
             reveal_handler: None,
+            locate_reveal: false,
             markdown_extensions: Arc::default(),
             motion: None,
         }
@@ -655,6 +659,18 @@ impl TextView {
         F: Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
     {
         self.reveal_handler = Some(Rc::new(handler));
+        self.locate_reveal = false;
+        self
+    }
+
+    /// Deliver a reveal's laid-out line once even if it is already visible,
+    /// allowing an external scroll container to align the line deliberately.
+    pub fn on_locate_reveal<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+    {
+        self.reveal_handler = Some(Rc::new(handler));
+        self.locate_reveal = true;
         self
     }
 
@@ -1150,10 +1166,16 @@ impl Element for TextView {
                 state.pending_reveal.as_mut().map(PendingReveal::progress)
             });
             match progress {
-                Some(RevealProgress::Shown) => {
+                Some(RevealProgress::Shown(line)) => {
                     state.update(cx, |state, _| state.pending_reveal = None);
+                    if self.locate_reveal && let Some(handler) = &self.reveal_handler {
+                        handler(line, window, cx);
+                    }
                 }
                 Some(RevealProgress::Hidden(line)) => {
+                    if self.locate_reveal {
+                        state.update(cx, |state, _| state.pending_reveal = None);
+                    }
                     if let Some(handler) = &self.reveal_handler {
                         handler(line, window, cx);
                     }

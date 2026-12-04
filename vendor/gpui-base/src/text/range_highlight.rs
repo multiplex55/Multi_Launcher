@@ -1565,7 +1565,7 @@ pub(super) struct PendingReveal {
 /// How a pending reveal went in one frame.
 pub(super) enum RevealProgress {
     /// The line is visible, so the reveal is done.
-    Shown,
+    Shown(Bounds<Pixels>),
     /// The line was laid out at these window bounds without being visible.
     Hidden(Bounds<Pixels>),
     /// The line was not laid out.
@@ -1632,7 +1632,7 @@ impl PendingReveal {
     pub(super) fn progress(&mut self) -> RevealProgress {
         let report = self.report.lock().ok().and_then(|report| *report);
         match report {
-            Some(report) if report.visible => RevealProgress::Shown,
+            Some(report) if report.visible => RevealProgress::Shown(report.line),
             Some(report) => {
                 self.attempts += 1;
                 RevealProgress::Hidden(report.line)

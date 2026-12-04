@@ -21,13 +21,25 @@ fn wiki_link_replacements<'a>(
 
 /// Project stock wiki links into Markdown while preserving their complete displayed text.
 pub fn project_wiki_links(content: &str, current_slug: &str) -> String {
+    project_wiki_links_with_source_map(content, current_slug, |_, _| {})
+}
+
+/// Project wiki links and report contiguous copied source bytes and their output start.
+pub fn project_wiki_links_with_source_map(
+    content: &str,
+    current_slug: &str,
+    mut copied: impl FnMut(Range<usize>, usize),
+) -> String {
     let mut projected = String::with_capacity(content.len());
     let mut cursor = 0;
     for (range, replacement) in wiki_link_replacements(content, current_slug) {
+        copied(cursor..range.start, projected.len());
         projected.push_str(&content[cursor..range.start]);
+        copied(range.start + 2..range.end - 2, projected.len() + 1);
         projected.push_str(&replacement);
         cursor = range.end;
     }
+    copied(cursor..content.len(), projected.len());
     projected.push_str(&content[cursor..]);
     projected
 }
