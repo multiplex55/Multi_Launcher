@@ -571,6 +571,12 @@ enum MarkdownInsertion {
     WrapCallout,
 }
 
+#[derive(Clone, Copy)]
+enum MarkdownMenuOrigin {
+    Source,
+    Toolbar,
+}
+
 struct MarkdownMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
@@ -1512,28 +1518,6 @@ impl NoteEditor {
         }
     }
 
-    fn format_selection(&mut self, format: MarkdownInlineFormat, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) || self.pending || self.decision.is_some() || !self.current(window, cx) { return; }
-        let mut failure = None;
-        self.body.update(cx, |body, cx| {
-            if body.marked_text_range(window, cx).is_some() { return; }
-            let source = body.value().to_string();
-            let selection = body.selected_range();
-            let reversed = body.is_selection_reversed();
-            match inline_selection_edit(&source, selection, format) {
-                Ok(Some((edit, inner))) => {
-                    if edit.expected_source() != body.value().as_str() { return; }
-                    body.set_selected_range_with_direction(edit.range(), reversed, cx);
-                    body.replace(edit.replacement().to_owned(), window, cx);
-                    body.set_selected_range_with_direction(inner, reversed, cx);
-                    body.focus_handle(cx).focus(window, cx);
-                }
-                Ok(None) => {}
-                Err(error) => failure = Some(error.to_string()),
-            }
-        });
-        if let Some(error) = failure { self.message = Some(error); cx.notify(); }
-    }
     pub(super) fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
             self.body.focus_handle(cx).focus(window, cx);
@@ -1694,7 +1678,7 @@ impl NoteEditor {
             && matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split)
     }
 
-    fn open_markdown_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn open_markdown_menu(&mut self, position: Point<Pixels>, origin: MarkdownMenuOrigin, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.markdown_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx) {
             return false;
         }
@@ -1709,6 +1693,7 @@ impl NoteEditor {
         let mount = self.mount.clone();
         let action = Rc::new(std::cell::Cell::new(None));
         let picked = action.clone();
+        let presentation_epoch = self.presentation_epoch;
         let return_focus = body.focus_handle(cx);
         let action_context = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
@@ -1718,54 +1703,61 @@ impl NoteEditor {
                     picked.set(Some(insertion.clone()));
                 })
             };
-            menu.action_context(action_context)
-                .submenu("Markdown", window, cx, move |menu, window, cx| {
-                    let blocks = item.clone();
-                    let tables = item.clone();
-                    menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
-                        .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
-                        .item(item("Insert Link...", MarkdownInsertion::InsertLink))
-                        .item(item("Convert plain links", MarkdownInsertion::ConvertPlainLinks))
-                        .separator()
-                        .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
-                        .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
-                        .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
-                        .item(item("Inline Code", MarkdownInsertion::Inline(MarkdownInlineFormat::Code)))
-                        .submenu("Block snippet", window, cx, move |menu, _, _| {
-                            let block = |label, snippet| blocks(label, MarkdownInsertion::Block(snippet));
-                            menu.item(block("Heading 1", MarkdownBlockSnippet::Heading { level: 1 }))
-                                .item(block("Heading 2", MarkdownBlockSnippet::Heading { level: 2 }))
-                                .item(block("Heading 3", MarkdownBlockSnippet::Heading { level: 3 }))
-                                .separator()
-                                .item(block("Quote", MarkdownBlockSnippet::Quote))
-                                .item(block("Bullet list", MarkdownBlockSnippet::Bullet))
-                                .item(block("Task item", MarkdownBlockSnippet::Task { checked: false }))
-                                .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
-                                .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
-                        })
-                        .submenu("Table", window, cx, move |menu, _, _| {
-                            use TableEditOperation::*;
-                            let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
-                            let menu = menu
-                                .item(table_item("Insert 2-column table", InsertTable))
-                                .item(tables("Insert custom table…", MarkdownInsertion::CustomTable));
-                            if let Some((remove_row, remove_column)) = table_context {
-                                menu.separator()
-                                    .item(table_item("Insert row below", InsertRowBelow))
-                                    .item(table_item("Remove row", RemoveRow).disabled(!remove_row))
-                                    .item(table_item("Insert column right", InsertColumnRight))
-                                    .item(table_item("Remove column", RemoveColumn).disabled(!remove_column))
-                                    .item(table_item("Set current cell from selection", ReplaceCellWithSelection).disabled(!has_selection))
-                            } else {
-                                menu
-                            }
-                        })
-                        .separator()
-                        .item(item("Insert NOTE callout", MarkdownInsertion::InsertCallout("note")))
-                        .item(item("Insert WARNING callout", MarkdownInsertion::InsertCallout("warning")))
-                        .item(item("Insert TODO callout", MarkdownInsertion::InsertCallout("todo")))
-                        .item(item("Wrap selection in callout", MarkdownInsertion::WrapCallout))
-                })
+            let authoring_items = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+                let blocks = item.clone();
+                let tables = item.clone();
+                menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
+                    .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
+                    .item(item("Insert Link...", MarkdownInsertion::InsertLink))
+                    .item(item("Convert plain links", MarkdownInsertion::ConvertPlainLinks))
+                    .separator()
+                    .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
+                    .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
+                    .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
+                    .item(item("Inline Code", MarkdownInsertion::Inline(MarkdownInlineFormat::Code)))
+                    .submenu("Block snippet", window, cx, move |menu, _, _| {
+                        let block = |label, snippet| blocks(label, MarkdownInsertion::Block(snippet));
+                        menu.item(block("Heading 1", MarkdownBlockSnippet::Heading { level: 1 }))
+                            .item(block("Heading 2", MarkdownBlockSnippet::Heading { level: 2 }))
+                            .item(block("Heading 3", MarkdownBlockSnippet::Heading { level: 3 }))
+                            .separator()
+                            .item(block("Quote", MarkdownBlockSnippet::Quote))
+                            .item(block("Bullet list", MarkdownBlockSnippet::Bullet))
+                            .item(block("Task item", MarkdownBlockSnippet::Task { checked: false }))
+                            .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
+                            .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
+                    })
+                    .submenu("Table", window, cx, move |menu, _, _| {
+                        use TableEditOperation::*;
+                        let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
+                        let menu = menu
+                            .item(table_item("Insert 2-column table", InsertTable))
+                            .item(tables("Insert custom table…", MarkdownInsertion::CustomTable));
+                        if let Some((remove_row, remove_column)) = table_context {
+                            menu.separator()
+                                .item(table_item("Insert row below", InsertRowBelow))
+                                .item(table_item("Remove row", RemoveRow).disabled(!remove_row))
+                                .item(table_item("Insert column right", InsertColumnRight))
+                                .item(table_item("Remove column", RemoveColumn).disabled(!remove_column))
+                                .item(table_item("Set current cell from selection", ReplaceCellWithSelection).disabled(!has_selection))
+                        } else {
+                            menu
+                        }
+                    })
+                    .separator()
+                    .item(item("Insert NOTE callout", MarkdownInsertion::InsertCallout("note")))
+                    .item(item("Insert WARNING callout", MarkdownInsertion::InsertCallout("warning")))
+                    .item(item("Insert TODO callout", MarkdownInsertion::InsertCallout("todo")))
+                    .item(item("Wrap selection in callout", MarkdownInsertion::WrapCallout))
+            };
+            let menu = menu.action_context(action_context);
+            match origin {
+                MarkdownMenuOrigin::Source => menu.submenu("Markdown", window, cx, authoring_items),
+                MarkdownMenuOrigin::Toolbar => {
+                    let height = (window.viewport_size().height - px(70.)).max(px(40.));
+                    authoring_items(menu.max_h(height).scrollable(true), window, cx)
+                }
+            }
         });
         let popup_focus = menu.focus_handle(cx);
         let owner = cx.weak_entity();
@@ -1788,6 +1780,7 @@ impl NoteEditor {
                 window.defer(cx, move |window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if !view.markdown_menu_available() || view.markdown_menu.is_some()
+                            || view.presentation_epoch != presentation_epoch
                             || !mount.matches(&view.mount) || !mount.is_current()
                             || !window.is_window_active() || view.body != body
                             || window.focused(cx).is_some_and(|focus| focus != return_focus && !popup_focus.contains(&focus, window))
@@ -1899,7 +1892,7 @@ impl NoteEditor {
             .child(Textarea::new(&self.body).h(relative(1.0)).min_h(px(0.0))
                 .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
             .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {
-                if view.open_markdown_menu(event.position, window, cx) {
+                if view.open_markdown_menu(event.position, MarkdownMenuOrigin::Source, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -1911,7 +1904,7 @@ impl NoteEditor {
                     && view.body.focus_handle(cx).is_focused(window)
                 {
                     let position = view.body.read(cx).input_bounds().origin;
-                    if view.open_markdown_menu(position, window, cx) {
+                    if view.open_markdown_menu(position, MarkdownMenuOrigin::Source, window, cx) {
                         window.prevent_default();
                         cx.stop_propagation();
                     }
@@ -2769,6 +2762,39 @@ impl NoteEditor {
                     })),
             );
         }
+        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+            let receipt = self.mount.clone();
+            let epoch = self.presentation_epoch;
+            let disabled = self.pending || self.transition_pending || self.decision.is_some();
+            toolbar = toolbar.child(Button::new(SharedString::from(format!("note-open-find-{epoch}")))
+                .label("Find").disabled(disabled)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if receipt.is_current() && receipt.matches(&view.mount) && view.presentation_epoch == epoch {
+                        view.open_find(window, cx);
+                    }
+                })));
+
+            let anchor = Rc::new(std::cell::Cell::new(None));
+            let measured = anchor.clone();
+            let receipt = self.mount.clone();
+            toolbar = toolbar.child(
+                div().relative()
+                    .child(Button::new(("note-markdown-toolbar", epoch))
+                        .label("Markdown").disabled(disabled)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            if receipt.is_current() && receipt.matches(&view.mount)
+                                && view.presentation_epoch == epoch
+                                && let Some(position) = anchor.get()
+                            {
+                                view.open_markdown_menu(position, MarkdownMenuOrigin::Toolbar, window, cx);
+                            }
+                        })))
+                    .child(canvas(
+                        move |bounds, _, _| measured.set(Some(bounds.origin + point(px(0.), bounds.size.height))),
+                        |_, _, _, _| {},
+                    ).absolute().top_0().left_0().w_full().h_full()),
+            );
+        }
         for (label, mode) in [
             ("Edit", NoteViewMode::Edit),
             ("Render", NoteViewMode::Preview),
@@ -2795,30 +2821,6 @@ impl NoteEditor {
             );
         }
         panel = panel.child(toolbar);
-        if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            let mut tools = div().flex().flex_wrap().gap_2();
-            for (label, format) in [("Bold Selection", MarkdownInlineFormat::Strong), ("Italic Selection", MarkdownInlineFormat::Emphasis)] {
-                let receipt = self.mount.clone();
-                let mode = self.mode;
-                let presentation_epoch = self.presentation_epoch;
-                tools = tools.child(Button::new(SharedString::from(format!("note-format-{label}-{presentation_epoch}")))
-                    .label(label)
-                    .disabled(self.pending || self.decision.is_some())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if receipt.is_current() && receipt.matches(&view.mount) && view.presentation_epoch == presentation_epoch && view.mode == mode {
-                            view.format_selection(format.clone(), window, cx);
-                        }
-                    })));
-            }
-            let receipt = self.mount.clone();
-            let epoch = self.presentation_epoch;
-            tools = tools.child(Button::new(SharedString::from(format!("note-open-find-{epoch}")))
-                .label("Find").disabled(self.pending || self.decision.is_some())
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if receipt.is_current() && receipt.matches(&view.mount) && view.presentation_epoch == epoch { view.open_find(window, cx); }
-                })));
-            panel = panel.child(tools);
-        }
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         panel
     }
