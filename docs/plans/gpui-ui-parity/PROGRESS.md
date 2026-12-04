@@ -2,6 +2,8 @@
 
 ## Current resume point
 
+The Kit now supports hiding complete blocks from an already parsed Markdown preview. The focused layout and Copy cases and the launcher check passed. Continue with the Note Editor heading controls and per-note fold persistence, then the fold-aware Find behavior. [Kit evidence](VALIDATION_LOG.md#p009-kit-support-for-collapsible-markdown-sections) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
+
 The G12 Note Editor now applies checked Rich Markdown and Split view changes to retained editors and uses the enabled modes to resolve the saved default for new editors. Next, implement collapsible heading rows and their persisted state over the already parsed rich preview, then make Find center a visible enclosing collapsed heading while keeping its original source match. The GPUI default view mode control, native Settings and focus replay, renderer fallback, and exact task and callout Find bounds remain open. [Note Editor](gui/note-editor.md#rich-markdown-and-split-view-settings) · [Mandatory resumption](../../CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption) · [Windowing contract](DAILY_DRIVER_WINDOWING.md)
 
 The P0.09 Browse reconciliation adds the settings-gated **Manage aliases** and **Create note from template** in stock order. Paired Windows verification of the attached and popped-out paths remains open. Meta → Wrap links now reaches the exact Note Editor in a separate native host and carries a committed wrap through editor-host recovery. Continue the remaining Browse and Note Editor work below. [Quick Notes packet](gui/quick-notes.md#daily-driver-context-menu-reconciliation)

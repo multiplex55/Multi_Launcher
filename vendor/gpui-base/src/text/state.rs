@@ -25,7 +25,7 @@ use crate::{
     input::{self, SelectAll},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TaskToggleHandlerFn,
+        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskToggleHandlerFn,
         TextViewStyle,
         document::{ParsedDocument, SourceBlockOverlay},
         format,
@@ -176,6 +176,7 @@ pub struct TextViewState {
     full_update_revision: usize,
     /// The rendered text of `parsed_content`, built when first read.
     rendered_index: Arc<OnceLock<RenderedIndex>>,
+    projection_revision: usize,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     source_block_overlay: Option<SourceBlockOverlay>,
     pub(super) pending_reveal: Option<PendingReveal>,
@@ -278,6 +279,7 @@ impl TextViewState {
             committed_revision: 0,
             full_update_revision: 0,
             rendered_index: Arc::default(),
+            projection_revision: 0,
             range_highlights: None,
             source_block_overlay: None,
             pending_reveal: None,
@@ -430,7 +432,9 @@ impl TextViewState {
         }
     }
 
-    /// Return the selected text, in the view's [`SelectionFormat`].
+    /// Return the selected text, in the view's [`SelectionFormat`]. An active
+    /// block projection limits source copying to visible blocks, so reference
+    /// definitions in hidden blocks are omitted from the copied source.
     pub fn selected_text(&self) -> String {
         self.selected_text_in(None)
     }
@@ -444,13 +448,14 @@ impl TextViewState {
     /// selected. The result is one contiguous source range, so it includes any
     /// Markdown delimiters between the selected rendered endpoints. HTML views
     /// and selections without an exact source mapping return `None`. Select-all
-    /// in a Markdown view returns the full source range.
+    /// in an unprojected Markdown view returns the full source range. A
+    /// folded selection spanning hidden blocks has no contiguous range.
     pub fn selected_source_range(&self) -> Option<Range<usize>> {
         if self.format != TextViewFormat::Markdown {
             return None;
         }
         if self.select_all {
-            return Some(0..self.source().len());
+            return self.parsed_content.document.visible_root_indices.is_none().then(|| 0..self.source().len());
         }
         self.parsed_content.document.selected_source_range()
     }
@@ -488,7 +493,12 @@ impl TextViewState {
 
         if self.select_all {
             if format != SelectionFormat::Plain {
-                return self.source().to_string();
+                let document = &self.parsed_content.document;
+                return if document.visible_root_indices.is_none() {
+                    self.source().to_string()
+                } else {
+                    document.visible_source()
+                };
             }
 
             return self.parsed_content.document.text();
@@ -631,10 +641,12 @@ impl TextViewState {
             return;
         }
 
+        let resets_projection = parsed_update.result.is_ok()
+            && self.parsed_content.document.visible_root_indices.is_some();
         match parsed_update.result {
             Ok(content) => {
                 let append = parsed_update.selection_compatible && !parsed_update.full_parse;
-                if append && self.full_update_revision <= self.committed_revision {
+                if append && !resets_projection && self.full_update_revision <= self.committed_revision {
                     self.splice_appended_blocks(&content.document);
                 }
                 self.reconcile_range_highlights(&content.document, parsed_update.revision, append);
@@ -664,7 +676,11 @@ impl TextViewState {
         // Don't interrupt an active drag-selection; the stored
         // positions remain valid for append-only updates and will
         // self-correct on the next mouse-move event.
-        if !parsed_update.selection_compatible && !self.is_selecting {
+        if resets_projection || !parsed_update.selection_compatible && !self.is_selecting {
+            if resets_projection {
+                self.selection_revision = self.selection_revision.wrapping_add(1);
+                self.selection_adapter.clear_copy_projections(cx);
+            }
             self.reset_selection_and_adapter(cx);
         }
         cx.notify();
@@ -678,6 +694,7 @@ impl TextViewState {
         RenderedText::new(
             self.entity_id,
             self.committed_revision,
+            self.projection_revision,
             self.parsed_content.document.clone(),
             self.rendered_index.clone(),
         )
@@ -686,6 +703,46 @@ impl TextViewState {
     /// Revision of the parsed document backing [`Self::rendered_text`].
     pub fn committed_parse_revision(&self) -> usize {
         self.committed_revision
+    }
+
+    /// Replace the hidden root-block ranges in this Markdown view. The ranges
+    /// index `snapshot.source()`. Overlapping ranges are combined and the
+    /// result may cover only whole parsed root blocks. Pass an empty iterator
+    /// to show all blocks again. A subsequent parse clears this projection.
+    pub fn set_hidden_source_blocks(
+        &mut self,
+        snapshot: &RenderedText,
+        ranges: impl IntoIterator<Item = Range<usize>>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SourceBlockVisibilityError> {
+        if self.format != TextViewFormat::Markdown {
+            return Err(SourceBlockVisibilityError::Unsupported);
+        }
+        if !self.has_current_copy_document() || *snapshot != self.rendered_text() {
+            return Err(SourceBlockVisibilityError::StaleSnapshot);
+        }
+        let document = &self.parsed_content.document;
+        let visible = document.visible_root_indices_for(ranges.into_iter().collect())?;
+        if document.visible_root_indices != visible {
+            self.projection_revision = self.projection_revision.wrapping_add(1);
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.rendered_index = Arc::default();
+            self.cancel_projection_decorations();
+            self.selection_adapter.clear_copy_projections(cx);
+            self.reset_selection_and_adapter(cx);
+            self.parsed_content.document.visible_root_indices = visible;
+            self.list_state.reset(self.parsed_content.document.visible_block_count());
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    fn cancel_projection_decorations(&mut self) {
+        self.range_highlights = None;
+        self.pending_reveal = None;
+        if let Some(overlay) = self.source_block_overlay.take() {
+            overlay.on_locate.borrow_mut().take();
+        }
     }
 
     /// Replace the range highlights, whose ranges index the current rendered text.
@@ -820,6 +877,10 @@ impl TextViewState {
         let tail_only = append && self.full_update_revision <= self.committed_revision;
         self.committed_revision = revision;
         self.rendered_index = Arc::default();
+        if self.parsed_content.document.visible_root_indices.is_some() {
+            self.cancel_projection_decorations();
+            return;
+        }
         if self.range_highlights.is_some() || self.pending_reveal.is_some() {
             let remap = LeafRemap::new(&self.parsed_content.document, new, tail_only);
             self.range_highlights = self
@@ -3292,6 +3353,83 @@ mod tests {
         }
     }
 
+    mod source_block_visibility {
+        use gpui::TestAppContext;
+
+        use super::super::*;
+
+        #[gpui::test]
+        fn folded_root_blocks_agree_across_rendered_text_and_copy(cx: &mut TestAppContext) {
+            let source = "# Outer\n\nouter body\n\n## Inner\n\ninner body\n\n[folded]: https://example.org/target\n\n# Tail\n\n[visible][folded]\n";
+            let heading = source.find("# Tail").unwrap();
+            let outer = source.find("outer body").unwrap()..heading;
+            let inner = source.find("inner body").unwrap()..heading;
+            let state = cx.new(|cx| TextViewState::markdown(source, cx));
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                let initial = state.rendered_text();
+                let revision = state.committed_parse_revision();
+                state.set_selection_format(SelectionFormat::Source, cx);
+                state.select_all(cx);
+                assert_eq!(state.selected_text(), source);
+                assert_eq!(state.selected_source_range(), Some(0..source.len()));
+                assert!(state.set_source_block_overlay(inner.start..inner.start + 5,
+                    gpui::transparent_black(), gpui::transparent_black(), |_, _, _| {}, cx));
+
+                state.set_hidden_source_blocks(&initial, [outer, inner.clone()], cx).unwrap();
+                let outer_fold = state.rendered_text();
+                assert_ne!(outer_fold, initial);
+                assert_eq!(state.committed_parse_revision(), revision);
+                assert_eq!(outer_fold.source(), source);
+                assert!(outer_fold.as_str().lines().any(|line| line == "visible"));
+                assert!(!outer_fold.as_str().contains("Inner"));
+                assert_eq!(outer_fold.range_for_source(inner.start..inner.start + 5), None);
+                assert!(state.source_block_overlay.is_none());
+                assert!(state.selected_text().is_empty());
+                assert!(!state.set_source_block_overlay(inner.start..inner.start + 5,
+                    gpui::transparent_black(), gpui::transparent_black(), |_, _, _| {}, cx));
+                assert!(matches!(state.set_hidden_source_blocks(&initial, [], cx),
+                    Err(SourceBlockVisibilityError::StaleSnapshot)));
+
+                state.select_all(cx);
+                assert_eq!(state.selected_text(), "# Outer\n\n# Tail\n\n[visible][folded]");
+                assert_eq!(state.selected_source_range(), None);
+                state.set_selection_format(SelectionFormat::Plain, cx);
+                assert_eq!(state.selected_text(), outer_fold.as_str());
+
+                state.set_hidden_source_blocks(&outer_fold, [inner], cx).unwrap();
+                let inner_fold = state.rendered_text();
+                assert!(inner_fold.as_str().contains("Inner"));
+                assert!(!inner_fold.as_str().contains("inner body"));
+                state.set_hidden_source_blocks(&inner_fold, [], cx).unwrap();
+                assert_eq!(state.rendered_text().as_str(), initial.as_str());
+                assert_ne!(state.rendered_text(), initial);
+            });
+        }
+
+        #[gpui::test]
+        fn source_block_visibility_rejects_partial_and_stale_source_spans(cx: &mut TestAppContext) {
+            let source = "# Heading\n\nrémainder\n";
+            let state = cx.new(|cx| TextViewState::markdown(source, cx));
+            cx.run_until_parked();
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let word = source.find("rémainder").unwrap();
+                assert_eq!(state.set_hidden_source_blocks(&snapshot, [word..word + 3], cx),
+                    Err(SourceBlockVisibilityError::PartialBlock));
+                assert_eq!(state.set_hidden_source_blocks(&snapshot, [word + 2..source.len()], cx),
+                    Err(SourceBlockVisibilityError::InvalidRange));
+                assert_eq!(state.rendered_text(), snapshot);
+                state.set_hidden_source_blocks(&snapshot, [word..source.len()], cx).unwrap();
+                let folded = state.rendered_text();
+                state.set_text("# Changed\n\nrémainder\n", cx);
+                assert!(state.rendered_text().as_str().contains("rémainder"));
+                assert_eq!(state.set_hidden_source_blocks(&folded, [], cx),
+                    Err(SourceBlockVisibilityError::StaleSnapshot));
+            });
+        }
+    }
+
     mod reveal_range {
         use gpui::{
             Entity, InteractiveElement as _, ListAlignment, ListState, ScrollHandle,
@@ -3391,6 +3529,40 @@ mod tests {
 
         fn draw(cx: &mut VisualTestContext) {
             cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        #[gpui::test]
+        fn hidden_source_blocks_remove_actual_layout_space(cx: &mut TestAppContext) {
+            use std::cell::Cell;
+
+            let source = "# First\n\nHide this paragraph.\n\nAfter the fold.";
+            let (state, cx) = window(source, Container::Fixed, cx);
+            let locate_after = |cx: &mut VisualTestContext| {
+                let found = Rc::new(Cell::new(None));
+                state.update(cx, |state, cx| {
+                    let start = source.find("After").unwrap();
+                    let found = found.clone();
+                    assert!(state.set_source_block_overlay(
+                        start..start + "After".len(),
+                        gpui::transparent_black(),
+                        gpui::transparent_black(),
+                        move |bounds, _, _| found.set(Some(bounds)),
+                        cx,
+                    ));
+                });
+                draw(cx);
+                found.get().unwrap()
+            };
+            let before = locate_after(cx);
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let start = source.find("Hide").unwrap();
+                let end = source.find("After").unwrap();
+                state.set_hidden_source_blocks(&snapshot, [start..end], cx).unwrap();
+            });
+            let after = locate_after(cx);
+            assert!(after.top() < before.top());
+            assert_eq!(after.size.height, before.size.height);
         }
 
         #[gpui::test]

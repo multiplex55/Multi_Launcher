@@ -20,7 +20,35 @@ use crate::text::{
 pub(crate) struct ParsedDocument {
     pub(crate) source: SharedString,
     pub(crate) blocks: Arc<Vec<BlockNode>>,
+    pub(crate) visible_root_indices: Option<Arc<[usize]>>,
 }
+
+/// Why an opt-in projection of hidden Markdown blocks was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SourceBlockVisibilityError {
+    /// The view does not retain classic Markdown source ranges.
+    Unsupported,
+    /// The snapshot belongs to another view, parse, or visibility projection.
+    StaleSnapshot,
+    /// A supplied range is reversed, empty, out of bounds, or splits UTF-8.
+    InvalidRange,
+    /// The projection would leave part of a root block on screen.
+    PartialBlock,
+}
+
+impl std::fmt::Display for SourceBlockVisibilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "only Markdown views support hidden source blocks",
+            Self::StaleSnapshot => "the rendered document has changed",
+            Self::InvalidRange => "a hidden range is not a nonempty UTF-8 source range",
+            Self::PartialBlock => "a hidden range cuts through a parsed root block",
+        })
+    }
+}
+
+impl std::error::Error for SourceBlockVisibilityError {}
 
 type BlockLocated = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
 
@@ -101,7 +129,11 @@ pub(crate) fn flow_position<B: std::borrow::Borrow<BlockNode>>(
     blocks: &[B],
     ix: usize,
 ) -> (bool, PrevBlock) {
-    let prev = blocks[..ix].iter().rev().map(B::borrow).find(|block| {
+    flow_after(blocks[..ix].iter().rev().map(B::borrow))
+}
+
+fn flow_after<'a>(mut preceding: impl Iterator<Item = &'a BlockNode>) -> (bool, PrevBlock) {
+    let prev = preceding.find(|block| {
         !matches!(
             block,
             BlockNode::Definition { .. } | BlockNode::Break { .. } | BlockNode::Unknown
@@ -123,9 +155,62 @@ impl NodeRenderOptions {
 }
 
 impl ParsedDocument {
+    pub(super) fn visible_block_count(&self) -> usize {
+        self.visible_root_indices.as_ref().map_or(self.blocks.len(), |indices| indices.len())
+    }
+
+    fn visible_block(&self, index: usize) -> &BlockNode {
+        let root_index = self.visible_root_indices.as_ref().map_or(index, |indices| indices[index]);
+        &self.blocks[root_index]
+    }
+
+    pub(super) fn visible_blocks(&self) -> impl ExactSizeIterator<Item = &BlockNode> + DoubleEndedIterator {
+        (0..self.visible_block_count()).map(|ix| self.visible_block(ix))
+    }
+
+    fn visible_flow_position(&self, ix: usize) -> (bool, PrevBlock) {
+        if self.visible_root_indices.is_none() {
+            return flow_position(&self.blocks, ix);
+        }
+        flow_after(self.visible_blocks().take(ix).rev())
+    }
+
+    pub(super) fn visible_root_indices_for(
+        &self,
+        mut hidden: Vec<Range<usize>>,
+    ) -> Result<Option<Arc<[usize]>>, SourceBlockVisibilityError> {
+        if hidden.iter().any(|range| self.source.get(range.clone()).is_none_or(str::is_empty)) {
+            return Err(SourceBlockVisibilityError::InvalidRange);
+        }
+        if hidden.is_empty() { return Ok(None); }
+        hidden.sort_unstable_by_key(|range| range.start);
+        let mut merged = Vec::<Range<usize>>::new();
+        for range in hidden {
+            if let Some(last) = merged.last_mut() && range.start <= last.end {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        let mut indices = Vec::with_capacity(self.blocks.len());
+        for (ix, block) in self.blocks.iter().enumerate() {
+            if let Some(span) = block.span() {
+                let next = merged.partition_point(|range| range.end <= span.start);
+                if let Some(range) = merged.get(next) && range.start < span.end {
+                    if range.start > span.start || range.end < span.end {
+                        return Err(SourceBlockVisibilityError::PartialBlock);
+                    }
+                    continue;
+                }
+            }
+            indices.push(ix);
+        }
+        Ok((indices.len() != self.blocks.len()).then(|| indices.into()))
+    }
+
     pub(super) fn source_block(&self, range: Range<usize>) -> Option<usize> {
         if self.source.get(range.clone())?.is_empty() { return None; }
-        let mut matches = self.blocks.iter().enumerate().filter_map(|(ix, block)| {
+        let mut matches = self.visible_blocks().enumerate().filter_map(|(ix, block)| {
             if !matches!(block, BlockNode::Paragraph(_) | BlockNode::Heading { .. }
                 | BlockNode::Blockquote { .. } | BlockNode::List { .. } | BlockNode::Table(_)
                 | BlockNode::CodeBlock(_)) {
@@ -140,7 +225,7 @@ impl ParsedDocument {
 
     pub(super) fn text(&self) -> String {
         let mut text = String::new();
-        for block in self.blocks.iter() {
+        for block in self.visible_blocks() {
             text.push_str(&block.text());
         }
         text
@@ -174,8 +259,7 @@ impl ParsedDocument {
     ) -> String {
         let requested_blocks = blocks.clone();
         let painted = self
-            .blocks
-            .iter()
+            .visible_blocks()
             .map(|block| block.has_selection())
             .collect::<Vec<_>>();
         let (Some(painted_first), Some(painted_last)) = (
@@ -185,7 +269,7 @@ impl ParsedDocument {
             return String::new();
         };
 
-        let last_ix = self.blocks.len().saturating_sub(1);
+        let last_ix = self.visible_block_count().saturating_sub(1);
         let (first, last) = match blocks {
             Some(blocks) => (*blocks.start().min(&last_ix), *blocks.end().min(&last_ix)),
             None => (painted_first, painted_last),
@@ -197,7 +281,7 @@ impl ParsedDocument {
             SelectionFormat::SourceAcrossStyles
                 if first == last
                     && painted[first]
-                    && self.blocks[first].selection_styles() != SelectionStyles::Mixed =>
+                    && self.visible_block(first).selection_styles() != SelectionStyles::Mixed =>
             {
                 SelectionFormat::Plain
             }
@@ -207,7 +291,7 @@ impl ParsedDocument {
 
         if format == SelectionFormat::Plain {
             let mut text = String::new();
-            for (ix, block) in self.blocks.iter().enumerate().take(last + 1).skip(first) {
+            for (ix, block) in self.visible_blocks().enumerate().take(last + 1).skip(first) {
                 let selected = block.selected_text(format);
                 let is_virtual_endpoint = requested_blocks
                     .as_ref()
@@ -227,7 +311,7 @@ impl ParsedDocument {
         }
 
         let mut out: Vec<String> = Vec::new();
-        for (ix, block) in self.blocks.iter().enumerate().take(last + 1).skip(first) {
+        for (ix, block) in self.visible_blocks().enumerate().take(last + 1).skip(first) {
             // The selection is one continuous range, so only the block it
             // starts in and the block it ends in can be partly selected.
             // Everything between them is covered whole, and so is any block
@@ -267,10 +351,27 @@ impl ParsedDocument {
 
     pub(super) fn selected_source_range(&self) -> Option<Range<usize>> {
         let mut selected = SourceRangeSelection::Unselected;
-        for block in self.blocks.iter() {
+        for block in self.visible_blocks() {
             selected.merge(block.selected_source_range());
         }
-        selected.into_range()
+        let range = selected.into_range()?;
+        if let Some(indices) = &self.visible_root_indices
+            && self.blocks.iter().enumerate().any(|(ix, block)| {
+                indices.binary_search(&ix).is_err()
+                    && block.span().is_some_and(|span| span.start < range.end && range.start < span.end)
+            })
+        { return None; }
+        Some(range)
+    }
+
+    pub(super) fn visible_source(&self) -> String {
+        self.visible_blocks().map(|block| self.whole_source(block))
+            .map(|mut source| {
+                source.truncate(source.trim_end_matches('\n').len());
+                source
+            })
+            .filter(|source| !source.is_empty())
+            .collect::<Vec<_>>().join("\n\n")
     }
 
     /// Synchronously clear the selection stored in every inline state.
@@ -306,10 +407,10 @@ impl ParsedDocument {
         cx: &mut App,
     ) -> impl IntoElement {
         let Some(list_state) = list_state else {
-            let blocks_len = self.blocks.len();
-            return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
+            let blocks_len = self.visible_block_count();
+            return div().children(self.visible_blocks().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
-                let (is_first, prev) = flow_position(&self.blocks, ix);
+                let (is_first, prev) = self.visible_flow_position(ix);
                 node.render_block_with_overlay(
                     NodeRenderOptions {
                         ix,
@@ -331,19 +432,19 @@ impl ParsedDocument {
             ..Default::default()
         };
 
-        let blocks = &self.blocks;
-        if list_state.item_count() != blocks.len() {
-            list_state.reset(blocks.len());
+        let blocks_len = self.visible_block_count();
+        if list_state.item_count() != blocks_len {
+            list_state.reset(blocks_len);
         }
 
         div().size_full().child(
             gpui::list(list_state, {
                 let node_cx = node_cx.clone();
-                let blocks = blocks.clone();
+                let document = self.clone();
                 move |ix, window, cx| {
-                    let is_last = ix + 1 == blocks.len();
-                    let (is_first, prev) = flow_position(&blocks, ix);
-                    blocks[ix]
+                    let is_last = ix + 1 == blocks_len;
+                    let (is_first, prev) = document.visible_flow_position(ix);
+                    document.visible_block(ix)
                         .render_block(
                             NodeRenderOptions {
                                 ix,

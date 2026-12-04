@@ -5176,6 +5176,7 @@ mod tests {
         let document = crate::text::document::ParsedDocument {
             source: source.into(),
             blocks: Arc::new(vec![block.clone()]),
+            visible_root_indices: None,
         };
         assert!(!block.has_selection());
         state.set_selection(Some(BlockSelection::Full));
@@ -6909,6 +6910,7 @@ mod tests {
                 BlockNode::Paragraph(selected_paragraph("end")),
             ]
             .into(),
+            visible_root_indices: None,
         };
 
         assert_eq!(
@@ -6941,6 +6943,7 @@ mod tests {
                 BlockNode::Paragraph(selected_paragraph("after")),
             ]
             .into(),
+            visible_root_indices: None,
         };
         assert_eq!(
             document.selected_text(SelectionFormat::Source, None),
@@ -6961,6 +6964,7 @@ mod tests {
                 BlockNode::Paragraph(image_paragraph("alt", "u")),
             ]
             .into(),
+            visible_root_indices: None,
         };
         assert_eq!(
             document.selected_text(SelectionFormat::Source, None),
@@ -7057,6 +7061,7 @@ mod tests {
                 },
             ]
             .into(),
+            visible_root_indices: None,
         };
 
         assert_eq!(

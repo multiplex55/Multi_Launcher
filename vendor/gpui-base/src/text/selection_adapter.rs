@@ -245,7 +245,7 @@ impl TextViewSelectionAdapter {
                         }
                     }
                 }
-                let last = state.parsed_content.document.blocks.len().saturating_sub(1);
+                let last = state.parsed_content.document.visible_block_count().saturating_sub(1);
                 let blocks = if anchor_cell.is_some() {
                     let Some(anchor) = current
                         .anchor

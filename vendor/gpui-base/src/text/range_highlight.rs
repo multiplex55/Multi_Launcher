@@ -37,7 +37,7 @@ use super::{
 };
 
 /// A snapshot of the text a [`TextViewState`](super::TextViewState) renders,
-/// as of one parse of its content.
+/// as of one parse and visible block projection of its content.
 ///
 /// Offsets into it are UTF-8 byte offsets. It is the string plain copy
 /// produces: `hello **world**` renders as `hello world`, escapes are
@@ -46,7 +46,7 @@ use super::{
 /// belong to no block, so no highlight paints them.
 ///
 /// Two snapshots are equal when they come from the same view and the same
-/// parse. Comparing the current [`rendered_text`] with the one last searched
+/// parse and projection. Comparing the current [`rendered_text`] with the one last searched
 /// tells an observer of the view whether its content changed, so setting
 /// highlights, which notifies the view too, does not start another search.
 /// The text itself is only built when it is first read, from the parsed
@@ -58,6 +58,7 @@ use super::{
 pub struct RenderedText {
     owner: EntityId,
     revision: usize,
+    projection_revision: usize,
     document: ParsedDocument,
     index: Arc<OnceLock<RenderedIndex>>,
 }
@@ -67,6 +68,7 @@ impl std::fmt::Debug for RenderedText {
         f.debug_struct("RenderedText")
             .field("owner", &self.owner)
             .field("revision", &self.revision)
+            .field("projection_revision", &self.projection_revision)
             .finish_non_exhaustive()
     }
 }
@@ -76,12 +78,14 @@ impl RenderedText {
     pub(super) fn new(
         owner: EntityId,
         revision: usize,
+        projection_revision: usize,
         document: ParsedDocument,
         index: Arc<OnceLock<RenderedIndex>>,
     ) -> Self {
         Self {
             owner,
             revision,
+            projection_revision,
             document,
             index,
         }
@@ -166,6 +170,7 @@ impl RenderedText {
 impl PartialEq for RenderedText {
     fn eq(&self, other: &Self) -> bool {
         self.owner == other.owner && self.revision == other.revision
+            && self.projection_revision == other.projection_revision
     }
 }
 
@@ -275,8 +280,8 @@ impl LeafSpan {
 impl RenderedIndex {
     pub(super) fn new(document: &ParsedDocument) -> Self {
         let mut builder = IndexBuilder::default();
-        let mut blocks = Vec::with_capacity(document.blocks.len());
-        for block in document.blocks.iter() {
+        let mut blocks = Vec::with_capacity(document.visible_block_count());
+        for block in document.visible_blocks() {
             let start = builder.text.len();
             builder.push_block(block);
             blocks.push(start..builder.text.len());
@@ -989,7 +994,7 @@ mod tests {
     }
 
     fn rendered(document: ParsedDocument) -> RenderedText {
-        RenderedText::new(EntityId::from(1), 0, document, Arc::default())
+        RenderedText::new(EntityId::from(1), 0, 0, document, Arc::default())
     }
 
     /// The range of `markdown` holding the `nth` (zero-based) occurrence of
@@ -1597,12 +1602,12 @@ impl PendingReveal {
     /// The index of the top-level block of `document` the reveal starts in.
     pub(super) fn block_ix(&self, document: &ParsedDocument) -> Option<usize> {
         match self.target {
-            RevealTarget::Line { key, .. } => document.blocks.iter().rposition(|block| {
+            RevealTarget::Line { key, .. } => document.visible_blocks().rposition(|block| {
                 block
                     .span()
                     .is_some_and(|span| span.start <= key.block_start())
             }),
-            RevealTarget::Block { ix } => (ix < document.blocks.len()).then_some(ix),
+            RevealTarget::Block { ix } => (ix < document.visible_block_count()).then_some(ix),
         }
     }
 

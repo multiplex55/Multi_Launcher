@@ -2053,3 +2053,9 @@ Locked fast-dev launcher Nextest run `b7425941-4b26-4e65-801d-f330f167423d` pass
 ### P0.09 Note Editor Rich Markdown and Split view settings
 
 Locked fast-dev launcher Nextest run `668029b7-b589-4339-b0bc-e694928634b9` passed all 13 selected cases. The cases cover supported current and default modes, retained content focus mapping, exact settings search targets, nested saves and duplicate refusal, Find receipts, and Dock and Pop Out receipt checks. Independent source review found two timing gaps around Dock focus. The final source reconciles only the exact previously focused prepared pane at both the positive reveal acknowledgement and the host commit. Windows interaction replay is pending for mode changes in attached and native editors, including when a Dock or Pop Out is in progress. [Note Editor](gui/note-editor.md#rich-markdown-and-split-view-settings)
+
+### P0.09 Kit support for collapsible Markdown sections
+
+`cargo check --locked --profile fast-dev --bin multi_launcher -j 1 --message-format short` passed on the final source.
+
+The isolated locked Kit copy passed all five `source_block` tests with `test-support`. The new cases cover nested hidden ranges, stale snapshots, invalid UTF-8 offsets, partial block refusal, and actual layout before and after hiding a block. The visible text index and Copy follow the same visible blocks. Reference definitions remain available to the renderer. Markdown source Copy returns the visible authored blocks, which can leave reference syntax unresolved when its definition is hidden. The Note Editor uses plain preview Copy. Independent review checked selection, highlighting and layout against the visible block order. Note Editor heading controls, persistence and fold-aware Find are pending integration. [Windowing contract](DAILY_DRIVER_WINDOWING.md)

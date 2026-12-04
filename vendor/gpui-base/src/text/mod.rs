@@ -26,6 +26,7 @@ pub use inline_element::*;
 pub use markdown_ext::*;
 pub use node::{CodeBlock, TableData};
 pub use range_highlight::{RangeHighlight, RangeHighlightError, RenderedText};
+pub use document::SourceBlockVisibilityError;
 pub use state::*;
 pub use stream_fade::TextViewMotion;
 pub use style::*;
