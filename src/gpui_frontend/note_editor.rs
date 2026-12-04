@@ -1907,7 +1907,8 @@ impl NoteEditor {
         let preview_source = body.read(cx).value();
         let (sections, message) = sections::Sections::new(
             note_ui_state_path, &preview_source, &note.slug,
-            settings.collapsed_sections_persist && matches!(identity, Identity::Existing(_)),
+            settings.collapsible_sections_enabled && settings.collapsed_sections_persist
+                && matches!(identity, Identity::Existing(_)),
         );
         let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_source_map(
             &preview_source, &note.slug, images_as_links,
@@ -2044,27 +2045,41 @@ impl NoteEditor {
 
     fn apply_view_settings(&mut self, settings: &NoteSettings, cx: &mut Context<Self>) {
         let tasks_were_interactive = self.settings.can_render_interactive_tasks();
+        let sections_were_enabled = self.settings.collapsible_sections_enabled;
         self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
         self.settings.split_view_enabled = settings.split_view_enabled;
-        if !tasks_were_interactive && self.settings.can_render_interactive_tasks() {
-            self.preview_tasks = Arc::new(tasks::TaskMarkers::new(
-                &self.preview_source, &self.preview_projection, &self.preview_source_map,
-            ));
+        self.settings.task_lists_enabled = settings.task_lists_enabled;
+        self.settings.interactive_checkboxes_enabled = settings.interactive_checkboxes_enabled;
+        self.settings.collapsible_sections_enabled = settings.collapsible_sections_enabled;
+        self.settings.collapsed_sections_persist = settings.collapsed_sections_persist;
+        let tasks_are_interactive = self.settings.can_render_interactive_tasks();
+        if tasks_were_interactive != tasks_are_interactive {
+            self.link_revision.fetch_add(1, Ordering::AcqRel);
+            self.preview_tasks = Arc::new(if tasks_are_interactive {
+                tasks::TaskMarkers::new(&self.preview_source, &self.preview_projection, &self.preview_source_map)
+            } else { tasks::TaskMarkers::default() });
+        }
+        if sections_were_enabled && !self.settings.collapsible_sections_enabled {
+            self.sections.clear_when_disabled();
         }
         let mode = supported_view_mode(&self.settings, self.mode);
-        if mode != self.mode {
+        let disappearing_focus = if mode != self.mode {
             let disappearing_focus = if mode == NoteViewMode::Edit {
                 self.preview.read(cx).focus_handle().clone()
             } else {
                 self.body.focus_handle(cx)
             };
             self.mode = mode;
-            let revision = self.link_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            self.link_revision.fetch_add(1, Ordering::AcqRel);
             if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
                 self.markdown_menu = None;
             }
-            self.sync_preview_sections(cx);
+            Some(disappearing_focus)
+        } else { None };
+        self.sync_preview_sections(cx);
+        if let Some(disappearing_focus) = disappearing_focus {
             self.refresh_find_presentation(cx);
+            let revision = self.link_revision.load(Ordering::Acquire);
 
             let editor = cx.entity().downgrade();
             let host = self.host;
@@ -2087,8 +2102,9 @@ impl NoteEditor {
                     }
                 });
             });
+        } else {
+            self.sync_find_preview(cx);
         }
-        self.sync_preview_sections(cx);
         cx.notify();
     }
 

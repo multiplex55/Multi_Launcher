@@ -22,6 +22,10 @@ struct Values {
     note_images_as_links: bool,
     note_rich_markdown: bool,
     note_split_view: bool,
+    note_task_lists: bool,
+    note_interactive_checkboxes: bool,
+    note_collapsible_sections: bool,
+    note_remember_collapsed_sections: bool,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -37,6 +41,15 @@ struct Values {
     errors: bool,
 }
 impl Values {
+    fn copy_notes_from(&mut self, source: &Self) {
+        self.note_images_as_links = source.note_images_as_links;
+        self.note_rich_markdown = source.note_rich_markdown;
+        self.note_split_view = source.note_split_view;
+        self.note_task_lists = source.note_task_lists;
+        self.note_interactive_checkboxes = source.note_interactive_checkboxes;
+        self.note_collapsible_sections = source.note_collapsible_sections;
+        self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
+    }
     fn playback_chords(&self) -> [Option<String>; 2] {
         [self.paste_next_chord.clone(), self.paste_cancel_chord.clone()]
     }
@@ -49,6 +62,10 @@ impl Values {
             note_images_as_links: settings.note_images_as_links,
             note_rich_markdown: settings.note.rich_markdown_enabled,
             note_split_view: settings.note.split_view_enabled,
+            note_task_lists: settings.note.task_lists_enabled,
+            note_interactive_checkboxes: settings.note.interactive_checkboxes_enabled,
+            note_collapsible_sections: settings.note.collapsible_sections_enabled,
+            note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -69,6 +86,10 @@ impl Values {
             (Field::NoteImagesAsLinks, Value::Bool(self.note_images_as_links), Value::Bool(desired.note_images_as_links)),
             (Field::NoteRichMarkdownEnabled, Value::Bool(self.note_rich_markdown), Value::Bool(desired.note_rich_markdown)),
             (Field::NoteSplitViewEnabled, Value::Bool(self.note_split_view), Value::Bool(desired.note_split_view)),
+            (Field::NoteTaskListsEnabled, Value::Bool(self.note_task_lists), Value::Bool(desired.note_task_lists)),
+            (Field::NoteInteractiveCheckboxesEnabled, Value::Bool(self.note_interactive_checkboxes), Value::Bool(desired.note_interactive_checkboxes)),
+            (Field::NoteCollapsibleSectionsEnabled, Value::Bool(self.note_collapsible_sections), Value::Bool(desired.note_collapsible_sections)),
+            (Field::NoteCollapsedSectionsPersist, Value::Bool(self.note_remember_collapsed_sections), Value::Bool(desired.note_remember_collapsed_sections)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -194,6 +215,10 @@ impl ActionsSettings {
             Field::NoteImagesAsLinks,
             Field::NoteRichMarkdownEnabled,
             Field::NoteSplitViewEnabled,
+            Field::NoteTaskListsEnabled,
+            Field::NoteInteractiveCheckboxesEnabled,
+            Field::NoteCollapsibleSectionsEnabled,
+            Field::NoteCollapsedSectionsPersist,
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
@@ -282,7 +307,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -322,13 +347,17 @@ impl ActionsSettings {
             NoteImagesAsLinks => (0, self.checkbox_focus.get(&Field::NoteImagesAsLinks).cloned()),
             NoteRichMarkdown => (0, self.checkbox_focus.get(&Field::NoteRichMarkdownEnabled).cloned()),
             NoteSplitView => (0, self.checkbox_focus.get(&Field::NoteSplitViewEnabled).cloned()),
+            NoteTaskLists => (0, self.checkbox_focus.get(&Field::NoteTaskListsEnabled).cloned()),
+            NoteInteractiveCheckboxes => (0, self.checkbox_focus.get(&Field::NoteInteractiveCheckboxesEnabled).cloned()),
+            NoteCollapsibleSections => (0, self.checkbox_focus.get(&Field::NoteCollapsibleSectionsEnabled).cloned()),
+            NoteRememberCollapsedSections => (0, self.checkbox_focus.get(&Field::NoteCollapsedSectionsPersist).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
             return false;
         };
-        if !matches!(target, PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView) {
+        if target != PasteSequences && target.main_section() != Some(settings_editor::MainSection::Notes) {
             self.scroll.scroll_to_top_of_item(index);
         }
         focus.focus(window, cx);
@@ -858,17 +887,13 @@ impl ActionsSettings {
                             }.into());
                         } else if section == SaveSection::Notes {
                             if let Some(baseline) = &mut view.baseline {
-                                baseline.note_images_as_links = desired.note_images_as_links;
-                                baseline.note_rich_markdown = desired.note_rich_markdown;
-                                baseline.note_split_view = desired.note_split_view;
+                                baseline.copy_notes_from(&desired);
                             }
                             view.status = Some("Notes Settings saved.".into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
                             desired.paste_escape = baseline.paste_escape;
-                            desired.note_images_as_links = baseline.note_images_as_links;
-                            desired.note_rich_markdown = baseline.note_rich_markdown;
-                            desired.note_split_view = baseline.note_split_view;
+                            desired.copy_notes_from(&baseline);
                             desired.set_playback_chords(baseline.playback_chords());
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
@@ -923,7 +948,7 @@ impl ActionsSettings {
                             root.search_catalog.note_images_as_links = *enabled;
                             root.note_editors.set_images_as_links(*enabled, cx);
                         }
-                        if apply_acknowledged_note_modes(&mut root.search_catalog.note_settings, &ack) {
+                        if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
                             root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
                         }
                         apply_if_acknowledged(
@@ -1062,22 +1087,28 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
 }
 
 fn is_note_field(field: Field) -> bool {
-    matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled)
+    matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
+        | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
+        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist)
 }
 
-fn apply_acknowledged_note_modes(
+fn apply_acknowledged_note_preview(
     settings: &mut multi_launcher::settings::NoteSettings,
     ack: &ScopedSettingsAcknowledgement,
 ) -> bool {
-    let old = (settings.rich_markdown_enabled, settings.split_view_enabled);
+    let old = settings.clone();
     for (field, value) in &ack.values {
         match (field, value) {
             (Field::NoteRichMarkdownEnabled, Value::Bool(value)) => settings.rich_markdown_enabled = *value,
             (Field::NoteSplitViewEnabled, Value::Bool(value)) => settings.split_view_enabled = *value,
+            (Field::NoteTaskListsEnabled, Value::Bool(value)) => settings.task_lists_enabled = *value,
+            (Field::NoteInteractiveCheckboxesEnabled, Value::Bool(value)) => settings.interactive_checkboxes_enabled = *value,
+            (Field::NoteCollapsibleSectionsEnabled, Value::Bool(value)) => settings.collapsible_sections_enabled = *value,
+            (Field::NoteCollapsedSectionsPersist, Value::Bool(value)) => settings.collapsed_sections_persist = *value,
             _ => {}
         }
     }
-    old != (settings.rich_markdown_enabled, settings.split_view_enabled)
+    old != *settings
 }
 
 fn is_playback_field(field: Field) -> bool {
@@ -1383,6 +1414,10 @@ fn section_checkbox(
                         Field::NoteImagesAsLinks => draft.note_images_as_links = value,
                         Field::NoteRichMarkdownEnabled => draft.note_rich_markdown = value,
                         Field::NoteSplitViewEnabled => draft.note_split_view = value,
+                        Field::NoteTaskListsEnabled => draft.note_task_lists = value,
+                        Field::NoteInteractiveCheckboxesEnabled => draft.note_interactive_checkboxes = value,
+                        Field::NoteCollapsibleSectionsEnabled => draft.note_collapsible_sections = value,
+                        Field::NoteCollapsedSectionsPersist => draft.note_remember_collapsed_sections = value,
                         _ => return,
                     }
                     view.status = None;
@@ -1485,13 +1520,25 @@ impl RenderOnce for NotesSettings {
             let enabled = draft.note_images_as_links;
             let rich_markdown = draft.note_rich_markdown;
             let split_view = draft.note_split_view;
+            let task_lists = draft.note_task_lists;
+            let interactive_checkboxes = draft.note_interactive_checkboxes;
+            let collapsible_sections = draft.note_collapsible_sections;
+            let remember_collapsed_sections = draft.note_remember_collapsed_sections;
             let dirty = view.baseline.as_ref().is_some_and(|base| base.changes(draft).iter().any(|change| is_note_field(change.field)));
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
                     "Enable rich Markdown", rich_markdown, cx))
+                .child(section_checkbox(view, Field::NoteTaskListsEnabled, "notes-task-lists",
+                    "Enable task lists", task_lists, cx))
+                .child(section_checkbox(view, Field::NoteInteractiveCheckboxesEnabled, "notes-interactive-checkboxes",
+                    "Enable interactive checkboxes", interactive_checkboxes, cx))
+                .child(section_checkbox(view, Field::NoteCollapsibleSectionsEnabled, "notes-collapsible-sections",
+                    "Enable collapsible sections", collapsible_sections, cx))
                 .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
                     "Enable split view", split_view, cx))
+                .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
+                    "Remember collapsed sections", remember_collapsed_sections, cx))
                 .child(div().child("Legacy note options"))
                 .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
                     "Display images as links", enabled, cx))
@@ -1770,7 +1817,42 @@ mod tests {
 
 #[cfg(test)]
 mod notes_preference_tests {
-    use super::{Change, Field, Settings, Value, Values, ack_matches, apply_acknowledged_note_modes, is_note_field};
+    use super::{Change, Field, Settings, Value, Values, ack_matches, apply_acknowledged_note_preview, is_note_field};
+
+    #[test]
+    fn note_task_and_fold_settings_save_and_ack_only_the_four_nested_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"default_view_mode":"split","templates_enabled":false,"opaque":{"keep":7}},"note_images_as_links":true}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_task_lists = false;
+        desired.note_interactive_checkboxes = false;
+        desired.note_collapsible_sections = false;
+        desired.note_remember_collapsed_sections = false;
+        desired.preserve = !desired.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter()
+            .filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes.iter().map(|change| change.field).collect::<Vec<_>>(), [
+            Field::NoteTaskListsEnabled, Field::NoteInteractiveCheckboxesEnabled,
+            Field::NoteCollapsibleSectionsEnabled, Field::NoteCollapsedSectionsPersist,
+        ]);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        let mut live = loaded.note;
+        assert!(apply_acknowledged_note_preview(&mut live, &ack));
+        assert!(!live.can_render_interactive_tasks());
+        assert!(!live.task_lists_enabled && !live.interactive_checkboxes_enabled);
+        assert!(!live.collapsible_sections_enabled && !live.collapsed_sections_persist);
+        assert!(live.rich_markdown_enabled && live.split_view_enabled);
+        assert!(!live.templates_enabled);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["default_view_mode"], "split");
+        assert_eq!(saved["note"]["opaque"]["keep"], 7);
+        assert_eq!(saved["note_images_as_links"], true);
+        assert!(saved.get("preserve_command").is_none());
+    }
 
     #[test]
     fn note_view_settings_save_preserves_default_and_applies_only_acknowledged_modes() {
@@ -1792,7 +1874,7 @@ mod notes_preference_tests {
         let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
         assert!(ack_matches(&changes, &ack));
         let mut live = loaded.note;
-        assert!(apply_acknowledged_note_modes(&mut live, &ack));
+        assert!(apply_acknowledged_note_preview(&mut live, &ack));
         assert!(!live.rich_markdown_enabled && !live.split_view_enabled);
         assert_eq!(live.default_view_mode, NoteViewMode::Split);
         assert!(!live.templates_enabled);

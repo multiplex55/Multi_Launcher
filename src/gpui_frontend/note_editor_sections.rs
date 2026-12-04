@@ -83,6 +83,12 @@ impl Sections {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(super) fn clear_when_disabled(&mut self) {
+        self.collapsed.clear();
+        self.applied_mask = None;
+        self.update_projection(None);
+    }
+
     fn set_all(&mut self, note: &Note, collapsed: bool) {
         self.collapsed = if collapsed {
             self.entries.iter().filter(|section| !is_main_title_section(&note.title, section))
@@ -303,6 +309,29 @@ mod tests {
         assert_eq!(reopened.collapsed, sections.collapsed);
         let (disabled, _) = Sections::new(path, source, &note.slug, false);
         assert!(disabled.collapsed.is_empty());
+    }
+
+    #[test]
+    fn disabling_note_sections_clears_the_session_without_writing_saved_folds() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("note_ui_state.json");
+        let source = "# Project\n\n## Topic\n\nbody";
+        let canonical = note("project", source);
+        let (mut sections, _) = Sections::new(path.clone(), source, &canonical.slug, true);
+        sections.set_all(&canonical, true);
+        assert!(sections.persist(&canonical.slug).is_none());
+        let saved = std::fs::read(&path).unwrap();
+        let receipt = Receipt { revision: sections.revision, presentation: 1, parse: 2, enabled: true };
+        sections.applied_mask = AppliedMask::from_projection(receipt, vec![FoldTarget {
+            body: 21..25, projected_body: 21..25, projected_heading: 11..19,
+        }], true);
+        sections.clear_when_disabled();
+        assert!(sections.collapsed.is_empty());
+        assert!(sections.applied_mask.is_none());
+        assert_ne!(sections.revision, receipt.revision);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let (next_open, _) = Sections::new(path, source, &canonical.slug, true);
+        assert_eq!(next_open.collapsed.len(), 1);
     }
 
     #[test]

@@ -116,6 +116,10 @@ pub enum ScopedSetting {
     NoteImagesAsLinks,
     NoteRichMarkdownEnabled,
     NoteSplitViewEnabled,
+    NoteTaskListsEnabled,
+    NoteInteractiveCheckboxesEnabled,
+    NoteCollapsibleSectionsEnabled,
+    NoteCollapsedSectionsPersist,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -249,6 +253,10 @@ impl ScopedSetting {
             Self::NoteImagesAsLinks => ("note_images_as_links", None),
             Self::NoteRichMarkdownEnabled => ("note", Some("rich_markdown_enabled")),
             Self::NoteSplitViewEnabled => ("note", Some("split_view_enabled")),
+            Self::NoteTaskListsEnabled => ("note", Some("task_lists_enabled")),
+            Self::NoteInteractiveCheckboxesEnabled => ("note", Some("interactive_checkboxes_enabled")),
+            Self::NoteCollapsibleSectionsEnabled => ("note", Some("collapsible_sections_enabled")),
+            Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -289,6 +297,10 @@ impl ScopedSetting {
             Self::NoteImagesAsLinks => Bool(settings.note_images_as_links),
             Self::NoteRichMarkdownEnabled => Bool(settings.note.rich_markdown_enabled),
             Self::NoteSplitViewEnabled => Bool(settings.note.split_view_enabled),
+            Self::NoteTaskListsEnabled => Bool(settings.note.task_lists_enabled),
+            Self::NoteInteractiveCheckboxesEnabled => Bool(settings.note.interactive_checkboxes_enabled),
+            Self::NoteCollapsibleSectionsEnabled => Bool(settings.note.collapsible_sections_enabled),
+            Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -323,7 +335,11 @@ impl ScopedSetting {
                 | Self::CalculatorSaveOnEnter
                 | Self::NoteImagesAsLinks
                 | Self::NoteRichMarkdownEnabled
-                | Self::NoteSplitViewEnabled,
+                | Self::NoteSplitViewEnabled
+                | Self::NoteTaskListsEnabled
+                | Self::NoteInteractiveCheckboxesEnabled
+                | Self::NoteCollapsibleSectionsEnabled
+                | Self::NoteCollapsedSectionsPersist,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -1108,10 +1124,12 @@ impl Settings {
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
-        let note_field = [ScopedSetting::NoteImagesAsLinks, ScopedSetting::NoteRichMarkdownEnabled,
-            ScopedSetting::NoteSplitViewEnabled].into_iter().find(|field| seen.contains(field));
-        let note_modes_group = seen.contains(&ScopedSetting::NoteRichMarkdownEnabled)
-            || seen.contains(&ScopedSetting::NoteSplitViewEnabled);
+        let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
+            ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
+            ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist]
+            .into_iter().find(|field| seen.contains(field));
+        let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
+            .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field);
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
         let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_field.is_some() || paste_field.is_some()
@@ -1171,7 +1189,7 @@ impl Settings {
                 super::omni_preferences::unique_object(std::str::from_utf8(&bytes).map_err(|error| ScopedSettingsError::Store(error.to_string()))?)
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?
             };
-            if note_modes_group && let Some(note) = root.get("note") {
+            if note_preview_field.is_some() && let Some(note) = root.get("note") {
                 super::omni_preferences::unique_object(note.get())
                     .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
             }
