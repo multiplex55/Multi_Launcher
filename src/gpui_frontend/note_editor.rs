@@ -9,6 +9,7 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
+use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
     MarkdownBlockSnippet, MarkdownInlineFormat, PreparedMarkdownEdit, prepare_block_snippet,
     prepare_inline_format,
@@ -562,6 +563,7 @@ enum MarkdownInsertion {
     ConvertPlainLinks,
     Inline(MarkdownInlineFormat),
     Block(MarkdownBlockSnippet),
+    Table(TableEditOperation),
     InsertCallout(&'static str),
     WrapCallout,
 }
@@ -1697,6 +1699,9 @@ impl NoteEditor {
         let input = body.read(cx);
         let source = input.value();
         let selection = input.selected_range();
+        let table_context = table_cell_at_byte(&source, selection.start).ok()
+            .map(|(table, row, _)| (row > 0, table.alignments().len() > 1));
+        let has_selection = !selection.is_empty();
         let reversed = input.is_selection_reversed();
         let mount = self.mount.clone();
         let action = Rc::new(std::cell::Cell::new(None));
@@ -1713,6 +1718,7 @@ impl NoteEditor {
             menu.action_context(action_context)
                 .submenu("Markdown", window, cx, move |menu, window, cx| {
                     let blocks = item.clone();
+                    let tables = item.clone();
                     menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
                         .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
                         .item(item("Insert Link...", MarkdownInsertion::InsertLink))
@@ -1733,6 +1739,21 @@ impl NoteEditor {
                                 .item(block("Task item", MarkdownBlockSnippet::Task { checked: false }))
                                 .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
                                 .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
+                        })
+                        .submenu("Table", window, cx, move |menu, _, _| {
+                            use TableEditOperation::*;
+                            let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
+                            let menu = menu.item(table_item("Insert 2-column table", InsertTable));
+                            if let Some((remove_row, remove_column)) = table_context {
+                                menu.separator()
+                                    .item(table_item("Insert row below", InsertRowBelow))
+                                    .item(table_item("Remove row", RemoveRow).disabled(!remove_row))
+                                    .item(table_item("Insert column right", InsertColumnRight))
+                                    .item(table_item("Remove column", RemoveColumn).disabled(!remove_column))
+                                    .item(table_item("Set current cell from selection", ReplaceCellWithSelection).disabled(!has_selection))
+                            } else {
+                                menu
+                            }
                         })
                         .separator()
                         .item(item("Insert NOTE callout", MarkdownInsertion::InsertCallout("note")))
@@ -1827,6 +1848,12 @@ impl NoteEditor {
                                 }
                                 MarkdownInsertion::Inline(format) => {
                                     match prepare_inline_format(&source, selection, format) {
+                                        Ok(edit) => (edit.range(), edit.replacement().to_owned()),
+                                        Err(error) => return Some(error.to_string()),
+                                    }
+                                }
+                                MarkdownInsertion::Table(operation) => {
+                                    match prepare_table_edit(&source, selection, operation) {
                                         Ok(edit) => (edit.range(), edit.replacement().to_owned()),
                                         Err(error) => return Some(error.to_string()),
                                     }

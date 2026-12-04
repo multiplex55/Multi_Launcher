@@ -26,9 +26,8 @@ use crate::notes_markdown::{
     MarkdownInlineFormat, MarkdownPreview, MarkdownPreviewStatus, MarkdownSection,
     MarkdownTaskItem, ParsedMarkdownTable, PlainLinkConversionReport, PreparedMarkdownEdit,
     analyze_markdown, convert_plain_links, prepare_block_snippet, prepare_inline_format,
-    prepare_insert_column, prepare_insert_row, prepare_insert_table,
-    prepare_insert_table_with_rows, prepare_remove_column, prepare_remove_row, prepare_set_cell,
-    table_at_byte, task_list::toggle_task_marker,
+    prepare_insert_table_with_rows, tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte},
+    task_list::toggle_task_marker,
 };
 use crate::plugins::note::{
     Note, NoteExternalOpen, NoteLinkMenuTarget, NoteTarget, append_note, assets_dir,
@@ -1376,16 +1375,6 @@ enum FindNavigation {
 enum FindReplacementAction {
     Current,
     All,
-}
-
-#[derive(Clone, Copy)]
-enum TableEditOperation {
-    InsertTable,
-    InsertRowBelow,
-    RemoveRow,
-    InsertColumnRight,
-    RemoveColumn,
-    ReplaceCellWithSelection,
 }
 
 #[derive(Clone, Debug)]
@@ -5171,19 +5160,7 @@ impl NotePanel {
         id: egui::Id,
     ) -> Option<(ParsedMarkdownTable, usize, usize)> {
         let range = self.current_editor_byte_range(ctx, id);
-        let table = table_at_byte(&self.note.content, range.start)
-            .ok()
-            .flatten()?;
-        let cursor = range.start;
-        let (row_index, row) = table.rows().iter().enumerate().find(|(_, row)| {
-            let range = row.byte_range();
-            cursor >= range.start && cursor <= range.end
-        })?;
-        let column_index = row
-            .cell_ranges()
-            .iter()
-            .position(|cell| cursor >= cell.start && cursor <= cell.end)?;
-        Some((table, row_index, column_index))
+        table_cell_at_byte(&self.note.content, range.start).ok()
     }
 
     fn prepare_current_table_edit(
@@ -5192,56 +5169,7 @@ impl NotePanel {
         id: egui::Id,
         operation: TableEditOperation,
     ) -> Result<PreparedMarkdownEdit, crate::notes_markdown::TableEditError> {
-        match operation {
-            TableEditOperation::InsertTable => {
-                let range = self.current_editor_byte_range(ctx, id);
-                prepare_insert_table(
-                    &self.note.content,
-                    range.start,
-                    &["Column 1".into(), "Column 2".into()],
-                )
-            }
-            TableEditOperation::ReplaceCellWithSelection => {
-                let range = self.current_editor_byte_range(ctx, id);
-                let Some((table, row, column)) = self.current_table_context(ctx, id) else {
-                    return Err(crate::notes_markdown::TableEditError::NotFound);
-                };
-                let Some(value) = self
-                    .note
-                    .content
-                    .get(range)
-                    .filter(|value| !value.is_empty())
-                else {
-                    return Err(crate::notes_markdown::TableEditError::InvalidCellText);
-                };
-                prepare_set_cell(&self.note.content, &table, row, column, value)
-            }
-            TableEditOperation::InsertRowBelow => {
-                let (table, row, _) = self
-                    .current_table_context(ctx, id)
-                    .ok_or(crate::notes_markdown::TableEditError::NotFound)?;
-                let cells = vec![String::new(); table.alignments().len()];
-                prepare_insert_row(&self.note.content, &table, row, &cells)
-            }
-            TableEditOperation::RemoveRow => {
-                let (table, row, _) = self
-                    .current_table_context(ctx, id)
-                    .ok_or(crate::notes_markdown::TableEditError::NotFound)?;
-                prepare_remove_row(&self.note.content, &table, row)
-            }
-            TableEditOperation::InsertColumnRight => {
-                let (table, _, column) = self
-                    .current_table_context(ctx, id)
-                    .ok_or(crate::notes_markdown::TableEditError::NotFound)?;
-                prepare_insert_column(&self.note.content, &table, column + 1, "New column")
-            }
-            TableEditOperation::RemoveColumn => {
-                let (table, _, column) = self
-                    .current_table_context(ctx, id)
-                    .ok_or(crate::notes_markdown::TableEditError::NotFound)?;
-                prepare_remove_column(&self.note.content, &table, column)
-            }
-        }
+        prepare_table_edit(&self.note.content, self.current_editor_byte_range(ctx, id), operation)
     }
 
     pub(super) fn configure_child_forms_jump(

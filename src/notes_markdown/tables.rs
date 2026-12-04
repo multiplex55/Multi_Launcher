@@ -223,6 +223,57 @@ pub fn table_at_byte(
         .find(|table| byte_index >= table.byte_range.start && byte_index <= table.byte_range.end))
 }
 
+#[derive(Clone, Copy)]
+pub enum TableEditOperation {
+    InsertTable,
+    InsertRowBelow,
+    RemoveRow,
+    InsertColumnRight,
+    RemoveColumn,
+    ReplaceCellWithSelection,
+}
+
+pub fn table_cell_at_byte(
+    source: &str,
+    cursor: usize,
+) -> Result<(ParsedMarkdownTable, usize, usize), TableEditError> {
+    let table = table_at_byte(source, cursor)?.ok_or(TableEditError::NotFound)?;
+    let (row_index, row) = table.rows().iter().enumerate()
+        .find(|(_, row)| {
+            let range = row.byte_range();
+            cursor >= range.start && cursor <= range.end
+        })
+        .ok_or(TableEditError::NotFound)?;
+    let column = row.cell_ranges().iter()
+        .position(|cell| cursor >= cell.start && cursor <= cell.end)
+        .ok_or(TableEditError::NotFound)?;
+    Ok((table, row_index, column))
+}
+
+pub fn prepare_table_edit(
+    source: &str,
+    selection: Range<usize>,
+    operation: TableEditOperation,
+) -> Result<PreparedMarkdownEdit, TableEditError> {
+    use TableEditOperation::*;
+    if matches!(operation, InsertTable) {
+        return prepare_insert_table(source, selection.start, &["Column 1".into(), "Column 2".into()]);
+    }
+    let (table, row, column) = table_cell_at_byte(source, selection.start)?;
+    match operation {
+        InsertTable => unreachable!(),
+        InsertRowBelow => prepare_insert_row(source, &table, row, &vec![String::new(); table.alignments().len()]),
+        RemoveRow => prepare_remove_row(source, &table, row),
+        InsertColumnRight => prepare_insert_column(source, &table, column + 1, "New column"),
+        RemoveColumn => prepare_remove_column(source, &table, column),
+        ReplaceCellWithSelection => {
+            let value = source.get(selection).filter(|text| !text.is_empty())
+                .ok_or(TableEditError::InvalidCellText)?;
+            prepare_set_cell(source, &table, row, column, value)
+        }
+    }
+}
+
 pub fn prepare_insert_table(
     source: &str,
     byte_index: usize,
