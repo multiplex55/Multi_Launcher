@@ -1,6 +1,5 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
-use gpui_kit::component::menu::ContextMenuExt;
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
 
 struct NoteReservation { flag: Arc<AtomicBool>, committed: bool }
@@ -125,10 +124,11 @@ enum BrowseNoteAction {
     Remove,
 }
 
-struct DraftMenu {
+struct QuickNotesMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
     generation: u64,
+    in_draft: bool,
     _dismiss: Subscription,
 }
 
@@ -244,7 +244,7 @@ pub(super) struct QuickNotesView {
     version: u64,
     projection_generation: Arc<AtomicU64>,
     draft: Option<Draft>,
-    draft_menu: Option<DraftMenu>,
+    context_menu: Option<QuickNotesMenu>,
     scroll: gpui_kit::UniformListScrollHandle,
     message: Option<String>,
 }
@@ -310,7 +310,7 @@ impl QuickNotesView {
             version: 0,
             projection_generation: Arc::new(AtomicU64::new(1)),
             draft: None,
-            draft_menu: None,
+            context_menu: None,
             scroll: gpui_kit::UniformListScrollHandle::default(),
             message: None,
         };
@@ -1645,7 +1645,7 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
         held: bool,
     ) -> bool {
-        if self.draft_menu.is_some() || !self.open || !self.owns_floating_focus(window, cx) || !self.current(window, cx) {
+        if self.context_menu.is_some() || !self.open || !self.owns_floating_focus(window, cx) || !self.current(window, cx) {
             return false;
         }
         if !held && !self.pending {
@@ -2026,6 +2026,86 @@ impl QuickNotesView {
         }).detach();
     }
 
+    fn open_browse_menu(
+        &mut self,
+        receipt: BrowseNoteReceipt,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context_menu.is_some()
+            || !self.browse_removal_source_is_current(&receipt, window, cx)
+            || !self.current(window, cx)
+        {
+            return false;
+        }
+        let generation = self.projection_generation.load(Ordering::Acquire);
+        let return_focus = window.focused(cx).filter(|focus| self.focus.contains(focus, window))
+            .unwrap_or_else(|| self.filter.focus_handle(cx));
+        let selected = Rc::new(RefCell::new(None));
+        let clicked = selected.clone();
+        let menu_focus_context = return_focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            [
+                ("Open", BrowseNoteAction::Open),
+                ("Edit", BrowseNoteAction::Edit),
+                ("Open externally", BrowseNoteAction::OpenExternally),
+                ("Copy link", BrowseNoteAction::CopyLink),
+                ("Copy slug", BrowseNoteAction::CopySlug),
+                ("Remove Note", BrowseNoteAction::Remove),
+            ].into_iter().fold(menu.action_context(menu_focus_context), |menu, (label, action)| {
+                let clicked = clicked.clone();
+                menu.item(PopupMenuItem::new(label).on_click(move |_, _, _| {
+                    *clicked.borrow_mut() = Some(action);
+                }))
+            })
+        });
+        let owner = cx.weak_entity();
+        let popup_focus = menu.focus_handle(cx);
+        let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, app| {
+            let _ = owner.update(app, |view, cx| {
+                if !view.context_menu.as_ref().is_some_and(|open| open.menu == dismissed) {
+                    return;
+                }
+                view.context_menu = None;
+                cx.notify();
+                let action = selected.borrow_mut().take();
+                let owner = cx.weak_entity();
+                let receipt = receipt.clone();
+                let return_focus = return_focus.clone();
+                let popup_focus = popup_focus.clone();
+                window.defer(cx, move |window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.context_menu.is_some()
+                            || view.projection_generation.load(Ordering::Acquire) != generation
+                            || !view.browse_removal_source_is_current(&receipt, window, cx)
+                            || !window.is_window_active()
+                            || window.focused(cx).is_some_and(|current| {
+                                current != return_focus && !popup_focus.contains(&current, window)
+                            })
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                        if let Some(action) = action {
+                            view.activate_browse_note(receipt, action, window, cx);
+                        }
+                    });
+                });
+            });
+        });
+        self.context_menu = Some(QuickNotesMenu {
+            position,
+            menu: menu.clone(),
+            generation,
+            in_draft: false,
+            _dismiss: dismiss,
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
+    }
+
     fn open_draft_menu(
         &mut self,
         position: Point<Pixels>,
@@ -2033,7 +2113,7 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.draft.is_none() || self.pending || self.rehosting
-            || self.draft_menu.is_some() || !self.current(window, cx)
+            || self.context_menu.is_some() || !self.current(window, cx)
         {
             return false;
         }
@@ -2057,10 +2137,10 @@ impl QuickNotesView {
         let focus = menu.focus_handle(cx);
         let dismiss = window.subscribe(&menu, cx, move |dismissed, _: &DismissEvent, window, app| {
             let _ = owner.update(app, |view, cx| {
-                if !view.draft_menu.as_ref().is_some_and(|open| open.menu == dismissed) {
+                if !view.context_menu.as_ref().is_some_and(|open| open.menu == dismissed) {
                     return;
                 }
-                view.draft_menu = None;
+                view.context_menu = None;
                 cx.notify();
                 let selected = selected.replace(false);
                 let body = body.clone();
@@ -2071,7 +2151,7 @@ impl QuickNotesView {
                 window.defer(cx, move |window, app| {
                     let _ = owner.update(app, |view, cx| {
                         if view.draft.is_none() || view.pending || view.rehosting
-                            || view.draft_menu.is_some()
+                            || view.context_menu.is_some()
                             || view.projection_generation.load(Ordering::Acquire) != generation
                             || view.body != body || !window.is_window_active()
                             || window.focused(cx).is_some_and(|current| {
@@ -2097,7 +2177,7 @@ impl QuickNotesView {
                 });
             });
         });
-        self.draft_menu = Some(DraftMenu { position, menu: menu.clone(), generation, _dismiss: dismiss });
+        self.context_menu = Some(QuickNotesMenu { position, menu: menu.clone(), generation, in_draft: true, _dismiss: dismiss });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -2130,12 +2210,12 @@ impl QuickNotesView {
     }
 
     #[inline(never)]
-    fn render_draft_menu(&mut self) -> Option<AnyElement> {
-        let open = self.draft_menu.as_ref()?;
-        if self.draft.is_none() || self.pending || self.rehosting
+    fn render_context_menu(&mut self) -> Option<AnyElement> {
+        let open = self.context_menu.as_ref()?;
+        if open.in_draft != self.draft.is_some() || self.pending || self.rehosting
             || open.generation != self.projection_generation.load(Ordering::Acquire)
         {
-            self.draft_menu = None;
+            self.context_menu = None;
             return None;
         }
         Some(deferred(anchored().position(open.position).snap_to_window_with_margin(px(8.0))
@@ -2517,7 +2597,7 @@ impl Render for QuickNotesView {
             .track_focus(&self.focus)
             .capture_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if view.draft_menu.is_none() && view.owns_floating_focus(window, cx) {
+                    if view.context_menu.is_none() && view.owns_floating_focus(window, cx) {
                         let root = view.root.clone();
                         let latched = root
                             .update(cx, |root, _| {
@@ -2635,14 +2715,44 @@ impl Render for QuickNotesView {
                         let edit_receipt = receipt.clone();
                         let open_owner = weak.clone();
                         let open_receipt = receipt.clone();
-                        let menu_owner = weak.clone();
+                        let pointer_owner = weak.clone();
+                        let keyboard_owner = weak.clone();
+                        let keyboard_receipt = receipt.clone();
+                        let origin = Rc::new(std::cell::Cell::new(None));
+                        let anchor = origin.clone();
                         let header = div()
                             .id(("quick-note-header", row_index))
                             .flex()
                             .items_center()
                             .gap_2()
+                            .relative()
+                            .child(canvas(move |bounds, _, _| anchor.set(Some(bounds.origin)), |_, _, _, _| {})
+                                .absolute().top_0().left_0().w_full().h_full())
+                            .capture_key_down(move |event: &KeyDownEvent, window, app| {
+                                let modifiers = event.keystroke.modifiers;
+                                if event.is_held || event.keystroke.key != "f10" || !modifiers.shift
+                                    || modifiers.control || modifiers.alt || modifiers.platform
+                                {
+                                    return;
+                                }
+                                let Some(position) = origin.get() else { return; };
+                                let _ = keyboard_owner.update(app, |view, cx| {
+                                    if view.open_browse_menu(keyboard_receipt.clone(), position, window, cx) {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Right, move |event, window, app| {
+                                let _ = pointer_owner.update(app, |view, cx| {
+                                    if view.open_browse_menu(receipt.clone(), event.position, window, cx) {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                });
+                            })
                             .child(
-                                Button::new(("quick-note-edit", row_index))
+                                Button::new(("quick-note-edit", row_index)).tab_stop(true)
                                     .label(title)
                                     .flex_1()
                                     .min_w(px(0.0))
@@ -2654,7 +2764,7 @@ impl Render for QuickNotesView {
                                     }),
                             )
                             .child(
-                                Button::new(("quick-note-open", row_index))
+                                Button::new(("quick-note-open", row_index)).tab_stop(true)
                                     .label("Open")
                                     .disabled(!controls_enabled)
                                     .on_click(move |_, window, app| {
@@ -2663,32 +2773,6 @@ impl Render for QuickNotesView {
                                         });
                                     }),
                             );
-                        let header = if controls_enabled {
-                            header.context_menu(move |menu, _, _| {
-                                [
-                                    ("Open", BrowseNoteAction::Open),
-                                    ("Edit", BrowseNoteAction::Edit),
-                                    ("Open externally", BrowseNoteAction::OpenExternally),
-                                    ("Copy link", BrowseNoteAction::CopyLink),
-                                    ("Copy slug", BrowseNoteAction::CopySlug),
-                                    ("Remove Note", BrowseNoteAction::Remove),
-                                ].into_iter().fold(menu, |menu, (label, action)| {
-                                    let receipt = receipt.clone();
-                                    let owner = menu_owner.clone();
-                                    menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
-                                        let receipt = receipt.clone();
-                                        let owner = owner.clone();
-                                        window.defer(app, move |window, app| {
-                                            let _ = owner.update(app, |view, cx| {
-                                                view.activate_browse_note(receipt, action, window, cx);
-                                            });
-                                        });
-                                    }))
-                                })
-                            }).into_any_element()
-                        } else {
-                            header.into_any_element()
-                        };
                         Some(
                             div()
                                 .id(("quick-notes-row", row_index))
@@ -2716,7 +2800,7 @@ impl Render for QuickNotesView {
             .w_full();
             panel = panel.child(list);
         }
-        panel.children(self.render_draft_menu())
+        panel.children(self.render_context_menu())
     }
 }
 

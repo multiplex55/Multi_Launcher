@@ -1713,3 +1713,7 @@ Locked fast-dev launcher check passed in 21.29s. The Browse header now admits Re
 ### Browse removal review and cancellation replay
 
 Locked fast-dev launcher linked in 1m 03s, artifact SHA-256 `426D95F64DD8CDB2C5B4FA4165F57131DC18E4D282B31F34A4AD2C69573A223B`. The disposable profile had confirmation enabled and both Paste Sequence shortcuts unset. In the attached launcher, Browse → Remove Note named Replay note with Cancel focused. Cancel dismissed the dialog and returned focus to the filter. The popped-out Browse showed the same review in its own window, Escape canceled and restored its filter focus, and Dock returned the same row. The synthetic note retained SHA-256 `15FB58CB73FD8EA44738C2D3AA6A37B11E983E2C81C7B76B635289B61201470E`. Confirmation acceptance and stale-review retirement were outside this replay.
+
+## P0.09 Quick Notes Browse keyboard menu
+
+Locked fast-dev launcher built in 46.91s, SHA-256 `9D067B92141AE32FF3994E31F1F54FCE8296F9BACF0CF2905F46CE203F16754D`. Attached Windows replay with the disposable note and disabled Paste Sequence shortcuts verified Tab from Filter to the note title, Shift+F10 opening at the header, Escape returning focus to the title, right-click opening the same action list at the pointer, and Edit opening the synthetic note. The preceding focused library Nextest run for checked removal was canceled during compilation after roughly ten minutes without test output. No test pass is claimed. Popped-out Browse keyboard replay and confirmed removal remain open.
