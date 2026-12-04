@@ -1,4 +1,5 @@
 //! Unused Note Assets inventory shared by Launcher Search and Quick Notes.
+use super::utility_host::HostedUtility;
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
@@ -109,6 +110,8 @@ pub(super) struct UnusedAssets {
     selected: HashSet<String>,
     pending: bool,
     message: Option<String>,
+    presentation_error: Option<String>,
+    geometry_error: Option<String>,
 }
 
 pub(super) fn open<T: 'static>(
@@ -137,7 +140,9 @@ pub(super) fn open<T: 'static>(
             .keyboard(!pending)
             .child(render_inventory(
                 &assets,
+                assets.read(app),
                 &host,
+                None,
                 |_, window, app| window.close_dialog(app),
                 app,
             ))
@@ -163,16 +168,58 @@ fn load_inventory<T: 'static>(assets: &Entity<UnusedAssets>, cx: &mut Context<T>
     .detach();
 }
 
+#[inline(never)]
 fn render_inventory(
     assets: &Entity<UnusedAssets>,
+    view: &UnusedAssets,
     host: &Host,
+    rehost: Option<Button>,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     app: &App,
-) -> impl IntoElement {
-    let view = assets.read(app);
+) -> AnyElement {
+    let pending = view.close_blocked(app);
+    let list = render_inventory_list(assets, view, pending, app);
+    let footer = render_inventory_footer(
+        assets,
+        host,
+        pending,
+        !view.selected.is_empty(),
+        rehost,
+        close,
+    );
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .when(view.attached.is_some(), |body| body.size_full().p_2())
+        .child(list)
+        .children(
+            [
+                view.presentation_error.as_ref(),
+                view.geometry_error.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|message| Label::new(message.clone())),
+        )
+        .children(
+            view.message
+                .as_ref()
+                .map(|message| Label::new(message.clone())),
+        )
+        .child(footer)
+        .into_any_element()
+}
+
+#[inline(never)]
+fn render_inventory_list(
+    assets: &Entity<UnusedAssets>,
+    view: &UnusedAssets,
+    pending: bool,
+    app: &App,
+) -> AnyElement {
     let theme = app.theme();
     let ring = theme.ring;
-    let pending = view.pending;
     let mut list = div()
         .id("unused-note-assets-list")
         .flex()
@@ -240,43 +287,44 @@ fn render_inventory(
                 }),
         );
     }
+    list.into_any_element()
+}
+
+#[inline(never)]
+fn render_inventory_footer(
+    assets: &Entity<UnusedAssets>,
+    host: &Host,
+    pending: bool,
+    selected: bool,
+    rehost: Option<Button>,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let delete_target = assets.clone();
     let host = host.clone();
     div()
         .flex()
-        .flex_col()
+        .flex_shrink_0()
+        .flex_wrap()
         .gap_2()
-        .when(view.attached.is_some(), |body| body.size_full().p_2())
-        .child(list)
-        .children(
-            view.message
-                .as_ref()
-                .map(|message| Label::new(message.clone())),
+        .child(
+            Button::new("unused-note-assets-delete")
+                .label("Delete Selected")
+                .danger()
+                .disabled(pending || !selected)
+                .on_click(move |_, window, app| {
+                    let _ = delete_target.update(app, |view, cx| {
+                        view.delete_selected(&host, window, cx);
+                    });
+                }),
         )
         .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    Button::new("unused-note-assets-delete")
-                        .label("Delete Selected")
-                        .danger()
-                        .disabled(pending || view.selected.is_empty())
-                        .on_click(move |_, window, app| {
-                            let _ = delete_target.update(app, |view, cx| {
-                                view.delete_selected(&host, window, cx);
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("unused-note-assets-close")
-                        .label("Close")
-                        .disabled(pending)
-                        .on_click(close),
-                ),
+            Button::new("unused-note-assets-close")
+                .label("Close")
+                .disabled(pending)
+                .on_click(close),
         )
+        .children(rehost)
+        .into_any_element()
 }
 
 impl UnusedAssets {
@@ -289,7 +337,7 @@ impl UnusedAssets {
         } else {
             host.current(window, cx)
         };
-        if self.pending || self.selected.is_empty() || !host_current {
+        if self.close_blocked(cx) || self.selected.is_empty() || !host_current {
             return;
         }
         let Some(permit) = host.admission.admit() else {
@@ -340,6 +388,13 @@ impl UnusedAssets {
 }
 
 struct Attached {
+    root: WeakEntity<RootWindow>,
+    host: AnyWindowHandle,
+    native: Option<NativeWindow>,
+    visibility: RootVisibility,
+    admission: Arc<RestartAdmission>,
+    popout: bool,
+    rehosting: bool,
     owner: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     focus: FocusHandle,
@@ -350,7 +405,14 @@ struct Attached {
 
 impl UnusedAssets {
     pub(super) fn mount(&self) -> Option<MountIdentity> {
-        let receipt = &self.attached.as_ref()?.receipt;
+        let host = self.attached.as_ref()?;
+        if host.popout {
+            return None;
+        }
+        let receipt = &host.receipt;
+        if !receipt.is_current() {
+            return None;
+        }
         Some(MountIdentity {
             generation: receipt.generation(),
             session_epoch: receipt.owner_identity(),
@@ -415,15 +477,30 @@ impl RootWindow {
             return;
         }
         if let Some(view) = &self.unused_note_assets {
+            if view.read(cx).popout() {
+                self.reveal_unused_assets_popup(window, cx);
+                return;
+            }
             if let Some(mount) = view.read(cx).mount() {
                 self.raise_floating_workspace_window(KEY, mount, window, cx);
             }
             return;
         }
+        let root = cx.weak_entity();
+        let window_handle = window.window_handle();
+        let visibility = self.root_visibility.clone();
+        let admission = self.restart_admission.clone();
         let view = cx.new(|cx| {
             let owner = utility_mount::MountOwner::default();
             UnusedAssets {
                 attached: Some(Attached {
+                    root,
+                    host: window_handle,
+                    native: Some(native),
+                    visibility,
+                    admission,
+                    popout: false,
+                    rehosting: false,
                     receipt: owner.attach(),
                     owner,
                     focus: cx.focus_handle(),
@@ -452,6 +529,13 @@ impl RootWindow {
         cx: &mut Context<Self>,
     ) {
         if !self.floating_workspace_mount_is_current(KEY, mount, cx) {
+            return;
+        }
+        if self
+            .unused_note_assets
+            .as_ref()
+            .is_some_and(|view| view.read(cx).close_blocked(cx))
+        {
             return;
         }
         let Some(view) = self.unused_note_assets.take() else {
@@ -538,6 +622,7 @@ fn build_frame(
         false,
     );
     let close = cx.weak_entity();
+    let rehost = host_button(&view, view.read(cx), false);
     let available = root
         .root_body_viewport
         .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
@@ -606,7 +691,9 @@ fn build_frame(
         .track_focus(&focus)
         .child(render_inventory(
             &view,
+            view.read(cx),
             &host,
+            Some(rehost),
             move |_, window, app| {
                 let _ = close.update(app, |root, cx| {
                     root.close_unused_note_assets(mount, window, cx)
@@ -646,4 +733,315 @@ fn build_frame(
         ))
         .into_any_element(),
     )
+}
+
+fn host_button(view: &Entity<UnusedAssets>, assets: &UnusedAssets, popout: bool) -> Button {
+    let target = view.downgrade();
+    Button::new("unused-note-assets-host")
+        .label(if popout { "Dock" } else { "Pop Out" })
+        .disabled(assets.pending || assets.rehosting())
+        .on_click(move |_, window, app| {
+            let _ = target.update(app, |view, cx| view.request_rehost(!popout, window, cx));
+        })
+}
+
+impl UnusedAssets {
+    fn request_rehost(&mut self, popout: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_blocked(cx) {
+            return;
+        }
+        let Some(state) = &mut self.attached else {
+            return;
+        };
+        let Some(source) = state.native else {
+            return;
+        };
+        let host = Host::new(
+            source,
+            window,
+            state.visibility.clone(),
+            state.admission.clone(),
+            Some(state.receipt.clone()),
+            state.popout,
+        );
+        if !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || state.popout == popout
+            || state.host.window_id() != host.window
+            || !host.authority_current()
+        {
+            return;
+        }
+        let gesture = hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision: host.revision,
+        };
+        state.rehosting = true;
+        let root = state.root.clone();
+        let receipt = state.receipt.clone();
+        self.presentation_error = None;
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_unused_assets_rehost(popout, gesture, receipt, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn destination_current(
+        &self,
+        window: WindowId,
+        receipt: &utility_mount::MountReceipt,
+    ) -> bool {
+        self.mounted(window, false)
+            && self
+                .attached
+                .as_ref()
+                .is_some_and(|state| state.receipt.matches(receipt))
+    }
+}
+
+impl Render for UnusedAssets {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = self.attached.as_ref() else {
+            return Empty.into_any_element();
+        };
+        let Some(native) = state.native else {
+            return Empty.into_any_element();
+        };
+        if !self.mounted(window.window_handle().window_id(), true) {
+            return Empty.into_any_element();
+        }
+        let host = Host::new(
+            native,
+            window,
+            state.visibility.clone(),
+            state.admission.clone(),
+            Some(state.receipt.clone()),
+            true,
+        );
+        let view = cx.entity();
+        let target = view.downgrade();
+        div()
+            .id("unused-assets-native")
+            .size_full()
+            .track_focus(&state.focus)
+            .key_context("UnusedNoteAssetsPane")
+            .child(render_inventory(
+                &view,
+                self,
+                &host,
+                Some(host_button(&view, self, true)),
+                move |_, window, app| {
+                    let _ = target.update(app, |view, cx| {
+                        if view.mounted(window.window_handle().window_id(), true)
+                            && !view.close_blocked(cx)
+                        {
+                            window.remove_window();
+                        }
+                    });
+                },
+                cx,
+            ))
+            .into_any_element()
+    }
+}
+
+impl HostedUtility for UnusedAssets {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::UnusedNoteAssets;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "unused-note-assets";
+    const TITLE: &'static str = "Unused Note Assets";
+    const INITIAL: (f32, f32) = (DEFAULT_SIZE.width, DEFAULT_SIZE.height);
+    const MINIMUM: (f32, f32) = (MIN_SIZE.width, MIN_SIZE.height);
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> {
+        root.unused_note_assets.clone()
+    }
+    fn popup(root: &RootWindow) -> Option<&utility_mount::UtilityPopup> {
+        root.unused_assets_popup.as_ref()
+    }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<utility_mount::UtilityPopup> {
+        &mut root.unused_assets_popup
+    }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> {
+        &mut root.unused_assets_retiring
+    }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) {
+        root.drain_unused_assets_geometry(cx, detach);
+    }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.reattach_unused_assets_geometry(cx);
+    }
+    fn size_error(root: &mut RootWindow, message: Option<String>, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.unused_note_assets.clone() {
+            view.update(cx, |view, cx| {
+                view.geometry_error = message;
+                cx.notify();
+            });
+        }
+    }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        if mode == RememberedPresentation::Popout {
+            root.floating_workspace.unmount(KEY);
+        } else {
+            root.floating_workspace.raise(KEY);
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(
+        root: &mut RootWindow,
+        destination: &utility_mount::MountReceipt,
+        cx: &mut Context<RootWindow>,
+    ) -> bool {
+        let Some(window) = root.root_window else {
+            return false;
+        };
+        let Some(view) = &root.unused_note_assets else {
+            return false;
+        };
+        let view = view.read(cx);
+        let Some(mount) = view.mount() else {
+            return false;
+        };
+        if !view.destination_current(window.window_id(), destination) {
+            return false;
+        }
+        root.floating_workspace.mount_preserving_focus(KEY, mount);
+        true
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(mount) = root
+            .unused_note_assets
+            .as_ref()
+            .and_then(|view| view.read(cx).mount())
+        {
+            root.floating_workspace.mount_preserving_focus(KEY, mount);
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.unused_note_assets.take() {
+            view.update(cx, |view, cx| view.shutdown(cx));
+        }
+        root.floating_workspace.unmount(KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> {
+        self.attached
+            .as_ref()
+            .expect("retained utility host")
+            .root
+            .clone()
+    }
+    fn open(&self) -> bool {
+        self.attached
+            .as_ref()
+            .is_some_and(|state| state.receipt.is_current())
+    }
+    fn rehosting(&self) -> bool {
+        self.attached.as_ref().is_some_and(|state| state.rehosting)
+    }
+    fn close_blocked(&self, _: &App) -> bool {
+        self.pending || self.rehosting()
+    }
+    fn popout(&self) -> bool {
+        self.attached.as_ref().is_some_and(|state| state.popout)
+    }
+    fn fenced(&self) -> bool {
+        self.attached
+            .as_ref()
+            .is_none_or(|state| state.admission.is_fenced())
+    }
+    fn receipt(&self) -> utility_mount::MountReceipt {
+        self.attached
+            .as_ref()
+            .expect("retained utility host")
+            .receipt
+            .clone()
+    }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool {
+        self.open()
+            && self
+                .attached
+                .as_ref()
+                .is_some_and(|state| state.host.window_id() == id && state.popout == popout)
+    }
+    fn replace(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = &mut self.attached {
+            state.receipt = state.owner.attach();
+            state.host = host;
+            state.native = native;
+            state.focus = cx.focus_handle();
+            state.resize_focus = cx.focus_handle();
+        }
+    }
+    fn set_popout(&mut self, value: bool) {
+        if let Some(state) = &mut self.attached {
+            state.popout = value;
+        }
+    }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.attached {
+            state.rehosting = value;
+        }
+        cx.notify();
+    }
+    fn set_error(&mut self, value: Option<String>) {
+        self.presentation_error = value;
+    }
+    fn set_geometry_error(&mut self, value: Option<String>) {
+        self.geometry_error = value;
+    }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+    }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        UnusedAssets::focus(self, window, cx);
+    }
+    fn shutdown(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = &self.attached {
+            state.owner.retire();
+        }
+        cx.notify();
+    }
+    fn pinned(_: &RootWindow) -> bool {
+        false
+    }
+}
+
+#[inline(never)]
+pub(super) fn focus_dock_destination(
+    root: &mut RootWindow,
+    view: &Entity<UnusedAssets>,
+    window: &mut Window,
+    cx: &mut Context<RootWindow>,
+) -> bool {
+    let Some(mount) = view.read(cx).mount() else {
+        return false;
+    };
+    if !root.floating_workspace.is_mounted(KEY, mount) || !root.floating_workspace.raise(KEY) {
+        return false;
+    }
+    let focused = view.update(cx, |tool, cx| {
+        tool.focus(window, cx);
+        tool.owns_focus(window, cx)
+    });
+    cx.notify();
+    focused
 }

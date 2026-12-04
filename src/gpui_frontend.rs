@@ -2825,10 +2825,12 @@ struct RootWindow {
     timer_finished: timer_finished::State,
     note_open_epoch: Arc<AtomicU64>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
+    unused_assets_popup: Option<utility_mount::UtilityPopup>,
     duplicate_finder_popup: Option<utility_mount::UtilityPopup>,
     #[cfg(windows)]
     zip_extractor_popup: Option<utility_mount::UtilityPopup>,
     file_lock_retiring: Vec<RetiringHashWindow>,
+    unused_assets_retiring: Vec<RetiringHashWindow>,
     duplicate_finder_retiring: Vec<RetiringHashWindow>,
     #[cfg(windows)]
     zip_extractor_retiring: Vec<RetiringHashWindow>,
@@ -14708,8 +14710,10 @@ impl RootWindow {
             || !self.timer_retiring.is_empty()
             || self.xml_view.is_some()
             || self.file_lock_popup.is_some()
+            || self.unused_assets_popup.is_some()
             || self.duplicate_finder_popup.is_some()
             || !self.file_lock_retiring.is_empty()
+            || !self.unused_assets_retiring.is_empty()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
@@ -14855,10 +14859,12 @@ impl RootWindow {
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.folder_size_view { view.update(cx, |view, _| view.shutdown()); }
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
+        retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.duplicate_finder_retiring));
         #[cfg(windows)]
         retiring_search.extend(std::mem::take(&mut self.zip_extractor_retiring));
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         #[cfg(windows)]
         if let Some(popup) = self.zip_extractor_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -17949,6 +17955,9 @@ impl RootWindow {
     }
     fn utility_destination_current(&self, kind: utility_mount::UtilityKind, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App) -> bool {
         match kind {
+            utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
+                view.read(cx).destination_current(window, receipt)
+            }),
             utility_mount::UtilityKind::FileLock => self.file_lock_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -19267,10 +19276,12 @@ pub(crate) fn run_foundation_window(
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
                 file_lock_popup: None,
+                unused_assets_popup: None,
                 duplicate_finder_popup: None,
                 #[cfg(windows)]
                 zip_extractor_popup: None,
                 file_lock_retiring: Vec::new(),
+                unused_assets_retiring: Vec::new(),
                 duplicate_finder_retiring: Vec::new(),
                 #[cfg(windows)]
                 zip_extractor_retiring: Vec::new(),
@@ -20582,6 +20593,7 @@ pub(crate) fn run_foundation_window(
                                 };
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
+                                let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
                                 let zip_extractor_requested = utility.is_some_and(|(_, kind)| is_zip_extractor_kind(*kind));
                                 let duplicate_finder_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DuplicateFinder).and_then(|_| root.duplicate_finder_view.as_ref()).cloned();
                                 let folder_size_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FolderSize).and_then(|_| root.folder_size_view.as_ref()).cloned();
@@ -20774,6 +20786,8 @@ pub(crate) fn run_foundation_window(
                                             cx.notify();
                                         }
                                     }
+                                } else if let Some(view) = unused_assets_view {
+                                    utility_focus_delivered = unused_note_assets::focus_dock_destination(root, &view, window, cx);
                                 } else if let Some(view) = file_lock_view {
                                     root.raise_file_lock_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });

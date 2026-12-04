@@ -123,7 +123,7 @@ pub(super) struct ColdUtilityOrigin {
 }
 
 
-trait HostedUtility: Render + Sized + 'static {
+pub(super) trait HostedUtility: Render + Sized + 'static {
     const KIND: utility_mount::UtilityKind;
     const PANEL: Option<Panel>;
     const KEY: &'static str;
@@ -2055,7 +2055,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2372,6 +2372,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MkMacroCatalog => &mut root.mkmacro_children.catalog.retiring,
         utility_mount::UtilityKind::MkMacroActionEditor => &mut root.mkmacro_children.editor.retiring,
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
+        utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         #[cfg(windows)]
@@ -2678,6 +2679,19 @@ impl RootWindow {
         })
         .detach();
     }
+    pub(super) fn start_unused_assets_rehost(&mut self, popout: bool, gesture: hash_dock::Gesture, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<unused_note_assets::UnusedAssets>(popout, Some(gesture), source, None, None, cx);
+    }
+    pub(super) fn reveal_unused_assets_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_hosted_popup::<unused_note_assets::UnusedAssets>(window, cx);
+    }
+    pub(super) fn drain_unused_assets_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<unused_note_assets::UnusedAssets>(cx, detach);
+    }
+    pub(super) fn reattach_unused_assets_geometry(&mut self, cx: &mut Context<Self>) {
+        self.reattach_host_geometry::<unused_note_assets::UnusedAssets>(cx);
+    }
+
     pub(super) fn drain_file_lock_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_lock::FileLockView>(cx, detach); }
     pub(super) fn start_file_lock_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::file_lock::FileLockView>(popout, gesture, source, None, None, cx); }
     pub(super) fn start_file_lock_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
