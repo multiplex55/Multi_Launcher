@@ -60,6 +60,12 @@ impl AppliedMask {
 }
 
 impl Sections {
+    pub(super) fn entries(&self) -> &[MarkdownSection] { &self.entries }
+
+    pub(super) fn is_collapsed(&self, slug: &str, section: &MarkdownSection) -> bool {
+        self.collapsed.contains(&collapsed_section_key(slug, section))
+    }
+
     pub(super) fn new(path: PathBuf, source: &str, slug: &str, persist: bool) -> (Self, Option<String>) {
         let (collapsed, warning) = if persist {
             match note_ui_state::load(&path) {

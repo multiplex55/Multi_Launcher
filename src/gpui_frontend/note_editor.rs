@@ -3,6 +3,8 @@
 mod find;
 #[path = "note_editor_sections.rs"]
 mod sections;
+#[path = "note_editor_outline.rs"]
+mod outline;
 #[path = "note_editor_tasks.rs"]
 mod tasks;
 #[path = "note_editor_insert_link.rs"]
@@ -643,6 +645,8 @@ pub(super) enum EditorFocus {
     FindQuery,
     FindReplacement,
     FindControl(usize),
+    OutlineInput(usize),
+    OutlinePane,
     Preview,
     Resize,
     Pane,
@@ -663,6 +667,7 @@ struct PreparedPresentation {
     body_receipt: Option<TextareaTransferReceipt>,
     body_subscription: Subscription,
     find: find::PreparedInputs,
+    outline: outline::PreparedInputs,
     focus: FocusHandle,
     resize_focus: FocusHandle,
     recovery_warning: Option<String>,
@@ -744,6 +749,7 @@ pub(super) struct NoteEditor {
     image_upload_in_progress: bool,
     find: find::FindOwner,
     sections: sections::Sections,
+    outline: outline::Outline,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
     preview_projection: Arc<str>,
@@ -1374,6 +1380,8 @@ impl NoteEditor {
         else if self.find.query.focus_handle(cx).is_focused(window) { Some(EditorFocus::FindQuery) }
         else if self.find.replacement.focus_handle(cx).is_focused(window) { Some(EditorFocus::FindReplacement) }
         else if let Some(index) = self.find.controls.iter().position(|focus| focus.is_focused(window)) { Some(EditorFocus::FindControl(index)) }
+        else if let Some(index) = self.outline.focused_input(window, cx) { Some(EditorFocus::OutlineInput(index)) }
+        else if self.outline.owns_focus(window, cx) { Some(EditorFocus::OutlinePane) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
         else if self.focus.is_focused(window) { Some(EditorFocus::Pane) }
@@ -1386,6 +1394,8 @@ impl NoteEditor {
             EditorFocus::FindQuery => Some(self.find.query.focus_handle(cx)),
             EditorFocus::FindReplacement => Some(self.find.replacement.focus_handle(cx)),
             EditorFocus::FindControl(index) => self.find.controls.get(index).cloned(),
+            EditorFocus::OutlineInput(index) => self.outline.input_focus(index, cx),
+            EditorFocus::OutlinePane => Some(self.outline.pane_focus()),
             EditorFocus::Preview => Some(self.preview.read(cx).focus_handle().clone()),
             EditorFocus::Resize => Some(self.resize_focus.clone()),
             EditorFocus::Pane => Some(self.focus.clone()),
@@ -1416,6 +1426,8 @@ impl NoteEditor {
             EditorFocus::FindQuery => prepared.find.query.focus_handle(cx),
             EditorFocus::FindReplacement => prepared.find.replacement.focus_handle(cx),
             EditorFocus::FindControl(index) => prepared.find.controls.get(index)?.clone(),
+            EditorFocus::OutlineInput(index) => prepared.outline.input_focus(index, cx)?,
+            EditorFocus::OutlinePane => self.outline.pane_focus(),
             EditorFocus::Preview => self.preview.read(cx).focus_handle().clone(),
             EditorFocus::Resize => prepared.resize_focus.clone(),
             EditorFocus::Pane => prepared.focus.clone(),
@@ -1688,6 +1700,7 @@ impl NoteEditor {
         };
         let body_subscription = Self::subscribe_body_changes(&body, target_window, cx);
         let find = self.find.prepare_inputs(target_window, cx, transfer_state)?;
+        let outline = self.outline.prepare_inputs(target_window, cx, transfer_state)?;
         self.pending_presentation = Some(PreparedPresentation {
             target_window: receipt.destination_window,
             target_host: target_window.window_handle(),
@@ -1695,6 +1708,7 @@ impl NoteEditor {
             body_receipt,
             body_subscription,
             find,
+            outline,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             recovery_warning,
@@ -1772,10 +1786,12 @@ impl NoteEditor {
             body_receipt,
             body_subscription,
             mut find,
+            mut outline,
             focus,
             resize_focus,
             recovery_warning,
         } = prepared;
+        let outline_transfers = self.outline.validate_inputs(&mut outline, cx)?;
         match (body_receipt, find.transfer_receipts.take()) {
             (Some(body_receipt), Some((query_receipt, replacement_receipt))) => {
                 let body_transfer = self.body.read(cx).validate_transfer_to(&body.read(cx), body_receipt).map_err(transfer_error_feedback)?;
@@ -1801,6 +1817,7 @@ impl NoteEditor {
             (None, None) => {}
             _ => return Err("The prepared Note Editor contains incomplete native editor transfer receipts.".to_owned()),
         }
+        self.outline.install_inputs(outline, outline_transfers, cx)?;
 
         self.body = body;
         self._subscription = body_subscription;
@@ -1974,6 +1991,7 @@ impl NoteEditor {
         let link_revision = Arc::new(AtomicU64::new(0));
         let subscription = Self::subscribe_body_changes(&body, window, cx);
         let find = find::FindOwner::new(window, cx);
+        let outline = outline::Outline::new(&settings, window, cx);
         let baseline = note.content.clone();
         let mode = supported_view_mode(&settings, settings.default_view_mode);
         let mut editor = Self {
@@ -2005,6 +2023,7 @@ impl NoteEditor {
             body,
             find,
             sections,
+            outline,
             preview,
             preview_scroll: ScrollHandle::new(),
             preview_projection,
@@ -3693,7 +3712,8 @@ impl NoteEditor {
                     })),
             );
         }
-        panel = panel.child(self.render_section_controls(toolbar, cx));
+        let toolbar = self.render_section_controls(toolbar, cx);
+        panel = panel.child(toolbar.children(self.outline_toggle(cx)));
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         panel
     }
@@ -3784,6 +3804,7 @@ impl Render for NoteEditor {
         if self.committed_quick_notes_wrap.is_some() {
             let _ = self.apply_pending_quick_notes_wrap(window, cx);
         }
+        self.sync_outline_navigation(window, cx);
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
@@ -3957,7 +3978,7 @@ impl Render for NoteEditor {
                 );
             }
         }
-        panel = panel.child(content);
+        panel = panel.child(self.with_outline(content, cx));
         if self.body.read(cx).value().len() > 128 * 1024 {
             panel = panel.child(Label::new("Preview shows the beginning of this note."));
         }

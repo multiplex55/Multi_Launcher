@@ -2119,3 +2119,7 @@ The existing Windows candidate `6ACED752…` started explicitly with egui in a d
 ### P0.09 Independent Outline heading geometry
 
 Isolated Kit Nextest run `aa434b06-36a4-4b63-ac52-7ce0eed90279` with the crate’s test-support feature passed all six selected tests. The cases measure shared Find and heading geometry, verify one-shot delivery, reject partial, stale and hidden heading spans, and cancel callbacks after source, fold and layout changes. The existing collapsed, whole-list and task locator cases passed. The standalone copy resolves its test README include within that copy. Independent review found no actionable issue before the final layout guard. The locator has no Note Editor caller in this checkpoint. [Checkpoint](CHECKPOINTS.md#p009-independent-outline-heading-geometry)
+
+### P0.09 Retained Note Outline navigation
+
+Locked fast-dev launcher Nextest run `f0a34fda-ea69-49f7-b468-d5fa3edbfd9c` passed nine selected tests, including four new Outline cases for Unicode heading identity, filtering and depth, exact mouse press ownership, and pending navigation across view, parse and fold changes. The three adjacent Markdown Studio move cases and the view setting and external launch cases passed. Independent review confirmed the fixes for Split source focus and pending preview navigation. Native gestures, keyboard focus, exact pane geometry and native rehosting remain open. [Checkpoint](CHECKPOINTS.md#p009-retained-note-outline-navigation)
