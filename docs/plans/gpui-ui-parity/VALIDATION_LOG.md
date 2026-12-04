@@ -1737,3 +1737,7 @@ The initial build stalled and was canceled. The single-job retry (`cargo build -
 ## P0.09 Quick Notes Browse row metadata
 
 Locked fast-dev launcher check with one Cargo job passed in 35.15s. GPUI Browse builds slug, tags, backlink count and checkbox count off-thread. Notes and backlink counts come from one canonical cache revision, and both frontends use the same label formatter and checkbox predicate. The native fixture is `target/notes-metadata-replay-dcd7bd91`; matched compact and resized replay remain pending.
+
+### Matched Browse metadata and compact preview
+
+The same dark 1516 × 937 disposable fixture showed two tags, one backlink and two checkboxes in both frontends. Stock egui artifact `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099` wrapped metadata in the default panel and fit it on one line when widened. GPUI artifact `7826ABCD82117F3C37FEE8D753FFEE674672DB1E45568662D3B0669154FB64B8` linked in 4m 01s and matched the counts and wrapping. Removing the inbound link from the scratch source changed the count from one to zero without reopening the panel or clearing the filter. The default GPUI panel initially clipped the preview below the wrapped metadata. The sizing correction linked in 43.61s as `98ABCB2C675AB7DF02C13DDBAB58CD4B751CF7500538B6FF833BD09D9F8ADC03`; a fresh default-size GPUI panel showed the full wrapped line and preview together. Browse toolbar, row header and geometry reconciliation remain open.

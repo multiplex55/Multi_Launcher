@@ -1383,6 +1383,7 @@ impl QuickNotesView {
     ) -> AnyElement {
         Button::new("quick-notes-popout")
             .label("Pop Out")
+            .small()
             .disabled(self.rehosting || self.pending || self.loading)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.floating_workspace_key() == key && view.floating_mount_is_current(mount) {
@@ -1471,6 +1472,7 @@ impl QuickNotesView {
     fn native_dock_button(&mut self, cx: &mut Context<Self>) -> AnyElement {
         Button::new("quick-notes-native-dock")
             .label("Dock")
+            .small()
             .disabled(self.rehosting || self.pending || self.loading)
             .on_click(cx.listener(|view, _, window, cx| {
                 view.request_rehost(false, window, cx);
@@ -2775,6 +2777,7 @@ impl Render for QuickNotesView {
                     div().flex().flex_shrink_0().child(
                         Button::new("quick-notes-add")
                             .label("Add Note")
+                            .small()
                             .disabled(!controls_enabled)
                             .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
                     ),
@@ -2839,7 +2842,7 @@ impl Render for QuickNotesView {
                                 });
                             })
                             .child(
-                                Button::new(("quick-note-edit", row_index)).tab_stop(true)
+                                Button::new(("quick-note-edit", row_index)).small().tab_stop(true)
                                     .label(title)
                                     .flex_1()
                                     .min_w(px(0.0))
@@ -2851,7 +2854,7 @@ impl Render for QuickNotesView {
                                     }),
                             )
                             .child(
-                                Button::new(("quick-note-open", row_index)).tab_stop(true)
+                                Button::new(("quick-note-open", row_index)).small().tab_stop(true)
                                     .label("Open")
                                     .disabled(!controls_enabled)
                                     .on_click(move |_, window, app| {
@@ -2868,10 +2871,10 @@ impl Render for QuickNotesView {
                                 .flex()
                                 .flex_col()
                                 .child(header)
-                                .child(Label::new(row.metadata))
+                                .child(Label::new(row.metadata).text_size(px(12.0)))
                                 .child(
                                     div().max_h(px(36.0)).overflow_hidden().child(
-                                        Label::new(row.preview).id(SharedString::from(format!(
+                                        Label::new(row.preview).text_size(px(12.0)).id(SharedString::from(format!(
                                             "quick-note-preview-{index}"
                                         ))),
                                     ),
