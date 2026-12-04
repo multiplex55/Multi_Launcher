@@ -17,7 +17,8 @@ use crate::plugins::note::{
     save_template, template_path, validate_template_name,
 };
 use crate::plugins::todo::{TODO_FILE, load_todos_or_last_good};
-use chrono::{DateTime, Local};
+use chrono::Local;
+use crate::plugins::note::format_note_timestamp;
 use eframe::egui;
 
 const QUICK_NOTES_VIEWPORT_ID: &str = "quick_notes_viewport";
@@ -177,14 +178,6 @@ mod c2f_observation {
             }
         });
     }
-}
-
-fn format_note_timestamp(dt: DateTime<Local>) -> String {
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
-}
-
-fn format_note_timestamp_now() -> String {
-    format_note_timestamp(Local::now())
 }
 
 fn insert_at_char_boundary(text: &str, idx: usize, insert: &str) -> String {
@@ -2597,7 +2590,7 @@ impl NotesDialog {
                             }
 
                             if insert_timestamp {
-                                let ts = format_note_timestamp_now();
+                                let ts = format_note_timestamp(Local::now());
                                 let idx = insert_idx.unwrap_or(usize::MAX);
                                 this.text = insert_at_char_boundary(&this.text, idx, &ts);
                             }

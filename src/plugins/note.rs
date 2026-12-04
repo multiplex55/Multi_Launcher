@@ -7117,3 +7117,8 @@ Body",
             .contains("keep this sibling"));
     }
 }
+
+/// Formats the local timestamp inserted by Quick Notes.
+pub fn format_note_timestamp(time: chrono::DateTime<chrono::Local>) -> String {
+    time.format("%Y-%m-%d %H:%M:%S").to_string()
+}

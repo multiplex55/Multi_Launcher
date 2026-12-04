@@ -1,5 +1,6 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
 
 struct NoteReservation { flag: Arc<AtomicBool>, committed: bool }
@@ -1821,6 +1822,52 @@ impl QuickNotesView {
         self.body.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    #[inline(never)]
+    fn draft_textarea(
+        &self,
+        body: &Entity<TextareaState>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let input = Textarea::new(body).flex_1().min_h(px(0.0)).aria_label("Note text");
+        let field = div().id("quick-notes-draft-text").flex().flex_1().min_h(px(0.0)).child(input);
+        if self.pending || self.rehosting {
+            return field.into_any_element();
+        }
+        let owner = cx.weak_entity();
+        let mount = self.mount.clone();
+        let generation = self.projection_generation.load(Ordering::Acquire);
+        let body = body.clone();
+        field.context_menu(move |menu, _, cx| {
+            let input = body.read(cx);
+            let source = input.value();
+            let selection = input.selected_range();
+            let caret = if input.is_selection_reversed() { selection.start } else { selection.end };
+            let body = body.clone();
+            let owner = owner.clone();
+            let mount = mount.clone();
+            menu.item(PopupMenuItem::new("Insert timestamp").on_click(move |_, window, app| {
+                let _ = owner.update(app, |view, cx| {
+                    if view.draft.is_none() || view.pending || view.rehosting
+                        || !mount.matches(&view.mount)
+                        || view.projection_generation.load(Ordering::Acquire) != generation
+                        || view.body != body || !view.current(window, cx)
+                    {
+                        return;
+                    }
+                    body.update(cx, |input, cx| {
+                        if input.value() != source || !source.is_char_boundary(caret)
+                            || input.marked_text_range(window, cx).is_some()
+                        {
+                            return;
+                        }
+                        input.set_selected_range_with_direction(caret..caret, false, cx);
+                        input.replace(note::format_note_timestamp(chrono::Local::now()), window, cx);
+                    });
+                });
+            }))
+        }).into_any_element()
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || !self.current(window, cx) {
             return;
@@ -2249,12 +2296,7 @@ impl Render for QuickNotesView {
         }
         if self.draft.is_some() {
             panel = panel
-                .child(
-                    Textarea::new(&body)
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .aria_label("Note text"),
-                )
+                .child(self.draft_textarea(&body, cx))
                 .child(
                     div()
                         .flex()

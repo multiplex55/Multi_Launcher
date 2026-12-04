@@ -1681,3 +1681,7 @@ Locked launcher Nextest run `80d2852b-6fdb-40ab-b086-933a2816bf3f` passed three 
 Windows replay used the locked `fast-dev` executable from this checkpoint on parent `1f666d7a4`, SHA-256 `33478382D1F84A286CF598C8B1697EB2C345D06B3C15638C642683215DBAC3B5`, with a disposable dark profile and both Paste Sequence shortcuts unset. Text displayed revised content after atomic replacement without resubmission. Binary changed from one difference to zero after an edit. Renaming the Binary source away showed a missing-file error while keeping the accepted comparison. Restoring it with different bytes cleared the error and reported one difference at the rebuilt bytes. The app exited 0. [Text capture](evidence/visual/diff-workbench/gpui/text-watch-refresh.jpg) · [Binary capture](evidence/visual/diff-workbench/gpui/binary-watch-refresh.jpg)
 
 Editable Text conflict decisions, native Folder-child watcher replay and formal G08 acceptance remain open.
+
+## P0.09 Quick Notes draft timestamp context action
+
+`cargo check --locked --profile fast-dev --bin multi_launcher` passed on Windows in 2m 39s. The draft menu uses the shared egui timestamp format. The action checks the active mount, draft generation, textarea identity and captured source before inserting at the selection head. This is compile evidence. The matched native reference and GPUI replay, Shift+F10, focus restoration and Browse menu remain open.
