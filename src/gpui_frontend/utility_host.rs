@@ -1,5 +1,6 @@
 //! Checked native shell and Dock/Pop Out transitions for JSON.
 use super::json_utility::JsonWorkspace;
+use super::markdown_studio::{FLOATING_KEY as STUDIO_FLOATING_KEY, Studio};
 use super::utility_mount::UtilityPopup;
 use super::*;
 use multi_launcher::settings::{RememberedPresentation, SavedWindowPosition, UtilityToolKey};
@@ -1111,6 +1112,72 @@ impl HostedUtility for super::folder_size::FolderSizeView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for Studio {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::MarkdownStudio;
+    const PANEL: Option<Panel> = None;
+    const KEY: &'static str = "markdown-studio";
+    const TITLE: &'static str = "Markdown Studio";
+    const INITIAL: (f32, f32) = (1180.0, 760.0);
+    const MINIMUM: (f32, f32) = (460.0, 320.0);
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.markdown_studio.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.markdown_studio_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.markdown_studio_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.markdown_studio_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_markdown_studio_geometry(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) { if let Some(view) = root.markdown_studio.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(STUDIO_FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_markdown_studio_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(STUDIO_FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.markdown_studio.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
+            && root.sync_markdown_studio_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(STUDIO_FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_markdown_studio_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.markdown_studio.clone() { view.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(STUDIO_FLOATING_KEY);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { Studio::mounted(self, id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_error(&mut self, value: Option<String>) { self.message = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_host(window, cx); }
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { Studio::shutdown(self); }
+    fn close_blocked(&self, _: &App) -> bool { self.busy() || self.pending() }
+    fn allow_native_close(&mut self, _: WindowId, cx: &mut Context<Self>) -> bool { self.request_close(cx) }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::file_lock::FileLockView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::FileLock;
     const PANEL: Option<Panel> = Some(Panel::FileLockDialog);
@@ -2055,7 +2122,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2375,6 +2442,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
         utility_mount::UtilityKind::NotePrint => &mut root.note_print_retiring,
+        utility_mount::UtilityKind::MarkdownStudio => &mut root.markdown_studio_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         #[cfg(windows)]
@@ -2452,6 +2520,9 @@ impl RootWindow {
     fn reattach_clipboard_geometry(&mut self, cx: &mut Context<Self>) { self.reattach_host_geometry::<super::clipboard_history::ClipboardHistory>(cx); }
     fn reattach_json_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<JsonWorkspace>(cx);
+    }
+    pub(super) fn reattach_markdown_studio_geometry(&mut self, cx: &mut Context<Self>) {
+        self.reattach_host_geometry::<Studio>(cx);
     }
     fn reattach_regex_geometry(&mut self, cx: &mut Context<Self>) {
         self.reattach_host_geometry::<super::regex_tester::RegexWorkspace>(cx);
@@ -3368,6 +3439,12 @@ impl RootWindow {
         self.start_hosted_rehost::<super::regex_tester::RegexWorkspace>(
             popout, gesture, source, None, None, cx,
         );
+    }
+    pub(super) fn start_markdown_studio_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<Studio>(popout, gesture, source, None, None, cx);
+    }
+    pub(super) fn drain_markdown_studio_geometry(&mut self, cx: &mut Context<Self>, detach: bool) {
+        self.drain_host_geometry::<Studio>(cx, detach);
     }
     fn start_hosted_rehost<T: HostedUtility>(
         &mut self,

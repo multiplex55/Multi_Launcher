@@ -3109,6 +3109,7 @@ impl Render for NoteEditor {
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
+            | floating_workspace::FloatingWindowKey::MarkdownStudio
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
@@ -4421,6 +4422,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
+            | floating_workspace::FloatingWindowKey::MarkdownStudio
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)

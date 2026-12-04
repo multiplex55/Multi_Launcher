@@ -33,6 +33,7 @@ mod duplicate_finder;
 mod zip_extractor;
 mod quick_notes;
 mod quick_notes_host;
+mod markdown_studio;
 mod note_editor;
 mod note_editor_host;
 mod note_image_viewer;
@@ -1978,6 +1979,7 @@ fn supported_saved_search_actions(actions: Vec<Action>, verified_folders: &[Acti
 
 #[derive(Clone, Debug, PartialEq)]
 enum InstalledSearchRoute {
+    MarkdownStudio,
     HashOpen,
     QuerySet(CommandOutcome),
     Settings,
@@ -2058,6 +2060,7 @@ fn classify_installed_search_command(
         Command::Dialog(DialogCommand::Settings) => Ok(InstalledSearchRoute::Settings),
         Command::Dialog(DialogCommand::Help) => Ok(InstalledSearchRoute::Help),
         Command::Dialog(DialogCommand::Activity) => Ok(InstalledSearchRoute::Activity),
+        Command::Dialog(DialogCommand::MarkdownStudio) => Ok(InstalledSearchRoute::MarkdownStudio),
         Command::Dialog(DialogCommand::RegexTester) => Ok(InstalledSearchRoute::RegexTester),
         Command::Screenshot(ScreenshotCommand::Capture {
             mode, destination, markup, compatibility: ScreenshotCompatibility::Shared,
@@ -2779,6 +2782,7 @@ struct RootWindow {
     mkmacro_store: Option<Arc<multi_launcher::mkmacro::MkMacroStore>>,
     mkmacro_playback: mkmacro::playback::Owner,
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
+    markdown_studio: Option<Entity<markdown_studio::Studio>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
     unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
@@ -2836,6 +2840,8 @@ struct RootWindow {
     gesture_status: Option<String>,
     timer_finished: timer_finished::State,
     note_open_epoch: Arc<AtomicU64>,
+    markdown_studio_popup: Option<utility_mount::UtilityPopup>,
+    markdown_studio_retiring: Vec<RetiringHashWindow>,
     file_lock_popup: Option<utility_mount::UtilityPopup>,
     unused_assets_popup: Option<utility_mount::UtilityPopup>,
     duplicate_finder_popup: Option<utility_mount::UtilityPopup>,
@@ -4177,6 +4183,7 @@ enum RootCloseBlocker {
     MkMacro,
     LegacyMacrosWrite,
     FolderSize,
+    MarkdownStudio,
     FileLock,
     DuplicateFinder,
     #[cfg(windows)]
@@ -5993,6 +6000,8 @@ impl RootWindow {
                     .file_search.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 folder_size::FLOATING_KEY => self
                     .folder_size_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                markdown_studio::FLOATING_KEY => self
+                    .markdown_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_lock::FLOATING_KEY => self
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 duplicate_finder::FLOATING_KEY => self
@@ -6346,6 +6355,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                markdown_studio::FLOATING_KEY => {
+                    if let Some(view) = &self.markdown_studio {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 file_lock::FLOATING_KEY => {
                     if let Some(view) = &self.file_lock_view {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6448,6 +6462,7 @@ impl RootWindow {
                 | paste_sequences::FLOATING_KEY
                 | file_search::FLOATING_KEY
                 | folder_size::FLOATING_KEY
+                | markdown_studio::FLOATING_KEY
                 | file_lock::FLOATING_KEY
                 | duplicate_finder::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
@@ -6575,6 +6590,11 @@ impl RootWindow {
             }
             folder_size::FLOATING_KEY => {
                 if let Some(view) = &self.folder_size_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            markdown_studio::FLOATING_KEY => {
+                if let Some(view) = &self.markdown_studio {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6894,6 +6914,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            markdown_studio::FLOATING_KEY => {
+                if let Some(view) = &self.markdown_studio {
+                    view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
+                }
+            }
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -7172,6 +7197,11 @@ impl RootWindow {
                 folder_size::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, folder_size::DEFAULT_SIZE),
             )),
+            markdown_studio::FLOATING_KEY => Some((
+                markdown_studio::MIN_SIZE,
+                markdown_studio::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, markdown_studio::DEFAULT_SIZE),
+            )),
             file_lock::FLOATING_KEY => Some((
                 file_lock::MIN_SIZE,
                 file_lock::MAX_SIZE,
@@ -7344,6 +7374,8 @@ impl RootWindow {
                 .file_search.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             folder_size::FLOATING_KEY => self
                 .folder_size_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
+            markdown_studio::FLOATING_KEY => self
+                .markdown_studio.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             file_lock::FLOATING_KEY => self
                 .file_lock_view.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             duplicate_finder::FLOATING_KEY => self
@@ -7405,6 +7437,7 @@ impl RootWindow {
                 paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(preferred, cx),
                 file_search::FLOATING_KEY => self.save_file_search_attached_size(preferred, cx),
                 folder_size::FLOATING_KEY => self.save_folder_size_attached_size(preferred, cx),
+                markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(preferred, cx),
                 file_lock::FLOATING_KEY => self.save_file_lock_attached_size(preferred, cx),
                 duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(preferred, cx),
                 #[cfg(windows)]
@@ -7491,6 +7524,7 @@ impl RootWindow {
                         paste_sequences::FLOATING_KEY => self.save_paste_sequences_attached_size(size, cx),
                         file_search::FLOATING_KEY => self.save_file_search_attached_size(size, cx),
                         folder_size::FLOATING_KEY => self.save_folder_size_attached_size(size, cx),
+                        markdown_studio::FLOATING_KEY => self.save_markdown_studio_attached_size(size, cx),
                         file_lock::FLOATING_KEY => self.save_file_lock_attached_size(size, cx),
                         duplicate_finder::FLOATING_KEY => self.save_duplicate_finder_attached_size(size, cx),
                         #[cfg(windows)]
@@ -7548,6 +7582,7 @@ impl RootWindow {
             | paste_sequences::FLOATING_KEY
             | file_search::FLOATING_KEY
             | folder_size::FLOATING_KEY
+            | markdown_studio::FLOATING_KEY
             | file_lock::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
@@ -7684,6 +7719,11 @@ impl RootWindow {
             }
             Some(folder_size::FLOATING_KEY) => {
                 if let Some(view) = &self.folder_size_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(markdown_studio::FLOATING_KEY) => {
+                if let Some(view) = &self.markdown_studio {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -8438,6 +8478,7 @@ impl RootWindow {
         #[cfg(windows)]
         if self.zip_extractor_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(zip_extractor::WAIT.into()); }
         if self.quick_notes_view.as_ref().is_some_and(|view| view.read(cx).blocks_close(cx)) { return Err(quick_notes::WAIT.into()); }
+        if self.markdown_studio_blocks_close(cx) { return Err(markdown_studio::CLOSE_REQUIRED.into()); }
         if self.note_editors.blocks_close(cx) { return Err(note_editor::WAIT.into()); }
         if !self.note_retiring_windows.is_empty() { return Err("A Note Editor native window has not retired.".into()); }
         if !allow_multi_manager_save
@@ -8544,6 +8585,7 @@ impl RootWindow {
         self.drain_gesture_geometry(cx, false);
         self.drain_json_native_geometry(cx, false);
         self.drain_xml_native_geometry(cx, false);
+        self.drain_markdown_studio_geometry(cx, false);
         self.drain_regex_native_geometry(cx, false);
         self.drain_file_search_geometry(cx, false);
         self.drain_mkmacro_geometry(cx, false);
@@ -9347,6 +9389,7 @@ impl RootWindow {
         #[cfg(windows)]
         if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         self.retire_json_workspace(cx);
+        self.drain_markdown_studio_geometry(cx, true);
         self.drain_regex_native_geometry(cx, true);
         self.drain_clipboard_native_geometry(cx, true);
         self.drain_clipboard_modify_geometry(cx, true);
@@ -12418,6 +12461,7 @@ impl RootWindow {
                 self.open_json_utility(intent, Some(self.query.focus_handle(cx)), window, cx);
             }
             InstalledSearchRoute::XmlUtility => { drop(operation); self.open_xml_toolkit(window, cx); }
+            InstalledSearchRoute::MarkdownStudio => { drop(operation); self.open_markdown_studio(window, cx); }
             InstalledSearchRoute::RegexTester => { drop(operation); self.open_regex_tester(window, cx); }
             InstalledSearchRoute::ScreenshotCapture(mode, destination, markup) => {
                 let result = if mode == multi_launcher::commands::ScreenshotMode::Region {
@@ -14710,6 +14754,7 @@ impl RootWindow {
             Some(RootCloseBlocker::MkMacro) => self.block_mkmacro_close(cx),
             Some(RootCloseBlocker::LegacyMacrosWrite) => { self.restart_status = Some("Wait for Macros to finish updating.".into()); }
             Some(RootCloseBlocker::FolderSize) => { self.restart_status = Some(folder_size::WAIT.to_owned()); }
+            Some(RootCloseBlocker::MarkdownStudio) => { self.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
             #[cfg(windows)]
@@ -14796,6 +14841,8 @@ impl RootWindow {
             || self.timer_popup.is_some()
             || !self.timer_retiring.is_empty()
             || self.xml_view.is_some()
+            || self.markdown_studio_popup.is_some()
+            || !self.markdown_studio_retiring.is_empty()
             || self.file_lock_popup.is_some()
             || self.unused_assets_popup.is_some()
             || self.duplicate_finder_popup.is_some()
@@ -14867,6 +14914,7 @@ impl RootWindow {
         }
         if let Some(view) = &self.file_search { view.read(cx).retire_explorer(); }
         self.retire_json_workspace(cx);
+        self.drain_markdown_studio_geometry(cx, true);
         self.drain_regex_native_geometry(cx, true);
         self.drain_file_search_geometry(cx, true);
         self.drain_mkmacro_geometry(cx, true);
@@ -14965,6 +15013,9 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.duplicate_finder_retiring));
         #[cfg(windows)]
         retiring_search.extend(std::mem::take(&mut self.zip_extractor_retiring));
+        if let Some(popup) = self.markdown_studio_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        retiring_search.extend(std::mem::take(&mut self.markdown_studio_retiring));
+        self.shutdown_markdown_studio(cx);
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
@@ -15068,6 +15119,7 @@ impl RootWindow {
         {
             return Some(RootCloseBlocker::CalculationPad);
         }
+        if self.markdown_studio_blocks_close(cx) { return Some(RootCloseBlocker::MarkdownStudio); }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
@@ -15860,6 +15912,7 @@ impl Render for RootWindow {
         let floating_paste_sequences_frame = paste_sequences::render_current_frame(self, cx, metrics, palette);
         let floating_file_search_frame = file_search::render_current_frame(self, cx, metrics, palette);
         let mut floating_folder_size = folder_size::render_current_frame(self, cx, metrics, palette);
+        let mut floating_markdown_studio = markdown_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_file_lock = file_lock::render_current_frame(self, cx, metrics, palette);
         let mut floating_duplicate_finder = duplicate_finder::render_current_frame(self, cx, metrics, palette);
         #[cfg(windows)]
@@ -16333,6 +16386,7 @@ impl Render for RootWindow {
             || floating_paste_sequences_frame.is_some()
             || floating_file_search_frame.is_some()
             || floating_folder_size.is_some()
+            || floating_markdown_studio.is_some()
             || floating_file_lock.is_some()
             || floating_duplicate_finder.is_some()
             || zip_has_frame
@@ -16540,6 +16594,8 @@ impl Render for RootWindow {
             {
                 workspace = workspace.child(frame);
             } else if key == folder_size::FLOATING_KEY && let Some(frame) = floating_folder_size.take() {
+                workspace = workspace.child(frame);
+            } else if key == markdown_studio::FLOATING_KEY && let Some(frame) = floating_markdown_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == file_lock::FLOATING_KEY && let Some(frame) = floating_file_lock.take() {
                 workspace = workspace.child(frame);
@@ -18070,6 +18126,7 @@ impl RootWindow {
     fn utility_destination_current(&self, kind: utility_mount::UtilityKind, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App) -> bool {
         match kind {
             utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
+            utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
@@ -19023,6 +19080,7 @@ pub(crate) fn run_foundation_window(
                     #[cfg(windows)]
                     if let Some(view) = root.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     root.retire_json_workspace(cx);
+                    root.drain_markdown_studio_geometry(cx, true);
                     root.drain_regex_native_geometry(cx, true);
                     root.drain_clipboard_native_geometry(cx, true);
                     root.drain_clipboard_modify_geometry(cx, true);
@@ -19336,6 +19394,7 @@ pub(crate) fn run_foundation_window(
                 paste_playback: paste_sequences::runtime::Playback::new(paste_escape_cancel_enabled),
                 file_search: None,
                 folder_size_view: None,
+                markdown_studio: None,
                 file_lock_view: None,
                 diff_view: None,
                 unused_note_assets: None,
@@ -19394,6 +19453,8 @@ pub(crate) fn run_foundation_window(
                 timer_busy: timer_busy_for_run.clone(),
                 timer_finished: timer_finished::State::default(),
                 note_open_epoch: Arc::new(AtomicU64::new(0)),
+                markdown_studio_popup: None,
+                markdown_studio_retiring: Vec::new(),
                 file_lock_popup: None,
                 unused_assets_popup: None,
                 duplicate_finder_popup: None,
@@ -19974,6 +20035,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::MkMacro) => { let _ = root_for_window_close.update(app, |root, cx| root.block_mkmacro_close(cx)); false }
                     Some(RootCloseBlocker::LegacyMacrosWrite) => false,
                     Some(RootCloseBlocker::FolderSize) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(folder_size::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::MarkdownStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
                     #[cfg(windows)]
@@ -20126,6 +20188,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_gesture_geometry(cx, false);
                         root.drain_json_native_geometry(cx, false);
                         root.drain_xml_native_geometry(cx, false);
+                        root.drain_markdown_studio_geometry(cx, false);
                         root.drain_regex_native_geometry(cx, false);
                         root.drain_paste_sequences_geometry(cx, false);
                         root.drain_file_search_geometry(cx, false);
@@ -20712,6 +20775,8 @@ pub(crate) fn run_foundation_window(
                                     None
                                 };
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
+
+                                let studio_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MarkdownStudio).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
@@ -20775,7 +20840,10 @@ pub(crate) fn run_foundation_window(
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
                                 search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
-                                if let Some(receipt) = note_print_dock {
+                                if let Some(receipt) = studio_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
+                                } else if let Some(receipt) = note_print_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_print_dock_destination(receipt, window, cx);
                                 } else if let Some(receipt) = note_image_dock {

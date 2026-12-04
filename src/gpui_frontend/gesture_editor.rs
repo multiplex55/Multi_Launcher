@@ -1706,6 +1706,7 @@ fn floating_owner_has_focus(
         paste_sequences::FLOATING_KEY => root.paste_sequences.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         file_search::FLOATING_KEY => root.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         folder_size::FLOATING_KEY => root.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
+        markdown_studio::FLOATING_KEY => root.studio_focus_is_active(window, cx),
         file_lock::FLOATING_KEY => root.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         duplicate_finder::FLOATING_KEY => root.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),
         diff_view::KEY => root.diff_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx)),

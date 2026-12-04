@@ -42,6 +42,7 @@ pub(super) enum FloatingWindowKey {
     JsonUtility,
     XmlToolkit,
     RegexTester,
+    MarkdownStudio,
     ScreenshotEditor(u64),
     ImageCrop,
     PasteSequences,
