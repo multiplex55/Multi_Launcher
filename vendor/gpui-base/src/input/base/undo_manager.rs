@@ -29,6 +29,7 @@ pub(crate) enum EditIntent {
 struct UndoTransaction {
     intent: EditIntent,
     tag: Option<EditHistoryTag>,
+    ordinary_edit_generation: u64,
     changes: Vec<Change>,
     /// How many changes the most recently appended batch contributed. A batch
     /// is one logical edit with one change per cursor. Only a following batch
@@ -83,6 +84,9 @@ pub(crate) struct UndoManager {
     pending: Option<PendingTransaction>,
     pending_intent: Option<EditIntent>,
     pending_tag: Option<EditHistoryTag>,
+    /// A tagged entry remains eligible for explicit replay only while no
+    /// ordinary change has crossed its content boundary.
+    ordinary_edit_generation: u64,
     coalescing_boundary: bool,
 }
 
@@ -96,6 +100,7 @@ impl UndoManager {
             pending: None,
             pending_intent: None,
             pending_tag: None,
+            ordinary_edit_generation: 0,
             coalescing_boundary: false,
         }
     }
@@ -116,9 +121,16 @@ impl UndoManager {
     }
 
     pub(super) fn top_matches_tag(&self, undo: bool, tag: &EditHistoryTag) -> bool {
+        let stack = if undo {
+            &self.undo_transactions
+        } else {
+            &self.redo_transactions
+        };
         self.transaction_depth == 0
-            && (if undo { &self.undo_transactions } else { &self.redo_transactions })
-                .last().and_then(|entry| entry.tag.as_ref()).is_some_and(|top| top.matches(tag))
+            && stack.last().is_some_and(|entry| {
+                entry.ordinary_edit_generation == self.ordinary_edit_generation
+                    && entry.tag.as_ref().is_some_and(|top| top.matches(tag))
+            })
     }
 
     pub(super) fn record_transaction(&mut self, change: Change, intent: EditIntent) -> bool {
@@ -211,6 +223,9 @@ impl UndoManager {
 
         self.redo_transactions.clear();
         let tag = self.pending_tag.take();
+        if tag.is_none() {
+            self.ordinary_edit_generation = self.ordinary_edit_generation.wrapping_add(1);
+        }
         let can_coalesce = tag.is_none() && !self.coalescing_boundary
             && intent != EditIntent::Atomic
             && self.undo_transactions.last().is_some_and(|previous| {
@@ -250,6 +265,7 @@ impl UndoManager {
         self.undo_transactions.push(UndoTransaction {
             intent,
             tag,
+            ordinary_edit_generation: self.ordinary_edit_generation,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
             changes,
@@ -368,6 +384,7 @@ impl UndoManager {
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.undo_transactions.pop()?;
+        self.advance_generation_for_replay(&transaction);
         let replay = Replay {
             changes: transaction.changes.iter().rev().cloned().collect(),
             selections: transaction.selections_before.clone(),
@@ -381,6 +398,7 @@ impl UndoManager {
     pub(super) fn redo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.redo_transactions.pop()?;
+        self.advance_generation_for_replay(&transaction);
         let replay = Replay {
             changes: transaction.changes.clone(),
             selections: transaction.selections_after.clone(),
@@ -389,6 +407,14 @@ impl UndoManager {
         self.undo_transactions.push(transaction);
         self.coalescing_boundary = true;
         Some(replay)
+    }
+
+    fn advance_generation_for_replay(&mut self, transaction: &UndoTransaction) {
+        if transaction.tag.is_none()
+            || transaction.ordinary_edit_generation != self.ordinary_edit_generation
+        {
+            self.ordinary_edit_generation = self.ordinary_edit_generation.wrapping_add(1);
+        }
     }
 
     #[cfg(test)]
@@ -506,15 +532,56 @@ mod tests {
         manager.record_transaction(typing_change(0, "replace"), EditIntent::Atomic);
         assert!(manager.top_matches_tag(true, &tag));
         assert!(!manager.top_matches_tag(true, &EditHistoryTag::default()));
-        manager.record_transaction(typing_change(7, "typing"), EditIntent::Typing);
-        assert!(!manager.top_matches_tag(true, &tag));
+        assert!(!manager.record_transaction(typing_change(7, ""), EditIntent::Typing));
+        assert!(manager.top_matches_tag(true, &tag));
+        manager.set_pending_tag(Some(tag.clone()));
+        manager.record_transaction(typing_change(7, "again"), EditIntent::Atomic);
         manager.undo().unwrap();
         assert!(manager.top_matches_tag(true, &tag));
         manager.undo().unwrap();
         assert!(manager.top_matches_tag(false, &tag));
         manager.redo().unwrap();
+        assert!(manager.top_matches_tag(false, &tag));
+        manager.redo().unwrap();
         assert!(!manager.top_matches_tag(false, &tag));
         assert!(manager.top_matches_tag(true, &tag));
+    }
+
+    #[test]
+    fn ordinary_edit_and_undo_do_not_revive_tagged_history() {
+        let mut manager = UndoManager::new();
+        let tag = EditHistoryTag::default();
+        manager.set_pending_tag(Some(tag.clone()));
+        manager.record_transaction(typing_change(0, "replace"), EditIntent::Atomic);
+        manager.record_transaction(typing_change(7, "typing"), EditIntent::Typing);
+        assert!(!manager.top_matches_tag(true, &tag));
+        assert_eq!(manager.undo().unwrap().changes[0].new_text, "typing");
+        assert!(!manager.top_matches_tag(true, &tag));
+        assert_eq!(manager.undo().unwrap().changes[0].new_text, "replace");
+        assert!(!manager.top_matches_tag(false, &tag));
+        manager.redo().unwrap();
+
+        manager.set_pending_tag(Some(tag.clone()));
+        manager.record_transaction(typing_change(7, "new"), EditIntent::Atomic);
+        assert!(manager.top_matches_tag(true, &tag));
+        manager.undo().unwrap();
+        assert!(!manager.top_matches_tag(true, &tag));
+        assert!(manager.top_matches_tag(false, &tag));
+    }
+
+    #[test]
+    fn ordinary_replay_invalidates_tagged_redo() {
+        let mut manager = UndoManager::new();
+        let tag = EditHistoryTag::default();
+        manager.record_transaction(typing_change(0, "typing"), EditIntent::Typing);
+        manager.set_pending_tag(Some(tag.clone()));
+        manager.record_transaction(typing_change(6, "replace"), EditIntent::Atomic);
+        manager.undo().unwrap();
+        assert!(manager.top_matches_tag(false, &tag));
+
+        manager.undo().unwrap();
+        manager.redo().unwrap();
+        assert!(!manager.top_matches_tag(false, &tag));
     }
 
     #[test]
