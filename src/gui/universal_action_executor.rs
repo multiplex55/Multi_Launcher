@@ -624,9 +624,7 @@ impl LauncherApp {
                 NoteExternalEditor::Notepad => match crate::plugins::note::load_notes() {
                     Ok(notes) => match notes.iter().find(|note| note.slug == slug) {
                         Some(note) => {
-                            if let Err(error) = std::process::Command::new("notepad.exe")
-                                .arg(&note.path)
-                                .spawn()
+                            if let Err(error) = spawn_external(&note.path, NoteExternalOpen::Notepad)
                             {
                                 self.report_error_message("launcher", error.to_string());
                             }

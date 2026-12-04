@@ -2103,3 +2103,7 @@ Locked fast-dev library and launcher Nextest run `ce207fc6-f087-43f0-b671-bcfe38
 ### P0.09 Notes Default view mode
 
 Locked fast-dev launcher Nextest run `13246918-7d34-46e3-853f-89eb56d8928d` passed all nine selected cases. The cases cover stock option order and disabled Split retention, a typed scoped save that changes the future default without applying live mode flags, unrelated preferences, and the Settings Search target. Independent review checked the current-window chooser identity and the live draft guard on confirmation. Paired Windows replay is pending for the dropdown, focus return and opening a new editor after Save. [Notes Settings](gui/plugin-settings-note.md)
+
+### P0.09 Shared Note external editor commands
+
+Locked fast-dev library Nextest run `e35b3945-408c-4bcf-a752-6b3cb98e09a6` passed both selected command construction cases. The shared Note plugin now owns the editor commands used by the stock Note Editor and universal action. PowerShell’s script is fixed, and the note path arrives as child environment data. The tested WezTerm, Notepad and direct Neovim commands pass paths with spaces, punctuation and Unicode as one argument. The PowerShell-free fallback runs `nvim.exe` in a new console. Compatibility with `nvim.cmd` or `nvim.bat` as the only installed Neovim command in that configuration remains open. Command tests do not launch editors. The GPUI toolbar and checked post-save dispatch are pending. [Continuation](PROGRESS.md#current-resume-point)

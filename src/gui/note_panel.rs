@@ -34,10 +34,9 @@ use crate::plugins::note::{
     available_tags, extract_aliases, image_files, load_notes, note_alias_conflict_display_labels,
     note_cache_snapshot, note_cache_snapshot_with_version,
     note_link_menu_targets_snapshot_with_version, note_version, resolve_note_query, save_note,
-    save_note_image_asset,
+    save_note_image_asset, spawn_external,
 };
 use crate::plugins::todo::{TODO_FILE, load_todos_or_last_good, todo_version};
-use crate::process::configure_background_command;
 use crate::settings::{NoteSettings, NoteViewMode};
 use chrono::{DateTime, Local, TimeZone};
 use eframe::egui::{self, Color32, FontId, Key, RichText};
@@ -51,9 +50,7 @@ use regex::Regex;
 use rfd::FileDialog;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
-use std::process::Command;
 use std::{
-    env,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -11213,27 +11210,6 @@ impl NotePanel {
     }
 }
 
-pub fn spawn_external(path: &Path, choice: NoteExternalOpen) -> std::io::Result<()> {
-    match choice {
-        NoteExternalOpen::Powershell => {
-            let (mut cmd, _cmd_str) = build_nvim_command(path);
-            cmd.spawn().map(|_| ())
-        }
-        NoteExternalOpen::Wezterm => {
-            let (mut cmd, _cmd_str) = build_wezterm_command(path);
-            match cmd.spawn() {
-                Ok(_) => Ok(()),
-                Err(_) => {
-                    let (mut cmd, _cmd_str) = build_nvim_command(path);
-                    cmd.spawn().map(|_| ())
-                }
-            }
-        }
-        NoteExternalOpen::Notepad => Command::new("notepad.exe").arg(path).spawn().map(|_| ()),
-        NoteExternalOpen::Neither => Ok(()),
-    }
-}
-
 enum WikiLinkAction {
     OpenNote(String),
     Report(String),
@@ -11358,51 +11334,6 @@ fn insert_tag_menu(
             }
         });
     inserted
-}
-
-fn detect_shell() -> PathBuf {
-    let ps7_path = env::var("ML_PWSH7_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"));
-    if ps7_path.exists() {
-        return ps7_path;
-    }
-    let has_powershell = env::var_os("PATH")
-        .map(|paths| env::split_paths(&paths).any(|p| p.join("powershell.exe").exists()))
-        .unwrap_or(false);
-    if has_powershell {
-        PathBuf::from("powershell.exe")
-    } else {
-        PathBuf::from("cmd.exe")
-    }
-}
-
-pub fn build_nvim_command(note_path: &Path) -> (Command, String) {
-    let shell = detect_shell();
-    let mut cmd = Command::new(&shell);
-    if shell
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("cmd.exe"))
-        .unwrap_or(false)
-    {
-        cmd.arg("/C").arg("nvim").arg(note_path);
-    } else {
-        cmd.arg("-NoLogo")
-            .arg("-NoExit")
-            .arg("-Command")
-            .arg(format!("nvim {}", note_path.display()));
-    }
-    let cmd_str = format!("{:?}", cmd);
-    (cmd, cmd_str)
-}
-
-pub fn build_wezterm_command(note_path: &Path) -> (Command, String) {
-    let mut cmd = Command::new("wezterm");
-    cmd.arg("start").arg("--").arg("nvim").arg(note_path);
-    configure_background_command(&mut cmd);
-    let cmd_str = format!("{:?}", cmd);
-    (cmd, cmd_str)
 }
 
 fn extract_tags(content: &str) -> Vec<String> {

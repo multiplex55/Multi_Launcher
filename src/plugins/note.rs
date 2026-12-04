@@ -1,4 +1,7 @@
+mod external_open;
 pub mod find;
+
+pub use external_open::{build_nvim_command, build_wezterm_command, spawn_external};
 
 use crate::actions::Action;
 use crate::common::entity_ref::{EntityKind, EntityRef};

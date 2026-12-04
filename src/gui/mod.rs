@@ -217,10 +217,8 @@ pub use mouse_gesture_settings_dialog::MouseGestureSettingsDialog;
 pub use mouse_gestures_dialog::{GestureRecorder, MgGesturesDialog, RecorderConfig};
 pub(crate) use mouse_settings_dialog::MouseSettingsDialog;
 pub use note_graph_dialog::NoteGraphDialog;
-pub use note_panel::{
-    NotePanel, build_nvim_command, build_wezterm_command, extract_links, show_wiki_link,
-    spawn_external,
-};
+pub use note_panel::{NotePanel, extract_links, show_wiki_link};
+pub use crate::plugins::note::{build_nvim_command, build_wezterm_command, spawn_external};
 pub use notes_dialog::NotesDialog;
 pub(crate) use paste_sequence_dialog::PasteSequenceDialog;
 #[cfg(feature = "qa-framebuffer-capture")]
