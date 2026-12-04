@@ -2033,3 +2033,7 @@ On December 4, a fresh disposable profile disabled both Paste Sequence shortcuts
 ### P0.09 retained Insert Link form
 
 Locked fast-dev launcher Nextest run `94055ffc-1d26-427b-99bb-72a90747196d` passed all nine selected cases. New cases cover captured Unicode selection and empty Text fallback, plus independent form identities and geometry keys. The selected Table cases cover dimension input, pending geometry, stale host refusal and duplicate submits after the host extraction. Independent source review checked shared host transfer, owner checks and the link replacement path. Link New still uses its existing modal route. Paired Windows interaction replay remains open.
+
+### P0.09 retained Link New Note form
+
+Locked fast-dev library and launcher Nextest run `7834318e-8787-434f-9456-40b591fd59ad` passed all 14 selected cases. The focused cases cover resolving an uncached on-disk target without creating a duplicate, self-link, Unicode creation with the reserved slug, revocation before publication, ordinary Save reservations, and the retained child forms. The final library run `81de009f-486f-44d0-8f64-da37ae242783` passed all seven selected cases, including the stock egui Link New test and cached ordering among still-live ambiguous matches. Independent source review checked exact source and selection before publication and name resolution and creation under the same mutation lock. Paired Windows interaction replay remains open.

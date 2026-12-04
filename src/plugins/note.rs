@@ -232,51 +232,40 @@ pub struct NoteCache {
 }
 
 impl NoteCache {
+    fn resolution_cache(mut notes: Vec<Note>) -> Self {
+        let mut resolver = Self::default();
+        for n in &mut notes {
+            normalize_note_aliases(n);
+            for a in &n.aliases {
+                let entry = resolver.aliases.entry(a.to_lowercase()).or_default();
+                if !entry.contains(&n.slug) {
+                    entry.push(n.slug.clone());
+                }
+            }
+            resolver.slug_set.insert(n.slug.clone());
+            resolver.slug_map.insert(n.slug.to_lowercase(), n.slug.clone());
+            resolver.title_map
+                .entry(n.title.to_lowercase())
+                .or_default()
+                .push(n.slug.clone());
+        }
+
+        resolver.notes = notes;
+        resolver
+    }
+
     fn from_notes(notes: Vec<Note>) -> Self {
-        let mut notes = notes;
+        let resolver = Self::resolution_cache(notes);
+        let mut notes = resolver.notes.clone();
         let mut tag_set: HashSet<String> = HashSet::new();
         let mut link_map: HashMap<String, Vec<String>> = HashMap::new();
-        let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
-        let mut slug_set: HashSet<String> = HashSet::new();
-        let mut slug_map: HashMap<String, String> = HashMap::new();
-        let mut title_map: HashMap<String, Vec<String>> = HashMap::new();
-
         for n in &mut notes {
             if n.tags.is_empty() {
                 n.tags = extract_tags(&n.content);
             } else {
                 n.tags = n.tags.iter().map(|t| t.to_lowercase()).collect();
             }
-            normalize_note_aliases(n);
-            for a in &n.aliases {
-                let entry = alias_map.entry(a.to_lowercase()).or_default();
-                if !entry.contains(&n.slug) {
-                    entry.push(n.slug.clone());
-                }
-            }
-            slug_set.insert(n.slug.clone());
-            slug_map.insert(n.slug.to_lowercase(), n.slug.clone());
-            title_map
-                .entry(n.title.to_lowercase())
-                .or_default()
-                .push(n.slug.clone());
-            for t in &n.tags {
-                tag_set.insert(t.clone());
-            }
-        }
-
-        let resolver = NoteCache {
-            notes: notes.clone(),
-            tags: Vec::new(),
-            links: HashMap::new(),
-            index: Vec::new(),
-            aliases: alias_map.clone(),
-            slug_set: slug_set.clone(),
-            slug_map: slug_map.clone(),
-            title_map: title_map.clone(),
-        };
-
-        for n in &mut notes {
+            tag_set.extend(n.tags.iter().cloned());
             let mut resolved: Vec<String> = resolve_wiki_references(&resolver, &n.content)
                 .into_iter()
                 .filter_map(|r| match r.resolved {
@@ -324,10 +313,7 @@ impl NoteCache {
             tags,
             links: link_map,
             index,
-            aliases: alias_map,
-            slug_set,
-            slug_map,
-            title_map,
+            ..resolver
         }
     }
 }
@@ -2006,6 +1992,69 @@ pub fn write_plain_new_note_if_with_reservation(
     )
 }
 
+/// Resolve a Link New target against disk under the same lock used to create it.
+/// Prepare the source edit with the canonical link text before publishing any file.
+pub fn resolve_or_create_named_note_link_if<T>(
+    name: &str,
+    source_slug: &str,
+    is_current: impl Fn() -> bool,
+    mut prepare_link: impl FnMut(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "Name is required.");
+    anyhow::ensure!(is_current(), "Note link superseded");
+    let _mutation = NOTE_MUTATION_LOCK.lock().map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
+    anyhow::ensure!(is_current(), "Note link superseded");
+    let cache = NoteCache::resolution_cache(load_notes()?);
+    let target = resolve_target(&cache, name);
+    anyhow::ensure!(is_current(), "Note link superseded");
+    let slug = match &target {
+        NoteTarget::Resolved(slug) => slug.clone(),
+        NoteTarget::Ambiguous(slugs) => {
+            let cached = match resolve_note_query(name) {
+                NoteTarget::Ambiguous(cached) => cached.into_iter().find(|slug| slugs.contains(slug)),
+                NoteTarget::Resolved(cached) => slugs.contains(&cached).then_some(cached),
+                NoteTarget::Broken => None,
+            };
+            cached.or_else(|| slugs.first().cloned()).ok_or_else(|| anyhow::anyhow!("No matching note."))?
+        }
+        NoteTarget::Broken => slugify(name),
+    };
+    anyhow::ensure!(is_current(), "Note link superseded");
+    if slug == source_slug {
+        return Ok(None);
+    }
+    match target {
+        NoteTarget::Resolved(_) => {
+            let title = cache.notes.iter().find(|note| note.slug == slug).map_or(slug.as_str(), |note| &note.title);
+            prepare_link(title).map(Some)
+        }
+        NoteTarget::Ambiguous(_) => prepare_link(&slug).map(Some),
+        NoteTarget::Broken => {
+            let mut draft = prepare_new_note(&slug, None, chrono::Local::now()).into_draft();
+            draft.title = name.to_owned();
+            let mut edit = prepare_link(&slug)?;
+            let result = write_plain_new_note_locked(
+                &draft,
+                "",
+                &cache.notes,
+                &is_current,
+                publish_note_cache,
+                true,
+                &mut |reserved_slug, _| {
+                    edit = prepare_link(reserved_slug)?;
+                    Ok(())
+                },
+            )
+            .context("Failed to create note while linking")?;
+            if let QuickNoteWrite::Committed { cache_error, .. } = result {
+                tracing::warn!(%cache_error, "linked note committed before cache publication");
+            }
+            Ok(Some(edit))
+        }
+    }
+}
+
 fn write_plain_new_note_with_publish(
     draft: &Note,
     content: &str,
@@ -2034,6 +2083,20 @@ fn write_plain_new_note_with_publish_and_reservation(
     let _mutation = NOTE_MUTATION_LOCK.lock().map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
     anyhow::ensure!(is_current(), "Note write superseded");
     let notes = load_notes()?;
+    write_plain_new_note_locked(
+        draft, content, &notes, &is_current, publish, check_after_reservation, &mut before_publish,
+    )
+}
+
+fn write_plain_new_note_locked(
+    draft: &Note,
+    content: &str,
+    notes: &[Note],
+    is_current: &dyn Fn() -> bool,
+    publish: impl FnOnce(Vec<Note>) -> anyhow::Result<bool>,
+    check_after_reservation: bool,
+    before_publish: &mut dyn FnMut(&str, &std::path::Path) -> anyhow::Result<()>,
+) -> anyhow::Result<QuickNoteWrite> {
     let mut note = draft.clone();
     note.content = content.to_owned();
     if let Some(title) = content.lines().next().and_then(|line| line.strip_prefix("# ")) {
@@ -2042,12 +2105,12 @@ fn write_plain_new_note_with_publish_and_reservation(
     anyhow::ensure!(!slugify(&note.title).is_empty(), "Note title must produce a file name");
     let persisted = note_content_for_persistence(&note);
     let (path, slug) = create_note_noclobber_with_reservation(
-        &notes,
+        notes,
         &note.title,
         &persisted,
-        &is_current,
+        is_current,
         check_after_reservation,
-        &mut before_publish,
+        before_publish,
     )?;
     let note = note_from_persisted_content(path, slug, persisted);
     let notes = match reload_after_create(&note) {
@@ -6555,6 +6618,88 @@ Body",
         };
         assert_eq!(updated.path, saved.path);
         assert_eq!(std::fs::read(&updated.path).unwrap(), b"# Renamed\n\nupdated");
+    }
+
+    #[test]
+    fn link_new_reuses_uncached_existing_name_and_skips_its_own_note() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let path = dir.path().join("already-created.md");
+        let content = "# Café Plan\n\nOther writer's content";
+        std::fs::write(&path, content).unwrap();
+        assert!(matches!(resolve_note_query("Café Plan"), NoteTarget::Broken));
+
+        let prepare = |target: &str| Ok(format!("[[{target}]]"));
+        assert_eq!(
+            resolve_or_create_named_note_link_if("  Café Plan  ", "source", || true, prepare).unwrap(),
+            Some("[[Café Plan]]".into())
+        );
+        assert_eq!(
+            resolve_or_create_named_note_link_if("Café Plan", "already-created", || true, prepare).unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn link_new_keeps_first_live_cached_match_for_ambiguous_titles() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        for slug in ["left", "right"] {
+            std::fs::write(dir.path().join(format!("{slug}.md")), "# Shared name").unwrap();
+        }
+        let mut cached = load_notes().unwrap();
+        cached.reverse();
+        let expected = cached[0].slug.clone();
+        let mut stale = cached[0].clone();
+        stale.slug = "deleted".into();
+        cached.insert(0, stale);
+        let _cache = publish_note_cache_for_test(cached);
+        assert!(matches!(
+            resolve_note_query("Shared name"),
+            NoteTarget::Ambiguous(slugs) if slugs.first().is_some_and(|slug| slug == "deleted")
+        ));
+        assert_eq!(
+            resolve_or_create_named_note_link_if("Shared name", "source", || true, |slug| Ok(slug.to_owned())).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn link_new_publishes_reserved_unicode_name_only_while_source_is_current() {
+        use std::cell::Cell;
+
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let _cache = publish_note_cache_for_test(Vec::new());
+        let dir = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(dir.path());
+        let name = "Café Plan";
+        let expected = slugify(name);
+        let preparations = Cell::new(0);
+        let result = resolve_or_create_named_note_link_if(
+            name,
+            "source",
+            || preparations.get() < 2,
+            |_| {
+                preparations.set(preparations.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(preparations.get(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let target = resolve_or_create_named_note_link_if(name, "source", || true, |slug| Ok(slug.to_owned())).unwrap();
+        assert_eq!(target.as_deref(), Some(expected.as_str()));
+        let notes = load_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, name);
+        assert_eq!(notes[0].slug, expected);
     }
 
     #[test]

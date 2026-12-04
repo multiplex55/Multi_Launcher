@@ -14,20 +14,24 @@ pub(in crate::gpui_frontend) const MIN_SIZE: PreferredWindowSize = PreferredWind
     width: 320.,
     height: 220.,
 };
+const STALE_FORM: &str = "The note, editor, or selection changed. Close and reopen this form.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpui_frontend) enum ChildKind {
     Table,
     InsertLink,
+    LinkNew,
 }
 
 impl ChildKind {
-    pub(in crate::gpui_frontend) const ALL: [Self; 2] = [Self::Table, Self::InsertLink];
+    pub(in crate::gpui_frontend) const ALL: [Self; 3] =
+        [Self::Table, Self::InsertLink, Self::LinkNew];
 
     fn index(self) -> usize {
         match self {
             Self::Table => 0,
             Self::InsertLink => 1,
+            Self::LinkNew => 2,
         }
     }
 
@@ -35,6 +39,7 @@ impl ChildKind {
         match self {
             Self::Table => "Insert custom Markdown table",
             Self::InsertLink => "Insert Link",
+            Self::LinkNew => "Link new note",
         }
     }
 
@@ -42,6 +47,7 @@ impl ChildKind {
         UtilityToolKey::parse(match self {
             Self::Table => "note-custom-table-builder",
             Self::InsertLink => "note-insert-link",
+            Self::LinkNew => "note-link-new",
         })
         .ok()
     }
@@ -90,7 +96,7 @@ pub(in crate::gpui_frontend) struct FormHost {
 }
 
 #[derive(Default)]
-pub(super) struct FormHosts([Option<FormHost>; 2]);
+pub(super) struct FormHosts([Option<FormHost>; ChildKind::ALL.len()]);
 
 impl FormHosts {
     fn get(&self, kind: ChildKind) -> Option<&FormHost> {
@@ -221,6 +227,7 @@ struct ChildForm {
 enum FormFields {
     Table(TableFields),
     InsertLink(LinkFields),
+    LinkNew(Entity<InputState>),
 }
 
 struct TableFields {
@@ -249,10 +256,15 @@ impl TableFields {
 impl FormFields {
     fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
         let (first, second, more) = match self {
-            Self::Table(fields) => (&fields.columns, &fields.rows, fields.headers.as_slice()),
-            Self::InsertLink(fields) => (&fields.text, &fields.url, &[][..]),
+            Self::Table(fields) => (
+                &fields.columns,
+                Some(&fields.rows),
+                fields.headers.as_slice(),
+            ),
+            Self::InsertLink(fields) => (&fields.text, Some(&fields.url), &[][..]),
+            Self::LinkNew(name) => (name, None, &[][..]),
         };
-        [first, second].into_iter().chain(more)
+        std::iter::once(first).chain(second).chain(more)
     }
 }
 
@@ -303,6 +315,12 @@ enum FormDraft {
         text: SharedString,
         url: SharedString,
     },
+    LinkNew(SharedString),
+}
+
+enum FormSubmission {
+    Edit(PreparedMarkdownEdit),
+    LinkNew(String),
 }
 
 fn dimension(value: &str) -> Option<usize> {
@@ -553,6 +571,7 @@ impl ChildForm {
                     .into(),
                 url: "".into(),
             },
+            ChildKind::LinkNew => FormDraft::LinkNew("".into()),
         };
         let (fields, subscriptions, field_focus_subscriptions) = Self::inputs(draft, window, cx);
         let focus = cx.focus_handle();
@@ -597,6 +616,7 @@ impl ChildForm {
                 text: make(text),
                 url: make(url),
             }),
+            FormDraft::LinkNew(name) => FormFields::LinkNew(make(name)),
         };
         let field_focus = fields
             .inputs()
@@ -608,8 +628,8 @@ impl ChildForm {
                 Self::track_dimension(DimensionField::Columns, &fields.columns, window, cx),
                 Self::track_dimension(DimensionField::Rows, &fields.rows, window, cx),
             ],
-            FormFields::InsertLink(fields) => [&fields.text, &fields.url]
-                .into_iter()
+            FormFields::InsertLink(_) | FormFields::LinkNew(_) => fields
+                .inputs()
                 .map(|input| {
                     cx.subscribe(input, |form, input, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change)
@@ -972,6 +992,7 @@ impl ChildForm {
                 text: fields.text.read(cx).value(),
                 url: fields.url.read(cx).value(),
             },
+            FormFields::LinkNew(name) => FormDraft::LinkNew(name.read(cx).value()),
         };
         let (mut fields, subscriptions, field_focus) = Self::inputs(draft, window, cx);
         let pairs = self.fields.inputs().zip(fields.inputs());
@@ -1578,9 +1599,8 @@ impl ChildForm {
         if !begin_form_submit(&mut self.submitting, self.rehosting) {
             return;
         }
-        let result = self.prepare_edit(window, cx);
-        let edit = match result {
-            Ok(edit) => edit,
+        let submission = match self.prepare_submission(window, cx) {
+            Ok(submission) => submission,
             Err(error) => {
                 self.submitting = false;
                 self.set_error(error, cx);
@@ -1591,49 +1611,63 @@ impl ChildForm {
         let view = cx.weak_entity();
         let basis = self.basis.clone();
         window.defer(cx, move |child_window, app| {
-            let accepted = form_source_foreground(expected, child_window, app)
-                && editor.upgrade().is_some_and(|owner| {
-                    let parent = owner.read(app).host;
-                    let apply = |window: &mut Window, app: &mut App| {
-                        owner.update(app, |editor, cx| {
-                            editor.apply_child_form(expected, &basis, edit, window, cx)
-                        })
-                    };
-                    if parent == expected.handle {
-                        apply(child_window, app)
-                    } else {
-                        parent
-                            .update(app, |_, window, app| apply(window, app))
-                            .unwrap_or(false)
-                    }
-                });
-            if accepted {
-                finish_form_action(editor, expected, child_window, app);
+            let result = if !form_source_foreground(expected, child_window, app) {
+                Err(STALE_FORM.into())
+            } else if let Some(owner) = editor.upgrade() {
+                let parent = owner.read(app).host;
+                let apply = |window: &mut Window, app: &mut App| {
+                    owner.update(app, |editor, cx| {
+                        editor.apply_child_form(expected, &basis, submission, window, cx)
+                    })
+                };
+                if parent == expected.handle {
+                    apply(child_window, app)
+                } else {
+                    parent
+                        .update(app, |_, window, app| apply(window, app))
+                        .unwrap_or_else(|_| Err(STALE_FORM.into()))
+                }
             } else {
-                let _ = view.update(app, |form, cx| {
-                    form.submitting = false;
-                    form.set_error(
-                        "The note, editor, or selection changed. Close and reopen this form.",
-                        cx,
-                    );
-                });
+                Err(STALE_FORM.into())
+            };
+            match result {
+                Ok(()) => finish_form_action(editor, expected, child_window, app),
+                Err(error) => {
+                    let _ = view.update(app, |form, cx| {
+                        form.submitting = false;
+                        form.set_error(error, cx);
+                    });
+                }
             }
         });
         cx.notify();
     }
 
-    fn prepare_edit(
+    fn prepare_submission(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<PreparedMarkdownEdit, String> {
+    ) -> Result<FormSubmission, String> {
         match &mut self.fields {
             FormFields::InsertLink(fields) => prepare_insert_link(
                 &self.basis.source,
                 self.basis.range.clone(),
                 &fields.text.read(cx).value(),
                 &fields.url.read(cx).value(),
-            ),
+            )
+            .map(FormSubmission::Edit),
+            FormFields::LinkNew(name) => {
+                if name.update(cx, |input, cx| {
+                    input.marked_text_range(window, cx).is_some()
+                }) {
+                    return Err("Finish entering the new note name.".into());
+                }
+                let name = name.read(cx).value().trim().to_owned();
+                if name.is_empty() {
+                    return Err("Name is required.".into());
+                }
+                Ok(FormSubmission::LinkNew(name))
+            }
             FormFields::Table(fields) => {
                 fields.dimension_drag = None;
                 let counts = [DimensionField::Columns, DimensionField::Rows].map(|field| {
@@ -1661,6 +1695,7 @@ impl ChildForm {
                     &headers,
                     fields.dimensions.rows,
                 )
+                .map(FormSubmission::Edit)
                 .map_err(|error| error.to_string())
             }
         }
@@ -1792,18 +1827,32 @@ impl NoteEditor {
         &mut self,
         expected: FormWindow,
         basis: &FormBasis,
-        edit: PreparedMarkdownEdit,
+        submission: FormSubmission,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Result<(), String> {
         let Some(host) = self
             .child_forms
             .get(expected.kind)
             .filter(|host| host.window == expected && host.dock.is_none())
         else {
-            return false;
+            return Err(STALE_FORM.into());
         };
-        if !host.view.read(cx).submitting
+        let view = host.view.read(cx);
+        let submission_is_current = match (&submission, &view.fields) {
+            (FormSubmission::Edit(edit), FormFields::Table(_) | FormFields::InsertLink(_)) => {
+                edit.expected_source() == basis.source.as_str()
+            }
+            (FormSubmission::LinkNew(name), FormFields::LinkNew(input)) => {
+                input.read(cx).value().trim() == name
+            }
+            _ => false,
+        };
+        let Some(parent_native) = self.native else {
+            return Err(STALE_FORM.into());
+        };
+        if !view.submitting
+            || !submission_is_current
             || !self.markdown_menu_available()
             || !basis.mount.matches(&self.mount)
             || !basis.mount.is_current()
@@ -1813,43 +1862,66 @@ impl NoteEditor {
             || self.note.path != basis.path
             || self.host != window.window_handle()
             || current_foreground_identity() != Some(expected.native.identity)
-            || self
-                .native
-                .is_none_or(|native| checked_native_window(window).ok().flatten() != Some(native))
+            || checked_native_window(window).ok().flatten() != Some(parent_native)
             || window.has_active_dialog(cx)
         {
-            return false;
+            return Err(STALE_FORM.into());
         }
         let Some(_permit) = self.admission.admit() else {
-            return false;
+            return Err(STALE_FORM.into());
         };
-        let applied = self.body.update(cx, |input, cx| {
-            if input.value().as_str() != edit.expected_source()
+        let current = || {
+            basis.mount.is_current()
+                && self.link_revision.load(Ordering::Acquire) == basis.revision
+                && !self.admission.is_fenced()
+                && native_window_is_valid(parent_native)
+                && native_window_is_valid(expected.native)
+                && current_foreground_identity() == Some(expected.native.identity)
+        };
+        self.body.update(cx, |input, cx| {
+            if input.value() != basis.source
                 || input.selected_range() != basis.range
                 || input.is_selection_reversed() != basis.reversed
                 || input.marked_text_range(window, cx).is_some()
+                || !current()
             {
-                return false;
+                return Err(STALE_FORM.into());
             }
+            // Keep the checked input borrowed through publication and insertion. A close or
+            // rehost cannot interleave after the canonical writer commits the new target.
+            let edit = match submission {
+                FormSubmission::Edit(edit) => Some(edit),
+                FormSubmission::LinkNew(name) => super::insert_link::prepare_new_note_link(
+                    &basis.source,
+                    basis.range.clone(),
+                    &basis.slug,
+                    &name,
+                    current,
+                )?,
+            };
+            let Some(edit) = edit else { return Ok(()) };
             input.set_selected_range(edit.range(), cx);
             input.replace(edit.replacement().to_owned(), window, cx);
-            true
-        });
-        applied
+            Ok(())
+        })
     }
 }
 
 impl Render for ChildForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (submit_id, cancel_id, controls) = match &self.fields {
+        let (submit_id, cancel_id, submit_label, required_missing, controls) = match &self.fields {
             FormFields::Table(fields) => (
                 "note-custom-table-submit",
                 "note-custom-table-cancel",
+                "Insert",
+                false,
                 self.table_controls(fields, cx),
             ),
             FormFields::InsertLink(fields) => (
                 "note-insert-link-submit",
                 "note-insert-link-cancel",
+                "Insert",
+                false,
                 div()
                     .flex()
                     .flex_col()
@@ -1860,6 +1932,23 @@ impl Render for ChildForm {
                     .child(Input::new(&fields.url).aria_label("Link URL"))
                     .into_any_element(),
             ),
+            FormFields::LinkNew(name) => {
+                let empty = name.read(cx).value().trim().is_empty();
+                (
+                    "note-link-new-submit",
+                    "note-link-new-cancel",
+                    "Link",
+                    empty,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Label::new("New note name"))
+                        .child(Input::new(name).aria_label("New note name"))
+                        .when(empty, |fields| fields.child(Label::new("Name is required")))
+                        .into_any_element(),
+                )
+            }
         };
         div()
             .id("note-editor-child-form")
@@ -1949,8 +2038,8 @@ impl Render for ChildForm {
                     .gap_1()
                     .child(
                         Button::new(submit_id)
-                            .label("Insert")
-                            .disabled(self.submitting || self.rehosting)
+                            .label(submit_label)
+                            .disabled(required_missing || self.submitting || self.rehosting)
                             .on_click(cx.listener(|form, _, window, cx| form.submit(window, cx))),
                     )
                     .child(
@@ -2447,6 +2536,10 @@ mod tests {
             "note-custom-table-builder"
         );
         assert_eq!(link.geometry_key().unwrap().as_str(), "note-insert-link");
+        let link_new = ChildKind::LinkNew;
+        assert_ne!(link_new.index(), table.index());
+        assert_ne!(link_new.index(), link.index());
+        assert_eq!(link_new.geometry_key().unwrap().as_str(), "note-link-new");
     }
 
     #[test]

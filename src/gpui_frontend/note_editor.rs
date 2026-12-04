@@ -2160,7 +2160,7 @@ impl NoteEditor {
                         let Some(action) = action else { return; };
                         if !view.current(window, cx) { return; }
                         if matches!(action, MarkdownInsertion::LinkNewNote) {
-                            view.open_link_new_note_form(source, selection, window, cx);
+                            view.open_child_form(child_form::ChildKind::LinkNew, source, selection, window, cx);
                             return;
                         }
                         if matches!(action, MarkdownInsertion::InsertLink) {
