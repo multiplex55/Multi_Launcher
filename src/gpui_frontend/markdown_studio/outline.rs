@@ -8,17 +8,18 @@ use gpui::WindowId;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::{ActiveTheme as _, button::Button, label::Label};
 use gpui_kit::*;
-use multi_launcher::{
-    markdown_studio::MarkdownDocumentError,
-    notes_markdown::{
-        MarkdownHeading, analyze_markdown,
-        section_move::{
-            PreparedSectionMove, SectionPlacement, prepare_section_move, section_move_available,
-        },
-    },
+use multi_launcher::notes_markdown::{
+    MarkdownHeading, analyze_markdown, section_move::SectionPlacement,
 };
 
-use crate::gpui_frontend::utility_mount::MountReceipt;
+use crate::gpui_frontend::{
+    outline_moves::{self, ReviewId, SiblingOrder},
+    utility_mount::MountReceipt,
+};
+
+pub(super) type MoveRequest = outline_moves::MoveRequest<Stamp>;
+pub(super) type Action = outline_moves::Action<Stamp>;
+pub(super) type Moves = outline_moves::Moves<Stamp>;
 
 #[derive(Clone)]
 pub(super) struct Stamp {
@@ -39,29 +40,12 @@ impl Stamp {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct MoveRequest {
-    pub(super) stamp: Stamp,
-    pub(super) selected: usize,
-    pub(super) destination: usize,
-    pub(super) placement: SectionPlacement,
-}
-
-impl MoveRequest {
-    fn matches(&self, other: &Self) -> bool {
-        self.stamp.matches(&other.stamp)
-            && self.selected == other.selected
-            && self.destination == other.destination
-            && self.placement == other.placement
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(other)
     }
 }
-
-#[derive(Clone)]
-pub(super) enum Action {
-    Prepare(MoveRequest),
-    Confirm(MoveRequest),
-    Cancel(MoveRequest),
-}
+impl Eq for Stamp {}
 
 #[derive(Clone)]
 pub(super) struct Drag {
@@ -100,38 +84,15 @@ fn request_at(
 
 pub(super) struct OutlineData {
     pub(super) headings: Vec<MarkdownHeading>,
-    parents: Vec<Option<usize>>,
-    ends: Vec<usize>,
+    siblings: SiblingOrder,
 }
 
 impl OutlineData {
     fn from_source(source: &str) -> Self {
         let analysis = analyze_markdown(source);
-        let headings = analysis.headings;
-        let ends = analysis
-            .sections
-            .iter()
-            .enumerate()
-            .map(|(index, section)| index + section.nested_heading_count + 1)
-            .collect::<Vec<_>>();
-
-        // `analyze_markdown` builds these visible sections with the canonical shared
-        // heading hierarchy. Its nested counts retain parent/end identity without
-        // exposing an egui-private helper across the frontend crate boundary.
-        let mut parents = vec![None; headings.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        for index in 0..headings.len() {
-            while stack.last().is_some_and(|parent| ends[*parent] <= index) {
-                stack.pop();
-            }
-            parents[index] = stack.last().copied();
-            stack.push(index);
-        }
-
         Self {
-            headings,
-            parents,
-            ends,
+            headings: analysis.headings,
+            siblings: SiblingOrder::new(&analysis.sections),
         }
     }
 
@@ -140,29 +101,7 @@ impl OutlineData {
         selected: Option<usize>,
         stamp: &Stamp,
     ) -> [Option<MoveRequest>; 2] {
-        let Some(selected) = selected.filter(|index| *index < self.headings.len()) else {
-            return [None, None];
-        };
-        let parent = self.parents[selected];
-        let before = (0..selected)
-            .rev()
-            .find(|index| self.parents[*index] == parent);
-        let next = self.ends[selected];
-        let after = (next < self.headings.len() && self.parents[next] == parent).then_some(next);
-        [
-            before.map(|destination| MoveRequest {
-                stamp: stamp.clone(),
-                selected,
-                destination,
-                placement: SectionPlacement::Before,
-            }),
-            after.map(|destination| MoveRequest {
-                stamp: stamp.clone(),
-                selected,
-                destination,
-                placement: SectionPlacement::After,
-            }),
-        ]
+        self.siblings.requests(selected, stamp)
     }
 }
 
@@ -198,181 +137,9 @@ impl IndexCache {
     }
 }
 
-struct Review {
-    request: MoveRequest,
-    prepared: PreparedSectionMove,
-}
-
-#[derive(Default)]
-pub(super) struct Moves {
-    review: Option<Review>,
-    message: Option<String>,
-    availability: Vec<(MoveRequest, bool)>,
-    reveal: Option<(Stamp, usize)>,
-    drag_hover: Option<MoveRequest>,
-}
-
-impl Moves {
-    pub(super) fn message(&self) -> Option<&str> {
-        self.message.as_deref()
-    }
-
-    pub(super) fn review(&self, stamp: &Stamp) -> Option<(&MoveRequest, &PreparedSectionMove)> {
-        self.review
-            .as_ref()
-            .filter(|review| review.request.stamp.matches(stamp))
-            .map(|review| (&review.request, &review.prepared))
-    }
-
-    pub(super) fn has_review(&self, stamp: &Stamp) -> bool {
-        self.review(stamp).is_some()
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.review = None;
-        self.message = None;
-        self.availability.clear();
-        self.reveal = None;
-        self.drag_hover = None;
-    }
-
-    pub(super) fn retire_stale(&mut self, stamp: &Stamp) {
-        if self
-            .reveal
-            .as_ref()
-            .is_some_and(|(owner, _)| !owner.matches(stamp))
-        {
-            self.reveal = None;
-        }
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| !review.request.stamp.matches(stamp))
-        {
-            self.review = None;
-        }
-        self.availability
-            .retain(|(request, _)| request.stamp.matches(stamp));
-        if self
-            .drag_hover
-            .as_ref()
-            .is_some_and(|request| !request.stamp.matches(stamp))
-        {
-            self.drag_hover = None;
-        }
-    }
-
-    pub(super) fn can_move(&mut self, request: &MoveRequest, source: &str) -> bool {
-        if let Some((_, available)) = self
-            .availability
-            .iter()
-            .find(|(cached, _)| cached.matches(request))
-        {
-            return *available;
-        }
-        let available = section_move_available(
-            source,
-            request.selected,
-            request.destination,
-            request.placement,
-        );
-        if self.availability.len() == 64 {
-            self.availability.remove(0);
-        }
-        self.availability.push((request.clone(), available));
-        available
-    }
-
-    pub(super) fn apply_action(
-        &mut self,
-        current: &Stamp,
-        source: &str,
-        action: Action,
-    ) -> Result<Option<PreparedSectionMove>, MarkdownDocumentError> {
-        self.retire_stale(current);
-        match action {
-            Action::Prepare(request) if request.stamp.matches(current) => {
-                self.message = None;
-                self.drag_hover = None;
-                let prepared = prepare_section_move(
-                    source,
-                    request.selected,
-                    request.destination,
-                    request.placement,
-                )
-                .map_err(MarkdownDocumentError::Edit)?;
-                if prepared.anchor_changes.is_empty() {
-                    Ok(Some(prepared))
-                } else {
-                    self.review = Some(Review { request, prepared });
-                    Ok(None)
-                }
-            }
-            Action::Confirm(request)
-                if self
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| review.request.matches(&request)) =>
-            {
-                Ok(self.review.take().map(|review| review.prepared))
-            }
-            Action::Cancel(request)
-                if self
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| review.request.matches(&request)) =>
-            {
-                self.clear();
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    pub(super) fn report_error(&mut self, error: impl std::fmt::Display) {
-        self.message = Some(error.to_string());
-    }
-
-    pub(super) fn set_drag_hover(&mut self, request: Option<MoveRequest>) -> bool {
-        let unchanged = match (&self.drag_hover, &request) {
-            (Some(current), Some(next)) => current.matches(next),
-            (None, None) => true,
-            _ => false,
-        };
-        if unchanged {
-            return false;
-        }
-        self.drag_hover = request;
-        true
-    }
-
-    pub(super) fn drag_hover(&self, stamp: &Stamp) -> Option<MoveRequest> {
-        self.drag_hover
-            .as_ref()
-            .filter(|request| request.stamp.matches(stamp))
-            .cloned()
-    }
-
-    pub(super) fn record_move(&mut self, stamp: Stamp, heading_start: usize) {
-        self.clear();
-        self.reveal = Some((stamp, heading_start));
-    }
-
-    pub(super) fn take_reveal(&mut self, stamp: &Stamp) -> Option<usize> {
-        let (owner, start) = self.reveal.as_ref()?;
-        if owner.matches(stamp) {
-            let start = *start;
-            self.reveal = None;
-            Some(start)
-        } else {
-            self.reveal = None;
-            None
-        }
-    }
-}
-
 pub(super) struct ReviewSummary {
     pub(super) request: MoveRequest,
+    pub(super) id: ReviewId,
     pub(super) anchor_changes: Vec<multi_launcher::notes_markdown::section_move::AnchorChange>,
 }
 
@@ -450,6 +217,7 @@ impl gpui::RenderOnce for View {
 
             if let Some(review) = self.review.as_ref() {
                 let request = review.request.clone();
+                let review_id = review.id;
                 let selected = self.data.headings.get(request.selected);
                 let destination = self.data.headings.get(request.destination);
                 let instruction = match (selected, destination) {
@@ -514,7 +282,7 @@ impl gpui::RenderOnce for View {
                                             let _ = studio.update(app, |studio, cx| {
                                                 studio.complete_outline_move(
                                                     window,
-                                                    Action::Confirm(request.clone()),
+                                                    Action::Confirm(request.clone(), review_id),
                                                     cx,
                                                 );
                                             });
@@ -529,7 +297,7 @@ impl gpui::RenderOnce for View {
                                             let _ = studio.update(app, |studio, cx| {
                                                 studio.complete_outline_move(
                                                     window,
-                                                    Action::Cancel(request.clone()),
+                                                    Action::Cancel(request.clone(), review_id),
                                                     cx,
                                                 );
                                             });
@@ -826,13 +594,13 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let (_, review) = moves.review(&stamp).expect("anchor changes need review");
+        let (_, id, review) = moves.review(&stamp).expect("anchor changes need review");
         assert!(!review.anchor_changes.is_empty());
         assert_eq!(document.source(), Some(source));
         assert!(!document.undo().unwrap());
         assert!(
             moves
-                .apply_action(&stamp, source, Action::Cancel(request))
+                .apply_action(&stamp, source, Action::Cancel(request, id))
                 .unwrap()
                 .is_none()
         );
@@ -854,8 +622,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let (_, id, _) = moves.review(&stamp).unwrap();
         let prepared = moves
-            .apply_action(&stamp, source, Action::Confirm(request))
+            .apply_action(&stamp, source, Action::Confirm(request, id))
             .unwrap()
             .expect("the exact reviewed move is confirmed");
         document.apply_prepared_edit(&prepared.edit).unwrap();
@@ -880,10 +649,11 @@ mod tests {
                 .is_none()
         );
 
+        let (_, id, _) = moves.review(&stamp).unwrap();
         let stale = test_stamp(2, stamp.revision.wrapping_add(1), Some("draft.md"));
         assert!(
             moves
-                .apply_action(&stale, source, Action::Confirm(request.clone()))
+                .apply_action(&stale, source, Action::Confirm(request.clone(), id))
                 .unwrap()
                 .is_none()
         );

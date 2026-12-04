@@ -34,6 +34,7 @@ mod zip_extractor;
 mod quick_notes;
 mod quick_notes_host;
 mod markdown_studio;
+mod outline_moves;
 mod diagram_studio;
 mod note_editor;
 mod note_editor_host;

@@ -429,8 +429,9 @@ impl Studio {
         let review = self
             .outline_moves
             .review(&stamp)
-            .map(|(request, prepared)| outline::ReviewSummary {
+            .map(|(request, id, prepared)| outline::ReviewSummary {
                 request: request.clone(),
+                id,
                 anchor_changes: prepared.anchor_changes.clone(),
             });
         let [up, down] = if owns_input && review.is_none() {
@@ -520,7 +521,7 @@ impl Studio {
         let Some(source) = self.document.as_ref().and_then(MarkdownDocument::source) else {
             return;
         };
-        let prepared = match self.outline_moves.apply_action(&stamp, source, action) {
+        let prepared = match self.outline_moves.apply_action(&stamp, source, action).map_err(MarkdownDocumentError::Edit) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => {
                 cx.notify();
