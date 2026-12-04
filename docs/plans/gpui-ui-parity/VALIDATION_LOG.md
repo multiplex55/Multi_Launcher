@@ -1721,3 +1721,7 @@ Locked fast-dev launcher built in 46.91s, SHA-256 `9D067B92141AE32FF3994E31F1F54
 ## P0.09 Quick Notes Browse Meta submenu
 
 Locked fast-dev launcher check passed in 8.08s and link in 43.98s, SHA-256 `10EFD7D825B5CE74E1112FE99ACD56FA3EB418576228B1204480E397D2740520`. In attached GPUI with the disposable Notes profile, Browse → Meta → Wrap links in note updated the selected closed note and refreshed its preview. File readback confirmed the bare URL became a Markdown link and the existing labeled link stayed unchanged. GPUI currently asks the user to close an already open Note Editor before wrapping from Browse. Egui also transforms and saves the live editor buffer. That path and popped-out replay remain open.
+
+### Browse Meta with an attached live Note Editor
+
+Locked fast-dev launcher check passed in 39.19s and link in 59.66s, SHA-256 `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099`. In the same disposable profile, a synthetic editor draft received a new URL without saving. Browse → Meta → Wrap links in note used the live buffer, saved the new Markdown link alongside the prior links, and left the same Note Editor open in Edit mode. File readback confirmed all three links. Editing in a separate native host while activating the action from Browse still requires cross-window admission and replay.

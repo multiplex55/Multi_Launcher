@@ -847,6 +847,13 @@ impl Owner {
         self.editors.values().any(|editor| editor.read(cx).blocks_close(cx))
     }
 
+    pub(super) fn live_editor_for_note(&self, note: &Note, cx: &App) -> Option<Entity<NoteEditor>> {
+        self.editor(&existing_identity(note)).filter(|editor| {
+            let editor = editor.read(cx);
+            editor.removal_target_slug() == Some(note.slug.as_str()) && editor.note.path == note.path
+        })
+    }
+
     pub(super) fn owned_removal_slugs(&self, cx: &App) -> Vec<String> {
         self.editors
             .values()
@@ -1924,6 +1931,31 @@ impl NoteEditor {
         }
         cx.notify();
     }
+    pub(super) fn wrap_links_from_quick_notes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending || self.decision.is_some() || !self.current(window, cx)
+            || self.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
+        {
+            return false;
+        }
+        let report = multi_launcher::notes_markdown::links::wrap_plain_urls(self.body.read(cx).value().as_str());
+        if report.wrapped == 0 {
+            self.message = Some("No unwrapped links found.".to_owned());
+            cx.notify();
+            return true;
+        }
+        self.body.update(cx, |body, cx| {
+            let end = body.value().len();
+            body.set_selected_range_with_direction(0..end, false, cx);
+            body.replace(report.content, window, cx);
+        });
+        self.save(AfterSave::Stay, window, cx);
+        true
+    }
+
     fn save(&mut self, after: AfterSave, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending || !self.current(window, cx) {
             return;

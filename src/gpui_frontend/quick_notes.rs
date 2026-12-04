@@ -1953,10 +1953,24 @@ impl QuickNotesView {
             BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::Remove => return,
         };
         let wrap_links = matches!(action, BrowseNoteAction::WrapLinks);
-        if wrap_links && root.read(cx).note_editors.owned_removal_slugs(cx).contains(&note.slug) {
-            self.message = Some("Close the Note Editor before wrapping links from Quick Notes.".into());
-            cx.notify();
-            return;
+        if wrap_links {
+            if let Some(editor) = root.read(cx).note_editors.live_editor_for_note(&note, cx) {
+                let owner = cx.weak_entity();
+                window.defer(cx, move |window, app| {
+                    if !editor.update(app, |editor, cx| editor.wrap_links_from_quick_notes(window, cx)) {
+                        let _ = owner.update(app, |view, cx| {
+                            view.message = Some("The Note Editor must be ready in this window to wrap its live draft.".into());
+                            cx.notify();
+                        });
+                    }
+                });
+                return;
+            }
+            if root.read(cx).note_editors.owned_removal_slugs(cx).contains(&note.slug) {
+                self.message = Some("Another Note Editor owns this slug.".into());
+                cx.notify();
+                return;
+            }
         }
         let reservations = root.read(cx).note_editors.save_reservation_registry();
         let notes_wake = self.notes_wake.clone();
