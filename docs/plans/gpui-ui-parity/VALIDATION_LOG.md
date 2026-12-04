@@ -1933,3 +1933,7 @@ The locked fast-dev library Nextest run `5fd84ef7-b7d8-4d07-bb8b-436ed6d8d04e` p
 ### Note Editor Export / Print preview
 
 The locked fast-dev launcher test run `d26a13a1-e0d0-4c46-990e-fa6a1bfd6262` passed the preview layout test. It verifies that a draft with no saved backing note contributes its heading and a local note image to a Letter scene, then rasterizes the scene at half scale. Both frontends now use the same Note-specific pagination helper. GPUI opens a retained native child from the Markdown action. Draft changes supersede pending previews, and page navigation reuses the prepared scene. Paired Windows operation, full layout controls and warning details, PDF and printer output, attached hosting, and presentation inheritance remain open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Export / Print layout controls
+
+The locked fast-dev Nextest run `00096c5c-01f9-45d0-b2f4-5dd72fc184d0` passed both targeted print tests. The new test verifies custom landscape dimensions, margins, body text size, title and header, and rejection of impossible margins. The side panel provides paper choices, orientation, margin presets, custom margins, body/code sizes and title/header/footer. Fit and explicit zoom reuse the current scene, and warnings can be expanded. Native control interaction and raster sharpness at high zoom remain unverified. PDF and printer output and presentation parity remain open.

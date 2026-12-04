@@ -1,6 +1,10 @@
 //! Retained preview of the current Note Editor draft on the shared print scene.
 
 use super::*;
+#[path = "note_editor_print_controls.rs"]
+mod controls;
+use controls::LayoutControls;
+use gpui_kit::component::input::NumberInput;
 use gpui_kit::{RenderImage, img};
 use multi_launcher::notes_markdown::{
     print_layout::{Orientation, PaginatedDocument, Paper, PrintSettings, raster::raster_page},
@@ -25,12 +29,17 @@ pub(super) struct PrintPreview {
     source: Arc<str>,
     assets: PathBuf,
     date: String,
-    settings: PrintSettings,
+    layout: LayoutControls,
+    settings: Option<PrintSettings>,
     request: Arc<AtomicU64>,
     page: Option<VisiblePage>,
     waiting: bool,
     error: Option<String>,
-    zoom: Option<f32>,
+    fit: bool,
+    zoom: Entity<InputState>,
+    zoom_percent: f32,
+    _zoom_subscription: Subscription,
+    warnings_expanded: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -48,17 +57,39 @@ impl PrintPreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let layout = LayoutControls::new(window, cx);
+        let zoom = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("100")
+                .min(20.)
+                .max(300.)
+                .step(5.)
+        });
+        let zoom_subscription = cx.subscribe(&zoom, |view, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Ok(value) = input.read(cx).value().trim().parse::<f32>()
+                && (20.0..=300.0).contains(&value)
+            {
+                view.zoom_percent = value;
+                cx.notify();
+            }
+        });
         let mut view = Self {
             owner,
             source: Arc::from(source.as_str()),
             assets: note::notes_dir().join("assets"),
             date: chrono::Local::now().format("%Y-%m-%d").to_string(),
-            settings: PrintSettings::default(),
+            layout,
+            settings: None,
             request: Arc::new(AtomicU64::new(0)),
             page: None,
             waiting: false,
             error: None,
-            zoom: None,
+            fit: true,
+            zoom,
+            zoom_percent: 100.,
+            _zoom_subscription: zoom_subscription,
+            warnings_expanded: false,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         };
@@ -76,7 +107,26 @@ impl PrintPreview {
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
         self.page = None;
+        self.settings = match self.layout.settings(cx) {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                self.request.fetch_add(1, Ordering::AcqRel);
+                self.waiting = false;
+                self.error = Some(error);
+                cx.notify();
+                None
+            }
+        };
         self.start_page(0, None, cx);
+    }
+
+    fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = self.layout.settings(cx);
+        if self.settings.as_ref() != settings.as_ref().ok() || settings.is_err() {
+            self.prepare(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn start_page(
@@ -85,10 +135,12 @@ impl PrintPreview {
         scene: Option<Arc<PaginatedDocument>>,
         cx: &mut Context<Self>,
     ) {
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
         let expected = self.request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let request = self.request.clone();
         let source = self.source.clone();
-        let settings = self.settings.clone();
         let assets = self.assets.clone();
         let date = self.date.clone();
         self.waiting = true;
@@ -104,6 +156,12 @@ impl PrintPreview {
             };
             let raster =
                 raster_page(&scene, page, 1.0, cancelled).map_err(|error| error.to_string())?;
+            let geometry = &scene
+                .pages
+                .get(page)
+                .ok_or("Print page is unavailable.")?
+                .geometry;
+            let (width, height) = (geometry.width, geometry.height);
             let rgba = image::RgbaImage::from_raw(raster.width, raster.height, raster.rgba)
                 .ok_or("Invalid print raster.")?;
             let pixels = screenshot_editor::bgra_for_render_image(&rgba)
@@ -112,8 +170,8 @@ impl PrintPreview {
                 scene,
                 page,
                 image: Arc::new(RenderImage::new(vec![image_025::Frame::new(pixels)])),
-                width: raster.width as f32,
-                height: raster.height as f32,
+                width,
+                height,
             })
         });
         cx.spawn(async move |preview, cx| {
@@ -158,30 +216,118 @@ impl PrintPreview {
 impl Render for PrintPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
+        let settings_width = ((f32::from(viewport.width) - 16.0) / 2.0).clamp(210.0, 310.0);
         let previous = self.page.as_ref().is_some_and(|page| page.page > 0);
         let next = self
             .page
             .as_ref()
             .is_some_and(|page| page.page + 1 < page.scene.pages.len());
-        let summary = self.page.as_ref().map(|page| {
-            format!(
-                "Page {} of {} · {} warnings",
-                page.page + 1,
-                page.scene.pages.len(),
-                page.scene.warnings.len(),
-            )
-        });
+        let summary = self.page.as_ref().map_or_else(
+            || "Page preview".to_owned(),
+            |page| format!("Page {} of {}", page.page + 1, page.scene.pages.len()),
+        );
         let rendered = self.page.as_ref().map(|page| {
-            let scale = self.zoom.unwrap_or_else(|| {
-                ((f32::from(viewport.width) - 24.0) / page.width)
-                    .min((f32::from(viewport.height) - 136.0) / page.height)
-                    .clamp(0.05, 1.0)
-            });
+            let scale = if self.fit {
+                let width = (f32::from(viewport.width) - settings_width - 48.0).max(120.0);
+                let height = (f32::from(viewport.height) - 136.0).max(120.0);
+                let fit = (width / page.width)
+                    .min(height / page.height)
+                    .clamp(f32::MIN_POSITIVE, 2.0);
+                ((fit * 128.0).floor() / 128.0).max(fit.min(1.0 / 128.0))
+            } else {
+                self.zoom_percent / 100.0
+            };
             img(page.image.clone())
                 .w(px(page.width * scale))
                 .h(px(page.height * scale))
                 .flex_shrink_0()
         });
+        let warnings = self
+            .page
+            .as_ref()
+            .filter(|page| !page.scene.warnings.is_empty())
+            .map(|page| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Button::new("print-warning-toggle")
+                            .small()
+                            .label(format!("Warnings ({})", page.scene.warnings.len()))
+                            .selected(self.warnings_expanded)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.warnings_expanded = !view.warnings_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.warnings_expanded, |panel| {
+                        panel.child(
+                            div()
+                                .id("print-warnings")
+                                .max_h(px(98.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .children(
+                                    page.scene
+                                        .warnings
+                                        .iter()
+                                        .map(|warning| Label::new(warning.message.clone())),
+                                ),
+                        )
+                    })
+            });
+        let fit_owner = cx.weak_entity();
+        let page_controls = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("note-print-previous")
+                    .label("Previous")
+                    .disabled(self.waiting || !previous)
+                    .on_click(cx.listener(|view, _, _, cx| view.move_page(-1, cx))),
+            )
+            .child(Label::new(summary))
+            .child(
+                Button::new("note-print-next")
+                    .label("Next")
+                    .disabled(self.waiting || !next)
+                    .on_click(cx.listener(|view, _, _, cx| view.move_page(1, cx))),
+            )
+            .child(
+                Checkbox::new("note-print-fit")
+                    .checked(self.fit)
+                    .accessibility_label("Fit page")
+                    .on_change(move |state, _, _, app| {
+                        let _ = fit_owner.update(app, |view, cx| {
+                            view.fit = state == CheckboxState::Checked;
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                CheckboxIndicator::new()
+                                    .checked(self.fit)
+                                    .size(px(16.))
+                                    .border_1()
+                                    .child(if self.fit { "✓" } else { "" }),
+                            )
+                            .child(Label::new("Fit page")),
+                    ),
+            )
+            .child(
+                NumberInput::new(&self.zoom)
+                    .accessibility_label("Zoom percent")
+                    .disabled(self.fit)
+                    .w(px(76.)),
+            )
+            .child(Label::new("%"));
         div()
             .id("note-print-preview")
             .track_focus(&self.focus)
@@ -196,100 +342,42 @@ impl Render for PrintPreview {
                 }),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(Label::new("Paper"))
-                    .child(
-                        Button::new("note-print-paper")
-                            .label(if self.settings.paper == Paper::Letter {
-                                "Letter"
-                            } else {
-                                "A4"
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.settings.paper = if view.settings.paper == Paper::Letter {
-                                    Paper::A4
-                                } else {
-                                    Paper::Letter
-                                };
-                                view.prepare(cx);
-                            })),
-                    )
-                    .child(Label::new("Orientation"))
-                    .child(
-                        Button::new("note-print-orientation")
-                            .label(if self.settings.orientation == Orientation::Portrait {
-                                "Portrait"
-                            } else {
-                                "Landscape"
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.settings.orientation =
-                                    if view.settings.orientation == Orientation::Portrait {
-                                        Orientation::Landscape
-                                    } else {
-                                        Orientation::Portrait
-                                    };
-                                view.prepare(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("note-print-close")
-                            .label("Close")
-                            .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
-                    ),
+                Button::new("note-print-close")
+                    .label("Close")
+                    .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
             .child(
                 div()
                     .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("note-print-previous")
-                            .label("Previous")
-                            .disabled(self.waiting || !previous)
-                            .on_click(cx.listener(|view, _, _, cx| view.move_page(-1, cx))),
-                    )
-                    .child(
-                        Button::new("note-print-next")
-                            .label("Next")
-                            .disabled(self.waiting || !next)
-                            .on_click(cx.listener(|view, _, _, cx| view.move_page(1, cx))),
-                    )
-                    .child(
-                        Button::new("note-print-fit")
-                            .label("Fit")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.zoom = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("note-print-actual-size")
-                            .label("100%")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.zoom = Some(1.0);
-                                cx.notify();
-                            })),
-                    )
-                    .children(summary.map(Label::new)),
-            )
-            .children(self.waiting.then(|| Label::new("Preparing preview…")))
-            .children(self.error.clone().map(Label::new))
-            .child(
-                div()
-                    .id("note-print-scroll")
-                    .min_h(px(0.))
                     .flex_1()
-                    .overflow_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(rendered),
+                    .min_h(px(0.))
+                    .gap_3()
+                    .child(self.layout.render(settings_width, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .min_w(px(0.))
+                            .gap_2()
+                            .child(page_controls)
+                            .children(warnings)
+                            .children(self.waiting.then(|| Label::new("Preparing preview…")))
+                            .children(self.error.clone().map(Label::new))
+                            .child(
+                                div()
+                                    .id("note-print-scroll")
+                                    .min_h(px(0.))
+                                    .flex_1()
+                                    .overflow_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .children(rendered),
+                            ),
+                    ),
             )
     }
 }
-
 impl NoteEditor {
     pub(super) fn open_print_preview(
         &mut self,
