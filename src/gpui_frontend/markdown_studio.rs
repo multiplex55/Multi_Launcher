@@ -13,6 +13,7 @@ use multi_launcher::markdown_studio::{
     MarkdownTransitionOutcome, StudioLocalAssets,
 };
 
+mod authoring;
 mod floating;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
@@ -46,6 +47,32 @@ enum FileOutcome {
     SaveAsRequired,
 }
 
+#[derive(Clone, Copy)]
+enum AuthoringMenuKind {
+    Format,
+    Insert,
+    Table,
+}
+
+#[derive(Clone)]
+struct AuthoringSnapshot {
+    host: WindowId,
+    mount: utility_mount::MountReceipt,
+    document_epoch: u64,
+    revision: u64,
+    path: Option<PathBuf>,
+    source: String,
+    selection: std::ops::Range<usize>,
+    reversed: bool,
+}
+
+struct AuthoringMenu {
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    mount: utility_mount::MountReceipt,
+    _dismiss: Subscription,
+}
+
 pub(super) struct Studio {
     pub(super) root: WeakEntity<RootWindow>,
     host: AnyWindowHandle,
@@ -54,6 +81,7 @@ pub(super) struct Studio {
     mount_owner: utility_mount::MountOwner,
     pub(super) mount: utility_mount::MountReceipt,
     document: Option<MarkdownDocument>,
+    document_epoch: u64,
     source: Entity<TextareaState>,
     preview: Entity<TextViewState>,
     preview_images: Arc<std::collections::HashMap<String, Arc<gpui_kit::RenderImage>>>,
@@ -62,6 +90,9 @@ pub(super) struct Studio {
     print_preview: Option<PreviewHost>,
     print_revision: Arc<AtomicU64>,
     source_subscription: Subscription,
+    _source_observer: Subscription,
+    authoring_menu: Option<AuthoringMenu>,
+    table_context_cache: Option<(u64, u64, authoring::TableIndex)>,
     mode: ViewMode,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -86,6 +117,7 @@ impl Studio {
         let mount = mount_owner.attach();
         let source = cx.new(|cx| TextareaState::new(window, cx));
         let source_subscription = Self::observe_source(&source, cx);
+        let source_observer = Self::observe_source_state(&source, cx);
         Self {
             root,
             host: window.window_handle(),
@@ -94,8 +126,12 @@ impl Studio {
             mount_owner,
             mount,
             document: Some(MarkdownDocument::new()),
+            document_epoch: 1,
             source,
             source_subscription,
+            _source_observer: source_observer,
+            authoring_menu: None,
+            table_context_cache: None,
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
             preview_images: Arc::default(),
             preview_image_revision: Arc::new(AtomicU64::new(0)),
@@ -125,6 +161,13 @@ impl Studio {
         })
     }
 
+    fn observe_source_state(
+        source: &Entity<TextareaState>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.observe(source, |_, _, cx| cx.notify())
+    }
+
     fn sync_source(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(document) = &mut self.document else {
             return false;
@@ -147,6 +190,355 @@ impl Studio {
                 self.message = Some(error.to_string());
                 cx.notify();
                 false
+            }
+        }
+    }
+
+    fn capture_authoring_snapshot(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AuthoringSnapshot> {
+        if !self.open
+            || self.mode == ViewMode::Preview
+            || self.busy()
+            || self.pending()
+            || !self.input_owner_current(window, cx)
+        {
+            return None;
+        }
+        let document = self.document.as_ref()?;
+        let input = self.source.read(cx);
+        let source = input.value().to_string();
+        let selection = input.selected_range();
+        if document.source()? != source.as_str()
+            || input.has_active_composition()
+            || selection.start > selection.end
+            || selection.end > source.len()
+            || !source.is_char_boundary(selection.start)
+            || !source.is_char_boundary(selection.end)
+        {
+            return None;
+        }
+        Some(AuthoringSnapshot {
+            host: self.host.window_id(),
+            mount: self.mount.clone(),
+            document_epoch: self.document_epoch,
+            revision: document.revision()?,
+            path: document.path().map(std::path::Path::to_owned),
+            source,
+            selection,
+            reversed: input.is_selection_reversed(),
+        })
+    }
+
+    fn authoring_snapshot_current(
+        &self,
+        snapshot: &AuthoringSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open
+            || self.mode == ViewMode::Preview
+            || self.busy()
+            || self.pending()
+            || self.rehosting
+            || snapshot.host != self.host.window_id()
+            || snapshot.host != window.window_handle().window_id()
+            || snapshot.document_epoch != self.document_epoch
+            || !snapshot.mount.matches(&self.mount)
+            || !snapshot.mount.is_current()
+            || !self.input_owner_current(window, cx)
+        {
+            return false;
+        }
+        let Some(document) = self.document.as_ref() else {
+            return false;
+        };
+        if document.revision() != Some(snapshot.revision)
+            || document.path() != snapshot.path.as_deref()
+            || document.source() != Some(snapshot.source.as_str())
+        {
+            return false;
+        }
+        let input = self.source.read(cx);
+        input.value().as_str() == snapshot.source.as_str()
+            && input.selected_range() == snapshot.selection
+            && input.is_selection_reversed() == snapshot.reversed
+            && !input.has_active_composition()
+    }
+
+    fn current_authoring_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, std::ops::Range<usize>)> {
+        if !self.open
+            || self.mode == ViewMode::Preview
+            || self.busy()
+            || self.pending()
+            || !self.input_owner_current(window, cx)
+        {
+            return None;
+        }
+        let document = self.document.as_ref()?;
+        let source = document.source()?;
+        let revision = document.revision()?;
+        let input = self.source.read(cx);
+        let value = input.value();
+        let selection = input.selected_range();
+        if value.as_str() != source
+            || input.has_active_composition()
+            || selection.start > selection.end
+            || selection.end > source.len()
+            || !source.is_char_boundary(selection.start)
+            || !source.is_char_boundary(selection.end)
+        {
+            return None;
+        }
+        Some((revision, selection))
+    }
+
+    fn current_table_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<authoring::TableContext> {
+        let (revision, selection) = self.current_authoring_selection(window, cx)?;
+        let document = self.document.as_ref()?;
+        let source = document.source()?;
+        let epoch = self.document_epoch;
+        if self
+            .table_context_cache
+            .as_ref()
+            .is_none_or(|(cached_epoch, cached_revision, _)| {
+                *cached_epoch != epoch || *cached_revision != revision
+            })
+        {
+            let tables = authoring::table_index(source);
+            self.table_context_cache = Some((epoch, revision, tables));
+        }
+        self.table_context_cache
+            .as_ref()
+            .filter(|(cached_epoch, cached_revision, _)| {
+                *cached_epoch == epoch && *cached_revision == revision
+            })
+            .and_then(|(_, _, tables)| authoring::table_context_at(tables, selection.start))
+    }
+
+    fn open_authoring_menu(
+        &mut self,
+        kind: AuthoringMenuKind,
+        position: Point<Pixels>,
+        snapshot: AuthoringSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.authoring_menu.is_some() || !self.authoring_snapshot_current(&snapshot, window, cx)
+        {
+            return;
+        }
+        let table_context = match kind {
+            AuthoringMenuKind::Table => {
+                let Some(context) =
+                    authoring::TableContext::at_selection(&snapshot.source, &snapshot.selection)
+                else {
+                    return;
+                };
+                Some(context)
+            }
+            _ => None,
+        };
+        let action = Rc::new(Cell::new(None));
+        let picked = action.clone();
+        let return_focus = self.source.focus_handle(cx);
+        let action_context = return_focus.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let item = |label: &'static str, value: authoring::Action| {
+                let picked = picked.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, _| picked.set(Some(value)))
+            };
+            let menu = menu.action_context(action_context);
+            match kind {
+                AuthoringMenuKind::Format => menu
+                    .item(item("Bold", authoring::Action::Bold))
+                    .item(item("Italic", authoring::Action::Italic))
+                    .item(item("Strike", authoring::Action::Strike))
+                    .item(item("Inline code", authoring::Action::InlineCode))
+                    .item(item("Link…", authoring::Action::Link))
+                    .item(item("Image…", authoring::Action::Image)),
+                AuthoringMenuKind::Insert => menu
+                    .item(item("Heading 1", authoring::Action::Heading(1)))
+                    .item(item("Heading 2", authoring::Action::Heading(2)))
+                    .item(item("Heading 3", authoring::Action::Heading(3)))
+                    .item(item("Quote", authoring::Action::Quote))
+                    .item(item("Bullet", authoring::Action::Bullet))
+                    .item(item("Task", authoring::Action::Task))
+                    .item(item("Code fence", authoring::Action::CodeFence))
+                    .item(item("Wiki link", authoring::Action::WikiLink))
+                    .item(item("2-column table", authoring::Action::TwoColumnTable)),
+                AuthoringMenuKind::Table => {
+                    let Some(context) = table_context else {
+                        return menu;
+                    };
+                    let mut menu = menu;
+                    if context.has_insert_row() {
+                        menu = menu.item(item(
+                            "Insert row below",
+                            authoring::Action::Table(authoring::TableAction::InsertRowBelow),
+                        ));
+                    }
+                    if context.has_insert_column() {
+                        menu = menu.item(item(
+                            "Insert column",
+                            authoring::Action::Table(authoring::TableAction::InsertColumn),
+                        ));
+                    }
+                    if context.has_remove_row() {
+                        menu = menu.item(item(
+                            "Remove last row",
+                            authoring::Action::Table(authoring::TableAction::RemoveLastRow),
+                        ));
+                    }
+                    if context.has_remove_column() {
+                        menu = menu.item(item(
+                            "Remove last column",
+                            authoring::Action::Table(authoring::TableAction::RemoveLastColumn),
+                        ));
+                    }
+                    if context.has_first_cell() {
+                        menu = menu.item(item(
+                            "Set first cell",
+                            authoring::Action::Table(authoring::TableAction::SetFirstCell),
+                        ));
+                    }
+                    menu
+                }
+            }
+        });
+        let popup_focus = menu.focus_handle(cx);
+        let owner = cx.weak_entity();
+        let menu_mount = snapshot.mount.clone();
+        let dismissed_action = action.clone();
+        let dismissed_snapshot = snapshot.clone();
+        let dismissed_focus = return_focus.clone();
+        let dismiss = window.subscribe(
+            &menu,
+            cx,
+            move |dismissed, _: &DismissEvent, window, app| {
+                let _ = owner.update(app, |studio, cx| {
+                    if !studio.authoring_menu.as_ref().is_some_and(|open| {
+                        open.menu == dismissed && open.mount.matches(&menu_mount)
+                    }) {
+                        return;
+                    }
+                    studio.authoring_menu = None;
+                    cx.notify();
+                    let owner = cx.weak_entity();
+                    let action = dismissed_action.clone();
+                    let snapshot = dismissed_snapshot.clone();
+                    let return_focus = dismissed_focus.clone();
+                    let popup_focus = popup_focus.clone();
+                    let mount = menu_mount.clone();
+                    window.defer(cx, move |window, app| {
+                        let _ = owner.update(app, |studio, cx| {
+                            if !mount.matches(&studio.mount)
+                                || !mount.is_current()
+                                || !window.is_window_active()
+                                || window.focused(cx).is_some_and(|focus| {
+                                    focus != return_focus && !popup_focus.contains(&focus, window)
+                                })
+                                || !studio.authoring_snapshot_current(&snapshot, window, cx)
+                            {
+                                return;
+                            }
+                            return_focus.focus(window, cx);
+                            let Some(action) = action.take() else {
+                                return;
+                            };
+                            studio.apply_authoring_action(&snapshot, action, window, cx);
+                        });
+                    });
+                });
+            },
+        );
+        self.authoring_menu = Some(AuthoringMenu {
+            position,
+            menu,
+            mount: snapshot.mount,
+            _dismiss: dismiss,
+        });
+        if let Some(open) = self.authoring_menu.as_ref() {
+            open.menu.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_authoring_menu(&mut self) -> Option<AnyElement> {
+        let open = self.authoring_menu.as_ref()?;
+        if !self.open
+            || self.busy()
+            || self.pending()
+            || !open.mount.matches(&self.mount)
+            || !open.mount.is_current()
+        {
+            self.authoring_menu = None;
+            return None;
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position(open.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .anchor(Anchor::TopLeft)
+                    .child(open.menu.clone()),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+            .into_any_element(),
+        )
+    }
+
+    fn apply_authoring_action(
+        &mut self,
+        snapshot: &AuthoringSnapshot,
+        action: authoring::Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.authoring_snapshot_current(snapshot, window, cx) {
+            return;
+        }
+        let edit = match authoring::prepare(&snapshot.source, snapshot.selection.clone(), action) {
+            Ok(edit) => edit,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let applied = match self.document.as_mut() {
+            Some(document) => document.apply_prepared_edit(&edit),
+            None => return,
+        };
+        match applied {
+            Ok(applied) => {
+                self.source.update(cx, |input, cx| {
+                    input.set_value(applied.source.clone(), window, cx);
+                    input.set_selected_range_with_direction(
+                        applied.selection,
+                        snapshot.reversed,
+                        cx,
+                    );
+                });
+                self.message = None;
+                self.refresh_preview(cx);
+                self.refresh_print_draft(cx);
+                self.source.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.message = Some(error.to_string());
+                cx.notify();
             }
         }
     }
@@ -278,9 +670,12 @@ impl Studio {
             input.set_selected_range_with_direction(selection, reversed, cx);
         });
         self.source_subscription = Self::observe_source(&self.source, cx);
+        self._source_observer = Self::observe_source_state(&self.source, cx);
         self.host = host;
         self.native = native;
         self.mount = self.mount_owner.attach();
+        self.authoring_menu = None;
+        self.table_context_cache = None;
         self.invalidate_print_parent(cx);
     }
 
@@ -505,6 +900,7 @@ impl Studio {
         };
         match document.request_new() {
             Ok(MarkdownTransitionOutcome::Applied) => {
+                self.document_epoch = self.document_epoch.wrapping_add(1).max(1);
                 self.close_print_preview(cx);
                 self.install_source(false, window, cx);
             }
@@ -613,6 +1009,7 @@ impl Studio {
                     studio.document = Some(document);
                     match result {
                         Ok(FileOutcome::Changed) => {
+                            studio.document_epoch = studio.document_epoch.wrapping_add(1).max(1);
                             studio.close_print_preview(cx);
                             if studio
                                 .document
@@ -756,11 +1153,29 @@ impl Render for Studio {
         let pending = self.pending();
         let busy = self.busy();
         let locked = pending || busy;
-        let document = self.document.as_ref();
-        let path = document
+        let path = self
+            .document
+            .as_ref()
             .and_then(MarkdownDocument::path)
             .map(|path| path.display().to_string());
-        let dirty = document.is_some_and(MarkdownDocument::is_dirty);
+        let dirty = self
+            .document
+            .as_ref()
+            .is_some_and(MarkdownDocument::is_dirty);
+        let can_undo = self
+            .document
+            .as_ref()
+            .is_some_and(MarkdownDocument::can_undo);
+        let can_redo = self
+            .document
+            .as_ref()
+            .is_some_and(MarkdownDocument::can_redo);
+        let authoring_available = self.current_authoring_selection(window, cx).is_some();
+        let table_context = if self.mode == ViewMode::Preview {
+            None
+        } else {
+            self.current_table_context(window, cx)
+        };
         let toolbar = div()
             .flex()
             .flex_wrap()
@@ -808,7 +1223,7 @@ impl Render for Studio {
                         studio.request_rehost(!studio.popout, window, cx)
                     })),
             );
-        let modes = div()
+        let mut modes = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -838,7 +1253,7 @@ impl Render for Studio {
             .child(
                 Button::new("studio-undo")
                     .label("Undo")
-                    .disabled(locked || !document.is_some_and(MarkdownDocument::can_undo))
+                    .disabled(locked || !can_undo)
                     .on_click(
                         cx.listener(|studio, _, window, cx| studio.edit_history(false, window, cx)),
                     ),
@@ -846,11 +1261,144 @@ impl Render for Studio {
             .child(
                 Button::new("studio-redo")
                     .label("Redo")
-                    .disabled(locked || !document.is_some_and(MarkdownDocument::can_redo))
+                    .disabled(locked || !can_redo)
                     .on_click(
                         cx.listener(|studio, _, window, cx| studio.edit_history(true, window, cx)),
                     ),
             );
+        let mut authoring_controls = Vec::new();
+        if self.mode != ViewMode::Preview {
+            let format_position = Rc::new(Cell::new(None));
+            let format_measure = format_position.clone();
+            let format_click_position = format_position.clone();
+            authoring_controls.push(
+                div()
+                    .relative()
+                    .child(
+                        Button::new("studio-format")
+                            .label("Format")
+                            .disabled(locked || !authoring_available)
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                if let Some(position) = format_click_position.get() {
+                                    if let Some(snapshot) =
+                                        studio.capture_authoring_snapshot(window, cx)
+                                    {
+                                        studio.open_authoring_menu(
+                                            AuthoringMenuKind::Format,
+                                            position,
+                                            snapshot,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                format_measure
+                                    .set(Some(bounds.origin + point(px(0.), bounds.size.height)));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h_full(),
+                    )
+                    .into_any_element(),
+            );
+
+            let insert_position = Rc::new(Cell::new(None));
+            let insert_measure = insert_position.clone();
+            let insert_click_position = insert_position.clone();
+            authoring_controls.push(
+                div()
+                    .relative()
+                    .child(
+                        Button::new("studio-insert")
+                            .label("Insert")
+                            .disabled(locked || !authoring_available)
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                if let Some(position) = insert_click_position.get() {
+                                    if let Some(snapshot) =
+                                        studio.capture_authoring_snapshot(window, cx)
+                                    {
+                                        studio.open_authoring_menu(
+                                            AuthoringMenuKind::Insert,
+                                            position,
+                                            snapshot,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                insert_measure
+                                    .set(Some(bounds.origin + point(px(0.), bounds.size.height)));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h_full(),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if table_context.is_some() {
+            let table_position = Rc::new(Cell::new(None));
+            let table_measure = table_position.clone();
+            let table_click_position = table_position.clone();
+            authoring_controls.push(
+                div()
+                    .relative()
+                    .child(
+                        Button::new("studio-table")
+                            .label("Table")
+                            .disabled(locked || !authoring_available)
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                if let Some(position) = table_click_position.get() {
+                                    if let Some(snapshot) =
+                                        studio.capture_authoring_snapshot(window, cx)
+                                    {
+                                        studio.open_authoring_menu(
+                                            AuthoringMenuKind::Table,
+                                            position,
+                                            snapshot,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                table_measure
+                                    .set(Some(bounds.origin + point(px(0.), bounds.size.height)));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h_full(),
+                    )
+                    .into_any_element(),
+            );
+        }
+        modes = modes.children(authoring_controls);
         let available = if self.popout {
             f32::from(window.viewport_size().width)
         } else {
@@ -923,6 +1471,7 @@ impl Render for Studio {
                         ),
                 )
             });
+        let authoring_menu = self.render_authoring_menu();
         div()
             .size_full()
             .flex()
@@ -1013,6 +1562,7 @@ impl Render for Studio {
                 )
             })
             .child(panes)
+            .children(authoring_menu)
     }
 }
 
