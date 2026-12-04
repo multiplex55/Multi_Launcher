@@ -1745,3 +1745,7 @@ The same dark 1516 × 937 disposable fixture showed two tags, one backlink and t
 ## P0.09 Quick Notes Browse header parity
 
 Matched the egui title-over-metadata header and independent preview. Replaced the two button-style row controls with one focusable header, retaining Open and Edit in the menu. The final locked fast-dev single-job build passed in 1m 34s, SHA-256 `2203E2248A9ED056E73D78E966B9B47BD8EBEE55D96484EB87EBED496BB2CFE9`. In the attached dark disposable profile, Tab from Search focused the first visible note, Shift+F10 anchored the context menu there, Escape restored the same focus, and Enter opened the exact note. The preceding build verified clicking the metadata could focus the header without opening it. Full row spacing, toolbar, remaining menu actions and popped-out replay remain open.
+
+## P0.09 Quick Notes Browse toolbar structure
+
+The locked single-job fast-dev build passed in 59.94s, SHA-256 `C1A48E08178913980F19DE303B13E917C8FE7E63FCD4A2D5C0F89793A887B599`. Attached Windows replay showed Add Note, Close and Pop Out grouped before a full-width Search field, with a separate title close affordance. Toolbar Close and title × both dismissed Browse and restored Launcher Search focus. The Unused Assets and Templates child routes, exact wrapping with those controls present and native-window toolbar replay remain open.

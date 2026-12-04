@@ -1460,7 +1460,10 @@ impl QuickNotesView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         Button::new("quick-notes-window-close")
-            .label("Close")
+            .label("×")
+            .accessibility_label("Close Quick Notes")
+            .tooltip("Close")
+            .small()
             .track_focus(&self.title_close_focus)
             .tab_index(0)
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -2778,19 +2781,28 @@ impl Render for QuickNotesView {
             let version = self.version;
             panel = panel
                 .child(
-                    div().flex().flex_shrink_0().child(
-                        Button::new("quick-notes-add")
-                            .label("Add Note")
-                            .small()
-                            .disabled(!controls_enabled)
-                            .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
-                    ),
+                    div().flex().flex_wrap().flex_shrink_0().gap_1()
+                        .child(
+                            Button::new("quick-notes-add")
+                                .label("Add Note")
+                                .primary()
+                                .small()
+                                .disabled(!controls_enabled)
+                                .on_click(cx.listener(|view, _, window, cx| view.begin_edit(None, window, cx))),
+                        )
+                        .child(
+                            Button::new("quick-notes-close")
+                                .label("Close")
+                                .small()
+                                .disabled(!controls_enabled)
+                                .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
+                        )
+                        .child(presentation_action),
                 )
-                .child(div().flex().flex_shrink_0().child(presentation_action))
                 .child(
-                    div().flex().flex_shrink_0().items_center().gap_2()
+                    div().flex().flex_col().flex_shrink_0().gap_1()
                         .child(Label::new("Search"))
-                        .child(Input::new(&filter).flex_1().aria_label("Filter notes"))
+                        .child(Input::new(&filter).w_full().aria_label("Search notes"))
                         .capture_key_down(move |event: &KeyDownEvent, window, app| {
                             if !event.is_held && event.keystroke.key == "tab"
                                 && event.keystroke.modifiers == Modifiers::default()
