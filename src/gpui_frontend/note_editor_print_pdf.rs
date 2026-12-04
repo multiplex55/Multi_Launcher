@@ -28,8 +28,12 @@ struct ReviewedOutput {
 }
 
 impl Output {
+    pub(super) fn reviewing(&self) -> bool {
+        matches!(self.phase, Phase::Replace(_))
+    }
+
     pub(super) fn cancel_review(&mut self) -> bool {
-        if !matches!(self.phase, Phase::Replace(_)) {
+        if !self.reviewing() {
             return false;
         }
         self.phase = Phase::Idle;
@@ -138,6 +142,7 @@ impl PrintPreview {
                         let target = ReviewedOutput { ticket, review };
                         if target.review.kind() == PdfTargetKind::Replace {
                             view.pdf.phase = Phase::Replace(Box::new(target));
+                            view.review_focus_pending = true;
                         } else {
                             view.publish_pdf(target, cx);
                         }
@@ -160,14 +165,19 @@ impl PrintPreview {
         if !window.is_window_active() || window.has_active_dialog(cx) {
             return;
         }
+        let Phase::Replace(reviewed) = &self.pdf.phase else {
+            return;
+        };
+        if checked_native_window(window).ok().flatten() != Some(reviewed.ticket.native)
+            || current_foreground_identity() != Some(reviewed.ticket.native.identity)
+        {
+            return;
+        }
         let Phase::Replace(reviewed) = std::mem::take(&mut self.pdf.phase) else {
             return;
         };
-        if checked_native_window(window).ok().flatten() == Some(reviewed.ticket.native)
-            && current_foreground_identity() == Some(reviewed.ticket.native.identity)
-        {
-            self.publish_pdf(*reviewed, cx);
-        }
+        self.focus.focus(window, cx);
+        self.publish_pdf(*reviewed, cx);
         cx.notify();
     }
 
@@ -261,9 +271,12 @@ impl PrintPreview {
                             .child(
                                 Button::new("note-print-cancel-pdf-replace")
                                     .label("Cancel")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.pdf.phase = Phase::Idle;
-                                        cx.notify();
+                                    .track_focus(&self.review_cancel_focus)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if view.pdf.cancel_review() {
+                                            view.focus.focus(window, cx);
+                                            cx.notify();
+                                        }
                                     })),
                             ),
                     )

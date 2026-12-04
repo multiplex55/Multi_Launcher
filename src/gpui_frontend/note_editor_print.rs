@@ -76,6 +76,8 @@ pub(super) struct PrintPreview {
     #[cfg(windows)]
     printer: printer_output::Output,
     focus: FocusHandle,
+    review_cancel_focus: FocusHandle,
+    review_focus_pending: bool,
     scroll: ScrollHandle,
 }
 
@@ -185,6 +187,8 @@ impl PrintPreview {
             #[cfg(windows)]
             printer: printer_output::Output::default(),
             focus: cx.focus_handle(),
+            review_cancel_focus: cx.focus_handle(),
+            review_focus_pending: false,
             scroll: ScrollHandle::new(),
         };
         view.focus.focus(window, cx);
@@ -328,6 +332,7 @@ impl PrintPreview {
         #[cfg(windows)]
         let cancelled = self.printer.cancel_review() || cancelled;
         if cancelled {
+            self.focus.focus(window, cx);
             cx.notify();
         } else {
             self.close(window, cx);
@@ -340,6 +345,15 @@ impl Render for PrintPreview {
         self.pdf.retire_stale_review();
         #[cfg(windows)]
         self.printer.retire_stale_review();
+        let reviewing = self.pdf.reviewing();
+        #[cfg(windows)]
+        let reviewing = self.printer.reviewing() || reviewing;
+        if !reviewing {
+            self.review_focus_pending = false;
+        } else if self.review_focus_pending && window.is_window_active() {
+            self.review_focus_pending = false;
+            self.review_cancel_focus.focus(window, cx);
+        }
         #[cfg(windows)]
         let printer = Some(self.render_printer_controls(cx));
         #[cfg(not(windows))]

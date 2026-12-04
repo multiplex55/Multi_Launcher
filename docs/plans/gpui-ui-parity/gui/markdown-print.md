@@ -22,6 +22,6 @@ Use the same Windows candidate with explicit egui and GPUI startup selections. U
 
 ### Source review before native replay
 
-The printer chooser now enters its Windows modal loop from a foreground task before borrowing the GPUI app. Verify owner lifetime, foreground admission and app responsiveness while the modal runs. Preview Close now defers owner retirement until the entity update returns. Escape cancels a pending review while retaining the preview. Initial focus on Cancel and delivery of accepted jobs and spool abort failures after preview retirement remain open.
+The printer chooser now enters its Windows modal loop from a foreground task before borrowing the GPUI app. Verify owner lifetime, foreground admission and app responsiveness while the modal runs. Preview Close now defers owner retirement until the entity update returns. Escape cancels a pending review while retaining the preview. Print and PDF replacement reviews initially focus Cancel. If a print preview has retired, the launcher receives accepted print jobs and meaningful spool failures. Native focus and notification replay remain open.
 
 For attached hosting, preserve the one preview entity under its Note Editor. Bind input controls to the destination window during a checked transition and keep the old host if the destination cannot accept the preview. Every host change invalidates pending output, including Dock into a launcher HWND that remains alive.

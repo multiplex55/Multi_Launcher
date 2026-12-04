@@ -1,7 +1,8 @@
 //! Native printer selection, layout review and explicit GPUI submission.
 use super::*;
+use gpui_kit::component::notification::{Notification, NotificationDelivery};
 use multi_launcher::notes_markdown::print_layout::printer::{
-    PreparedPrint, PrintScale, dialog::choose_printer, prepare_print,
+    PreparedPrint, PrintScale, PrinterError, dialog::choose_printer, prepare_print,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -37,8 +38,12 @@ struct PendingPrint {
 }
 
 impl Output {
+    pub(super) fn reviewing(&self) -> bool {
+        matches!(self.phase, Phase::Review(_))
+    }
+
     pub(super) fn cancel_review(&mut self) -> bool {
-        if !matches!(self.phase, Phase::Review(_)) {
+        if !self.reviewing() {
             return false;
         }
         self.phase = Phase::Idle;
@@ -118,6 +123,7 @@ impl PrintPreview {
                                     match result {
                                         Ok(job) if job.ticket.current() => {
                                             preview.printer.phase = Phase::Review(Box::new(job));
+                                            preview.review_focus_pending = true;
                                         }
                                         Ok(_) => preview.printer.status = Some(
                                             "The print preview changed. Choose a printer again."
@@ -161,27 +167,63 @@ impl PrintPreview {
         let PendingPrint {
             ticket, printer, ..
         } = *job;
+        let launcher = self
+            .owner
+            .upgrade()
+            .and_then(|note| note.read(cx).root.upgrade()?.read(cx).root_window);
         let cancel = Arc::new(AtomicBool::new(false));
         self.printer.phase = Phase::Submitting(cancel.clone());
+        self.focus.focus(window, cx);
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
-            printer.submit(
+            let mut admitted = false;
+            let result = printer.submit(
                 "Multi Launcher Markdown",
                 cancel,
                 || ticket.current(),
-                || ticket.current(),
-            )
+                || {
+                    admitted = ticket.current();
+                    admitted
+                },
+            );
+            (result, admitted)
         });
         cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |preview, cx| {
-                preview.printer.phase = Phase::Idle;
-                preview.printer.status = Some(match result {
-                    Ok(job) => format!("Submitted print job {} to Windows.", job.job_id),
-                    Err(error) => error.to_string(),
+            let (result, admitted) = task.await;
+            let message = match &result {
+                Ok(job) => format!("Submitted print job {} to Windows.", job.job_id),
+                Err(error) => error.to_string(),
+            };
+            let shown = view.update(cx, |preview, cx| {
+                let registered = preview.owner.upgrade().is_some_and(|note| {
+                    note.read(cx)
+                        .print_preview
+                        .as_ref()
+                        .is_some_and(|host| host.view.entity_id() == cx.entity_id())
                 });
+                if !registered {
+                    return false;
+                }
+                preview.printer.phase = Phase::Idle;
+                preview.printer.status = Some(message.clone());
                 cx.notify();
+                true
             });
+            if !matches!(shown, Ok(true))
+                && let Some(launcher) = launcher
+            {
+                let notification = match result {
+                    Ok(_) => Notification::success(message),
+                    Err(PrinterError::Cancelled | PrinterError::Stale) => return,
+                    Err(PrinterError::AbortFailed { .. }) => Notification::error(message),
+                    Err(_) if admitted => Notification::error(message),
+                    Err(_) => return,
+                };
+                let _ = launcher.update(cx, |_, window, app| {
+                    window
+                        .push_notification(notification.delivery(NotificationDelivery::InApp), app);
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -337,9 +379,12 @@ impl PrintPreview {
                             .child(
                                 Button::new("note-print-cancel-review")
                                     .label("Cancel")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.printer.invalidate();
-                                        cx.notify();
+                                    .track_focus(&self.review_cancel_focus)
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        if view.printer.cancel_review() {
+                                            view.focus.focus(window, cx);
+                                            cx.notify();
+                                        }
                                     })),
                             ),
                     )

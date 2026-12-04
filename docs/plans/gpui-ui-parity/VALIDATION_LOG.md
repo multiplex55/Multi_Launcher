@@ -1949,3 +1949,7 @@ The locked fast-dev launcher check passed in 1m 17s. The GPUI route uses the sam
 ### Note Editor print lifecycle review
 
 The locked fast-dev launcher Nextest run `bb636234-218d-45c8-89f4-5c6112d9d02f` passed all three focused layout and PDF tests at `5b631a0b9`. That run did not exercise the Windows printer chooser. Independent source review identified risks in modal reentry and preview retirement. The subsequent launcher check passed in 5.97s after moving modal entry outside the app borrow, deferring close, and keeping the preview open when Escape cancels a confirmation. Native lifecycle and modal replay remain pending.
+
+### Print confirmation focus and retired-preview outcomes
+
+The locked fast-dev launcher check passed in 5.82s. Nextest run `352293ae-4dfa-42fc-9452-ea46d9874032` passed the three focused print layout and PDF tests after the review changes. The preview now gives initial focus to Cancel for print and PDF replacement review, restores preview focus on dismissal, and falls back to launcher notifications for a submitted job or meaningful spool failure when the preview has retired. The focused tests do not drive native focus or the Windows print queue. Those checks remain in the paired Windows replay.
