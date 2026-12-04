@@ -1,3 +1,4 @@
+use super::number_drag::{NumberDrag, Precision};
 use super::*;
 use multi_launcher::notes_markdown::{
     MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, prepare_insert_table_with_rows,
@@ -79,12 +80,49 @@ struct TableForm {
     focus: FocusHandle,
     resize_focus: FocusHandle,
     last_field: Option<usize>,
+    restored_dimension_focus: Option<gpui::EntityId>,
+    dimensions: TableDimensions,
+    dimension_drag: Option<DimensionDrag>,
     columns: Entity<InputState>,
     rows: Entity<InputState>,
     headers: Vec<Entity<InputState>>,
     error: Option<String>,
-    _columns_subscription: Subscription,
+    _dimension_subscriptions: [Subscription; 2],
+    _dimension_activation: Subscription,
     field_focus_subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+enum DimensionField {
+    Columns,
+    Rows,
+}
+
+struct DimensionDrag {
+    field: DimensionField,
+    host: TableWindow,
+    motion: NumberDrag,
+}
+
+struct TableDimensions {
+    columns: usize,
+    rows: usize,
+}
+
+impl TableDimensions {
+    fn value(&self, field: DimensionField) -> usize {
+        match field {
+            DimensionField::Columns => self.columns,
+            DimensionField::Rows => self.rows,
+        }
+    }
+
+    fn accept(&mut self, field: DimensionField, value: usize) {
+        match field {
+            DimensionField::Columns => self.columns = value,
+            DimensionField::Rows => self.rows = value,
+        }
+    }
 }
 
 struct TableDraft {
@@ -94,11 +132,17 @@ struct TableDraft {
 }
 
 fn dimension(value: &str) -> Option<usize> {
-    value
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|value| (1..=MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION).contains(value))
+    let text: String = value
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| if character == '−' { '-' } else { character })
+        .collect();
+    let value = text.parse::<f64>().ok()?;
+    (!value.is_nan()).then(|| {
+        <usize as eframe::egui::emath::Numeric>::from_f64(
+            value.clamp(1., MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION as f64),
+        )
+    })
 }
 
 impl NoteEditor {
@@ -302,9 +346,10 @@ impl TableForm {
             rows: "1".into(),
             headers: vec!["Column 1".into(), "Column 2".into()],
         };
-        let (columns, rows, headers, subscription, field_focus_subscriptions) =
+        let (columns, rows, headers, subscriptions, field_focus_subscriptions) =
             Self::inputs(draft, window, cx);
         let focus = cx.focus_handle();
+        let activation = Self::observe_dimension_activation(window, cx);
         focus.focus(window, cx);
         Self {
             editor,
@@ -316,11 +361,18 @@ impl TableForm {
             focus,
             resize_focus: cx.focus_handle(),
             last_field: None,
+            restored_dimension_focus: None,
+            dimensions: TableDimensions {
+                columns: 2,
+                rows: 1,
+            },
+            dimension_drag: None,
             columns,
             rows,
             headers,
             error: None,
-            _columns_subscription: subscription,
+            _dimension_subscriptions: subscriptions,
+            _dimension_activation: activation,
             field_focus_subscriptions,
         }
     }
@@ -333,7 +385,7 @@ impl TableForm {
         Entity<InputState>,
         Entity<InputState>,
         Vec<Entity<InputState>>,
-        Subscription,
+        [Subscription; 2],
         Vec<Subscription>,
     ) {
         let mut number = |value| cx.new(|cx| InputState::new(window, cx).default_value(value));
@@ -350,29 +402,273 @@ impl TableForm {
             .enumerate()
             .map(|(index, field)| Self::track_field_focus(index, field, cx))
             .collect();
-        let subscription = cx.subscribe_in(
-            &columns,
+        let dimension_subscriptions = [
+            Self::track_dimension(DimensionField::Columns, &columns, window, cx),
+            Self::track_dimension(DimensionField::Rows, &rows, window, cx),
+        ];
+        (columns, rows, headers, dimension_subscriptions, field_focus)
+    }
+
+    fn track_dimension(
+        field: DimensionField,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            input,
             window,
-            |form, input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Some(count) = dimension(&input.read(cx).value()) {
-                        form.headers.truncate(count);
-                        form.field_focus_subscriptions.truncate(count + 2);
-                        while form.headers.len() < count {
-                            let field = cx.new(|cx| InputState::new(window, cx));
-                            form.field_focus_subscriptions.push(Self::track_field_focus(
-                                form.headers.len() + 2,
-                                &field,
-                                cx,
-                            ));
-                            form.headers.push(field);
+            move |form, input, event: &InputEvent, window, cx| {
+                if form.dimension_input(field) != input || form.rehosting || form.submitting {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        if let Some(value) = dimension(&input.read(cx).value()) {
+                            form.accept_dimension(field, value, window, cx);
                         }
                     }
-                    cx.notify();
+                    InputEvent::Focus => {
+                        if form.restored_dimension_focus.take() != Some(input.entity_id())
+                            && input.focus_handle(cx).is_focused(window)
+                        {
+                            input.update(cx, |input, cx| input.select_all(window, cx));
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        form.write_dimension(field, form.dimensions.value(field), window, cx);
+                        form.focus.focus(window, cx);
+                    }
+                    InputEvent::Blur => {
+                        form.write_dimension(field, form.dimensions.value(field), window, cx);
+                    }
                 }
             },
-        );
-        (columns, rows, headers, subscription, field_focus)
+        )
+    }
+
+    fn observe_dimension_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.observe_window_activation(window, |form, window, _| {
+            if !window.is_window_active() {
+                form.dimension_drag = None;
+            }
+        })
+    }
+
+    fn dimension_input(&self, field: DimensionField) -> &Entity<InputState> {
+        match field {
+            DimensionField::Columns => &self.columns,
+            DimensionField::Rows => &self.rows,
+        }
+    }
+
+    fn accept_dimension(
+        &mut self,
+        field: DimensionField,
+        value: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dimensions.value(field) == value {
+            return;
+        }
+        self.dimensions.accept(field, value);
+        if matches!(field, DimensionField::Columns) {
+            self.headers.truncate(value);
+            self.field_focus_subscriptions.truncate(value + 2);
+            while self.headers.len() < value {
+                let header = cx.new(|cx| InputState::new(window, cx));
+                self.field_focus_subscriptions.push(Self::track_field_focus(
+                    self.headers.len() + 2,
+                    &header,
+                    cx,
+                ));
+                self.headers.push(header);
+            }
+        }
+        cx.notify();
+    }
+
+    fn write_dimension(
+        &mut self,
+        field: DimensionField,
+        value: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let accepted = self.dimension_input(field).update(cx, |input, cx| {
+            let text = input.value();
+            let next = value.to_string();
+            if input.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            if next.as_str() != text.as_str() {
+                input.set_selected_range(0..text.len(), cx);
+                input.replace(next, window, cx);
+            }
+            true
+        });
+        if accepted {
+            self.accept_dimension(field, value, window, cx);
+        }
+    }
+
+    fn dimension_control(
+        &self,
+        field: DimensionField,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = match field {
+            DimensionField::Columns => "note-table-columns",
+            DimensionField::Rows => "note-table-rows",
+        };
+        div()
+            .id(id)
+            .cursor_col_resize()
+            .capture_any_mouse_down(
+                cx.listener(move |form, event: &MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left
+                        && form.start_dimension_drag(field, event.position, window, cx)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                Input::new(self.dimension_input(field))
+                    .aria_label(label)
+                    .w(px(100.)),
+            )
+    }
+
+    fn start_dimension_drag(
+        &mut self,
+        field: DimensionField,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.submitting
+            || self.rehosting
+            || self
+                .dimension_input(field)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        let Some(host) = self.current(window, cx) else {
+            return false;
+        };
+        self.dimension_drag = Some(DimensionDrag {
+            field,
+            host,
+            motion: table_dimension_drag(position, self.dimensions.value(field)),
+        });
+        if !host.popout {
+            let root = self
+                .editor
+                .upgrade()
+                .map(|editor| editor.read(cx).root.clone());
+            cx.defer(move |app| {
+                if let Some(root) = root {
+                    let _ = root.update(app, |root, cx| {
+                        if root
+                            .table_host_by_id(host.form, cx)
+                            .is_some_and(|current| current.window == host)
+                        {
+                            root.floating_workspace
+                                .raise(FloatingWindowKey::NoteTable(host.form));
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        }
+        true
+    }
+
+    fn move_dimension_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.dimension_drag.take() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left)
+            || self.current(window, cx) != Some(drag.host)
+            || self.submitting
+            || self.rehosting
+        {
+            return;
+        }
+        let slow = event.modifiers
+            == Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            };
+        if let Some(value) = drag
+            .motion
+            .update(event.position, slow, window.scale_factor())
+        {
+            self.write_dimension(drag.field, value as usize, window, cx);
+        }
+        self.dimension_drag = Some(drag);
+    }
+
+    fn release_dimension_drag(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.dimension_drag.take() else {
+            return;
+        };
+        if self.current(window, cx) != Some(drag.host) || self.submitting || self.rehosting {
+            return;
+        }
+        if drag.motion.is_click(event.position) {
+            self.dimension_input(drag.field).update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    }
+
+    fn dimension_pointer_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let move_owner = form.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                    if phase == DispatchPhase::Capture
+                        && let Some(owner) = move_owner.upgrade()
+                        && owner.read(app).dimension_drag.is_some()
+                    {
+                        owner.update(app, |form, cx| form.move_dimension_drag(event, window, cx));
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(owner) = form.upgrade()
+                        && owner.read(app).dimension_drag.is_some()
+                    {
+                        owner.update(app, |form, cx| {
+                            form.release_dimension_drag(event, window, cx)
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.))
     }
 
     fn track_field_focus(
@@ -413,7 +709,7 @@ impl TableForm {
                 .map(|header| header.read(cx).value())
                 .collect(),
         };
-        let (columns, rows, headers, subscription, field_focus) = Self::inputs(draft, window, cx);
+        let (columns, rows, headers, subscriptions, field_focus) = Self::inputs(draft, window, cx);
         let pairs = std::iter::once((&self.columns, &columns))
             .chain(std::iter::once((&self.rows, &rows)))
             .chain(self.headers.iter().zip(&headers));
@@ -442,9 +738,16 @@ impl TableForm {
             self.columns,
             self.rows,
             self.headers,
-            self._columns_subscription,
-        ) = (columns, rows, headers, subscription);
+            self._dimension_subscriptions,
+        ) = (columns, rows, headers, subscriptions);
         self.field_focus_subscriptions = field_focus;
+        self._dimension_activation = Self::observe_dimension_activation(window, cx);
+        self.dimension_drag = None;
+        self.restored_dimension_focus = focused.and_then(|index| match index {
+            0 => Some(self.columns.entity_id()),
+            1 => Some(self.rows.entity_id()),
+            _ => None,
+        });
         self.generation = host.generation;
         self.popout = host.popout;
         self.rehosting = false;
@@ -923,27 +1226,25 @@ impl TableForm {
         if !begin_table_submit(&mut self.submitting, self.rehosting) {
             return;
         }
-        let columns = dimension(&self.columns.read(cx).value());
-        let rows = dimension(&self.rows.read(cx).value());
+        self.dimension_drag = None;
+        for field in [DimensionField::Columns, DimensionField::Rows] {
+            let typed = dimension(&self.dimension_input(field).read(cx).value());
+            if let Some(value) = typed {
+                self.accept_dimension(field, value, window, cx);
+            }
+        }
         let headers: Vec<_> = self
             .headers
             .iter()
             .map(|input| input.read(cx).value().to_string())
             .collect();
-        let result = match (columns, rows) {
-            (Some(columns), Some(rows)) if columns == headers.len() => {
-                prepare_insert_table_with_rows(
-                    &self.basis.source,
-                    self.basis.range.start,
-                    &headers,
-                    rows,
-                )
-                .map_err(|error| error.to_string())
-            }
-            _ => Err(format!(
-                "Columns and data rows must be between 1 and {MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION}."
-            )),
-        };
+        let result = prepare_insert_table_with_rows(
+            &self.basis.source,
+            self.basis.range.start,
+            &headers,
+            self.dimensions.rows,
+        )
+        .map_err(|error| error.to_string());
         let edit = match result {
             Ok(edit) => edit,
             Err(error) => {
@@ -1171,31 +1472,29 @@ impl Render for TableForm {
                     "down" => -1,
                     _ => return,
                 };
-                if let Some(input) = [&form.columns, &form.rows]
+                if let Some(field) = [DimensionField::Columns, DimensionField::Rows]
                     .into_iter()
-                    .find(|input| input.focus_handle(cx).is_focused(window))
+                    .find(|field| {
+                        form.dimension_input(*field)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                    })
                 {
-                    input.update(cx, |input, cx| {
-                        if input.marked_text_range(window, cx).is_none() {
-                            let value = input.value();
-                            let next = dimension_step(&value, step);
-                            if next.as_str() != value.as_str() {
-                                input.set_selected_range(0..value.len(), cx);
-                                input.replace(next, window, cx);
-                            }
-                        }
-                    });
+                    let next = dimension_step(form.dimensions.value(field), step);
+                    form.write_dimension(field, next, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                 }
             }))
             .flex()
             .flex_col()
+            .relative()
             .flex_1()
             .size_full()
             .min_h(px(0.))
             .p_2()
             .gap_2()
+            .child(self.dimension_pointer_capture(cx))
             .child(
                 div()
                     .flex()
@@ -1231,7 +1530,7 @@ impl Render for TableForm {
                             .items_center()
                             .gap_2()
                             .child(Label::new("Columns"))
-                            .child(Input::new(&self.columns).aria_label("Columns").w(px(100.))),
+                            .child(self.dimension_control(DimensionField::Columns, "Columns", cx)),
                     )
                     .child(
                         div()
@@ -1239,7 +1538,7 @@ impl Render for TableForm {
                             .items_center()
                             .gap_2()
                             .child(Label::new("Data rows (excluding header)"))
-                            .child(Input::new(&self.rows).aria_label("Data rows").w(px(100.))),
+                            .child(self.dimension_control(DimensionField::Rows, "Data rows", cx)),
                     )
                     .children(self.headers.iter().enumerate().map(|(index, input)| {
                         let label = format!("Column {}", index + 1);
@@ -1284,12 +1583,20 @@ impl Render for TableForm {
     }
 }
 
-fn dimension_step(text: &str, step: isize) -> String {
-    dimension(text)
-        .unwrap_or(1)
+fn dimension_step(value: usize, step: isize) -> usize {
+    value
         .saturating_add_signed(step)
         .clamp(1, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION)
-        .to_string()
+}
+
+fn table_dimension_drag(position: Point<Pixels>, value: usize) -> NumberDrag {
+    NumberDrag::new(
+        position,
+        value as f64,
+        0.25,
+        Precision::Whole,
+        1. ..=MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION as f64,
+    )
 }
 
 impl RootWindow {
@@ -1581,10 +1888,10 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, begin_table_submit, dimension_step,
-        table_window_matches,
+        MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, begin_table_submit, dimension, dimension_step,
+        table_dimension_drag, table_window_matches,
     };
-    use gpui_kit::{EntityId, WindowId};
+    use gpui_kit::{EntityId, WindowId, point, px};
 
     #[test]
     fn custom_table_submit_is_single_and_refuses_transfer() {
@@ -1613,9 +1920,41 @@ mod tests {
 
     #[test]
     fn custom_table_dimension_keys_keep_stock_bounds() {
-        assert_eq!(dimension_step("1", -1), "1");
-        assert_eq!(dimension_step("2", 1), "3");
-        let max = MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION.to_string();
-        assert_eq!(dimension_step(&max, 1), max);
+        assert_eq!(dimension_step(1, -1), 1);
+        assert_eq!(dimension_step(2, 1), 3);
+        let max = MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION;
+        assert_eq!(dimension_step(max, 1), max);
+    }
+
+    #[test]
+    fn custom_table_dimension_drag_uses_integral_stock_motion_and_bounds() {
+        let origin = point(px(0.), px(0.));
+        let mut columns = table_dimension_drag(origin, 10);
+        assert_eq!(columns.update(point(px(4.), px(0.)), false, 1.), None);
+        assert!(columns.is_click(point(px(4.), px(0.))));
+        assert_eq!(columns.update(point(px(8.), px(0.)), false, 1.), Some(11.));
+        assert!(!columns.is_click(point(px(8.), px(0.))));
+        assert_eq!(columns.update(point(px(8.), px(-8.)), false, 2.), Some(13.));
+        assert_eq!(columns.update(point(px(48.), px(-8.)), true, 2.), Some(14.));
+
+        let mut rows = table_dimension_drag(origin, 2);
+        assert_eq!(rows.update(point(px(-80.), px(0.)), false, 1.), Some(1.));
+        let mut columns = table_dimension_drag(origin, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION - 1);
+        assert_eq!(
+            columns.update(point(px(80.), px(0.)), false, 1.),
+            Some(MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION as f64)
+        );
+    }
+
+    #[test]
+    fn custom_table_dimension_text_matches_stock_parse_and_clamp() {
+        assert_eq!(dimension(""), None);
+        assert_eq!(dimension("NaN"), None);
+        assert_eq!(dimension("−4"), Some(1));
+        assert_eq!(dimension("1 2"), Some(12));
+        assert_eq!(
+            dimension("99999"),
+            Some(MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION)
+        );
     }
 }

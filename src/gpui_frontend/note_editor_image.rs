@@ -214,8 +214,6 @@ fn wheel_image_width(rendered: Pixels, delta: Pixels) -> Option<f32> {
         .then(|| (rendered + delta).clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH).round())
 }
 
-const IMAGE_WIDTH_DRAG_CLICK_DISTANCE: f32 = 6.0;
-
 fn bounded_image_width(width: f32) -> f32 {
     if width.is_nan() {
         MIN_IMAGE_WIDTH
@@ -229,82 +227,23 @@ fn edited_image_width(text: &str) -> Option<f32> {
     (!width.is_nan()).then(|| bounded_image_width(width))
 }
 
-struct ImageWidthDrag {
-    origin_x: f32,
-    origin_y: f32,
-    last_x: f32,
-    last_y: f32,
-    precise_width: f64,
-    last_width: f32,
-    dragged: bool,
-}
+struct ImageWidthDrag(super::number_drag::NumberDrag);
 
 impl ImageWidthDrag {
     fn new(position: Point<Pixels>, width: f32) -> Self {
-        let (origin_x, origin_y) = (f32::from(position.x), f32::from(position.y));
-        let width = bounded_image_width(width);
-        Self {
-            origin_x,
-            origin_y,
-            last_x: origin_x,
-            last_y: origin_y,
-            precise_width: f64::from(width),
-            last_width: width,
-            dragged: false,
-        }
+        use super::number_drag::{NumberDrag, Precision};
+        Self(NumberDrag::new(
+            position, f64::from(bounded_image_width(width)), 1., Precision::Auto,
+            f64::from(MIN_IMAGE_WIDTH)..=f64::from(MAX_IMAGE_WIDTH),
+        ))
     }
 
     fn update(&mut self, position: Point<Pixels>, slow: bool, scale_factor: f32) -> Option<f32> {
-        let (x, y) = (f32::from(position.x), f32::from(position.y));
-        if !self.dragged {
-            let dx = x - self.origin_x;
-            let dy = y - self.origin_y;
-            if dx * dx + dy * dy < IMAGE_WIDTH_DRAG_CLICK_DISTANCE.powi(2) {
-                self.last_x = x;
-                self.last_y = y;
-                return None;
-            }
-            self.dragged = true;
-        }
-
-        let delta_x = x - self.last_x;
-        let delta_y = y - self.last_y;
-        self.last_x = x;
-        self.last_y = y;
-        let speed = if slow { 0.1 } else { 1.0 };
-        let delta_value = f64::from(delta_x - delta_y) * speed;
-        if delta_value == 0.0 {
-            return None;
-        }
-        self.precise_width += delta_value;
-        let aim_radius = 1.0 / f64::from(scale_factor.max(f32::MIN_POSITIVE));
-        let aim_delta = aim_radius * speed;
-        let aimed_width = eframe::egui::emath::smart_aim::best_in_range_f64(
-            self.precise_width - aim_delta,
-            self.precise_width + aim_delta,
-        );
-        let auto_decimals = ((aim_radius / speed).log10().ceil().clamp(0.0, 15.0) as usize)
-            + if slow { 1 } else { 0 };
-        let factor = 10.0_f64.powi(auto_decimals.min(15) as i32);
-        let aimed_width = (aimed_width * factor).round() / factor;
-        let width = aimed_width
-            .clamp(f64::from(MIN_IMAGE_WIDTH), f64::from(MAX_IMAGE_WIDTH))
-            .round() as f32;
-        (width != self.last_width).then(|| {
-            self.last_width = width;
-            width
-        })
+        self.0.update(position, slow, scale_factor).map(|width| width as f32)
     }
 
-    fn classify_release(&mut self, position: Point<Pixels>) {
-        let (x, y) = (f32::from(position.x), f32::from(position.y));
-        if !self.dragged {
-            let dx = x - self.origin_x;
-            let dy = y - self.origin_y;
-            self.dragged = dx * dx + dy * dy >= IMAGE_WIDTH_DRAG_CLICK_DISTANCE.powi(2);
-        }
-        self.last_x = x;
-        self.last_y = y;
+    fn is_click(&self, position: Point<Pixels>) -> bool {
+        self.0.is_click(position)
     }
 }
 
@@ -439,26 +378,27 @@ mod tests {
     fn image_width_drag_matches_stock_threshold_direction_shift_and_range() {
         let mut click = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
         assert_eq!(click.update(point(px(14.0), px(10.0)), false, 1.0), None);
-        assert!(!click.dragged);
+        assert!(click.is_click(point(px(14.0), px(10.0))));
         assert_eq!(click.update(point(px(15.0), px(10.0)), false, 1.0), None);
         assert_eq!(click.update(point(px(16.0), px(10.0)), false, 1.0), None);
-        assert_eq!(click.update(point(px(17.0), px(10.0)), false, 1.0), Some(102.0));
-        assert!(click.dragged);
+        assert!(click.is_click(point(px(16.0), px(10.0))));
+        assert_eq!(click.update(point(px(17.0), px(10.0)), false, 1.0), None);
+        assert!(!click.is_click(point(px(16.0), px(10.0))));
+        assert_eq!(click.update(point(px(19.0), px(10.0)), false, 1.0), Some(103.0));
 
         let mut release = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
         assert_eq!(release.update(point(px(4.0), px(0.0)), false, 1.0), None);
-        release.classify_release(point(px(7.0), px(0.0)));
-        assert!(release.dragged);
-        assert_eq!(release.precise_width, 100.0);
-        assert_eq!(release.last_width, 100.0);
+        assert!(!release.is_click(point(px(7.0), px(0.0))));
+
+        assert_eq!(release.0.sampled_values(), (100.0, 100.0));
 
         let mut diagonal = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
-        assert_eq!(diagonal.update(point(px(6.0), px(0.0)), false, 1.0), Some(106.0));
-        assert_eq!(diagonal.update(point(px(12.0), px(6.0)), false, 1.0), None);
-        assert_eq!(diagonal.precise_width, 106.0);
+        assert_eq!(diagonal.update(point(px(7.0), px(0.0)), false, 1.0), Some(107.0));
+        assert_eq!(diagonal.update(point(px(13.0), px(6.0)), false, 1.0), None);
+        assert_eq!(diagonal.0.sampled_values(), (107.0, 107.0));
 
         let mut upward = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
-        assert_eq!(upward.update(point(px(10.0), px(4.0)), false, 1.0), Some(106.0));
+        assert_eq!(upward.update(point(px(10.0), px(3.0)), false, 1.0), Some(107.0));
 
         let mut slow = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
         assert_eq!(slow.update(point(px(10.0), px(0.0)), true, 1.0), Some(101.0));
@@ -974,10 +914,7 @@ impl NoteEditor {
                                 }
                                 let clicked = {
                                     let mut drag = release_drag.borrow_mut();
-                                    if let Some(drag) = drag.as_mut() {
-                                        drag.classify_release(event.position);
-                                    }
-                                    let clicked = drag.as_ref().is_some_and(|drag| !drag.dragged);
+                                    let clicked = drag.as_ref().is_some_and(|drag| drag.is_click(event.position));
                                     drag.take();
                                     clicked
                                 };

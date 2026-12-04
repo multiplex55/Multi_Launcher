@@ -2013,3 +2013,7 @@ Locked fast-dev launcher Nextest run `12e0372a-178b-4c5d-b97f-22b7d15174b8` pass
 ### P0.09 retained custom Markdown table form
 
 The locked fast-dev launcher check passed. Final Nextest run `96937fcb-36c6-4229-bcf7-0171e52bd6c7` passed all three focused cases for dimension bounds, stale child identity and generation, and rejecting duplicate or in-transfer submission. Independent source review checked the guarded return to a docked parent and the last-focused-field bindings for dimension and dynamic header inputs. Stock numeric drag, persisted geometry, and paired Windows verification of geometry, transfer, close, insertion, undo, and return focus remain open.
+
+### P0.09 custom Table dimension drag
+
+Locked fast-dev Nextest run `63db929c-bf07-41f4-b412-48c2dbaa1795` passed all seven selected tests. This covers integer drag speed and bounds, Shift precision, numeric parsing, click expiry, reuse by the image width control, and existing Table receipt and submit gates. The gesture drops capture on window deactivation. The short-motion transition through the control's hit boundary and paired Windows gesture replay remain open.

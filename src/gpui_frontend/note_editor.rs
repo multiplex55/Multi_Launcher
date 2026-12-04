@@ -13,6 +13,8 @@ mod note_export;
 pub(super) mod note_print;
 #[path = "note_editor_table_form.rs"]
 pub(super) mod table_form;
+#[path = "note_editor_number_drag.rs"]
+mod number_drag;
 #[path = "note_editor_tags.rs"]
 mod tags;
 use super::*;
