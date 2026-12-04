@@ -2127,3 +2127,7 @@ Locked fast-dev launcher Nextest run `f0a34fda-ea69-49f7-b468-d5fa3edbfd9c` pass
 ### P0.09 Shared GPUI Outline moves
 
 Locked fast-dev launcher Nextest run `5dc6d401-0fa1-4945-8c4c-65cf44b65171` passed all nine selected tests. New cases cover full-hierarchy sibling ordering and stale confirmation and cancellation after an identical review reopens. The three existing Studio move cases and four Note Outline navigation cases passed. Independent review found no actionable issue. Note Editor move controls and matched Windows interaction replay remain open. [Checkpoint](CHECKPOINTS.md#p009-shared-gpui-outline-moves)
+
+### P0.09 Checked Note Outline reordering
+
+Locked fast-dev launcher Nextest run `84d00131-9c6e-428e-bb27-05c195f86082` passed all 11 selected tests after the focus repair. The checked drop case covers real and clipped row geometry, full canonical indices, no-op and stale refusal, and Unicode reselection. Stock library run `d1d4baed-9b55-48dd-b8ab-b0ad60aabdf4` passed four targeted egui reference cases for review, drag, focus and undo. Isolated Kit run `484c1540-323d-401e-a61f-7ef37a8af583` passed four tests, including exact directional Undo and Redo caret for a positional source edit. Source review identified clipping and disappearing-control focus issues that were corrected. Paired Windows drag, review, focus and rehosting remain open. [Checkpoint](CHECKPOINTS.md#p009-checked-note-outline-reordering)

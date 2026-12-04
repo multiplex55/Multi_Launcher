@@ -1485,6 +1485,48 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_pending_tag(None);
     }
 
+    /// Replace original UTF-8 bytes in a multiline input as one tagged edit.
+    /// History retains the existing directional selections for Undo and the
+    /// explicit byte caret in the edited text for Redo.
+    pub fn replace_tagged_range_at_caret(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        caret: usize,
+        tag: &EditHistoryTag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_multi_line() || !self.is_editable() || self.undo_manager.is_ignoring()
+            || self.ime_marked_range.is_some() || self.ime_original_text.is_some()
+            || range.start > range.end || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start) || !self.text.is_char_boundary(range.end)
+            || self.normalize_token_range(range.clone()) != range
+        { return false; }
+        let Some(inserted_end) = range.start.checked_add(replacement.len()) else { return false; };
+        let caret_is_valid = if caret < range.start {
+            self.text.is_char_boundary(caret)
+        } else if caret <= inserted_end {
+            replacement.is_char_boundary(caret - range.start)
+        } else {
+            range.end.checked_add(caret - inserted_end).is_some_and(|before| {
+                before <= self.text.len() && self.text.is_char_boundary(before)
+            })
+        };
+        if !caret_is_valid || self.text.slice(range.clone()).to_string() == replacement { return false; }
+
+        let selections_before = self.selections.iter().copied().collect();
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.undo_manager.set_pending_tag(Some(tag.clone()));
+        self.replace_text_in_ranges(&[(range, replacement.to_owned())], window, cx);
+        self.undo_manager.set_pending_tag(None);
+        self.set_cursor_to(caret);
+        self.undo_manager.record_selections(selections_before, self.selections.iter().copied().collect());
+        self.update_preferred_column();
+        self.scroll_to(caret, None, cx);
+        true
+    }
+
     fn replace_text(
         &mut self,
         text: impl Into<SharedString>,
@@ -10039,6 +10081,42 @@ mod tests {
                 assert!(state.ime_marked_range.is_some());
                 assert!(!state.replace_ascii_range_preserving_selection(2..5, "[ ]", window, cx));
                 assert_eq!(state.value(), composition);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn tagged_positional_edit_restores_original_direction_and_exact_redo_caret(cx: &mut TestAppContext) {
+        let original = "# Café\r\n# 日本\r\n";
+        let input_view = InputView::build_textarea(cx, move |state| state.default_value(original));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let tag = EditHistoryTag::default();
+                let original = state.value();
+                let selection = 2..original.find('\r').unwrap();
+                state.set_selected_range_with_direction(selection.clone(), true, cx);
+                let changed = "# 日本\r\n# Café\r\n";
+                assert!(!state.replace_tagged_range_at_caret(0..original.len(), changed, 3, &tag, window, cx));
+                assert_eq!(state.value(), original);
+                assert!(!state.replay_tagged_edit(true, &tag, window, cx));
+                state.set_readonly(true, cx);
+                assert!(!state.replace_tagged_range_at_caret(0..original.len(), changed, 0, &tag, window, cx));
+                state.set_readonly(false, cx);
+                assert!(state.replace_tagged_range_at_caret(0..original.len(), changed, 0, &tag, window, cx));
+                assert_eq!(state.value(), changed);
+                assert_eq!(state.selected_range(), 0..0);
+
+                assert!(state.replay_tagged_edit(true, &tag, window, cx));
+                assert_eq!(state.value(), original);
+                assert_eq!(state.selected_range(), selection);
+                assert!(state.is_selection_reversed());
+                assert!(!state.replay_tagged_edit(true, &tag, window, cx));
+                assert!(state.replay_tagged_edit(false, &tag, window, cx));
+                assert_eq!(state.value(), changed);
+                assert_eq!(state.selected_range(), 0..0);
+                assert!(!state.replay_tagged_edit(false, &tag, window, cx));
             });
         });
     }

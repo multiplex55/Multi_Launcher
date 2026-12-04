@@ -255,6 +255,13 @@ impl<S: Clone + Eq> Moves<S> {
             .take()
             .and_then(|(owner, start)| (owner == *stamp).then_some(start))
     }
+
+    pub(super) fn reveal_target(&self, stamp: &S) -> Option<usize> {
+        self.reveal
+            .as_ref()
+            .filter(|(owner, _)| owner == stamp)
+            .map(|(_, start)| *start)
+    }
 }
 
 #[cfg(test)]

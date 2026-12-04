@@ -1,6 +1,10 @@
 use super::*;
+use crate::gpui_frontend::outline_moves::{self, ReviewId};
 use gpui_kit::base::input::ValidatedInputTransfer;
-use multi_launcher::notes_markdown::MarkdownHeading;
+use multi_launcher::notes_markdown::{
+    MarkdownHeading,
+    section_move::{AnchorChange, PreparedSectionMove, SectionPlacement},
+};
 use number_drag::{NumberDrag, Precision, number_drag_area};
 use std::ops::Range;
 
@@ -17,6 +21,130 @@ struct Stamp {
     presentation: u64,
     window: WindowId,
     mode: NoteViewMode,
+}
+
+#[derive(Clone)]
+struct MoveStamp {
+    layout: Stamp,
+    owner: Arc<MoveOwner>,
+}
+
+impl MoveStamp {
+    fn layout_matches(&self, current: Stamp) -> bool {
+        self.layout.source == current.source
+            && self.layout.presentation == current.presentation
+            && self.layout.window == current.window
+            && self.layout.mode == current.mode
+    }
+}
+
+impl PartialEq for MoveStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout_matches(other.layout) && self.owner == other.owner
+    }
+}
+impl Eq for MoveStamp {}
+
+#[derive(Eq, PartialEq)]
+struct MoveOwner {
+    mount: (u64, u64),
+    identity: Identity,
+    slug: String,
+    path: PathBuf,
+}
+
+type MoveRequest = outline_moves::MoveRequest<MoveStamp>;
+type MoveAction = outline_moves::Action<MoveStamp>;
+
+#[derive(Clone)]
+struct HeadingDrag {
+    stamp: MoveStamp,
+    selected: usize,
+    title: String,
+}
+
+struct MoveReview {
+    request: MoveRequest,
+    id: ReviewId,
+    anchor_changes: Vec<AnchorChange>,
+}
+
+struct PendingMovedHeading {
+    source_revision: u64,
+    expected_source: String,
+    start: usize,
+}
+
+impl PendingMovedHeading {
+    fn resolved_range(
+        &self,
+        source_revision: u64,
+        source: &str,
+        sections: &[multi_launcher::notes_markdown::MarkdownSection],
+    ) -> Option<Range<usize>> {
+        if self.source_revision.wrapping_add(1) != source_revision || self.expected_source != source
+        {
+            return None;
+        }
+        sections
+            .iter()
+            .find(|section| section.heading.byte_range.start == self.start)
+            .map(|section| section.heading.byte_range.clone())
+    }
+}
+
+struct DropRow {
+    full: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+}
+
+impl DropRow {
+    fn new(full: Bounds<Pixels>, clip: Bounds<Pixels>) -> Self {
+        Self {
+            full,
+            visible: full.intersect(&clip),
+        }
+    }
+}
+
+type RowBounds = Rc<std::cell::RefCell<Vec<Option<DropRow>>>>;
+
+fn drop_request(
+    bounds: &[Option<DropRow>],
+    position: Point<Pixels>,
+    drag: &HeadingDrag,
+) -> Option<MoveRequest> {
+    let (destination, row) = bounds.iter().enumerate().find_map(|(index, row)| {
+        let row = row.as_ref().filter(|row| {
+            row.visible.size.width > px(0.)
+                && row.visible.size.height > px(0.)
+                && row.visible.contains(&position)
+        })?;
+        Some((index, row))
+    })?;
+    Some(MoveRequest {
+        stamp: drag.stamp.clone(),
+        selected: drag.selected,
+        destination,
+        placement: if position.y < row.full.center().y {
+            SectionPlacement::Before
+        } else {
+            SectionPlacement::After
+        },
+    })
+}
+
+struct DragPreview(String);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .child(Label::new(self.0.clone()))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +208,8 @@ pub(super) struct Outline {
     pending: Option<PendingHeading>,
     heading_press: Option<HeadingPress>,
     width_drag: Option<(Stamp, NumberDrag)>,
+    moves: outline_moves::Moves<MoveStamp>,
+    moved: Option<PendingMovedHeading>,
 }
 
 fn heading_matches(heading: &MarkdownHeading, depth: usize, folded_filter: &str) -> bool {
@@ -185,6 +315,8 @@ impl Outline {
             pending: None,
             heading_press: None,
             width_drag: None,
+            moves: outline_moves::Moves::default(),
+            moved: None,
         }
     }
 
@@ -293,6 +425,216 @@ impl Outline {
 }
 
 impl NoteEditor {
+    fn outline_move_stamp(&self, cx: &App) -> MoveStamp {
+        MoveStamp {
+            layout: self.outline_stamp(cx),
+            owner: Arc::new(MoveOwner {
+                mount: (self.mount.owner_identity(), self.mount.generation()),
+                identity: self.identity.clone(),
+                slug: self.note.slug.clone(),
+                path: self.note.path.clone(),
+            }),
+        }
+    }
+
+    fn outline_move_context_current(
+        &self,
+        stamp: &MoveStamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        stamp.layout_matches(self.outline_stamp(cx))
+            && stamp.owner.mount == (self.mount.owner_identity(), self.mount.generation())
+            && stamp.owner.identity == self.identity
+            && stamp.owner.slug == self.note.slug
+            && stamp.owner.path == self.note.path
+            && self.outline_action_current(window, cx)
+            && self.body.read(cx).value() == self.preview_source
+    }
+
+    fn outline_move_input_current(
+        &mut self,
+        stamp: &MoveStamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.outline_move_context_current(stamp, window, cx)
+            && !self.find_composing(window, cx)
+            && !self.outline.inputs.fields.iter().any(|input| {
+                input.update(cx, |input, cx| {
+                    input.marked_text_range(window, cx).is_some()
+                })
+            })
+    }
+
+    fn outline_drag_current(
+        &mut self,
+        request: &MoveRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.outline_move_input_current(&request.stamp, window, cx)
+            || self.outline.moves.has_review(&request.stamp)
+        {
+            return false;
+        }
+        let filter = self.outline.inputs.fields[FILTER]
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        if ![request.selected, request.destination]
+            .into_iter()
+            .all(|index| {
+                self.sections.entries().get(index).is_some_and(|section| {
+                    heading_matches(&section.heading, self.settings.max_outline_depth, &filter)
+                })
+            })
+        {
+            return false;
+        }
+        self.outline.moves.can_move(request, &self.preview_source)
+    }
+
+    fn complete_outline_move(
+        &mut self,
+        action: MoveAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = match &action {
+            MoveAction::Prepare(request)
+            | MoveAction::Confirm(request, _)
+            | MoveAction::Cancel(request, _) => request,
+        };
+        if !self.outline_move_input_current(&request.stamp, window, cx) {
+            return;
+        }
+        let review_action = !matches!(&action, MoveAction::Prepare(_));
+        if !review_action && self.outline.moves.has_review(&request.stamp) {
+            return;
+        }
+        if let MoveAction::Confirm(request, id) | MoveAction::Cancel(request, id) = &action
+            && !self
+                .outline
+                .moves
+                .review(&request.stamp)
+                .is_some_and(|(current, token, _)| current == request && token == *id)
+        {
+            return;
+        }
+        let stamp = request.stamp.clone();
+        let source = self.body.read(cx).value();
+        let restore_pane_focus = match self.outline.moves.apply_action(&stamp, &source, action) {
+            Ok(Some(prepared)) => {
+                self.apply_outline_move(stamp, prepared, &source, window, cx) || review_action
+            }
+            Ok(None) => review_action || self.outline.moves.has_review(&stamp),
+            Err(error) => {
+                self.outline.moves.report_error(error);
+                false
+            }
+        };
+        if restore_pane_focus {
+            self.outline.pane_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_outline_move(
+        &mut self,
+        stamp: MoveStamp,
+        prepared: PreparedSectionMove,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let applied = match prepared.edit.apply(source) {
+            Ok(applied) if applied.source != source => applied,
+            Ok(_) => return false,
+            Err(error) => {
+                self.outline.moves.report_error(error);
+                return false;
+            }
+        };
+        let start = prepared.moved_selection.start;
+        self.outline.moved = Some(PendingMovedHeading {
+            source_revision: stamp.layout.source,
+            expected_source: applied.source,
+            start,
+        });
+        let applied = self.body.update(cx, |body, cx| {
+            body.replace_tagged_range_at_caret(
+                prepared.edit.range(),
+                prepared.edit.replacement(),
+                start,
+                &self.find.replacement_history,
+                window,
+                cx,
+            )
+        });
+        if !applied {
+            self.outline.moved = None;
+        }
+        applied
+    }
+
+    pub(super) fn settle_outline_move(&mut self, cx: &mut Context<Self>) {
+        let Some(moved) = self.outline.moved.take() else {
+            return;
+        };
+        let stamp = self.outline_move_stamp(cx);
+        let Some(range) = moved.resolved_range(
+            stamp.layout.source,
+            &self.preview_source,
+            self.sections.entries(),
+        ) else {
+            return;
+        };
+        self.outline.selected = Some(Selection {
+            source: stamp.layout.source,
+            start: moved.start,
+        });
+        self.outline.pending = Some(PendingHeading {
+            source: stamp.layout.source,
+            range,
+            attempted: None,
+        });
+        self.outline.navigation = self.outline.navigation.wrapping_add(1);
+        self.outline.moves.record_move(stamp, moved.start);
+    }
+
+    fn reveal_moved_outline_row(
+        &mut self,
+        stamp: &MoveStamp,
+        start: usize,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.outline_move_context_current(stamp, window, cx)
+            || self.outline.moves.reveal_target(stamp) != Some(start)
+        {
+            return;
+        }
+        let scroll = &self.outline.scroll;
+        let viewport = scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return;
+        }
+        let _ = self.outline.moves.take_reveal(stamp);
+        let dy = if bounds.top() < viewport.top() {
+            viewport.top() - bounds.top()
+        } else if bounds.bottom() > viewport.bottom() {
+            viewport.bottom() - bounds.bottom()
+        } else {
+            return;
+        };
+        let offset = scroll.offset();
+        let next = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(point(offset.x, next));
+        window.refresh();
+    }
     fn outline_stamp(&self, cx: &App) -> Stamp {
         Stamp {
             source: self.find.model.content_revision(),
@@ -344,6 +686,7 @@ impl NoteEditor {
                     view.outline.open = !view.outline.open;
                     if !view.outline.open {
                         view.outline.width_drag = None;
+                        view.outline.moves.clear();
                         if focus_owned {
                             view.focus_content(window, cx);
                         }
@@ -527,32 +870,68 @@ impl NoteEditor {
     }
 
     #[inline(never)]
-    pub(super) fn with_outline(&self, content: Div, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn with_outline(
+        &mut self,
+        content: Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if !self.settings.outline_sidebar_enabled || !self.outline.open {
             return content.into_any_element();
         }
         let stamp = self.outline_stamp(cx);
+        let move_stamp = self.outline_move_stamp(cx);
+        self.outline.moves.retire_stale(&move_stamp);
         let raw_filter = self.outline.inputs.fields[FILTER].read(cx).value();
         let filter = raw_filter.trim().to_lowercase();
         let palette = super::super::appearance::current(cx).palette;
         let border = super::super::appearance::to_hsla(palette.control_border);
         let blocked = self.pending || self.transition_pending || self.decision.is_some();
-        let mut rows = div().flex().flex_col();
+        let moves_enabled = self.outline_move_input_current(&move_stamp, window, cx);
+        let review = self
+            .outline
+            .moves
+            .review(&move_stamp)
+            .map(|(request, id, prepared)| MoveReview {
+                request: request.clone(),
+                id,
+                anchor_changes: prepared.anchor_changes.clone(),
+            });
+        let allow_moves = moves_enabled && review.is_none();
+        let hover = cx
+            .has_active_drag()
+            .then(|| self.outline.moves.drag_hover(&move_stamp))
+            .flatten();
+        let selected = self.sections.entries().iter().position(|section| {
+            self.outline.selected
+                == Some(Selection {
+                    source: stamp.source,
+                    start: section.heading.byte_range.start,
+                })
+                && heading_matches(&section.heading, self.settings.max_outline_depth, &filter)
+        });
+        let mut rows = div().id("note-outline-rows").flex().flex_col();
+        let bounds: RowBounds = Rc::new(std::cell::RefCell::new(
+            (0..self.sections.entries().len()).map(|_| None).collect(),
+        ));
         let mut empty = true;
-        for section in self.sections.entries().iter().filter(|section| {
-            heading_matches(&section.heading, self.settings.max_outline_depth, &filter)
-        }) {
+        for (index, section) in self
+            .sections
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| {
+                heading_matches(&section.heading, self.settings.max_outline_depth, &filter)
+            })
+        {
             empty = false;
             let heading = &section.heading;
             let range = heading.byte_range.clone();
             let start = range.start;
-            let selected = self.outline.selected
-                == Some(Selection {
-                    source: stamp.source,
-                    start: range.start,
-                });
             let mount = self.mount.clone();
-            let row = div()
+            let mut row = div()
+                .id(("note-outline-row", start))
+                .relative()
                 .flex()
                 .items_start()
                 .gap_1()
@@ -572,7 +951,7 @@ impl NoteEditor {
                         .accessibility_label(format!("Heading {}", heading.title))
                         .small()
                         .ghost()
-                        .selected(selected)
+                        .selected(selected == Some(index))
                         .tab_stop(true)
                         .disabled(blocked)
                         .capture_any_mouse_down(cx.listener(
@@ -624,6 +1003,51 @@ impl NoteEditor {
                             }
                         })),
                 );
+            if allow_moves {
+                row = row.on_drag(
+                    HeadingDrag {
+                        stamp: move_stamp.clone(),
+                        selected: index,
+                        title: heading.title.clone(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| DragPreview(drag.title.clone())),
+                );
+            }
+            let row_bounds = bounds.clone();
+            let reveal = (self.outline.moves.reveal_target(&move_stamp) == Some(start))
+                .then(|| (cx.weak_entity(), move_stamp.clone()));
+            row = row.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        row_bounds.borrow_mut()[index] =
+                            Some(DropRow::new(bounds, window.content_mask().bounds));
+                        if let Some((owner, stamp)) = reveal.as_ref() {
+                            let owner = owner.clone();
+                            let stamp = stamp.clone();
+                            window.defer(cx, move |window, app| {
+                                let _ = owner.update(app, |view, cx| {
+                                    view.reveal_moved_outline_row(&stamp, start, bounds, window, cx)
+                                });
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+            if let Some(target) = hover.as_ref().filter(|hover| hover.destination == index) {
+                let insertion = div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(px(2.))
+                    .bg(super::super::appearance::to_hsla(palette.selection_border));
+                row = row.child(match target.placement {
+                    SectionPlacement::Before => insertion.top_0(),
+                    SectionPlacement::After => insertion.bottom_0(),
+                });
+            }
             rows = rows.child(row);
         }
         if empty {
@@ -638,9 +1062,16 @@ impl NoteEditor {
             .small()
             .disabled(blocked)
             .aria_label("Filter outline");
+        let moves =
+            self.render_outline_move_controls(&move_stamp, selected, review, moves_enabled, cx);
+        rows = self.bind_outline_drop(rows, bounds, cx);
         let pane = div()
             .id("note-outline")
+            .role(gpui_kit::accesskit::Role::Group)
+            .aria_label("Outline")
             .track_focus(&self.outline.pane_focus)
+            .tab_index(0)
+            .tab_stop(false)
             .w(px(self.outline.width))
             .max_w_full()
             .min_h(px(0.))
@@ -662,6 +1093,7 @@ impl NoteEditor {
                     .child(self.render_outline_width(stamp, blocked, cx)),
             )
             .child(filter)
+            .child(moves)
             .child(rows);
         div()
             .flex()
@@ -673,6 +1105,212 @@ impl NoteEditor {
             .overflow_hidden()
             .child(pane)
             .child(content)
+            .into_any_element()
+    }
+
+    fn bind_outline_drop(
+        &self,
+        rows: Stateful<Div>,
+        bounds: RowBounds,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let owner = cx.weak_entity();
+        let drop_owner = owner.clone();
+        let move_owner = owner.clone();
+        let check_bounds = bounds.clone();
+        let move_bounds = bounds.clone();
+        rows.can_drop(move |payload, window, app| {
+            let Some(drag) = payload.downcast_ref::<HeadingDrag>() else {
+                return false;
+            };
+            let request = drop_request(&check_bounds.borrow(), window.mouse_position(), drag);
+            request.is_some_and(|request| {
+                owner
+                    .update(app, |view, cx| {
+                        view.outline_drag_current(&request, window, cx)
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .on_drag_move(move |event: &DragMoveEvent<HeadingDrag>, window, app| {
+            let drag = event.drag(app);
+            let request = drop_request(&move_bounds.borrow(), event.event.position, drag);
+            let _ = move_owner.update(app, |view, cx| {
+                let request =
+                    request.filter(|request| view.outline_drag_current(request, window, cx));
+                if view.outline.moves.set_drag_hover(request) {
+                    cx.notify();
+                }
+            });
+        })
+        .on_drop(move |drag: &HeadingDrag, window, app| {
+            let request = drop_request(&bounds.borrow(), window.mouse_position(), drag);
+            let _ = drop_owner.update(app, |view, cx| {
+                view.outline.moves.set_drag_hover(None);
+                if let Some(request) =
+                    request.filter(|request| view.outline_drag_current(request, window, cx))
+                {
+                    view.complete_outline_move(MoveAction::Prepare(request), window, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+    }
+
+    #[inline(never)]
+    fn render_outline_move_controls(
+        &mut self,
+        stamp: &MoveStamp,
+        selected: Option<usize>,
+        review: Option<MoveReview>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut controls = div().flex().flex_col().gap_1();
+        if let Some(message) = self.outline.moves.message() {
+            controls = controls.child(Label::new(message.to_owned()));
+        }
+        let requests = if enabled && review.is_none() {
+            self.sections
+                .siblings()
+                .requests(selected, stamp)
+                .map(|request| {
+                    request.filter(|request| {
+                        self.outline.moves.can_move(request, &self.preview_source)
+                    })
+                })
+        } else {
+            [None, None]
+        };
+        if let Some(review) = review {
+            controls = controls.child(self.render_outline_move_review(review, enabled, cx));
+        }
+        let mut buttons = div().flex().flex_wrap().gap_1();
+        for ((id, label), request) in [
+            ("note-outline-up", "Move up"),
+            ("note-outline-down", "Move down"),
+        ]
+        .into_iter()
+        .zip(requests)
+        {
+            buttons = buttons.child(
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .disabled(request.is_none())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let Some(request) = request.as_ref() else {
+                            return;
+                        };
+                        let Some(section) = view.sections.entries().get(request.selected) else {
+                            return;
+                        };
+                        let filter = view.outline.inputs.fields[FILTER]
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_lowercase();
+                        if view.outline.selected
+                            != Some(Selection {
+                                source: request.stamp.layout.source,
+                                start: section.heading.byte_range.start,
+                            })
+                            || !heading_matches(
+                                &section.heading,
+                                view.settings.max_outline_depth,
+                                &filter,
+                            )
+                        {
+                            return;
+                        }
+                        view.complete_outline_move(
+                            MoveAction::Prepare(request.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        controls.child(buttons).into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_outline_move_review(
+        &self,
+        review: MoveReview,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let request = &review.request;
+        let headings = self.sections.entries();
+        let instruction = headings
+            .get(request.selected)
+            .zip(headings.get(request.destination))
+            .map(|(selected, destination)| {
+                let placement = match request.placement {
+                    SectionPlacement::Before => "before",
+                    SectionPlacement::After => "after",
+                };
+                format!(
+                    "Move “{}” on line {} {placement} “{}” on line {}.",
+                    selected.heading.title,
+                    selected.heading.line_index + 1,
+                    destination.heading.title,
+                    destination.heading.line_index + 1
+                )
+            });
+        let confirm = MoveAction::Confirm(request.clone(), review.id);
+        let cancel = MoveAction::Cancel(request.clone(), review.id);
+        let border = super::super::appearance::to_hsla(
+            super::super::appearance::current(cx).palette.control_border,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_1()
+            .border_color(border)
+            .p_2()
+            .child(Label::new("Review the section move"))
+            .children(instruction.map(Label::new))
+            .child(
+                div()
+                    .id("note-outline-review-changes")
+                    .max_h(px(100.))
+                    .overflow_y_scroll()
+                    .children(review.anchor_changes.iter().map(|change| {
+                        Label::new(if change.before == change.after {
+                            format!("#{} will open a different section.", change.after)
+                        } else {
+                            format!("#{} → #{}", change.before, change.after)
+                        })
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("note-outline-confirm-move")
+                            .label("Confirm section move")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.complete_outline_move(confirm.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("note-outline-cancel-move")
+                            .label("Cancel move")
+                            .small()
+                            .disabled(!enabled)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.complete_outline_move(cancel.clone(), window, cx)
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -782,11 +1420,108 @@ impl NoteEditor {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeadingPress, PendingHeading, Stamp, bounded_width, heading_caret, heading_matches,
+        DropRow, HeadingDrag, HeadingPress, MoveOwner, MoveStamp, PendingHeading,
+        PendingMovedHeading, Stamp, bounded_width, drop_request, heading_caret, heading_matches,
         navigation_current, source_caret_for_heading,
     };
-    use gpui_kit::{MouseButton, MouseDownEvent, WindowId, point, px};
-    use multi_launcher::{notes_markdown::sections::analyze_sections, settings::NoteViewMode};
+    use crate::gpui_frontend::outline_moves::{Action, Moves};
+    use gpui_kit::{Bounds, MouseButton, MouseDownEvent, WindowId, point, px, size};
+    use multi_launcher::{
+        notes_markdown::{section_move::SectionPlacement, sections::analyze_sections},
+        settings::NoteViewMode,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn outline_move_drop_uses_visible_geometry_and_full_canonical_indices() {
+        let source = "# Café\n\n## Nested\n\n# 日本\n";
+        let stamp = MoveStamp {
+            layout: Stamp {
+                source: 5,
+                fold: 2,
+                parse: 3,
+                presentation: 4,
+                window: WindowId::from(6),
+                mode: NoteViewMode::Split,
+            },
+            owner: Arc::new(MoveOwner {
+                mount: (7, 8),
+                identity: super::super::Identity::Existing("note".into()),
+                slug: "note".into(),
+                path: "note.md".into(),
+            }),
+        };
+        let target = Bounds::new(point(px(2.), px(5.)), size(px(50.), px(12.)));
+        let clipped = Bounds::new(point(px(2.), px(50.)), size(px(50.), px(0.)));
+        let rows = [
+            Some(DropRow::new(target, target)),
+            None,
+            Some(DropRow::new(target, clipped)),
+        ];
+        let drag = HeadingDrag {
+            stamp: stamp.clone(),
+            selected: 2,
+            title: "日本".into(),
+        };
+        assert!(drop_request(&rows, point(px(10.), px(30.)), &drag).is_none());
+        assert!(drop_request(&rows, point(px(10.), px(50.)), &drag).is_none());
+        let before = drop_request(&rows, point(px(10.), px(7.)), &drag).unwrap();
+        let after = drop_request(&rows, point(px(10.), px(15.)), &drag).unwrap();
+        assert_eq!(
+            (before.selected, before.destination, before.placement),
+            (2, 0, SectionPlacement::Before)
+        );
+        assert_eq!(after.placement, SectionPlacement::After);
+
+        let full = Bounds::new(point(px(2.), px(0.)), size(px(50.), px(20.)));
+        let lower = Bounds::new(point(px(2.), px(12.)), size(px(50.), px(8.)));
+        let lower_rows = [Some(DropRow::new(full, lower))];
+        assert!(drop_request(&lower_rows, point(px(10.), px(9.)), &drag).is_none());
+        assert_eq!(
+            drop_request(&lower_rows, point(px(10.), px(13.)), &drag)
+                .unwrap()
+                .placement,
+            SectionPlacement::After
+        );
+
+        let mut moves = Moves::default();
+        assert!(moves.can_move(&before, source));
+        assert!(!moves.can_move(&after, source));
+        let stale = MoveStamp {
+            layout: Stamp {
+                source: 6,
+                ..stamp.layout
+            },
+            ..stamp.clone()
+        };
+        assert!(
+            moves
+                .apply_action(&stale, source, Action::Prepare(before.clone()))
+                .unwrap()
+                .is_none()
+        );
+        let prepared = moves
+            .apply_action(&stamp, source, Action::Prepare(before))
+            .unwrap()
+            .unwrap();
+        let applied = prepared.edit.apply(source).unwrap();
+        let sections = analyze_sections(&applied.source);
+        let pending = PendingMovedHeading {
+            source_revision: 5,
+            expected_source: applied.source.clone(),
+            start: prepared.moved_selection.start,
+        };
+        let selected = pending
+            .resolved_range(6, &applied.source, &sections)
+            .unwrap();
+        assert!(applied.source[selected].starts_with("# 日本"));
+        assert!(
+            pending
+                .resolved_range(7, &applied.source, &sections)
+                .is_none()
+        );
+        assert!(pending.resolved_range(6, source, &sections).is_none());
+    }
 
     #[test]
     fn outline_filter_and_depth_preserve_exact_duplicate_unicode_heading_ranges() {

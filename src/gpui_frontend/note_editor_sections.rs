@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpui_frontend::outline_moves::SiblingOrder;
 use multi_launcher::note_ui_state;
 use multi_launcher::notes_markdown::{
     MarkdownSection,
@@ -18,6 +19,7 @@ struct Receipt {
 pub(super) struct Sections {
     path: PathBuf,
     entries: Vec<MarkdownSection>,
+    siblings: SiblingOrder,
     collapsed: HashSet<String>,
     revision: u64,
     preview_receipt: Option<Receipt>,
@@ -62,6 +64,8 @@ impl AppliedMask {
 impl Sections {
     pub(super) fn entries(&self) -> &[MarkdownSection] { &self.entries }
 
+    pub(super) fn siblings(&self) -> &SiblingOrder { &self.siblings }
+
     pub(super) fn is_collapsed(&self, slug: &str, section: &MarkdownSection) -> bool {
         self.collapsed.contains(&collapsed_section_key(slug, section))
     }
@@ -73,9 +77,12 @@ impl Sections {
                 Err(error) => (HashSet::new(), Some(format!("Could not load Note section state: {error:#}"))),
             }
         } else { (HashSet::new(), None) };
+        let entries = analyze_sections(source);
+        let siblings = SiblingOrder::new(&entries);
         (Self {
             path,
-            entries: analyze_sections(source),
+            entries,
+            siblings,
             collapsed,
             revision: 0,
             preview_receipt: None,
@@ -85,7 +92,10 @@ impl Sections {
     }
 
     pub(super) fn update_projection(&mut self, source: Option<&str>) {
-        if let Some(source) = source { self.entries = analyze_sections(source); }
+        if let Some(source) = source {
+            self.entries = analyze_sections(source);
+            self.siblings = SiblingOrder::new(&self.entries);
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 

@@ -3640,3 +3640,7 @@ Note Editor mounts the stock-position toggle and left Outline sidebar. The sideb
 ### P0.09 Shared GPUI Outline moves
 
 Markdown Studio now uses a shared GPUI move transaction and canonical sibling ordering. A fresh review rejects Confirm and Cancel events captured from an earlier identical review. Existing Studio controls and Undo remain in its adapter. Note Editor navigation continues to use its retained Outline. Wire the Note move controls, drag targets, inline review and checked one-step source edit to this shared transaction next. [Evidence](VALIDATION_LOG.md#p009-shared-gpui-outline-moves) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Checked Note Outline reordering
+
+Note Editor uses checked sibling moves and exact row drag Before/After. A move that changes anchor meaning opens the stock inline review and accepts only its current confirmation. The canonical prepared edit preserves the draft in one tagged undo boundary, including Render history. Undo restores the original directional selection and Redo restores the moved caret. Accepted review and move actions keep focus on the retained Outline when the initiating control disappears or becomes disabled. Continue with checked live sidebar enablement, future default-open and maximum depth settings. Paired Windows replay remains open. [Evidence](VALIDATION_LOG.md#p009-checked-note-outline-reordering) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)

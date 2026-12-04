@@ -2075,6 +2075,7 @@ impl NoteEditor {
                 view.find.model.content_changed();
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
                 view.update_projected_preview(cx);
+                view.settle_outline_move(cx);
                 if let Some(host) = &view.print_preview {
                     let content = view.preview_source.clone();
                     host.view.update(cx, |preview, cx| preview.replace_source(content, cx));
@@ -3978,7 +3979,7 @@ impl Render for NoteEditor {
                 );
             }
         }
-        panel = panel.child(self.with_outline(content, cx));
+        panel = panel.child(self.with_outline(content, window, cx));
         if self.body.read(cx).value().len() > 128 * 1024 {
             panel = panel.child(Label::new("Preview shows the beginning of this note."));
         }
