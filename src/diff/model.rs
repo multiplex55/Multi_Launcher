@@ -802,6 +802,7 @@ pub struct PreparedPaths {
     view: DiffView,
     files: Option<[Option<super::source::CheckedSource>; 2]>,
     child: Option<FolderChildSource>,
+    roots: Option<super::folder_runtime::FolderRoots>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -824,7 +825,7 @@ impl PreparedPaths {
     pub fn from_folder_rescan(state: FolderCompareState) -> Self {
         let normalized = [state.left_root.clone(), state.right_root.clone()];
         let visible = normalized.each_ref().map(|path| path.display().to_string());
-        Self { visible, normalized, view: DiffView::FolderCompare(Box::new(state)), files: None, child: None }
+        Self { visible, normalized, view: DiffView::FolderCompare(Box::new(state)), files: None, child: None, roots: None }
     }
     pub fn resolve(
         visible: [String; 2], settings: &DiffConfigV1, token: &super::worker::CancellationToken,
@@ -845,7 +846,7 @@ impl PreparedPaths {
             (folder_view(left, right, settings), None)
         };
         token.checkpoint().map_err(|_| "Comparison canceled.")?;
-        Ok(Self { visible, normalized, view, files, child: None })
+        Ok(Self { visible, normalized, view, files, child: None, roots: None })
     }
 
     pub fn resolve_folder_child(
@@ -876,11 +877,32 @@ impl PreparedPaths {
         } else {
             DiffView::TextCompare(TextCompareState { left, right, relative_path, origin: TextCompareOrigin::FileBacked })
         };
-        Ok(Self { visible: child.labels(), normalized, view, files: Some(files), child: Some(child) })
+        Ok(Self { visible: child.labels(), normalized, view, files: Some(files), child: Some(child), roots: None })
     }
 
     pub fn view(&self) -> &DiffView {
         &self.view
+    }
+
+    pub fn watch_folder(&mut self) -> Result<super::watch::FolderWatch, String> {
+        let DiffView::FolderCompare(state) = &self.view else {
+            return Err("Expected a Folder comparison.".into());
+        };
+        let roots = match &self.roots {
+            Some(roots) => roots.clone(),
+            None => super::folder_runtime::FolderRoots::capture([state.left_root.clone(), state.right_root.clone()])?,
+        };
+        let watch = super::watch::FolderWatch::start(&roots);
+        self.roots = Some(roots);
+        watch
+    }
+
+    pub fn require_folder_roots(&mut self, roots: super::folder_runtime::FolderRoots) {
+        self.roots = Some(roots);
+    }
+
+    pub fn folder_roots(&self) -> Option<&super::folder_runtime::FolderRoots> {
+        self.roots.as_ref()
     }
 
     /// Complete the read-only scan on the caller's background worker before
@@ -893,7 +915,8 @@ impl PreparedPaths {
         let DiffView::FolderCompare(state) = &mut self.view else {
             return Err("Expected a Folder comparison.".into());
         };
-        super::folder_runtime::scan_prepared(state, token, report)
+        self.roots = Some(super::folder_runtime::scan_prepared(state, token, report, self.roots.as_ref())?);
+        Ok(())
     }
 
     pub fn load_text(

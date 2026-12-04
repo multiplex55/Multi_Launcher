@@ -3600,3 +3600,7 @@ Folder rules control the shared scan and refinement policies. Review led to inli
 ## G08 P2.05 live Folder progress and cancellation
 
 The shared runtime streams directory entries and reports scan and content progress to the active GPUI request. Cancel keeps the accepted result and the single-flight gate until active worker reads finish. Review led to streaming enumeration and a scanner backpressure test. Windows replay verified progress for 4,500 pairs, active cancellation, retained results and a successful retry. Continue with watcher reconciliation keyed to the accepted Folder parent and ordered root identities. [Tests and replay](VALIDATION_LOG.md#g08-live-folder-progress-and-cancellation) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 retained Folder watchers
+
+Folder watchers register before scanning and retain invalidations while a Text or Binary child is open. Checked rescans use the originally admitted root identities. Review and replay led to parent registrations, explicit watcher re-arm, background root checks, and distinct warning accessibility IDs. Windows verified refresh after Back, repeated external edits, and automatic refusal to replace the accepted result when a root changed. [Tests and replay](VALIDATION_LOG.md#g08-gpui-folder-watcher-reconciliation) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

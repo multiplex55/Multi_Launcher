@@ -83,6 +83,7 @@ pub(super) fn provider_is_current(
 struct LoadedPaths {
     prepared: PreparedPaths,
     comparison: LoadedComparison,
+    watch: Option<Result<Box<multi_launcher::diff::watch::FolderWatch>, String>>,
 }
 
 enum LoadedComparison {
@@ -113,15 +114,17 @@ fn load_prepared(
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
 ) -> Result<LoadedPaths, String> {
-    load_with_progress(prepared, settings, cancellation, |_| {})
+    load_with_progress(prepared, settings, cancellation, false, |_| {})
 }
 
 fn load_with_progress(
     mut prepared: PreparedPaths,
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
+    start_watch: bool,
     report: impl FnMut(FolderScanProgress),
 ) -> Result<LoadedPaths, String> {
+    let mut watch = None;
     let comparison = match prepared.view() {
         DomainView::TextCompare(_) => {
             let model = prepared.load_text(&settings, cancellation)?;
@@ -136,6 +139,9 @@ fn load_with_progress(
             LoadedComparison::Binary(Box::new(LoadedBinary::from_model(model, cancellation)?))
         }
         DomainView::FolderCompare(_) => {
+            if start_watch {
+                watch = Some(prepared.watch_folder().map(Box::new));
+            }
             prepared.load_folder(cancellation, report)?;
             let DomainView::FolderCompare(state) = prepared.view() else {
                 return Err("Expected a Folder comparison.".into());
@@ -147,6 +153,7 @@ fn load_with_progress(
     Ok(LoadedPaths {
         prepared,
         comparison,
+        watch,
     })
 }
 
@@ -154,7 +161,12 @@ fn load_with_progress(
 enum PathTarget {
     Draft([String; 2]),
     FolderRow(FolderChildSource),
-    FolderRescan(u64, Box<multi_launcher::diff::model::FolderCompareState>),
+    FolderRescan(
+        u64,
+        Box<multi_launcher::diff::model::FolderCompareState>,
+        Option<multi_launcher::diff::folder_runtime::FolderRoots>,
+        bool,
+    ),
 }
 
 type FolderProgressSlot = Arc<Mutex<Option<FolderScanProgress>>>;
@@ -261,6 +273,48 @@ mod tests {
             ["α", "", "β"]
         );
         assert!(line_ranges("").is_empty());
+    }
+
+    #[test]
+    fn checked_folder_watcher_observes_changes_and_refuses_replaced_root() {
+        use super::PreparedPaths;
+        use std::time::{Duration, Instant};
+        let fixture = tempfile::tempdir().unwrap();
+        let left = fixture.path().join("left");
+        let right = fixture.path().join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let token = CancellationToken::default();
+        let paths = [&left, &right].map(|p| p.to_string_lossy().into_owned());
+        let mut prepared = PreparedPaths::resolve(paths, &DiffConfigV1::default(), &token).unwrap();
+        let watcher = prepared.watch_folder().unwrap();
+        prepared.load_folder(&token, |_| {}).unwrap();
+        let stamp = prepared.folder_roots().unwrap().clone();
+        let prior = watcher.revision();
+        std::fs::write(left.join("external.txt"), "external").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while watcher.revision() == prior && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(watcher.revision(), prior);
+        let super::DomainView::FolderCompare(state) = prepared.view() else {
+            panic!("expected Folder preparation")
+        };
+        let mut refresh = PreparedPaths::from_folder_rescan(
+            state.prepare_rescan(state.draft_rules.clone()).unwrap(),
+        );
+        refresh.require_folder_roots(stamp);
+        let replacement_watch = refresh.watch_folder().unwrap();
+        std::fs::rename(&left, fixture.path().join("retired")).unwrap();
+        std::fs::create_dir(&left).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while replacement_watch.revision() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(replacement_watch.revision(), 0);
+        assert!(refresh.load_folder(&token, |_| {}).is_err());
+        assert!(watcher.close_and_wait(Duration::from_secs(3)));
+        assert!(replacement_watch.close_and_wait(Duration::from_secs(3)));
     }
 
     #[test]
@@ -525,6 +579,7 @@ mod tests {
         let super::LoadedPaths {
             prepared,
             comparison,
+            ..
         } = load_paths(paths.clone(), DiffConfigV1::default(), &cancellation).unwrap();
         let super::LoadedComparison::Text { model, .. } = comparison else {
             panic!("expected Text comparison");
@@ -568,6 +623,7 @@ pub(super) struct DiffView {
     pub(super) binary: HashMap<u64, BinaryPresentation>,
     folders: HashMap<u64, folder::FolderPresentation>,
     folder_rules: Option<folder_rules::Editor>,
+    watching_folders: bool,
     error: Option<String>,
 }
 
@@ -614,6 +670,7 @@ impl DiffView {
             binary: HashMap::new(),
             folders: HashMap::new(),
             folder_rules: None,
+            watching_folders: false,
             error: None,
         }
     }
@@ -759,6 +816,10 @@ impl DiffView {
         let worker_cancellation = cancellation.clone();
         let worker_progress = progress.clone();
         let task = cx.background_executor().spawn(async move {
+            let start_watch = matches!(
+                &target,
+                PathTarget::Draft(_) | PathTarget::FolderRescan(_, _, _, true)
+            );
             let prepared = match target {
                 PathTarget::Draft(paths) => {
                     PreparedPaths::resolve(paths, &settings, &worker_cancellation)?
@@ -766,13 +827,25 @@ impl DiffView {
                 PathTarget::FolderRow(source) => {
                     PreparedPaths::resolve_folder_child(source, &worker_cancellation)?
                 }
-                PathTarget::FolderRescan(_, state) => PreparedPaths::from_folder_rescan(*state),
-            };
-            load_with_progress(prepared, settings, &worker_cancellation, |snapshot| {
-                if let Ok(mut latest) = worker_progress.lock() {
-                    *latest = Some(snapshot);
+                PathTarget::FolderRescan(_, state, roots, _) => {
+                    let mut prepared = PreparedPaths::from_folder_rescan(*state);
+                    if let Some(roots) = roots {
+                        prepared.require_folder_roots(roots);
+                    }
+                    prepared
                 }
-            })
+            };
+            load_with_progress(
+                prepared,
+                settings,
+                &worker_cancellation,
+                start_watch,
+                |snapshot| {
+                    if let Ok(mut latest) = worker_progress.lock() {
+                        *latest = Some(snapshot);
+                    }
+                },
+            )
         });
         self.observe_path_progress(progress, cx);
         let owner = cx.weak_entity();
@@ -809,7 +882,8 @@ impl DiffView {
                     Ok(LoadedPaths {
                         prepared,
                         comparison,
-                    }) => view.accept_paths(prepared, comparison, expected),
+                        watch,
+                    }) => view.accept_paths(prepared, comparison, watch, expected, cx),
                     Err(error) => view.error = Some(error),
                 }
                 cx.notify();
@@ -878,7 +952,9 @@ impl DiffView {
         &mut self,
         prepared: PreparedPaths,
         comparison: LoadedComparison,
+        watch: Option<Result<Box<multi_launcher::diff::watch::FolderWatch>, String>>,
         target: PathTarget,
+        cx: &mut Context<Self>,
     ) {
         if let LoadedComparison::Text { model, .. } = &comparison
             && let Some(error) = &model.comparison_error
@@ -886,14 +962,18 @@ impl DiffView {
             self.error = Some(error.clone());
             return;
         }
+        let roots = prepared.folder_roots().cloned();
         let (id, sources) = match target {
-            PathTarget::FolderRescan(id, _) => {
+            PathTarget::FolderRescan(id, ..) => {
                 match self.workspace.adopt_folder_rescan(id, prepared) {
                     Ok(()) => {
                         if let LoadedComparison::Folder(rows) = comparison
                             && let Some(presentation) = self.folders.get_mut(&id)
                         {
                             presentation.replace_rows(rows, &self.workspace.current_view.view);
+                            if let Some(watch) = watch {
+                                presentation.set_watch(watch);
+                            }
                         }
                         self.folder_rules = None;
                     }
@@ -926,7 +1006,8 @@ impl DiffView {
             }
             LoadedComparison::Folder(rows) => {
                 self.folders
-                    .insert(id, folder::FolderPresentation::new(rows));
+                    .insert(id, folder::FolderPresentation::new(rows, roots, watch));
+                self.observe_folder_changes(cx);
             }
         }
     }
@@ -1174,7 +1255,11 @@ impl DiffView {
                             .on_click(cx.listener(|view, _, window, cx| view.back(window, cx))),
                     ),
             )
-            .children(self.error.clone().map(Label::new))
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| Label::new(error).id("diff-comparison-error")),
+            )
             .children(
                 (self.running.get() && self.pending.is_none() && self.path_request.is_none())
                     .then(|| Label::new("Waiting for the previous comparison to stop…")),
@@ -1229,7 +1314,10 @@ impl DiffView {
                             }))
                     })),
             )
-            .children(self.path_progress_label().map(Label::new))
+            .children(
+                self.path_progress_label()
+                    .map(|progress| Label::new(progress).id("diff-path-progress")),
+            )
             .into_any_element()
     }
 }

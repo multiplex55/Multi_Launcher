@@ -23,6 +23,39 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Ordered identities retained without holding the directories open for the
+/// lifetime of a Folder view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderRoots {
+    pub(crate) paths: [PathBuf; 2],
+    identities: [super::source::DirectoryIdentity; 2],
+}
+
+impl FolderRoots {
+    pub(crate) fn capture(paths: [PathBuf; 2]) -> Result<Self, String> {
+        let handles = Self::open(&paths)?;
+        let identities = handles
+            .each_ref()
+            .map(super::source::CheckedDirectory::identity);
+        Ok(Self { paths, identities })
+    }
+
+    fn open(paths: &[PathBuf; 2]) -> Result<[super::source::CheckedDirectory; 2], String> {
+        let open = |path: &PathBuf| {
+            super::source::CheckedDirectory::open(path)
+                .map_err(|error| format!("{}: {error}", path.display()))
+        };
+        Ok([open(&paths[0])?, open(&paths[1])?])
+    }
+
+    pub fn recheck(&self) -> Result<(), String> {
+        if Self::capture(self.paths.clone())? != *self {
+            return Err("A comparison directory changed. Compare both folders again.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Latest work observed by the shared scan and content workers. A scan
 /// does not know the total number of entries before traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +74,8 @@ pub(super) fn scan_prepared(
     state: &mut FolderCompareState,
     token: &CancellationToken,
     mut report: impl FnMut(FolderScanProgress),
-) -> Result<(), String> {
-    use super::source::CheckedDirectory;
+    expected: Option<&FolderRoots>,
+) -> Result<FolderRoots, String> {
     let checkpoint = || {
         token
             .checkpoint()
@@ -58,11 +91,15 @@ pub(super) fn scan_prepared(
         model: FolderModel::default(),
         ..state.clone()
     };
-    let open = |path: &std::path::Path| {
-        CheckedDirectory::open(path).map_err(|error| format!("{}: {error}", path.display()))
+    let paths = [candidate.left_root.clone(), candidate.right_root.clone()];
+    let [left, right] = FolderRoots::open(&paths)?;
+    let roots = FolderRoots {
+        paths,
+        identities: [left.identity(), right.identity()],
     };
-    let left = open(&candidate.left_root)?;
-    let right = open(&candidate.right_root)?;
+    if expected.is_some_and(|expected| *expected != roots) {
+        return Err("A comparison directory changed. Compare both folders again.".into());
+    }
     let mut runtime = FolderRuntime::default();
     runtime.checked_sources = true;
     let left_root = RootIdentity::new(candidate.left_root.clone());
@@ -130,7 +167,7 @@ pub(super) fn scan_prepared(
         .map_err(|error| error.to_string())?;
     checkpoint()?;
     *state = candidate;
-    Ok(())
+    Ok(roots)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

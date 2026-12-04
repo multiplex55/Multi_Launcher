@@ -8,6 +8,11 @@ use std::{
 pub(super) struct CheckedDirectory {
     path: PathBuf,
     _handle: fs::File,
+    identity: DirectoryIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectoryIdentity {
     #[cfg(windows)]
     identity: crate::file_operations::NativeFileIdentity,
     #[cfg(unix)]
@@ -39,12 +44,18 @@ impl CheckedDirectory {
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
             path: path.to_owned(),
-            #[cfg(windows)]
-            identity: crate::file_operations::native_file_identity(&handle)?,
-            #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino()),
+            identity: DirectoryIdentity {
+                #[cfg(windows)]
+                identity: crate::file_operations::native_file_identity(&handle)?,
+                #[cfg(unix)]
+                identity: (metadata.dev(), metadata.ino()),
+            },
             _handle: handle,
         })
+    }
+
+    pub(super) fn identity(&self) -> DirectoryIdentity {
+        self.identity
     }
 
     pub(super) fn recheck(&self) -> io::Result<()> {

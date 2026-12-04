@@ -4,8 +4,10 @@ use gpui_kit::ScrollStrategy;
 use gpui_kit::base::Selectable;
 use multi_launcher::diff::{
     folder_compare::{FolderStatus, project_folder_rows},
+    folder_runtime::FolderRoots,
     model::{FolderCompareState, FolderDisplayFilter},
     settings::FolderSortColumn,
+    watch::FolderWatch,
 };
 use std::path::PathBuf;
 
@@ -54,13 +56,95 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
 pub(super) struct FolderPresentation {
     rows: Vec<Row>,
     scroll: gpui_kit::UniformListScrollHandle,
+    pub(super) roots: Option<FolderRoots>,
+    watch: Option<Box<FolderWatch>>,
+    pub(super) watch_error: Option<String>,
+    refresh: WatchRefresh,
+    next_root_check: std::time::Instant,
+    watch_generation: u64,
+    root_check_pending: bool,
+}
+
+#[derive(Default)]
+struct WatchRefresh {
+    observed: u64,
+    attempted: u64,
+    changed_at: Option<std::time::Instant>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WatchRefresh;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn folder_watch_coalesces_and_retries_only_new_revisions() {
+        let now = Instant::now();
+        let mut state = WatchRefresh::default();
+        assert!(!state.ready(now, 1));
+        assert!(!state.ready(now + Duration::from_millis(100), 2));
+        assert!(state.ready(now + Duration::from_millis(230), 2));
+        assert!(state.ready(now + Duration::from_millis(250), 2));
+        state.attempted = 2;
+        assert!(!state.ready(now + Duration::from_millis(400), 2));
+        assert!(!state.ready(now + Duration::from_millis(410), 3));
+        assert!(state.ready(now + Duration::from_millis(540), 3));
+    }
+}
+
+impl WatchRefresh {
+    fn ready(&mut self, now: std::time::Instant, revision: u64) -> bool {
+        if revision != self.observed {
+            self.observed = revision;
+            self.changed_at = Some(now);
+        }
+        self.observed != self.attempted
+            && self
+                .changed_at
+                .is_some_and(|changed| now.duration_since(changed) >= Duration::from_millis(120))
+    }
 }
 
 impl FolderPresentation {
-    pub(super) fn new(rows: Vec<Row>) -> Self {
-        Self {
+    pub(super) fn new(
+        rows: Vec<Row>,
+        roots: Option<FolderRoots>,
+        watch: Option<Result<Box<FolderWatch>, String>>,
+    ) -> Self {
+        let mut presentation = Self {
             rows,
             scroll: gpui_kit::UniformListScrollHandle::default(),
+            roots,
+            watch: None,
+            watch_error: None,
+            refresh: WatchRefresh::default(),
+            next_root_check: std::time::Instant::now() + Duration::from_secs(2),
+            watch_generation: 0,
+            root_check_pending: false,
+        };
+        if let Some(watch) = watch {
+            presentation.set_watch(watch);
+        }
+        presentation
+    }
+
+    pub(super) fn set_watch(&mut self, watch: Result<Box<FolderWatch>, String>) {
+        self.refresh = WatchRefresh::default();
+        self.next_root_check = std::time::Instant::now() + Duration::from_secs(2);
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        (self.watch, self.watch_error) = match watch {
+            Ok(watch) => (Some(watch), None),
+            Err(error) => (None, Some(format!("Folder watcher unavailable: {error}"))),
+        };
+    }
+
+    pub(super) fn needs_watch(&self) -> bool {
+        self.watch.is_none()
+    }
+
+    pub(super) fn acknowledge_refresh_attempt(&mut self) {
+        if let Some(watch) = &self.watch {
+            self.refresh.attempted = watch.revision();
         }
     }
 
@@ -84,6 +168,103 @@ impl FolderPresentation {
 }
 
 impl DiffView {
+    pub(super) fn observe_folder_changes(&mut self, cx: &mut Context<Self>) {
+        if self.watching_folders {
+            return;
+        }
+        self.watching_folders = true;
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let active = owner.update(cx, |view, cx| {
+                    if view.folders.is_empty() {
+                        view.watching_folders = false;
+                        return false;
+                    }
+                    view.poll_folder_changes(cx);
+                    view.schedule_folder_root_check(cx);
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // Windows can stop delivering root notifications when the watched
+    // directory itself is replaced. Recheck only the retained identity off
+    // the UI thread, without running an idle tree scan.
+    fn schedule_folder_root_check(&mut self, cx: &mut Context<Self>) {
+        if self.running.get() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Some((&id, presentation)) = self.folders.iter_mut().find(|(_, presentation)| {
+            presentation.watch.is_some()
+                && !presentation.root_check_pending
+                && now >= presentation.next_root_check
+        }) else {
+            return;
+        };
+        let Some(roots) = presentation.roots.clone() else {
+            return;
+        };
+        let generation = presentation.watch_generation;
+        presentation.root_check_pending = true;
+        presentation.next_root_check = now + Duration::from_secs(2);
+        let expected = roots.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { roots.recheck() });
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            let _ = owner.update(cx, |view, cx| {
+                let Some(presentation) = view.folders.get_mut(&id) else {
+                    return;
+                };
+                presentation.root_check_pending = false;
+                if let Err(error) = result
+                    && presentation.roots.as_ref() == Some(&expected)
+                    && presentation.watch_generation == generation
+                {
+                    presentation.watch = None;
+                    presentation.watch_error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn poll_folder_changes(&mut self, cx: &mut Context<Self>) {
+        let id = self.workspace.current_view.id;
+        let now = std::time::Instant::now();
+        let mut refresh = false;
+        for (&owner, presentation) in &mut self.folders {
+            let Some(watch) = &presentation.watch else {
+                continue;
+            };
+            if watch.failed() {
+                presentation.watch = None;
+                presentation.watch_error =
+                    Some("Folder watcher stopped. Rescan to refresh these results.".into());
+                cx.notify();
+                continue;
+            }
+            if presentation.refresh.ready(now, watch.revision()) && id == owner {
+                refresh = true;
+            }
+        }
+        if refresh && !self.running.get() && self.folder_rules.is_none() {
+            self.rescan_folder(id, cx);
+        }
+    }
     fn update_folder(
         &mut self,
         id: u64,
@@ -231,6 +412,14 @@ pub(super) fn render(
         .flex_1()
         .min_h(px(0.0))
         .gap_1()
+        .children(
+            presentation
+                .watch_error
+                .as_ref()
+                .filter(|error| Some(*error) != view.error.as_ref())
+                .cloned()
+                .map(|error| Label::new(error).id("diff-folder-watch-error")),
+        )
         .child(
             Label::new(format!("Left: {}", state.left_root.display()))
                 .id("diff-folder-left")

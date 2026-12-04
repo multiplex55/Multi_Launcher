@@ -88,7 +88,16 @@ impl DiffView {
             .map_or_else(|| state.draft_rules.clone(), |editor| editor.current(cx));
         match state.prepare_rescan(draft) {
             Ok(candidate) => {
-                self.start_paths(PathTarget::FolderRescan(id, Box::new(candidate)), cx)
+                let Some(presentation) = self.folders.get_mut(&id) else {
+                    return;
+                };
+                let roots = presentation.roots.clone();
+                let needs_watch = presentation.needs_watch();
+                presentation.acknowledge_refresh_attempt();
+                self.start_paths(
+                    PathTarget::FolderRescan(id, Box::new(candidate), roots, needs_watch),
+                    cx,
+                )
             }
             Err(error) => {
                 self.error = Some(error);

@@ -11,7 +11,108 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
+
+/// Recursive invalidation for an accepted read-only Folder comparison.
+/// Notifications are collapsed to an epoch because refresh scans both roots.
+pub struct FolderWatch {
+    watcher: Option<RecommendedWatcher>,
+    changes: Arc<FolderWatchChanges>,
+    stopped: Receiver<()>,
+}
+
+#[derive(Default)]
+struct FolderWatchChanges {
+    revision: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl FolderWatch {
+    pub(crate) fn start(roots: &super::folder_runtime::FolderRoots) -> Result<Self, String> {
+        roots.recheck()?;
+        let changes = Arc::new(FolderWatchChanges::default());
+        let receiver = Arc::clone(&changes);
+        let watched_roots = roots.paths.clone();
+        let (lifetime, stopped) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            let _keep_until_backend_retires = &lifetime;
+            match event {
+                Ok(event)
+                    if !matches!(
+                        event.kind,
+                        notify::EventKind::Access(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+                                notify::event::MetadataKind::AccessTime
+                            ))
+                    ) && (event.paths.is_empty()
+                        || event.paths.iter().any(|path| {
+                            watched_roots.iter().any(|root| path.starts_with(root))
+                        })) =>
+                {
+                    receiver.revision.fetch_add(1, Ordering::Release);
+                }
+                Ok(_) => {}
+                Err(_) => receiver.failed.store(true, Ordering::Release),
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        watcher
+            .watch(&roots.paths[0], RecursiveMode::Recursive)
+            .map_err(|error| error.to_string())?;
+        if roots.paths[1] != roots.paths[0] {
+            watcher
+                .watch(&roots.paths[1], RecursiveMode::Recursive)
+                .map_err(|error| error.to_string())?;
+        }
+        let parents: BTreeSet<_> = roots
+            .paths
+            .iter()
+            .filter_map(|root| root.parent())
+            .filter(|parent| !roots.paths.iter().any(|root| parent.starts_with(root)))
+            .collect();
+        for parent in parents {
+            watcher
+                .watch(parent, RecursiveMode::NonRecursive)
+                .map_err(|error| error.to_string())?;
+        }
+        roots.recheck()?;
+        Ok(Self {
+            watcher: Some(watcher),
+            changes,
+            stopped,
+        })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.changes.revision.load(Ordering::Acquire)
+    }
+
+    pub fn failed(&self) -> bool {
+        self.changes.failed.load(Ordering::Acquire)
+    }
+
+    /// For background callers that need to verify the backend retired.
+    pub fn close_and_wait(mut self, timeout: Duration) -> bool {
+        drop(self.watcher.take());
+        matches!(
+            self.stopped.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
+    }
+}
+
+impl Drop for FolderWatch {
+    fn drop(&mut self) {
+        // notify may wait for its backend thread during teardown.
+        if let Some(watcher) = self.watcher.take() {
+            std::thread::spawn(move || drop(watcher));
+        }
+    }
+}
 
 /// Ephemeral, per-view watch controller.  It is intentionally not part of any
 /// serde model: owning this value owns (and, on drop, cancels) the OS watcher.
