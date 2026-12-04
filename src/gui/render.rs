@@ -7039,7 +7039,11 @@ impl LauncherApp {
             }
             #[cfg(windows)]
             OutputIntent::ChoosePrinter { current_page, mode } if can_choose => {
-                let result = super::markdown_print::choose_printer(hwnd, scene.scene.pages.len(), current_page);
+                let result = crate::notes_markdown::print_layout::printer::dialog::choose_printer(
+                    hwnd,
+                    scene.scene.pages.len(),
+                    current_page,
+                );
                 if still_current(self) {
                     match result {
                         Ok(Some(choice)) => self.markdown_print_dialog.output.review_printer(choice, mode, host, scene, ctx, viewport),

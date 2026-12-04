@@ -1941,3 +1941,7 @@ The locked fast-dev Nextest run `00096c5c-01f9-45d0-b2f4-5dd72fc184d0` passed bo
 ### Export / Print Save PDF
 
 The locked fast-dev Nextest run `8301fa13-1976-4ec1-a308-d1add6e7ef97` passed all three focused print tests. The PDF test publishes a new file from a draft scene and verifies that a destination changed after review is preserved. The GPUI preview uses an owned native destination chooser and asks for explicit confirmation before replacing an existing PDF. Windows chooser, confirmation and cancellation replay remain pending.
+
+### GPUI Note Editor printer output
+
+The locked fast-dev launcher check passed in 1m 17s. The GPUI route uses the same owner-bound Windows chooser and print engine as egui. It binds review and explicit submission to the current preview, with Fit and Actual size, device geometry, hard margins, page warnings, and cancellation. The library Nextest build was stopped after the compiler reached roughly 10 GiB of working set and made very little CPU progress. No tests ran in that attempt. Native chooser, review, cancellation, and submission replay remain open.

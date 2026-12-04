@@ -1,4 +1,7 @@
-//! Owned printer-device review and bounded GDI spooling. No chooser or UI.
+//! Windows printer selection, owned device review and bounded GDI spooling.
+#[path = "printer_dialog.rs"]
+pub mod dialog;
+
 use super::{PaginatedDocument, Rect, raster::raster_page};
 use std::{
     cell::RefCell,

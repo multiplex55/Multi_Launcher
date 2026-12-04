@@ -20,13 +20,13 @@ use windows::Win32::{
     },
 };
 
-pub(in crate::gui) struct PrinterChoice {
+pub struct PrinterChoice {
     pub dc: OwnedPrinterDc,
     pub pages: Vec<usize>,
     pub device_label: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::gui) enum PrinterDialogError {
+pub enum PrinterDialogError {
     InvalidOwner,
     InvalidPages,
     InvalidResponse,
@@ -171,7 +171,7 @@ fn current_owner(hwnd: HWND) -> bool {
 
 /// Show the native modal chooser on the thread owning the accepted preview HWND.
 /// The returned DC is uniquely owned and may be transferred to the print worker.
-pub(in crate::gui) fn choose_printer(
+pub fn choose_printer(
     owner: Option<usize>,
     total_pages: usize,
     current_page: usize,

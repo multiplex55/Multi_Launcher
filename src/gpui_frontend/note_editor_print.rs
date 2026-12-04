@@ -5,6 +5,9 @@ use super::*;
 mod controls;
 #[path = "note_editor_print_pdf.rs"]
 mod pdf_output;
+#[cfg(windows)]
+#[path = "note_editor_print_printer.rs"]
+mod printer_output;
 use controls::LayoutControls;
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::{RenderImage, img};
@@ -16,6 +19,32 @@ use multi_launcher::notes_markdown::{
 pub(super) struct PreviewHost {
     pub(super) window: AnyWindowHandle,
     pub(super) view: Entity<PrintPreview>,
+}
+
+struct OutputTicket {
+    scene: Arc<PaginatedDocument>,
+    source_path: PathBuf,
+    revision: Arc<AtomicU64>,
+    expected: u64,
+    note_revision: Arc<AtomicU64>,
+    expected_note: u64,
+    mount: utility_mount::MountReceipt,
+    native: NativeWindow,
+    admission: Arc<RestartAdmission>,
+}
+
+impl OutputTicket {
+    fn current(&self) -> bool {
+        self.revision.load(Ordering::Acquire) == self.expected
+            && self.note_revision.load(Ordering::Acquire) == self.expected_note
+            && self.mount.is_current()
+            && !self.admission.is_fenced()
+            && native_window_is_valid(self.native)
+    }
+
+    fn active_path(&self) -> Option<&std::path::Path> {
+        (!self.source_path.as_os_str().is_empty()).then_some(self.source_path.as_path())
+    }
 }
 
 struct VisiblePage {
@@ -42,7 +71,10 @@ pub(super) struct PrintPreview {
     zoom_percent: f32,
     _zoom_subscription: Subscription,
     warnings_expanded: bool,
+    output_revision: Arc<AtomicU64>,
     pdf: pdf_output::Output,
+    #[cfg(windows)]
+    printer: printer_output::Output,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -50,11 +82,65 @@ pub(super) struct PrintPreview {
 impl Drop for PrintPreview {
     fn drop(&mut self) {
         self.request.fetch_add(1, Ordering::AcqRel);
-        self.pdf.invalidate();
+        self.invalidate_output();
     }
 }
 
 impl PrintPreview {
+    fn output_ticket(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OutputTicket> {
+        if self.waiting
+            || !self.output_idle()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+        {
+            return None;
+        }
+        let native = checked_native_window(window).ok().flatten()?;
+        if current_foreground_identity() != Some(native.identity) {
+            return None;
+        }
+        let owner = self.owner.upgrade()?;
+        let note = owner.read(cx);
+        if !note.open
+            || note.pending
+            || note.transition_pending
+            || note.admission.is_fenced()
+            || note
+                .print_preview
+                .as_ref()
+                .is_none_or(|host| host.window.window_id() != window.window_handle().window_id())
+            || note.body.read(cx).value().as_str() != self.source.as_ref()
+        {
+            return None;
+        }
+        Some(OutputTicket {
+            scene: self.page.as_ref()?.scene.clone(),
+            source_path: note.note.path.clone(),
+            revision: self.output_revision.clone(),
+            expected: self.output_revision.load(Ordering::Acquire),
+            note_revision: note.link_revision.clone(),
+            expected_note: note.link_revision.load(Ordering::Acquire),
+            mount: note.mount.clone(),
+            native,
+            admission: note.admission.clone(),
+        })
+    }
+
+    fn output_idle(&self) -> bool {
+        #[cfg(windows)]
+        if !self.printer.idle() {
+            return false;
+        }
+        self.pdf.idle()
+    }
+
+    fn invalidate_output(&mut self) {
+        self.output_revision.fetch_add(1, Ordering::AcqRel);
+        self.pdf.invalidate();
+        #[cfg(windows)]
+        self.printer.invalidate();
+    }
+
     fn new(
         owner: WeakEntity<NoteEditor>,
         source: SharedString,
@@ -94,7 +180,10 @@ impl PrintPreview {
             zoom_percent: 100.,
             _zoom_subscription: zoom_subscription,
             warnings_expanded: false,
+            output_revision: Arc::new(AtomicU64::new(0)),
             pdf: pdf_output::Output::default(),
+            #[cfg(windows)]
+            printer: printer_output::Output::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         };
@@ -111,7 +200,7 @@ impl PrintPreview {
     }
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
-        self.pdf.invalidate();
+        self.invalidate_output();
         self.page = None;
         self.settings = match self.layout.settings(cx) {
             Ok(settings) => Some(settings),
@@ -211,7 +300,7 @@ impl PrintPreview {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pdf.invalidate();
+        self.invalidate_output();
         self.request.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .owner
@@ -223,6 +312,12 @@ impl PrintPreview {
 impl Render for PrintPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pdf.retire_stale_review();
+        #[cfg(windows)]
+        self.printer.retire_stale_review();
+        #[cfg(windows)]
+        let printer = Some(self.render_printer_controls(cx));
+        #[cfg(not(windows))]
+        let printer: Option<gpui::Div> = None;
         let viewport = window.viewport_size();
         let settings_width = ((f32::from(viewport.width) - 16.0) / 2.0).clamp(210.0, 310.0);
         let previous = self.page.as_ref().is_some_and(|page| page.page > 0);
@@ -355,6 +450,7 @@ impl Render for PrintPreview {
                     .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
             .child(self.render_pdf_controls(cx))
+            .children(printer)
             .child(
                 div()
                     .flex()
@@ -454,7 +550,7 @@ impl NoteEditor {
         let host = self.print_preview.take()?;
         host.view.update(cx, |preview, _| {
             preview.request.fetch_add(1, Ordering::AcqRel);
-            preview.pdf.invalidate();
+            preview.invalidate_output();
         });
         Some(host.window)
     }

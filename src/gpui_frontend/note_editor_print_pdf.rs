@@ -9,7 +9,6 @@ use multi_launcher::notes_markdown::{
 
 #[derive(Default)]
 pub(super) struct Output {
-    revision: Arc<AtomicU64>,
     phase: Phase,
     status: Option<String>,
 }
@@ -24,39 +23,16 @@ enum Phase {
 }
 
 struct ReviewedOutput {
-    ticket: Ticket,
+    ticket: OutputTicket,
     review: PdfDestinationReview,
 }
 
-struct Ticket {
-    scene: Arc<PaginatedDocument>,
-    source_path: PathBuf,
-    revision: Arc<AtomicU64>,
-    expected: u64,
-    note_revision: Arc<AtomicU64>,
-    expected_note: u64,
-    mount: utility_mount::MountReceipt,
-    native: NativeWindow,
-    admission: Arc<RestartAdmission>,
-}
-
-impl Ticket {
-    fn current(&self) -> bool {
-        self.revision.load(Ordering::Acquire) == self.expected
-            && self.note_revision.load(Ordering::Acquire) == self.expected_note
-            && self.mount.is_current()
-            && !self.admission.is_fenced()
-            && native_window_is_valid(self.native)
-    }
-
-    fn active_path(&self) -> Option<&std::path::Path> {
-        (!self.source_path.as_os_str().is_empty()).then_some(self.source_path.as_path())
-    }
-}
-
 impl Output {
+    pub(super) fn idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle)
+    }
+
     pub(super) fn invalidate(&mut self) {
-        self.revision.fetch_add(1, Ordering::AcqRel);
         if matches!(self.phase, Phase::Replace(_)) {
             self.phase = Phase::Idle;
         }
@@ -107,47 +83,8 @@ mod tests {
 }
 
 impl PrintPreview {
-    fn pdf_ticket(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Ticket> {
-        if self.waiting
-            || !matches!(self.pdf.phase, Phase::Idle)
-            || !window.is_window_active()
-            || window.has_active_dialog(cx)
-        {
-            return None;
-        }
-        let native = checked_native_window(window).ok().flatten()?;
-        if current_foreground_identity() != Some(native.identity) {
-            return None;
-        }
-        let owner = self.owner.upgrade()?;
-        let note = owner.read(cx);
-        if !note.open
-            || note.pending
-            || note.transition_pending
-            || note.admission.is_fenced()
-            || note
-                .print_preview
-                .as_ref()
-                .is_none_or(|host| host.window.window_id() != window.window_handle().window_id())
-            || note.body.read(cx).value().as_str() != self.source.as_ref()
-        {
-            return None;
-        }
-        Some(Ticket {
-            scene: self.page.as_ref()?.scene.clone(),
-            source_path: note.note.path.clone(),
-            revision: self.pdf.revision.clone(),
-            expected: self.pdf.revision.load(Ordering::Acquire),
-            note_revision: note.link_revision.clone(),
-            expected_note: note.link_revision.load(Ordering::Acquire),
-            mount: note.mount.clone(),
-            native,
-            admission: note.admission.clone(),
-        })
-    }
-
     fn choose_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ticket) = self.pdf_ticket(window, cx) else {
+        let Some(ticket) = self.output_ticket(window, cx) else {
             return;
         };
         let Some(permit) = ticket.admission.admit() else {
@@ -292,7 +229,7 @@ impl PrintPreview {
                         !cfg!(windows)
                             || self.waiting
                             || self.page.is_none()
-                            || !matches!(self.pdf.phase, Phase::Idle),
+                            || !self.output_idle(),
                     )
                     .on_click(cx.listener(|view, _, window, cx| view.choose_pdf(window, cx))),
             )

@@ -1,7 +1,7 @@
 //! Explicit PDF and printer output over an accepted preview scene.
 
 #[cfg(windows)]
-use super::printer_dialog::PrinterChoice;
+use crate::notes_markdown::print_layout::printer::dialog::PrinterChoice;
 use super::{DocumentStamp, SceneReceipt};
 use crate::gui::utility_host::HostIdentity;
 #[cfg(windows)]
