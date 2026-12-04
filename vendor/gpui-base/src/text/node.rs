@@ -21,7 +21,7 @@ use crate::{
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
         MarkdownExtensions, MarkdownNode, TableActionsFn, TaskRowStyle, TaskRowStyleFn, TaskToggleEvent, TaskToggleHandler, TaskToggleHandlerFn,
-        document::{NodeRenderOptions, PrevBlock, SourceBlockOverlay, decorate_block, flow_position},
+        document::{HeadingDecoration, NodeRenderOptions, PrevBlock, SourceBlockOverlay, decorate_block, decorate_block_with_location, flow_position},
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
@@ -4259,7 +4259,7 @@ impl BlockNode {
                                         },
                                         node_cx,
                                         task_overlay,
-                                        None,
+                                        HeadingDecoration::default(),
                                         None,
                                         window,
                                         cx,
@@ -4668,7 +4668,7 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.render_block_with_overlay(options, node_cx, None, None, None, window, cx)
+        self.render_block_with_overlay(options, node_cx, None, HeadingDecoration::default(), None, window, cx)
     }
 
     pub(super) fn render_block_with_overlay(
@@ -4676,7 +4676,7 @@ impl BlockNode {
         options: NodeRenderOptions,
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
-        heading: Option<(Pixels, AnyElement)>,
+        heading: HeadingDecoration<'_>,
         quote_card: Option<crate::text::QuoteCard>,
         window: &mut Window,
         cx: &mut App,
@@ -4748,7 +4748,7 @@ impl BlockNode {
                     text_size * HEADING_BOTTOM_GAP
                 };
                 let label = children.render(span.map(|span| TextLeafKey::block(span.start)), node_cx, window, cx);
-                let label = if let Some((indent, control)) = heading {
+                let label = if let Some((indent, control)) = heading.control {
                     h_flex().pl(indent).gap_1().items_start().child(control)
                         .child(div().flex_1().min_w_0().child(label)).into_any_element()
                 } else { label };
@@ -4764,7 +4764,7 @@ impl BlockNode {
                         this.text_color(node_cx.style.muted_foreground())
                     })
                     .refine_style(&refinement)
-                    .child(decorate_block(label, overlay))
+                    .child(decorate_block_with_location(label, overlay, heading.location))
                     .into_any_element()
             }
             BlockNode::Blockquote { children, .. } => {

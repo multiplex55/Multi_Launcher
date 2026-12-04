@@ -1057,8 +1057,7 @@ impl Element for TextView {
             state.selectable = self.selectable;
             state.hover_cursor = self.style.mouse_cursor;
             state.selection_format = self.selection_format;
-            state.scrollable = self.scrollable;
-            state.max_lines = max_lines;
+            state.set_layout_mode(self.scrollable, max_lines);
             if let Some(text_view_style) = text_view_style {
                 state.text_view_style = text_view_style;
             }

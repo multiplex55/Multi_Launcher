@@ -51,7 +51,14 @@ impl std::fmt::Display for SourceBlockVisibilityError {
 impl std::error::Error for SourceBlockVisibilityError {}
 
 type BlockLocated = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+pub(super) type BlockLocateCallback = Rc<RefCell<Option<BlockLocated>>>;
 pub(super) type SourceHeadingControl = dyn Fn(usize, &mut Window, &mut App) -> Option<(Pixels, AnyElement)>;
+
+#[derive(Default)]
+pub(super) struct HeadingDecoration<'a> {
+    pub(super) control: Option<(Pixels, AnyElement)>,
+    pub(super) location: Option<&'a BlockLocateCallback>,
+}
 
 /// Decoration of one laid-out top-level block in a fit-content view.
 pub(super) struct SourceBlockOverlay {
@@ -59,14 +66,23 @@ pub(super) struct SourceBlockOverlay {
     pub(super) index: usize,
     pub(super) task_marker: Option<Range<usize>>,
     pub(super) colors: Option<(Hsla, Hsla)>,
-    pub(super) on_locate: Rc<RefCell<Option<BlockLocated>>>,
+    pub(super) on_locate: BlockLocateCallback,
 }
 
 pub(super) fn decorate_block(block: AnyElement, overlay: Option<&SourceBlockOverlay>) -> AnyElement {
-    let Some(overlay) = overlay else { return block; };
-    let colors = overlay.colors;
-    if colors.is_none() && overlay.on_locate.borrow().is_none() { return block; }
-    let on_locate = overlay.on_locate.clone();
+    decorate_block_with_location(block, overlay, None)
+}
+
+pub(super) fn decorate_block_with_location(
+    block: AnyElement,
+    overlay: Option<&SourceBlockOverlay>,
+    location: Option<&BlockLocateCallback>,
+) -> AnyElement {
+    let colors = overlay.and_then(|overlay| overlay.colors);
+    let on_overlay_locate = overlay.map(|overlay| &overlay.on_locate).filter(|callback| callback.borrow().is_some());
+    let location = location.filter(|callback| callback.borrow().is_some());
+    if colors.is_none() && on_overlay_locate.is_none() && location.is_none() { return block; }
+    let callbacks = [on_overlay_locate.cloned(), location.cloned()];
     div()
         .relative()
         .min_w_0()
@@ -87,9 +103,9 @@ pub(super) fn decorate_block(block: AnyElement, overlay: Option<&SourceBlockOver
                         border_style: Default::default(),
                     });
                 }
-                let on_locate = on_locate.borrow_mut().take();
-                if let Some(on_locate) = on_locate {
-                    on_locate(bounds, window, cx);
+                for callback in callbacks.iter().flatten() {
+                    let on_locate = callback.borrow_mut().take();
+                    if let Some(on_locate) = on_locate { on_locate(bounds, window, cx); }
                 }
             },
         ).absolute().inset_0())
@@ -226,6 +242,13 @@ impl ParsedDocument {
         });
         let index = matches.next()?;
         matches.next().is_none().then_some(index)
+    }
+
+    pub(super) fn source_heading(&self, range: &Range<usize>) -> Option<usize> {
+        self.visible_blocks().position(|block| {
+            matches!(block, BlockNode::Heading { span: Some(span), .. }
+                if span.start == range.start && span.end == range.end)
+        })
     }
 
     pub(super) fn source_task_root(&self, marker: &Range<usize>) -> Option<usize> {
@@ -436,6 +459,7 @@ impl ParsedDocument {
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
         heading_control: Option<&SourceHeadingControl>,
+        heading_location: Option<(usize, &BlockLocateCallback)>,
         quote_cards: Option<&QuoteCardFn>,
         window: &mut Window,
         cx: &mut App,
@@ -461,7 +485,10 @@ impl ParsedDocument {
                     },
                     node_cx,
                     overlay.filter(|overlay| overlay.index == ix),
-                    heading,
+                    HeadingDecoration {
+                        control: heading,
+                        location: heading_location.filter(|(index, _)| *index == ix).map(|(_, location)| location),
+                    },
                     quote_card,
                     window,
                     cx,

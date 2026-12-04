@@ -2111,3 +2111,11 @@ Locked fast-dev library Nextest run `e35b3945-408c-4bcf-a752-6b3cb98e09a6` passe
 ### P0.09 Checked Note Open Externally
 
 Locked fast-dev launcher Nextest run `789d9ed6-40fd-4d91-abfa-7ccd7d05fa55` passed all five selected tests for external delivery, current save receipts, first-save reservation and promotion, and view preferences. The external delivery case uses a fake process launch and verifies the exact canonical path, one delivery, stale receipt refusal and delivery after the ordinary refocus lease expires. Independent review confirmed the revised host and admission checks. Native editor launch, chooser cancellation, and attached and popped-out focus replay are open. [Checkpoint](CHECKPOINTS.md#p009-checked-note-open-externally)
+
+### P0.09 Outline stock Windows reference attempt
+
+The existing Windows candidate `6ACED752…` started explicitly with egui in a disposable profile containing duplicate Unicode headings and a nested heading. The profile enabled default Outline visibility, fixed the launcher position and size, and disabled both Paste Sequence shortcuts. The Windows controller listed the owned launcher after desktop restart. Both attempts to inspect its window state returned no observation with an expired controller continuation. No Outline interaction or visual comparison was observed. Both owned launcher processes retired and the synthetic note retained SHA-256 `175E83DFA86443B5BAED94ABA37BE5FA259963E494AF320EA807F3E60481A62E`. Stock and paired GPUI Outline replay remain open.
+
+### P0.09 Independent Outline heading geometry
+
+Isolated Kit Nextest run `aa434b06-36a4-4b63-ac52-7ce0eed90279` with the crate’s test-support feature passed all six selected tests. The cases measure shared Find and heading geometry, verify one-shot delivery, reject partial, stale and hidden heading spans, and cancel callbacks after source, fold and layout changes. The existing collapsed, whole-list and task locator cases passed. The standalone copy resolves its test README include within that copy. Independent review found no actionable issue before the final layout guard. The locator has no Note Editor caller in this checkpoint. [Checkpoint](CHECKPOINTS.md#p009-independent-outline-heading-geometry)

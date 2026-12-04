@@ -27,7 +27,7 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
         QuoteCardFn, RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskRowStyleFn, TaskToggleHandler,
         TextViewStyle,
-        document::{ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
+        document::{BlockLocateCallback, ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
         format,
         node::{self, NodeContext},
         range_highlight::{
@@ -182,6 +182,7 @@ pub struct TextViewState {
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     source_block_overlay: Option<SourceBlockOverlay>,
     source_heading_controls: Option<(usize, usize, Rc<SourceHeadingControl>)>,
+    source_heading_location: Option<(usize, BlockLocateCallback)>,
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
     compatible_layout_update: bool,
@@ -288,6 +289,7 @@ impl TextViewState {
             range_highlights: None,
             source_block_overlay: None,
             source_heading_controls: None,
+            source_heading_location: None,
             pending_reveal: None,
             selection_revision: 0,
             compatible_layout_update: false,
@@ -335,7 +337,7 @@ impl TextViewState {
 
     /// Set whether the text view scrolls internally, default false.
     pub fn scrollable(mut self, scrollable: bool) -> Self {
-        self.scrollable = scrollable;
+        self.set_layout_mode(scrollable, self.max_lines);
         self
     }
 
@@ -344,8 +346,16 @@ impl TextViewState {
         if !scrollable {
             self.reset_selection_and_adapter(cx);
         }
-        self.scrollable = scrollable;
+        self.set_layout_mode(scrollable, self.max_lines);
         cx.notify();
+    }
+
+    pub(super) fn set_layout_mode(&mut self, scrollable: bool, max_lines: Option<usize>) {
+        if scrollable || max_lines.is_some() {
+            self.cancel_source_heading_location();
+        }
+        self.scrollable = scrollable;
+        self.max_lines = max_lines;
     }
 
     /// Whether the last painted frame clipped content because of
@@ -562,6 +572,7 @@ impl TextViewState {
     }
 
     fn increment_update(&mut self, text: &str, append: bool, cx: &mut Context<Self>) {
+        self.cancel_source_heading_location();
         self.revision += 1;
         if !append {
             self.full_update_revision = self.revision;
@@ -750,6 +761,7 @@ impl TextViewState {
             overlay.on_locate.borrow_mut().take();
         }
         self.source_heading_controls = None;
+        self.cancel_source_heading_location();
     }
 
     /// Add a control before each matching visible Markdown root heading in a
@@ -770,6 +782,37 @@ impl TextViewState {
 
     pub fn clear_source_heading_controls(&mut self, cx: &mut Context<Self>) {
         if self.source_heading_controls.take().is_some() { cx.notify(); }
+    }
+
+    /// Report the payload bounds of an exact visible Markdown root heading
+    /// once in a fit-content view. `source_range` indexes the current `snapshot`.
+    /// An accepted request replaces the preceding heading request and leaves
+    /// the block overlay intact. Source and visibility changes cancel it.
+    pub fn locate_source_heading(
+        &mut self,
+        snapshot: &RenderedText,
+        source_range: Range<usize>,
+        on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.format != TextViewFormat::Markdown || self.scrollable || self.max_lines.is_some()
+            || self.revision != self.committed_revision || *snapshot != self.rendered_text()
+        {
+            return false;
+        }
+        let Some(index) = self.parsed_content.document.source_heading(&source_range) else { return false; };
+        self.cancel_source_heading_location();
+        self.source_heading_location = Some((index, Rc::new(RefCell::new(Some(Box::new(on_locate))))));
+        cx.notify();
+        true
+    }
+
+    pub fn clear_source_heading_location(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_source_heading_location() { cx.notify(); }
+    }
+
+    fn cancel_source_heading_location(&mut self) -> bool {
+        self.source_heading_location.take().is_some_and(|(_, callback)| callback.borrow_mut().take().is_some())
     }
 
     /// Replace the range highlights, whose ranges index the current rendered text.
@@ -1400,6 +1443,9 @@ impl Render for TextViewState {
                     self.source_heading_controls.as_ref().and_then(|(parse, projection, factory)| {
                         (self.max_lines.is_none() && *parse == self.committed_revision
                             && *projection == self.projection_revision).then_some(factory.as_ref())
+                    }),
+                    self.source_heading_location.as_ref().and_then(|(index, callback)| {
+                        self.max_lines.is_none().then_some((*index, callback))
                     }),
                     self.quote_cards.as_deref(),
                     window,
@@ -3720,6 +3766,121 @@ mod tests {
             draw(cx);
             draw(cx);
             assert_eq!(calls.get(), 1);
+        }
+
+        #[gpui::test]
+        fn source_heading_location_shares_find_payload_without_replacing_its_overlay(cx: &mut TestAppContext) {
+            let source = "# First\n\n## Next";
+            let (state, cx) = window(source, Container::Fixed, cx);
+            let geometry = Rc::new(RefCell::new(Vec::new()));
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let first = snapshot.source_root_heading_ranges().next().unwrap();
+                let find = geometry.clone();
+                let heading = geometry.clone();
+                assert!(state.set_source_block_overlay(first.clone(), gpui::hsla(0., 0., 0., 0.15), gpui::hsla(0., 0., 1., 1.),
+                    move |bounds, _, _| find.borrow_mut().push(("Find", bounds)), cx));
+                assert!(state.locate_source_heading(&snapshot, first,
+                    move |bounds, _, _| heading.borrow_mut().push(("Heading", bounds)), cx));
+            });
+            draw(cx);
+            draw(cx);
+            {
+                let result = geometry.borrow();
+                assert_eq!(result.len(), 2);
+                assert_eq!(result[0].0, "Find");
+                assert_eq!(result[1].0, "Heading");
+                assert_eq!(result[0].1, result[1].1);
+                assert!(result[0].1.size.height > px(0.));
+            }
+            state.update(cx, |state, cx| {
+                assert!(state.source_block_overlay.as_ref().unwrap().colors.is_some());
+                state.clear_source_block_overlay(cx);
+                let snapshot = state.rendered_text();
+                let next = snapshot.source_root_heading_ranges().nth(1).unwrap();
+                let heading = geometry.clone();
+                assert!(state.locate_source_heading(&snapshot, next,
+                    move |bounds, _, _| heading.borrow_mut().push(("Next", bounds)), cx));
+                assert!(state.source_block_overlay.is_none());
+            });
+            draw(cx);
+            draw(cx);
+            let result = geometry.borrow();
+            assert_eq!(result.len(), 3);
+            assert_eq!(result[2].0, "Next");
+            assert!(result[2].1.top() > result[0].1.bottom());
+        }
+
+        #[gpui::test]
+        fn source_heading_location_cancels_superseded_folded_and_reparsed_requests(cx: &mut TestAppContext) {
+            let source = "# First\n\n## Next\n\nParagraph";
+            let (state, cx) = window(source, Container::Fixed, cx);
+            let geometry = Rc::new(RefCell::new(Vec::new()));
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let mut headings = snapshot.source_root_heading_ranges();
+                let first = headings.next().unwrap();
+                let next = headings.next().unwrap();
+                assert!(!state.locate_source_heading(&snapshot, first.start..first.end - 1,
+                    |_, _, _| panic!("partial heading located"), cx));
+                assert!(state.locate_source_heading(&snapshot, first.clone(),
+                    |_, _, _| panic!("superseded heading located"), cx));
+                let old_canvas = state.source_heading_location.as_ref().unwrap().1.clone();
+                assert!(state.locate_source_heading(&snapshot, next.clone(),
+                    |_, _, _| panic!("folded heading located"), cx));
+                assert!(old_canvas.borrow().is_none());
+                let old_canvas = state.source_heading_location.as_ref().unwrap().1.clone();
+                state.set_hidden_source_blocks(&snapshot, [next.clone()], cx).unwrap();
+                assert!(old_canvas.borrow().is_none());
+                let folded = state.rendered_text();
+                assert!(!state.locate_source_heading(&snapshot, first.clone(), |_, _, _| panic!("stale snapshot located"), cx));
+                assert!(!state.locate_source_heading(&folded, next, |_, _, _| panic!("hidden heading located"), cx));
+                assert!(state.locate_source_heading(&folded, first, |_, _, _| panic!("replaced heading located"), cx));
+                let old_canvas = state.source_heading_location.as_ref().unwrap().1.clone();
+                state.set_text("# New", cx);
+                assert!(old_canvas.borrow().is_none());
+                let updated = state.rendered_text();
+                let new = updated.source_root_heading_ranges().next().unwrap();
+                let heading = geometry.clone();
+                assert!(state.locate_source_heading(&updated, new, move |bounds, _, _| heading.borrow_mut().push(bounds), cx));
+            });
+            draw(cx);
+            draw(cx);
+            assert_eq!(geometry.borrow().len(), 1);
+        }
+
+        #[gpui::test]
+        fn source_heading_location_does_not_resume_after_ineligible_layout(cx: &mut TestAppContext) {
+            let (state, cx) = window("# Heading", Container::Fixed, cx);
+            let geometry = Rc::new(RefCell::new(Vec::new()));
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let heading = snapshot.source_root_heading_ranges().next().unwrap();
+                assert!(state.locate_source_heading(&snapshot, heading.clone(),
+                    |_, _, _| panic!("heading resurrected after scrolling"), cx));
+                let old_canvas = state.source_heading_location.as_ref().unwrap().1.clone();
+                state.set_scrollable(true, cx);
+                assert!(old_canvas.borrow().is_none());
+                assert!(!state.locate_source_heading(&snapshot, heading.clone(),
+                    |_, _, _| panic!("scrolling heading located"), cx));
+                state.set_scrollable(false, cx);
+                assert!(state.source_heading_location.is_none());
+
+                assert!(state.locate_source_heading(&snapshot, heading.clone(),
+                    |_, _, _| panic!("heading resurrected after clamping"), cx));
+                let old_canvas = state.source_heading_location.as_ref().unwrap().1.clone();
+                state.set_layout_mode(false, Some(2));
+                assert!(old_canvas.borrow().is_none());
+                state.set_layout_mode(false, None);
+                assert!(state.source_heading_location.is_none());
+
+                let geometry = geometry.clone();
+                assert!(state.locate_source_heading(&snapshot, heading,
+                    move |bounds, _, _| geometry.borrow_mut().push(bounds), cx));
+            });
+            draw(cx);
+            draw(cx);
+            assert_eq!(geometry.borrow().len(), 1);
         }
 
         /// Asks to reveal the first occurrence of `needle`, then runs `then`
