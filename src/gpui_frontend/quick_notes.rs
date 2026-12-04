@@ -1,5 +1,6 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 
@@ -2768,6 +2769,9 @@ impl Render for QuickNotesView {
             let rows = self.rows.clone();
             let filtered = self.filtered.clone();
             let count = filtered.len();
+            let first_visible_header = Rc::new(RefCell::new(None::<FocusHandle>));
+            let filter_tab_target = first_visible_header.clone();
+            let filter_focus = filter.focus_handle(cx);
             let weak = cx.entity().downgrade();
             let issuing_filter = filter.read(cx).value().to_string();
             let mount = self.mount.clone();
@@ -2786,10 +2790,24 @@ impl Render for QuickNotesView {
                 .child(
                     div().flex().flex_shrink_0().items_center().gap_2()
                         .child(Label::new("Search"))
-                        .child(Input::new(&filter).flex_1().aria_label("Filter notes")),
+                        .child(Input::new(&filter).flex_1().aria_label("Filter notes"))
+                        .capture_key_down(move |event: &KeyDownEvent, window, app| {
+                            if !event.is_held && event.keystroke.key == "tab"
+                                && event.keystroke.modifiers == Modifiers::default()
+                                && filter_focus.is_focused(window)
+                                && let Some(header) = filter_tab_target.borrow().as_ref()
+                            {
+                                header.focus(window, app);
+                                window.prevent_default();
+                                app.stop_propagation();
+                            }
+                        }),
                 );
             let controls_enabled = controls_enabled;
-            let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, _, _| {
+            let focus_ring = cx.theme().ring;
+            let muted = cx.theme().muted_foreground;
+            let list = gpui_kit::uniform_list("quick-notes-list", count, move |range, window, app| {
+                let first = range.start;
                 range
                     .filter_map(|index| {
                         let row_index = *filtered.get(index)?;
@@ -2801,10 +2819,17 @@ impl Render for QuickNotesView {
                             note: row.note.clone(),
                         };
                         let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
-                        let edit_owner = weak.clone();
-                        let edit_receipt = receipt.clone();
-                        let open_owner = weak.clone();
-                        let open_receipt = receipt.clone();
+                        let state = window.use_keyed_state(
+                            SharedString::from(format!("quick-note-focus:{}", row.note.slug)),
+                            app,
+                            |_, cx| cx.focus_handle().tab_stop(true),
+                        );
+                        let focus = state.read(app).clone();
+                        if index == first && controls_enabled {
+                            *first_visible_header.borrow_mut() = Some(focus.clone());
+                        }
+                        let pointer_focus = focus.clone();
+                        let key_focus = focus.clone();
                         let pointer_owner = weak.clone();
                         let keyboard_owner = weak.clone();
                         let keyboard_receipt = receipt.clone();
@@ -2812,26 +2837,46 @@ impl Render for QuickNotesView {
                         let anchor = origin.clone();
                         let header = div()
                             .id(("quick-note-header", row_index))
+                            .role(Role::Button)
+                            .track_focus(&focus)
+                            .tab_index(0)
                             .flex()
-                            .items_center()
-                            .gap_2()
+                            .flex_col()
+                            .min_w(px(0.0))
                             .relative()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus_visible(move |style| style.border_color(focus_ring))
                             .child(canvas(move |bounds, _, _| anchor.set(Some(bounds.origin)), |_, _, _, _| {})
                                 .absolute().top_0().left_0().w_full().h_full())
                             .capture_key_down(move |event: &KeyDownEvent, window, app| {
-                                let modifiers = event.keystroke.modifiers;
-                                if event.is_held || event.keystroke.key != "f10" || !modifiers.shift
-                                    || modifiers.control || modifiers.alt || modifiers.platform
-                                {
+                                if event.is_held || !controls_enabled || !key_focus.is_focused(window) {
                                     return;
                                 }
-                                let Some(position) = origin.get() else { return; };
-                                let _ = keyboard_owner.update(app, |view, cx| {
-                                    if view.open_browse_menu(keyboard_receipt.clone(), position, window, cx) {
+                                let modifiers = event.keystroke.modifiers;
+                                let key = event.keystroke.key.as_str();
+                                if modifiers == Modifiers::default() && matches!(key, "enter" | "space") {
+                                    let _ = keyboard_owner.update(app, |view, cx| {
+                                        view.activate_browse_note(keyboard_receipt.clone(), BrowseNoteAction::Open, window, cx);
                                         window.prevent_default();
                                         cx.stop_propagation();
-                                    }
-                                });
+                                    });
+                                } else if key == "f10" && modifiers.shift && !modifiers.control
+                                    && !modifiers.alt && !modifiers.platform
+                                    && let Some(position) = origin.get()
+                                {
+                                    let _ = keyboard_owner.update(app, |view, cx| {
+                                        if view.open_browse_menu(keyboard_receipt.clone(), position, window, cx) {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        }
+                                    });
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                                if controls_enabled {
+                                    pointer_focus.focus(window, app);
+                                }
                             })
                             .on_mouse_down(MouseButton::Right, move |event, window, app| {
                                 let _ = pointer_owner.update(app, |view, cx| {
@@ -2841,28 +2886,8 @@ impl Render for QuickNotesView {
                                     }
                                 });
                             })
-                            .child(
-                                Button::new(("quick-note-edit", row_index)).small().tab_stop(true)
-                                    .label(title)
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .disabled(!controls_enabled)
-                                    .on_click(move |_, window, app| {
-                                        let _ = edit_owner.update(app, |view, cx| {
-                                            view.activate_browse_note(edit_receipt.clone(), BrowseNoteAction::Edit, window, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new(("quick-note-open", row_index)).small().tab_stop(true)
-                                    .label("Open")
-                                    .disabled(!controls_enabled)
-                                    .on_click(move |_, window, app| {
-                                        let _ = open_owner.update(app, |view, cx| {
-                                            view.activate_browse_note(open_receipt.clone(), BrowseNoteAction::Open, window, cx);
-                                        });
-                                    }),
-                            );
+                            .child(Label::new(title).font_weight(FontWeight::SEMIBOLD))
+                            .child(Label::new(row.metadata).text_size(px(12.0)).text_color(muted));
                         Some(
                             div()
                                 .id(("quick-notes-row", row_index))
@@ -2871,7 +2896,6 @@ impl Render for QuickNotesView {
                                 .flex()
                                 .flex_col()
                                 .child(header)
-                                .child(Label::new(row.metadata).text_size(px(12.0)))
                                 .child(
                                     div().max_h(px(36.0)).overflow_hidden().child(
                                         Label::new(row.preview).text_size(px(12.0)).id(SharedString::from(format!(
