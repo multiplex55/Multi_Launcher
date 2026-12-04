@@ -46,6 +46,7 @@ pub(super) enum Target {
     NoteCollapsibleSections,
     NoteRememberCollapsedSections,
     NoteCallouts,
+    NoteDefaultViewMode,
 }
 
 impl Target {
@@ -92,6 +93,7 @@ impl Target {
             "notes.collapsible_sections" => Self::NoteCollapsibleSections,
             "notes.collapsed_sections_persist" => Self::NoteRememberCollapsedSections,
             "notes.callouts" => Self::NoteCallouts,
+            "notes.default_view_mode" => Self::NoteDefaultViewMode,
             _ => return None,
         })
     }
@@ -117,7 +119,7 @@ impl Target {
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
             Self::NoteImagesAsLinks | Self::NoteRichMarkdown | Self::NoteSplitView
             | Self::NoteTaskLists | Self::NoteInteractiveCheckboxes | Self::NoteCollapsibleSections
-            | Self::NoteRememberCollapsedSections | Self::NoteCallouts => Some(MainSection::Notes),
+            | Self::NoteRememberCollapsedSections | Self::NoteCallouts | Self::NoteDefaultViewMode => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -734,6 +736,7 @@ mod tests {
             ("interactive checkboxes", "notes.interactive_checkboxes", Target::NoteInteractiveCheckboxes),
             ("collapsible sections", "notes.collapsible_sections", Target::NoteCollapsibleSections),
             ("callouts", "notes.callouts", Target::NoteCallouts),
+            ("default view mode", "notes.default_view_mode", Target::NoteDefaultViewMode),
             ("remember collapsed sections", "notes.collapsed_sections_persist", Target::NoteRememberCollapsedSections),
         ] {
             let entry = catalog.search(query).into_iter()

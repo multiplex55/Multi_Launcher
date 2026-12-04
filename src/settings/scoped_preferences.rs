@@ -5,7 +5,7 @@ use crate::plugins::color_picker::ColorPickerPlugin;
 use crate::mouse_gestures::service::{CancelBehavior, NoMatchBehavior, WheelCycleGate};
 use crate::plugins::mouse_gestures::{MouseGestureSettings, normalize_ignore_window_titles};
 use crate::plugins::screenshot::ScreenshotPluginSettings;
-use crate::settings::ClipboardModifyPluginSettings;
+use crate::settings::{ClipboardModifyPluginSettings, NoteViewMode};
 use std::collections::HashSet;
 use std::io::Write;
 
@@ -121,6 +121,7 @@ pub enum ScopedSetting {
     NoteCollapsibleSectionsEnabled,
     NoteCollapsedSectionsPersist,
     NoteCalloutsEnabled,
+    NoteDefaultViewMode,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -138,6 +139,7 @@ pub enum ScopedSettingValue {
     CancelBehavior(CancelBehavior),
     NoMatchBehavior(NoMatchBehavior),
     WheelCycleGate(WheelCycleGate),
+    NoteViewMode(NoteViewMode),
 }
 
 // Keep the durable and live setting field lists in sync.
@@ -259,6 +261,7 @@ impl ScopedSetting {
             Self::NoteCollapsibleSectionsEnabled => ("note", Some("collapsible_sections_enabled")),
             Self::NoteCollapsedSectionsPersist => ("note", Some("collapsed_sections_persist")),
             Self::NoteCalloutsEnabled => ("note", Some("callouts_enabled")),
+            Self::NoteDefaultViewMode => ("note", Some("default_view_mode")),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -304,6 +307,7 @@ impl ScopedSetting {
             Self::NoteCollapsibleSectionsEnabled => Bool(settings.note.collapsible_sections_enabled),
             Self::NoteCollapsedSectionsPersist => Bool(settings.note.collapsed_sections_persist),
             Self::NoteCalloutsEnabled => Bool(settings.note.callouts_enabled),
+            Self::NoteDefaultViewMode => NoteViewMode(settings.note.default_view_mode),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -350,6 +354,7 @@ impl ScopedSetting {
                 Bool(_),
             ) => true,
             (Self::ColorPickerColor, Color(_)) => true,
+            (Self::NoteDefaultViewMode, NoteViewMode(_)) => true,
             (Self::MouseGesturesTrailColor, Color(_))
             | (Self::MouseGesturesCancelBehavior, CancelBehavior(_))
             | (Self::MouseGesturesNoMatchBehavior, NoMatchBehavior(_))
@@ -383,6 +388,7 @@ impl ScopedSettingValue {
             Self::CancelBehavior(value) => serde_json::to_string(value),
             Self::NoMatchBehavior(value) => serde_json::to_string(value),
             Self::WheelCycleGate(value) => serde_json::to_string(value),
+            Self::NoteViewMode(value) => serde_json::to_string(value),
         }
         .map_err(|error| ScopedSettingsError::Store(error.to_string()))?;
         serde_json::value::RawValue::from_string(text)
@@ -1131,7 +1137,7 @@ impl Settings {
         let note_preview_field = [ScopedSetting::NoteRichMarkdownEnabled, ScopedSetting::NoteSplitViewEnabled,
             ScopedSetting::NoteTaskListsEnabled, ScopedSetting::NoteInteractiveCheckboxesEnabled,
             ScopedSetting::NoteCollapsibleSectionsEnabled, ScopedSetting::NoteCollapsedSectionsPersist,
-            ScopedSetting::NoteCalloutsEnabled]
+            ScopedSetting::NoteCalloutsEnabled, ScopedSetting::NoteDefaultViewMode]
             .into_iter().find(|field| seen.contains(field));
         let note_field = seen.contains(&ScopedSetting::NoteImagesAsLinks)
             .then_some(ScopedSetting::NoteImagesAsLinks).or(note_preview_field);

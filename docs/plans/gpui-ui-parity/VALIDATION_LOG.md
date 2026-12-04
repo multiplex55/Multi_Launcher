@@ -2099,3 +2099,7 @@ Locked fast-dev launcher Nextest run `b1da38fd-f45b-4a77-86c1-c83ae47cda83` pass
 ### P0.09 Note Editor callout Find and live setting
 
 Locked fast-dev library and launcher Nextest run `ce207fc6-f087-43f0-b671-bcfe386dacb6` passed all 15 selected cases, including the stock egui regression for a match after the callout. They cover canonical parser compatibility, literal title and recognized kind ranges, body and neighboring paragraph ownership, stale receipts, and scoped save and search routing for Enable callouts. The isolated Kit test verified the exact visible root-quote predicate for regular and title-only cards and refusal of partial spans. Independent review found no actionable regression. Header selection and Copy and paired Windows replay are pending. [Note Editor](gui/note-editor.md#callout-cards)
+
+### P0.09 Notes Default view mode
+
+Locked fast-dev launcher Nextest run `13246918-7d34-46e3-853f-89eb56d8928d` passed all nine selected cases. The cases cover stock option order and disabled Split retention, a typed scoped save that changes the future default without applying live mode flags, unrelated preferences, and the Settings Search target. Independent review checked the current-window chooser identity and the live draft guard on confirmation. Paired Windows replay is pending for the dropdown, focus return and opening a new editor after Save. [Notes Settings](gui/plugin-settings-note.md)

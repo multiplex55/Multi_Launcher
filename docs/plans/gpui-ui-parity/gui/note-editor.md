@@ -21,7 +21,7 @@ Find and Replace stays open across Edit, Render, and Split. The original Markdow
 
 ## Rich Markdown and Split view settings
 
-GPUI Notes Settings exposes Enable rich Markdown and Enable split view through the checked Save action. Disabling rich Markdown moves Render and Split to Edit. Disabling Split alone moves a Split editor to Render. The editor retains its draft, undo history and Find state. Existing editors keep their normalized mode when a capability is enabled again. New editors use the persisted default subject to the enabled modes. Editing the default through GPUI Settings remains open. Paired Windows replay still needs to verify focus when a pane disappears, including during Dock and Pop Out.
+GPUI Notes Settings exposes Enable rich Markdown, Enable split view and Default view mode through the checked Save action. Disabling rich Markdown moves Render and Split to Edit. Disabling Split alone moves a Split editor to Render. The editor retains its draft, undo history and Find state. Existing editors keep their normalized mode when a capability is enabled again. The default chooser offers Edit, Preview and Split in stock order. A saved Split stays visible when Split is disabled. The new default applies to future editor opens, subject to the enabled modes. Paired Windows replay remains open for the chooser and for focus when a pane disappears, including during Dock and Pop Out.
 
 ## Collapsible headings
 

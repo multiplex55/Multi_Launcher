@@ -1,5 +1,8 @@
 //! Retained Actions and Feedback preferences backed by checked scoped Settings writes.
 use super::*;
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::IndexPath;
+use multi_launcher::settings::NoteViewMode;
 use multi_launcher::settings::{
     ScopedSetting as Field, ScopedSettingChange as Change, ScopedSettingValue as Value,
     PlaybackChordSnapshot, ScopedSettingsAcknowledgement, ScopedSettingsError, Settings, SettingsBooleanSaveToken,
@@ -27,6 +30,7 @@ struct Values {
     note_collapsible_sections: bool,
     note_remember_collapsed_sections: bool,
     note_callouts: bool,
+    note_default_view_mode: NoteViewMode,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -41,6 +45,34 @@ struct Values {
     inline: bool,
     errors: bool,
 }
+
+#[derive(Clone)]
+struct NoteModeChoice {
+    mode: NoteViewMode,
+    label: &'static str,
+    disabled: bool,
+}
+
+impl SelectItem for NoteModeChoice {
+    type Value = NoteViewMode;
+    fn value(&self) -> &NoteViewMode { &self.mode }
+    fn title(&self) -> SharedString { self.label.into() }
+    fn disabled(&self) -> bool { self.disabled }
+}
+
+fn note_view_mode_choices(split_enabled: bool) -> Vec<NoteModeChoice> {
+    use NoteViewMode::*;
+    [(Edit, "Edit"), (Preview, "Preview"), (Split, "Split")].into_iter()
+        .map(|(mode, label)| NoteModeChoice { mode, label, disabled: mode == Split && !split_enabled })
+        .collect()
+}
+
+struct NoteViewModeControl {
+    window: WindowId,
+    select: Entity<SelectState<Vec<NoteModeChoice>>>,
+    split_enabled: bool,
+    _subscription: Subscription,
+}
 impl Values {
     fn copy_notes_from(&mut self, source: &Self) {
         self.note_images_as_links = source.note_images_as_links;
@@ -51,6 +83,7 @@ impl Values {
         self.note_collapsible_sections = source.note_collapsible_sections;
         self.note_remember_collapsed_sections = source.note_remember_collapsed_sections;
         self.note_callouts = source.note_callouts;
+        self.note_default_view_mode = source.note_default_view_mode;
     }
     fn playback_chords(&self) -> [Option<String>; 2] {
         [self.paste_next_chord.clone(), self.paste_cancel_chord.clone()]
@@ -69,6 +102,7 @@ impl Values {
             note_collapsible_sections: settings.note.collapsible_sections_enabled,
             note_remember_collapsed_sections: settings.note.collapsed_sections_persist,
             note_callouts: settings.note.callouts_enabled,
+            note_default_view_mode: settings.note.default_view_mode,
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -94,6 +128,7 @@ impl Values {
             (Field::NoteCollapsibleSectionsEnabled, Value::Bool(self.note_collapsible_sections), Value::Bool(desired.note_collapsible_sections)),
             (Field::NoteCollapsedSectionsPersist, Value::Bool(self.note_remember_collapsed_sections), Value::Bool(desired.note_remember_collapsed_sections)),
             (Field::NoteCalloutsEnabled, Value::Bool(self.note_callouts), Value::Bool(desired.note_callouts)),
+            (Field::NoteDefaultViewMode, Value::NoteViewMode(self.note_default_view_mode), Value::NoteViewMode(desired.note_default_view_mode)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -186,6 +221,7 @@ pub(super) struct ActionsSettings {
     aux_attempt: u64,
     pending_duration_sync: Option<(settings_editor::SettingsOperationReceipt, String)>,
     checkbox_focus: HashMap<Field, FocusHandle>,
+    note_view_mode_control: Option<NoteViewModeControl>,
     scroll: ScrollHandle,
     baseline: Option<Values>,
     draft: Option<Values>,
@@ -247,6 +283,7 @@ impl ActionsSettings {
             aux_attempt: 0,
             pending_duration_sync: None,
             checkbox_focus,
+            note_view_mode_control: None,
             scroll: ScrollHandle::new(),
             baseline: None,
             draft: None,
@@ -269,6 +306,48 @@ impl ActionsSettings {
             input: self.duration.clone(),
             readonly: self.duration.read(cx).presentation().is_readonly(),
         }
+    }
+
+    #[inline(never)]
+    fn note_view_mode_select(
+        &mut self, selected: NoteViewMode, split_enabled: bool, window: &mut Window, cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<NoteModeChoice>>> {
+        let window_id = window.window_handle().window_id();
+        if let Some(control) = self.note_view_mode_control.as_mut().filter(|control| control.window == window_id) {
+            let select = control.select.clone();
+            if control.split_enabled != split_enabled || select.read(cx).selected_value() != Some(&selected) {
+                select.update(cx, |state, cx| {
+                    if control.split_enabled != split_enabled {
+                        state.set_items(note_view_mode_choices(split_enabled), window, cx);
+                    }
+                    if state.selected_value() != Some(&selected) { state.set_selected_value(&selected, window, cx); }
+                });
+                control.split_enabled = split_enabled;
+            }
+            return select;
+        }
+
+        let choices = note_view_mode_choices(split_enabled);
+        let index = choices.iter().position(|choice| choice.mode == selected).map(IndexPath::new);
+        let select = cx.new(|cx| SelectState::new(choices, index, window, cx));
+        let mount = self.mount.clone();
+        let subscription = cx.subscribe_in(&select, window, move |view: &mut Self, source, event: &SelectEvent<Vec<NoteModeChoice>>, window, cx| {
+            let SelectEvent::Confirm(Some(selected)) = event else { return; };
+            if !view.control_current(&mount, window, cx)
+                || !view.note_view_mode_control.as_ref().is_some_and(|control| {
+                    control.window == window.window_handle().window_id() && control.select == *source
+                })
+            { return; }
+            let Some(draft) = &mut view.draft else { return; };
+            if *selected != NoteViewMode::Split || draft.note_split_view {
+                draft.note_default_view_mode = *selected;
+                view.status = None;
+            }
+            cx.notify();
+        });
+        self.note_view_mode_control = Some(NoteViewModeControl { window: window_id, select: select.clone(),
+            split_enabled, _subscription: subscription });
+        select
     }
 
     pub(super) fn stage_native_transfer_control(
@@ -313,12 +392,15 @@ impl ActionsSettings {
         };
         match target {
             PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks | NoteRichMarkdown | NoteSplitView | NoteTaskLists | NoteInteractiveCheckboxes | NoteCollapsibleSections | NoteRememberCollapsedSections | NoteCallouts => true,
+            NoteDefaultViewMode => true,
             Duration => draft.toasts,
             _ => false,
         }
     }
     pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.checkbox_focus.values().any(|focus| focus.is_focused(window))
+            || self.note_view_mode_control.as_ref().is_some_and(|control| control.window == window.window_handle().window_id()
+                && control.select.focus_handle(cx).contains_focused(window, cx))
             || self.duration.focus_handle(cx).is_focused(window)
             || self.playback_enable_focus.iter().any(|focus| focus.is_focused(window))
             || self.playback_chord_controls.as_ref().is_some_and(|(_, inputs, _)| inputs.iter().any(|input| input.focus_handle(cx).is_focused(window)))
@@ -357,6 +439,9 @@ impl ActionsSettings {
             NoteCollapsibleSections => (0, self.checkbox_focus.get(&Field::NoteCollapsibleSectionsEnabled).cloned()),
             NoteRememberCollapsedSections => (0, self.checkbox_focus.get(&Field::NoteCollapsedSectionsPersist).cloned()),
             NoteCallouts => (0, self.checkbox_focus.get(&Field::NoteCalloutsEnabled).cloned()),
+            NoteDefaultViewMode => (0, self.note_view_mode_control.as_ref()
+                .filter(|control| control.window == window.window_handle().window_id())
+                .map(|control| control.select.focus_handle(cx))),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
@@ -954,6 +1039,9 @@ impl ActionsSettings {
                             root.search_catalog.note_images_as_links = *enabled;
                             root.note_editors.set_images_as_links(*enabled, cx);
                         }
+                        if let Some(mode) = acknowledged_note_default_view_mode(&ack) {
+                            root.search_catalog.note_settings.default_view_mode = mode;
+                        }
                         if apply_acknowledged_note_preview(&mut root.search_catalog.note_settings, &ack) {
                             root.note_editors.apply_view_settings(&root.search_catalog.note_settings, cx);
                         }
@@ -1095,7 +1183,14 @@ pub(super) fn ack_matches(changes: &[Change], ack: &ScopedSettingsAcknowledgemen
 fn is_note_field(field: Field) -> bool {
     matches!(field, Field::NoteImagesAsLinks | Field::NoteRichMarkdownEnabled | Field::NoteSplitViewEnabled
         | Field::NoteTaskListsEnabled | Field::NoteInteractiveCheckboxesEnabled
-        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled)
+        | Field::NoteCollapsibleSectionsEnabled | Field::NoteCollapsedSectionsPersist | Field::NoteCalloutsEnabled | Field::NoteDefaultViewMode)
+}
+
+fn acknowledged_note_default_view_mode(ack: &ScopedSettingsAcknowledgement) -> Option<NoteViewMode> {
+    ack.values.iter().find_map(|(field, value)| match (field, value) {
+        (Field::NoteDefaultViewMode, Value::NoteViewMode(mode)) => Some(*mode),
+        _ => None,
+    })
 }
 
 fn apply_acknowledged_note_preview(
@@ -1520,7 +1615,7 @@ pub(super) struct NotesSettings {
 }
 
 impl RenderOnce for NotesSettings {
-    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, app: &mut App) -> impl IntoElement {
         self.owner.update(app, |view, cx| {
             let Some(draft) = view.draft.as_ref() else {
                 return div().p_2().child(view.status.clone().unwrap_or_else(|| "Reading Notes Settings…".into()));
@@ -1534,6 +1629,8 @@ impl RenderOnce for NotesSettings {
             let remember_collapsed_sections = draft.note_remember_collapsed_sections;
             let callouts = draft.note_callouts;
             let dirty = view.baseline.as_ref().is_some_and(|base| base.changes(draft).iter().any(|change| is_note_field(change.field)));
+            let selected = draft.note_default_view_mode;
+            let default_view_mode = view.note_view_mode_select(selected, split_view, window, cx);
             div().p_2().flex().flex_col().gap_2()
                 .child(div().child("Notes / Markdown"))
                 .child(section_checkbox(view, Field::NoteRichMarkdownEnabled, "notes-markdown",
@@ -1546,6 +1643,10 @@ impl RenderOnce for NotesSettings {
                     "Enable collapsible sections", collapsible_sections, cx))
                 .child(section_checkbox(view, Field::NoteSplitViewEnabled, "notes-split-view",
                     "Enable split view", split_view, cx))
+                .child(div().flex().items_center().gap_2()
+                    .child(Select::new(&default_view_mode).id("notes-default-view-mode")
+                        .accessibility_label("Default view mode").w(px(120.)).disabled(view.busy()))
+                    .child(Label::new("Default view mode")))
                 .child(section_checkbox(view, Field::NoteCalloutsEnabled, "notes-callouts",
                     "Enable callouts", callouts, cx))
                 .child(section_checkbox(view, Field::NoteCollapsedSectionsPersist, "notes-remember-collapsed-sections",
@@ -1828,7 +1929,62 @@ mod tests {
 
 #[cfg(test)]
 mod notes_preference_tests {
-    use super::{Change, Field, Settings, Value, Values, ack_matches, apply_acknowledged_note_preview, is_note_field};
+    use super::{Change, Field, NoteViewMode, Settings, Value, Values, ack_matches,
+        acknowledged_note_default_view_mode, apply_acknowledged_note_preview, is_note_field,
+        note_view_mode_choices};
+
+    #[test]
+    fn note_default_view_choices_keep_saved_split_visible_when_disabled() {
+        use NoteViewMode::*;
+        let choices = note_view_mode_choices(false);
+        assert_eq!(choices.iter().map(|choice| (choice.mode, choice.label, choice.disabled)).collect::<Vec<_>>(),
+            [(Edit, "Edit", false), (Preview, "Preview", false), (Split, "Split", true)]);
+        assert!(note_view_mode_choices(true).iter().all(|choice| !choice.disabled));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"split_view_enabled":false,"default_view_mode":"split","rich_markdown_enabled":false}}"#).unwrap();
+        let settings = Settings::read_current(&path).unwrap();
+        assert_eq!(Values::from_settings(&settings).note_default_view_mode, Split);
+        assert_eq!(choices.iter().find(|choice| choice.mode == settings.note.default_view_mode).unwrap().label, "Split");
+    }
+
+    #[test]
+    fn note_default_view_mode_checked_save_only_updates_future_open_defaults() {
+        use NoteViewMode::*;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note":{"default_view_mode":"preview","split_view_enabled":false,"opaque":{"keep":7}}}"#).unwrap();
+        let loaded = Settings::read_current(&path).unwrap();
+        let baseline = Values::from_settings(&loaded);
+        let mut desired = baseline.clone();
+        desired.note_default_view_mode = Split;
+        desired.preserve = !baseline.preserve;
+        let changes: Vec<_> = baseline.changes(&desired).into_iter().filter(|change| is_note_field(change.field)).collect();
+        assert_eq!(changes, [Change { field: Field::NoteDefaultViewMode,
+            baseline: Value::NoteViewMode(Preview), desired: Value::NoteViewMode(Split) }]);
+        let ack = Settings::save_scoped_preferences_checked(&path, &changes).unwrap();
+        assert!(ack_matches(&changes, &ack));
+        let mut open_editor_settings = loaded.note;
+        assert!(!apply_acknowledged_note_preview(&mut open_editor_settings, &ack));
+        assert_eq!(open_editor_settings.default_view_mode, Preview);
+        assert_eq!(acknowledged_note_default_view_mode(&ack), Some(Split));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["note"]["default_view_mode"], "split");
+        assert_eq!(saved["note"]["split_view_enabled"], false);
+        assert_eq!(saved["note"]["opaque"]["keep"], 7);
+        assert!(saved.get("preserve_command").is_none());
+
+        let mixed = [
+            Change { field: Field::NoteDefaultViewMode, baseline: Value::NoteViewMode(Split), desired: Value::NoteViewMode(Edit) },
+            Change { field: Field::NoteSplitViewEnabled, baseline: Value::Bool(false), desired: Value::Bool(true) },
+        ];
+        let ack = Settings::save_scoped_preferences_checked(&path, &mixed).unwrap();
+        assert!(ack_matches(&mixed, &ack));
+        assert!(apply_acknowledged_note_preview(&mut open_editor_settings, &ack));
+        assert!(open_editor_settings.split_view_enabled);
+        assert_eq!(open_editor_settings.default_view_mode, Preview);
+        assert_eq!(acknowledged_note_default_view_mode(&ack), Some(Edit));
+    }
 
     #[test]
     fn note_callouts_save_and_ack_preserve_other_note_settings() {
