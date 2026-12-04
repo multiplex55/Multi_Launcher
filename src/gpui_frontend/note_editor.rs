@@ -15,6 +15,7 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
+use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
     MarkdownBlockSnippet, MarkdownInlineFormat, PreparedMarkdownEdit, prepare_block_snippet,
@@ -561,6 +562,8 @@ struct PreparedPresentation {
     recovery_warning: Option<String>,
 }
 
+const STALE_TODO_LINK: &str = "The selected todo changed. Reopen Link todo and select it again.";
+
 #[derive(Clone)]
 enum MarkdownInsertion {
     Checkbox,
@@ -575,6 +578,7 @@ enum MarkdownInsertion {
     InsertCallout(&'static str),
     WrapCallout,
     InsertTag(String),
+    LinkTodo(TodoEntry),
 }
 
 #[derive(Clone, Copy)]
@@ -1706,6 +1710,7 @@ impl NoteEditor {
         let action = Rc::new(std::cell::Cell::new(None));
         let picked = action.clone();
         let tag_action = action.clone();
+        let todo_action = action.clone();
         let tag_query = self.tag_query.clone();
         let presentation_epoch = self.presentation_epoch;
         let return_focus = body.focus_handle(cx);
@@ -1775,6 +1780,18 @@ impl NoteEditor {
                     let root_menu = cx.weak_entity();
                     menu.submenu("Markdown", window, cx, authoring_items)
                         .separator()
+                        .submenu("Link todo", window, cx, move |menu, _, _| {
+                            load_todos_or_last_good(TODO_FILE).into_iter().take(12).fold(
+                                menu.label("Select existing todo"),
+                                |menu, todo| {
+                                    let label = format!("@todo:{} {}", todo.note_reference_id(), todo.text);
+                                    let action = todo_action.clone();
+                                    menu.item(PopupMenuItem::new(label).on_click(move |_, _, _| {
+                                        action.set(Some(MarkdownInsertion::LinkTodo(todo.clone())));
+                                    }))
+                                },
+                            )
+                        })
                         .submenu("Insert tag", window, cx, move |menu, window, cx| {
                             tags::add_tag_picker(menu, root_menu.clone(), tag_action.clone(),
                                 tag_return_focus.clone(), tag_query.clone(), window, cx)
@@ -1835,6 +1852,7 @@ impl NoteEditor {
                             view.start_note_export(format, source, window, cx);
                             return;
                         }
+                        let mut linked_todo = false;
                         let failure = body.update(cx, |input, cx| {
                             if input.value() != source || input.selected_range() != selection || input.marked_text_range(window, cx).is_some()
                                 || !source.is_char_boundary(selection.start) || !source.is_char_boundary(selection.end)
@@ -1862,6 +1880,15 @@ impl NoteEditor {
                                     input.replace(text, window, cx);
                                     input.set_selected_range_with_direction(selected, false, cx);
                                     return None;
+                                }
+                                MarkdownInsertion::LinkTodo(todo) => {
+                                    if !load_todos_or_last_good(TODO_FILE).contains(&todo) {
+                                        return Some(STALE_TODO_LINK.into());
+                                    }
+                                    linked_todo = true;
+                                    let caret = if reversed { selection.start } else { selection.end };
+                                    let preceding = source[..caret].chars().next_back();
+                                    (caret..caret, todo.note_reference_after(preceding))
                                 }
                                 MarkdownInsertion::InsertTag(tag) => (selection, tag),
                                 MarkdownInsertion::Timestamp => (
@@ -1906,6 +1933,9 @@ impl NoteEditor {
                         });
                         if let Some(error) = failure {
                             view.message = Some(error);
+                            cx.notify();
+                        } else if linked_todo && view.message.as_deref() == Some(STALE_TODO_LINK) {
+                            view.message = None;
                             cx.notify();
                         }
                     });

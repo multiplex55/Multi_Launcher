@@ -168,6 +168,12 @@ impl TodoEntry {
     pub fn note_reference_id(&self) -> &str {
         if self.id.is_empty() { &self.text } else { &self.id }
     }
+
+    /// Format the reference at a note caret, separating it from preceding text.
+    pub fn note_reference_after(&self, preceding: Option<char>) -> String {
+        let space = if preceding.is_some_and(|character| !character.is_whitespace()) { " " } else { "" };
+        format!("{space}@todo:{}", self.note_reference_id())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

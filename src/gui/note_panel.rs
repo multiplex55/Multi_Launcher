@@ -11132,11 +11132,7 @@ impl NotePanel {
             let mut order = 0;
             ui.label("Select existing todo");
             for todo in load_todos_or_last_good(TODO_FILE).into_iter().take(12) {
-                let todo_id = if todo.id.is_empty() {
-                    todo.text.clone()
-                } else {
-                    todo.id.clone()
-                };
+                let todo_id = todo.note_reference_id();
                 let label = format!("@todo:{todo_id} {}", todo.text);
                 let response = ui
                     .scope_builder(
@@ -11146,7 +11142,6 @@ impl NotePanel {
                     .inner;
                 target!(todo_scope, ui, response, order, &todo_id, &label);
                 if response.clicked() {
-                    let token = format!("@todo:{todo_id}");
                     let mut state =
                         egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
                     let idx = state
@@ -11155,16 +11150,7 @@ impl NotePanel {
                         .map(|r| r.primary.index.0)
                         .unwrap_or_else(|| self.note.content.chars().count());
                     let idx_byte = char_to_byte_index(&self.note.content, idx);
-                    let ends_with_ws = self.note.content[..idx_byte]
-                        .chars()
-                        .last()
-                        .map(|c| c.is_whitespace())
-                        .unwrap_or(true);
-                    let insert = if idx_byte == 0 || ends_with_ws {
-                        token.clone()
-                    } else {
-                        format!(" {token}")
-                    };
+                    let insert = todo.note_reference_after(self.note.content[..idx_byte].chars().next_back());
                     self.note.content.insert_str(idx_byte, &insert);
                     self.mark_content_changed(ctx.input(|i| i.time));
                     state
