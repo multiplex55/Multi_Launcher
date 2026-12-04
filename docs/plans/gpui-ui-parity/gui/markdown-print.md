@@ -13,6 +13,8 @@ Select `markdown_print_studio_opens_from_same_retained_frame_as_draft_edit`, `ma
 
 ## Pending Windows replay
 
+The Windows candidate built and loaded the disposable note, but the controller could not activate its captured launcher after one recovery. The [candidate startup receipt](../VALIDATION_LOG.md#note-editor-print-windows-candidate-startup) records the current foreground limitation.
+
 Use the same Windows candidate with explicit egui and GPUI startup selections. Use a disposable profile with both Paste Sequence shortcuts disabled. Open a synthetic unsaved Quick Note with two pages, a local fixture image, and a title that makes the draft identifiable. Record the launcher candidate, initial editor presentation, and whether the preview retained the draft after close.
 
 - Open Export / Print from attached and native Note Editors. Check presentation inheritance and switch the preview through Pop Out and Dock. Confirm the same source, print settings, selected page, and zoom survive. Close the parent and check that its preview retires.
