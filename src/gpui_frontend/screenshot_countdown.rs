@@ -18,7 +18,10 @@ use multi_launcher::gui::screenshot_countdown::{
 };
 use multi_launcher::launcher_parking::LauncherParkingTransaction;
 use multi_launcher::universal_actions::RootLauncherPolicy;
-use std::time::Instant;
+use std::{
+    sync::{Arc, Weak, atomic::AtomicBool},
+    time::Instant,
+};
 
 pub(super) const WAIT: &str = "Wait for screenshot capture to finish, or cancel it.";
 
@@ -58,6 +61,7 @@ pub(super) struct DelayedScreenshot {
     capture: ScreenshotCaptureOwner,
     countdown: ScreenshotCountdownPresentation,
     session: Option<CaptureSession>,
+    note_region: Weak<AtomicBool>,
 }
 
 impl Drop for DelayedScreenshot {
@@ -69,11 +73,22 @@ impl Drop for DelayedScreenshot {
 
 impl DelayedScreenshot {
     pub(super) fn is_busy(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || self.note_region.strong_count() != 0
+    }
+
+    pub(super) fn begin_note_region(&mut self) -> Result<Arc<AtomicBool>, String> {
+        if self.is_busy() {
+            return Err(WAIT.into());
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.note_region = Arc::downgrade(&cancelled);
+        Ok(cancelled)
     }
 
     fn cancel(&mut self) -> bool {
-        let cancelled = self.capture.cancel();
+        let note_cancelled = self.note_region.upgrade()
+            .is_some_and(|signal| !signal.swap(true, Ordering::AcqRel));
+        let cancelled = self.capture.cancel() || note_cancelled;
         let dropped_completion = self
             .session
             .as_mut()

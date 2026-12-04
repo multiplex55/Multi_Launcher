@@ -127,6 +127,11 @@ pub fn capture_raw(mode: Mode) -> anyhow::Result<image::RgbaImage> {
     capture_raw_excluding(mode, &[])
 }
 
+/// Use the native region picker and stop waiting when the owning request is cancelled.
+pub fn capture_region_cancellable(cancelled: &AtomicBool) -> anyhow::Result<image::RgbaImage> {
+    capture_raw_for_owned_target_cancellable(Mode::Region, &[], None, cancelled)
+}
+
 /// Capture the specified, currently foreground owned window after checking
 /// that no foreign window covers it.
 ///

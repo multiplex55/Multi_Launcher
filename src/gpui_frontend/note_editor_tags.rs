@@ -106,10 +106,12 @@ impl ReferencePicker {
         let Some(menu) = self.root.upgrade() else {
             return;
         };
-        *self.query.borrow_mut() = if action
-            .as_ref()
-            .is_some_and(|action| !matches!(action, MarkdownInsertion::UploadImage))
-        {
+        *self.query.borrow_mut() = if action.as_ref().is_some_and(|action| {
+            !matches!(
+                action,
+                MarkdownInsertion::UploadImage | MarkdownInsertion::CaptureImage
+            )
+        }) {
             SharedString::default()
         } else {
             self.search.read(cx).value()
@@ -202,11 +204,23 @@ impl Render for ReferencePicker {
             .flex_col()
             .gap_1()
             .when(upload, |picker| {
-                picker.child(div().child(row(
-                    "note-image-upload".into(),
-                    "Upload...".into(),
-                    MarkdownInsertion::UploadImage,
-                )))
+                picker.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .child(row(
+                            "note-image-upload".into(),
+                            "Upload...".into(),
+                            MarkdownInsertion::UploadImage,
+                        ))
+                        .child(row(
+                            "note-image-screenshot".into(),
+                            "Screenshot...".into(),
+                            MarkdownInsertion::CaptureImage,
+                        )),
+                )
             })
             .child(
                 div()

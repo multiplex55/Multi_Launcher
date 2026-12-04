@@ -582,6 +582,7 @@ enum MarkdownInsertion {
     InsertTag(String),
     InsertImage(String),
     UploadImage,
+    CaptureImage,
     InsertNoteLink(note::LinkMenuResult),
     LinkNewNote,
     LinkTodo(TodoEntry),
@@ -1883,8 +1884,13 @@ impl NoteEditor {
                             }
                             return;
                         }
-                        if matches!(action, MarkdownInsertion::UploadImage) {
-                            view.start_image_upload(source, selection, reversed, window, cx);
+                        if matches!(action, MarkdownInsertion::UploadImage | MarkdownInsertion::CaptureImage) {
+                            let origin = if matches!(action, MarkdownInsertion::CaptureImage) {
+                                image_upload::ImageOrigin::Screenshot
+                            } else {
+                                image_upload::ImageOrigin::Upload
+                            };
+                            view.start_image_insert(origin, source, selection, reversed, window, cx);
                             return;
                         }
                         if let MarkdownInsertion::Export(format) = action {
@@ -1978,7 +1984,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::UploadImage | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::UploadImage | MarkdownInsertion::CaptureImage | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);

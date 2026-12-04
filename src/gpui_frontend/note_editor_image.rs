@@ -1,4 +1,10 @@
 use super::*;
+use multi_launcher::actions::screenshot;
+
+pub(super) enum ImageOrigin {
+    Upload,
+    Screenshot,
+}
 use std::{fs::File, io, ops::Range, path::Path};
 
 struct StagedImage {
@@ -48,11 +54,52 @@ impl StagedImage {
             edit,
         })
     }
+
+    fn capture(
+        source: &str,
+        selection: Range<usize>,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        let image = match screenshot::capture_region_cancellable(cancelled) {
+            Ok(image) => image,
+            Err(error) if screenshot::is_cancel_or_timeout(&error) => return Ok(None),
+            Err(error) => return Err(format!("Screenshot failed: {error}")),
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let filename = format!(
+            "multi_launcher_{}.png",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let edit = PreparedMarkdownEdit::prepare(
+            source,
+            selection,
+            format!("![{filename}](assets/{filename})"),
+        )
+        .map_err(|error| error.to_string())?;
+        let assets = note::assets_dir();
+        let destination = assets.join(filename);
+        let mut file =
+            tempfile::NamedTempFile::new_in(assets).map_err(|error| error.to_string())?;
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(file.as_file_mut(), image::ImageFormat::Png)
+            .map_err(|error| format!("Failed to encode screenshot: {error}"))?;
+        file.as_file()
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        Ok(Some(Self {
+            file,
+            destination,
+            edit,
+        }))
+    }
 }
 
 impl NoteEditor {
-    pub(super) fn start_image_upload(
+    pub(super) fn start_image_insert(
         &mut self,
+        origin: ImageOrigin,
         source: SharedString,
         selection: Range<usize>,
         reversed: bool,
@@ -73,9 +120,31 @@ impl NoteEditor {
         let Some(permit) = self.admission.admit() else {
             return;
         };
-        let picker = rfd::FileDialog::new()
-            .set_parent(&*window)
-            .add_filter("Image", &["png", "jpg", "jpeg", "gif", "bmp", "webp"]);
+        let picker = matches!(origin, ImageOrigin::Upload).then(|| {
+            rfd::FileDialog::new()
+                .set_parent(&*window)
+                .add_filter("Image", &["png", "jpg", "jpeg", "gif", "bmp", "webp"])
+        });
+        let capture = if picker.is_none() {
+            let capture = self.root.update(cx, |root, _| {
+                root.ensure_screenshot_settings_reconciled()?;
+                if root.color_pick.is_busy() || root.image_crop_screenshot.is_some() {
+                    return Err("Another capture is active. Wait for it to finish.".into());
+                }
+                root.screenshot_countdown.begin_note_region()
+            });
+            match capture {
+                Ok(Ok(capture)) => Some(capture),
+                Ok(Err(error)) => {
+                    self.message = Some(error);
+                    cx.notify();
+                    return;
+                }
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let revision = self.link_revision.clone();
@@ -92,24 +161,33 @@ impl NoteEditor {
                     && native_window_is_valid(native)
             };
             let result = if current() && current_foreground_identity() == Some(native.identity) {
-                match picker.pick_file() {
-                    Some(path) if current() => {
-                        StagedImage::prepare(&path, &source, worker_selection).map(Some)
+                if let Some(picker) = picker {
+                    match picker.pick_file() {
+                        Some(path) if current() => {
+                            StagedImage::prepare(&path, &source, worker_selection).map(Some)
+                        }
+                        _ => Ok(None),
                     }
-                    _ => Ok(None),
+                } else if let Some(cancelled) = &capture {
+                    StagedImage::capture(&source, worker_selection, cancelled)
+                } else {
+                    Ok(None)
                 }
             } else {
                 Ok(None)
             };
-            (permit, result)
+            (permit, capture, result)
         });
         let host = self.host;
         cx.spawn(async move |weak, cx| {
-            let (_permit, result) = job.await;
+            let (_permit, capture, result) = job.await;
             let _ = weak.update(cx, |view, _| view.image_upload_in_progress = false);
             let _ = host.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    if !mount.matches(&view.mount)
+                    if capture
+                        .as_ref()
+                        .is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
+                        || !mount.matches(&view.mount)
                         || !view.markdown_menu_available()
                         || view.presentation_epoch != presentation
                         || view.link_revision.load(Ordering::Acquire) != expected_revision
