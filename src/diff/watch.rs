@@ -19,14 +19,16 @@ use std::time::{Duration, Instant};
 
 /// Recursive invalidation for an accepted read-only Folder comparison.
 /// Notifications are collapsed to an epoch because refresh scans both roots.
-pub struct FolderWatch {
+pub struct FolderWatch(WatchRegistration);
+
+struct WatchRegistration {
     watcher: Option<RecommendedWatcher>,
-    changes: Arc<FolderWatchChanges>,
+    changes: Arc<WatchChanges>,
     stopped: Receiver<()>,
 }
 
 #[derive(Default)]
-struct FolderWatchChanges {
+struct WatchChanges {
     revision: AtomicU64,
     failed: AtomicBool,
 }
@@ -34,9 +36,41 @@ struct FolderWatchChanges {
 impl FolderWatch {
     pub(crate) fn start(roots: &super::folder_runtime::FolderRoots) -> Result<Self, String> {
         roots.recheck()?;
-        let changes = Arc::new(FolderWatchChanges::default());
+        let recursive: BTreeSet<_> = roots.paths.iter().cloned().collect();
+        let parents = roots
+            .paths
+            .iter()
+            .filter_map(|root| root.parent())
+            .filter(|parent| !recursive.iter().any(|root| parent.starts_with(root)))
+            .map(Path::to_owned)
+            .collect();
+        let watch = WatchRegistration::new(recursive, parents, BTreeSet::new())?;
+        roots.recheck()?;
+        Ok(Self(watch))
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.0.failed()
+    }
+
+    pub fn close_and_wait(self, timeout: Duration) -> bool {
+        self.0.close_and_wait(timeout)
+    }
+}
+
+impl WatchRegistration {
+    fn new(
+        recursive: BTreeSet<PathBuf>,
+        parents: BTreeSet<PathBuf>,
+        files: BTreeSet<PathBuf>,
+    ) -> Result<Self, String> {
+        let changes = Arc::new(WatchChanges::default());
         let receiver = Arc::clone(&changes);
-        let watched_roots = roots.paths.clone();
+        let watched_roots = recursive.clone();
         let (lifetime, stopped) = mpsc::channel();
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             let _keep_until_backend_retires = &lifetime;
@@ -51,6 +85,7 @@ impl FolderWatch {
                     ) && (event.paths.is_empty()
                         || event.paths.iter().any(|path| {
                             watched_roots.iter().any(|root| path.starts_with(root))
+                                || files.contains(&normalize_absolute(path))
                         })) =>
                 {
                     receiver.revision.fetch_add(1, Ordering::Release);
@@ -60,26 +95,16 @@ impl FolderWatch {
             }
         })
         .map_err(|error| error.to_string())?;
-        watcher
-            .watch(&roots.paths[0], RecursiveMode::Recursive)
-            .map_err(|error| error.to_string())?;
-        if roots.paths[1] != roots.paths[0] {
+        for root in recursive {
             watcher
-                .watch(&roots.paths[1], RecursiveMode::Recursive)
+                .watch(&root, RecursiveMode::Recursive)
                 .map_err(|error| error.to_string())?;
         }
-        let parents: BTreeSet<_> = roots
-            .paths
-            .iter()
-            .filter_map(|root| root.parent())
-            .filter(|parent| !roots.paths.iter().any(|root| parent.starts_with(root)))
-            .collect();
         for parent in parents {
             watcher
-                .watch(parent, RecursiveMode::NonRecursive)
+                .watch(&parent, RecursiveMode::NonRecursive)
                 .map_err(|error| error.to_string())?;
         }
-        roots.recheck()?;
         Ok(Self {
             watcher: Some(watcher),
             changes,
@@ -105,7 +130,38 @@ impl FolderWatch {
     }
 }
 
-impl Drop for FolderWatch {
+/// Invalidation for an ordered file comparison. Parent registrations survive
+/// atomic editor saves that replace a watched file with a new filesystem entry.
+pub struct FilePairWatch(WatchRegistration);
+
+impl FilePairWatch {
+    pub fn start<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<Self, String> {
+        let files: BTreeSet<_> = paths.into_iter().map(normalize_absolute).collect();
+        if files.is_empty() {
+            return Err("Expected at least one comparison file.".into());
+        }
+        let parents = files
+            .iter()
+            .filter_map(|path| path.parent())
+            .map(Path::to_owned)
+            .collect();
+        WatchRegistration::new(BTreeSet::new(), parents, files).map(Self)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.0.revision()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.0.failed()
+    }
+
+    pub fn close_and_wait(self, timeout: Duration) -> bool {
+        self.0.close_and_wait(timeout)
+    }
+}
+
+impl Drop for WatchRegistration {
     fn drop(&mut self) {
         // notify may wait for its backend thread during teardown.
         if let Some(watcher) = self.watcher.take() {

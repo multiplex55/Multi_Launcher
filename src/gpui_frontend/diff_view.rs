@@ -276,6 +276,37 @@ mod tests {
     }
 
     #[test]
+    fn file_pair_watcher_reports_replacement_and_subsequent_edit() {
+        use multi_launcher::diff::watch::FilePairWatch;
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let left = root.join("left.txt");
+        let right = root.join("right.txt");
+        let staged = root.join("staged.txt");
+        std::fs::write(&left, "left original").unwrap();
+        std::fs::write(&right, "right original").unwrap();
+        let watch = FilePairWatch::start([left.as_path(), right.as_path()]).unwrap();
+        let wait_for_change = |prior| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while watch.revision() == prior && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_ne!(watch.revision(), prior);
+            assert!(!watch.failed());
+        };
+
+        std::fs::write(&staged, "replacement").unwrap();
+        std::fs::rename(&staged, &left).unwrap();
+        wait_for_change(0);
+        let prior = watch.revision();
+        std::fs::write(&right, "edited right").unwrap();
+        wait_for_change(prior);
+        assert!(watch.close_and_wait(Duration::from_secs(3)));
+    }
+
+    #[test]
     fn checked_folder_watcher_observes_changes_and_refuses_replaced_root() {
         use super::PreparedPaths;
         use std::time::{Duration, Instant};
