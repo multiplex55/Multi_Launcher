@@ -2794,6 +2794,7 @@ struct RootWindow {
     note_editors: note_editor::Owner,
     note_image_viewers: std::collections::HashMap<std::path::PathBuf, note_image_viewer::Session>,
     note_image_viewer_retiring: Vec<RetiringHashWindow>,
+    note_print_retiring: Vec<RetiringHashWindow>,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
@@ -5941,6 +5942,8 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
+                floating_workspace::FloatingWindowKey::NotePrint(id) =>
+                    self.note_editors.print_preview_owner(id, cx).is_some_and(|note| note.read(cx).attached_print_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MultiManager => self
                     .multi_manager_view
                     .as_ref()
@@ -6237,6 +6240,7 @@ impl RootWindow {
         if self.floating_workspace.raise(key) {
             match key {
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
+                floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteEditor(_) => {
                     if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
                         editor.update(cx, |view, cx| view.ensure_focus(window, cx));
@@ -6680,6 +6684,8 @@ impl RootWindow {
         };
         if !began { return; }
         match key {
+            floating_workspace::FloatingWindowKey::NotePrint(id) =>
+                self.focus_note_print(id, payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) => match payload.capture.kind {
                 floating_workspace::PointerKind::Move => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::PointerKind::Resize => self.focus_note_image_resize(id, window, cx),
@@ -7237,6 +7243,11 @@ impl RootWindow {
                 self.floating_workspace.preferred_size(key, image_crop::DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
+            floating_workspace::FloatingWindowKey::NotePrint(_) => Some((
+                note_editor::note_print::MIN_SIZE,
+                note_editor::FLOATING_MAX_SIZE,
+                self.floating_workspace.preferred_size(key, note_editor::note_print::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::NoteImageViewer(_) => Some((
                 note_image_viewer::MIN_SIZE,
                 note_image_viewer::MAX_SIZE,
@@ -7260,6 +7271,7 @@ impl RootWindow {
             return false;
         }
         let resize_focused = match key {
+            floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                 self.note_image_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::QuickNotes(_) => self
@@ -7513,6 +7525,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
+            | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_)
@@ -7557,6 +7570,8 @@ impl RootWindow {
 
     fn focus_focused_floating_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.floating_workspace.focused_window() {
+            Some(floating_workspace::FloatingWindowKey::NotePrint(id)) =>
+                self.focus_note_print(id, false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NoteImageViewer(id)) =>
                 self.focus_note_image_viewer(id, window, cx),
             Some(floating_workspace::FloatingWindowKey::QuickNotes(_)) => {
@@ -8673,6 +8688,10 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        self.note_print_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.note_print_retiring.is_empty() {
+            return Err("Wait for Export / Print to finish docking before restarting.".into());
+        }
         self.note_image_viewer_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.note_image_viewer_retiring.is_empty() {
             return Err("Wait for the Image Viewer to finish docking before restarting.".to_owned());
@@ -14783,6 +14802,7 @@ impl RootWindow {
             || !self.file_lock_retiring.is_empty()
             || !self.unused_assets_retiring.is_empty()
             || !self.note_image_viewer_retiring.is_empty()
+            || !self.note_print_retiring.is_empty()
             || self.note_image_viewers.values().any(|session| session.native.is_some())
             || !self.note_editors.print_preview_windows(cx).is_empty()
             || !self.duplicate_finder_retiring.is_empty()
@@ -14932,6 +14952,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
+        retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
         self.drain_note_image_geometry(cx);
         for window in self.note_editors.take_print_preview_windows(cx) {
             let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
@@ -16423,6 +16444,12 @@ impl Render for RootWindow {
         let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
+            if let floating_workspace::FloatingWindowKey::NotePrint(id) = key
+                && let Some(frame) = self.render_note_print(id, window, cx, metrics, palette)
+            {
+                workspace = workspace.child(frame);
+                continue;
+            }
             if let floating_workspace::FloatingWindowKey::NoteImageViewer(id) = key
                 && let Some(frame) = self.render_note_image_viewer(id, window, cx, metrics, palette)
             {
@@ -18043,6 +18070,7 @@ impl RootWindow {
     fn utility_destination_current(&self, kind: utility_mount::UtilityKind, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App) -> bool {
         match kind {
             utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
+            utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
             }),
@@ -19323,6 +19351,7 @@ pub(crate) fn run_foundation_window(
                 note_editors: note_editor::Owner::default(),
                 note_image_viewers: Default::default(),
                 note_image_viewer_retiring: Vec::new(),
+                note_print_retiring: Vec::new(),
                 note_native_hosts: note_editor_host::HostOwner::default(),
                 note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
@@ -20683,6 +20712,7 @@ pub(crate) fn run_foundation_window(
                                     None
                                 };
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
+                                let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
@@ -20745,7 +20775,10 @@ pub(crate) fn run_foundation_window(
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
                                 search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
-                                if let Some(receipt) = note_image_dock {
+                                if let Some(receipt) = note_print_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_note_print_dock_destination(receipt, window, cx);
+                                } else if let Some(receipt) = note_image_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_image_dock_destination(receipt, window, cx);
                                 } else if paste_settings_requested {

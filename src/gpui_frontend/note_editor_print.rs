@@ -3,6 +3,8 @@
 use super::*;
 #[path = "note_editor_print_controls.rs"]
 mod controls;
+#[path = "note_editor_print_host.rs"]
+mod host;
 #[path = "note_editor_print_pdf.rs"]
 mod pdf_output;
 #[cfg(windows)]
@@ -16,9 +18,89 @@ use multi_launcher::notes_markdown::{
     publication::prepare_note_print_layout,
 };
 
-pub(super) struct PreviewHost {
-    pub(super) window: AnyWindowHandle,
-    pub(super) view: Entity<PrintPreview>,
+use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
+
+pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 850.,
+    height: 660.,
+};
+pub(in crate::gpui_frontend) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
+    width: 560.,
+    height: 380.,
+};
+
+#[derive(Clone, Copy)]
+enum Presentation {
+    Attached(AnyWindowHandle),
+    Native(AnyWindowHandle),
+}
+
+impl Presentation {
+    fn window(self) -> AnyWindowHandle {
+        match self {
+            Self::Attached(window) | Self::Native(window) => window,
+        }
+    }
+
+    fn native(self) -> Option<AnyWindowHandle> {
+        match self {
+            Self::Native(window) => Some(window),
+            Self::Attached(_) => None,
+        }
+    }
+}
+
+pub(in crate::gpui_frontend) struct PreviewHost {
+    presentation: Presentation,
+    generation: u64,
+    pub(in crate::gpui_frontend) view: Entity<PrintPreview>,
+    dock: Option<PendingDock>,
+}
+
+struct PendingDock {
+    owner: utility_mount::MountOwner,
+    receipt: utility_mount::MountReceipt,
+    target: AnyWindowHandle,
+}
+
+impl Drop for PendingDock {
+    fn drop(&mut self) {
+        self.owner.retire();
+    }
+}
+
+impl PreviewHost {
+    pub(in crate::gpui_frontend) fn dock_matches(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+    ) -> bool {
+        self.dock.as_ref().is_some_and(|dock| {
+            dock.target.window_id() == window
+                && receipt.is_current()
+                && dock.receipt.matches(receipt)
+        })
+    }
+    pub(in crate::gpui_frontend) fn native_window(&self) -> Option<AnyWindowHandle> {
+        self.presentation.native()
+    }
+
+    fn key(&self) -> FloatingWindowKey {
+        FloatingWindowKey::NotePrint(self.view.entity_id())
+    }
+
+    pub(in crate::gpui_frontend) fn attached_mount(&self) -> Option<MountIdentity> {
+        self.native_window().is_none().then_some(MountIdentity {
+            generation: self.generation,
+            session_epoch: 1,
+        })
+    }
+
+    fn accepts(&self, id: gpui::EntityId, generation: u64, window: WindowId) -> bool {
+        self.view.entity_id() == id
+            && self.generation == generation
+            && self.presentation.window().window_id() == window
+    }
 }
 
 struct OutputTicket {
@@ -55,7 +137,7 @@ struct VisiblePage {
     height: f32,
 }
 
-pub(super) struct PrintPreview {
+pub(in crate::gpui_frontend) struct PrintPreview {
     owner: WeakEntity<NoteEditor>,
     source: Arc<str>,
     assets: PathBuf,
@@ -76,6 +158,12 @@ pub(super) struct PrintPreview {
     #[cfg(windows)]
     printer: printer_output::Output,
     focus: FocusHandle,
+    resize_focus: FocusHandle,
+    host_generation: u64,
+    attached_extent: Option<PreferredWindowSize>,
+    popout: bool,
+    docking: bool,
+    host_error: Option<String>,
     review_cancel_focus: FocusHandle,
     review_focus_pending: bool,
     scroll: ScrollHandle,
@@ -89,12 +177,12 @@ impl Drop for PrintPreview {
 }
 
 impl PrintPreview {
-    fn output_ticket(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OutputTicket> {
-        if self.waiting
-            || !self.output_idle()
-            || !window.is_window_active()
-            || window.has_active_dialog(cx)
-        {
+    fn accepted_output_window(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<NativeWindow> {
+        if self.docking || !window.is_window_active() || window.has_active_dialog(cx) {
             return None;
         }
         let native = checked_native_window(window).ok().flatten()?;
@@ -103,18 +191,42 @@ impl PrintPreview {
         }
         let owner = self.owner.upgrade()?;
         let note = owner.read(cx);
+        let host = note.print_preview.as_ref()?;
         if !note.open
             || note.pending
             || note.transition_pending
+            || !note.mount.is_current()
             || note.admission.is_fenced()
-            || note
-                .print_preview
-                .as_ref()
-                .is_none_or(|host| host.window.window_id() != window.window_handle().window_id())
+            || !host.accepts(
+                cx.entity_id(),
+                self.host_generation,
+                window.window_handle().window_id(),
+            )
             || note.body.read(cx).value().as_str() != self.source.as_ref()
         {
             return None;
         }
+        if let Some(mount) = host.attached_mount() {
+            let root = note.root.upgrade()?;
+            let root = root.read(cx);
+            if root.root_window != Some(host.presentation.window())
+                || root.floating_workspace.mounted_identity(host.key()) != Some(mount)
+                || root.floating_workspace.focused_window() != Some(host.key())
+                || !self.focus.contains_focused(window, cx)
+            {
+                return None;
+            }
+        }
+        Some(native)
+    }
+
+    fn output_ticket(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OutputTicket> {
+        if self.waiting || !self.output_idle() {
+            return None;
+        }
+        let native = self.accepted_output_window(window, cx)?;
+        let owner = self.owner.upgrade()?;
+        let note = owner.read(cx);
         Some(OutputTicket {
             scene: self.page.as_ref()?.scene.clone(),
             source_path: note.note.path.clone(),
@@ -136,7 +248,7 @@ impl PrintPreview {
         self.pdf.idle()
     }
 
-    fn invalidate_output(&mut self) {
+    pub(super) fn invalidate_output(&mut self) {
         self.output_revision.fetch_add(1, Ordering::AcqRel);
         self.pdf.invalidate();
         #[cfg(windows)]
@@ -150,22 +262,7 @@ impl PrintPreview {
         cx: &mut Context<Self>,
     ) -> Self {
         let layout = LayoutControls::new(window, cx);
-        let zoom = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value("100")
-                .min(20.)
-                .max(300.)
-                .step(5.)
-        });
-        let zoom_subscription = cx.subscribe(&zoom, |view, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let Ok(value) = input.read(cx).value().trim().parse::<f32>()
-                && (20.0..=300.0).contains(&value)
-            {
-                view.zoom_percent = value;
-                cx.notify();
-            }
-        });
+        let (zoom, zoom_subscription) = Self::make_zoom("100".into(), window, cx);
         let mut view = Self {
             owner,
             source: Arc::from(source.as_str()),
@@ -187,6 +284,12 @@ impl PrintPreview {
             #[cfg(windows)]
             printer: printer_output::Output::default(),
             focus: cx.focus_handle(),
+            resize_focus: cx.focus_handle(),
+            host_generation: 1,
+            attached_extent: None,
+            popout: false,
+            docking: false,
+            host_error: None,
             review_cancel_focus: cx.focus_handle(),
             review_focus_pending: false,
             scroll: ScrollHandle::new(),
@@ -196,7 +299,55 @@ impl PrintPreview {
         view
     }
 
-    pub(super) fn replace_source(&mut self, source: SharedString, cx: &mut Context<Self>) {
+    fn make_zoom(
+        value: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let zoom = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(value)
+                .min(20.)
+                .max(300.)
+                .step(5.)
+        });
+        let zoom_subscription = cx.subscribe(&zoom, |view, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Ok(value) = input.read(cx).value().trim().parse::<f32>()
+                && (20.0..=300.0).contains(&value)
+            {
+                view.zoom_percent = value;
+                cx.notify();
+            }
+        });
+        (zoom, zoom_subscription)
+    }
+
+    fn rebind(
+        &mut self,
+        generation: u64,
+        popout: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_output();
+        self.host_generation = generation;
+        self.attached_extent = None;
+        self.popout = popout;
+        self.docking = false;
+        self.host_error = None;
+        self.layout = self.layout.rebind(window, cx);
+        let text = self.zoom.read(cx).value();
+        (self.zoom, self._zoom_subscription) = Self::make_zoom(text, window, cx);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::gpui_frontend) fn replace_source(
+        &mut self,
+        source: SharedString,
+        cx: &mut Context<Self>,
+    ) {
         if self.source.as_ref() != source.as_str() {
             self.source = Arc::from(source.as_str());
             self.prepare(cx);
@@ -304,26 +455,43 @@ impl PrintPreview {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.invalidate_output();
-        self.request.fetch_add(1, Ordering::AcqRel);
         let owner = self.owner.clone();
         let preview = cx.entity_id();
+        let generation = self.host_generation;
         window.defer(cx, move |window, app| {
-            let accepted = owner.update(app, |note, cx| {
+            let _ = owner.update(app, |note, cx| {
                 if note.print_preview.as_ref().is_some_and(|host| {
-                    host.view.entity_id() == preview
-                        && host.window.window_id() == window.window_handle().window_id()
+                    host.accepts(preview, generation, window.window_handle().window_id())
                 }) {
-                    note.take_print_preview(cx);
+                    let native = note.take_print_preview(cx);
+                    if native.is_some() {
+                        window.remove_window();
+                    }
                     cx.notify();
-                    true
-                } else {
-                    false
                 }
             });
-            if matches!(accepted, Ok(true) | Err(_)) {
-                window.remove_window();
-            }
+        });
+    }
+
+    fn rehost(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = checked_native_window(window).ok().flatten() else {
+            return;
+        };
+        if self.docking
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || current_foreground_identity() != Some(source.identity)
+            || !self.focus.contains_focused(window, cx)
+        {
+            return;
+        }
+        let owner = self.owner.clone();
+        let preview = cx.entity_id();
+        let generation = self.host_generation;
+        window.defer(cx, move |window, app| {
+            let _ = owner.update(app, |note, cx| {
+                note.rehost_print_preview(preview, generation, source, window, cx);
+            });
         });
     }
 
@@ -350,7 +518,7 @@ impl Render for PrintPreview {
         let reviewing = self.printer.reviewing() || reviewing;
         if !reviewing {
             self.review_focus_pending = false;
-        } else if self.review_focus_pending && window.is_window_active() {
+        } else if self.review_focus_pending && self.accepted_output_window(window, cx).is_some() {
             self.review_focus_pending = false;
             self.review_cancel_focus.focus(window, cx);
         }
@@ -358,7 +526,10 @@ impl Render for PrintPreview {
         let printer = Some(self.render_printer_controls(cx));
         #[cfg(not(windows))]
         let printer: Option<gpui::Div> = None;
-        let viewport = window.viewport_size();
+        let viewport = self
+            .attached_extent
+            .map(|extent| size(px(extent.width), px(extent.height)))
+            .unwrap_or_else(|| window.viewport_size());
         let settings_width = ((f32::from(viewport.width) - 16.0) / 2.0).clamp(210.0, 310.0);
         let previous = self.page.as_ref().is_some_and(|page| page.page > 0);
         let next = self
@@ -489,8 +660,15 @@ impl Render for PrintPreview {
                     .label("Close")
                     .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
+            .child(
+                Button::new("note-print-presentation")
+                    .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(self.docking)
+                    .on_click(cx.listener(|view, _, window, cx| view.rehost(window, cx))),
+            )
             .child(self.render_pdf_controls(cx))
             .children(printer)
+            .children(self.host_error.clone().map(Label::new))
             .child(
                 div()
                     .flex()
@@ -523,79 +701,6 @@ impl Render for PrintPreview {
             )
     }
 }
-impl NoteEditor {
-    pub(super) fn open_print_preview(
-        &mut self,
-        source: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.current(window, cx) || self.body.read(cx).value() != source {
-            return;
-        }
-        if let Some(host) = &self.print_preview
-            && host
-                .window
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-        {
-            return;
-        }
-        let owner = cx.weak_entity();
-        let result = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(820.), px(660.)), cx)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Export / Print".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            cx,
-            move |window, app| {
-                let closing_owner = owner.clone();
-                window.on_window_should_close(app, move |window, app| {
-                    let _ =
-                        closing_owner.update(app, |note, cx| note.forget_print_preview(window, cx));
-                    true
-                });
-                app.new(|cx| PrintPreview::new(owner, source, window, cx))
-            },
-        );
-        match result {
-            Ok((window, view)) => self.print_preview = Some(PreviewHost { window, view }),
-            Err(error) => self.message = Some(format!("Could not open Export / Print: {error}")),
-        }
-        cx.notify();
-    }
-
-    fn forget_print_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self
-            .print_preview
-            .as_ref()
-            .is_some_and(|host| host.window.window_id() == window.window_handle().window_id())
-        {
-            self.take_print_preview(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn close_print_preview(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.take_print_preview(cx) {
-            let _ = host.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
-    pub(super) fn take_print_preview(&mut self, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
-        let host = self.print_preview.take()?;
-        host.view.update(cx, |preview, _| {
-            preview.request.fetch_add(1, Ordering::AcqRel);
-            preview.invalidate_output();
-        });
-        Some(host.window)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use multi_launcher::notes_markdown::{

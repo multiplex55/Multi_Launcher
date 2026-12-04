@@ -151,10 +151,7 @@ impl PrintPreview {
             return;
         };
         if !job.ticket.current()
-            || !window.is_window_active()
-            || window.has_active_dialog(cx)
-            || checked_native_window(window).ok().flatten() != Some(job.ticket.native)
-            || current_foreground_identity() != Some(job.ticket.native.identity)
+            || self.accepted_output_window(window, cx) != Some(job.ticket.native)
         {
             return;
         }

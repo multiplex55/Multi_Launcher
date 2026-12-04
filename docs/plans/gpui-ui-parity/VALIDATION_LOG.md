@@ -1953,3 +1953,7 @@ The locked fast-dev launcher Nextest run `bb636234-218d-45c8-89f4-5c6112d9d02f` 
 ### Print confirmation focus and retired-preview outcomes
 
 The locked fast-dev launcher check passed in 5.82s. Nextest run `352293ae-4dfa-42fc-9452-ea46d9874032` passed the three focused print layout and PDF tests after the review changes. The preview now gives initial focus to Cancel for print and PDF replacement review, restores preview focus on dismissal, and falls back to launcher notifications for a submitted job or meaningful spool failure when the preview has retired. The focused tests do not drive native focus or the Windows print queue. Those checks remain in the paired Windows replay.
+
+### Note Editor attached Export / Print hosting
+
+The locked fast-dev launcher check passed. The final focused Nextest run `c25446cb-91a7-4df4-8634-7a49212accda` passed three layout and PDF tests after a 22.93s build. The Note Editor owns one retained preview across attached and native hosting. Checked Dock and Pop Out preserve layout field text, page and zoom, cancel old output approvals, and retain attached geometry. Independent source review identified attached Fit sizing, confirmation focus and geometry retention issues. The implementation now measures the fitted preview, gates confirmation focus on the exact foreground preview and unmounts the attached entry on Pop Out. The focused tests do not exercise these paths in Windows. Presentation inheritance, resize, hidden-launcher Dock, review cancellation and physical output remain in the replay queue.

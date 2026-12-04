@@ -106,9 +106,26 @@ pub(super) struct LayoutControls {
 
 impl LayoutControls {
     pub(super) fn new(window: &mut Window, cx: &mut Context<PrintPreview>) -> Self {
+        Self::with_values(window, cx, |field| field.initial().into())
+    }
+
+    pub(super) fn rebind(&self, window: &mut Window, cx: &mut Context<PrintPreview>) -> Self {
+        let values = self.inputs.each_ref().map(|input| input.read(cx).value());
+        let mut layout = Self::with_values(window, cx, |field| values[field as usize].clone());
+        layout.paper = self.paper;
+        layout.orientation = self.orientation;
+        layout.margins = self.margins;
+        layout
+    }
+
+    fn with_values(
+        window: &mut Window,
+        cx: &mut Context<PrintPreview>,
+        text: impl Fn(Field) -> SharedString,
+    ) -> Self {
         let inputs = Field::ALL.map(|field| {
             cx.new(|cx| {
-                let input = InputState::new(window, cx).default_value(field.initial());
+                let input = InputState::new(window, cx).default_value(text(field));
                 if let Some((min, max)) = field.range() {
                     input.min(min.into()).max(max.into()).step(1.)
                 } else {

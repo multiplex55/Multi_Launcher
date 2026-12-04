@@ -2374,6 +2374,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
+        utility_mount::UtilityKind::NotePrint => &mut root.note_print_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         #[cfg(windows)]

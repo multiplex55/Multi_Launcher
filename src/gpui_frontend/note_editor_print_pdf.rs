@@ -168,9 +168,7 @@ impl PrintPreview {
         let Phase::Replace(reviewed) = &self.pdf.phase else {
             return;
         };
-        if checked_native_window(window).ok().flatten() != Some(reviewed.ticket.native)
-            || current_foreground_identity() != Some(reviewed.ticket.native.identity)
-        {
+        if self.accepted_output_window(window, cx) != Some(reviewed.ticket.native) {
             return;
         }
         let Phase::Replace(reviewed) = std::mem::take(&mut self.pdf.phase) else {

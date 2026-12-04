@@ -20,6 +20,7 @@ pub(super) enum FloatingWindowKey {
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
+    NotePrint(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
     Snippets(SnippetsWindowId),

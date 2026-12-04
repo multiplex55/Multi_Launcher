@@ -29,6 +29,7 @@ pub(super) enum UtilityKind {
     FileLock,
     UnusedNoteAssets,
     NoteImageViewer,
+    NotePrint,
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,

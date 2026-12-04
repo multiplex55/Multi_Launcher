@@ -10,7 +10,7 @@ mod plain_links;
 #[path = "note_editor_export.rs"]
 mod note_export;
 #[path = "note_editor_print.rs"]
-mod note_print;
+pub(super) mod note_print;
 #[path = "note_editor_table_form.rs"]
 mod table_form;
 #[path = "note_editor_tags.rs"]
@@ -675,8 +675,25 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn print_preview_owner(&self, id: gpui::EntityId, cx: &App) -> Option<Entity<NoteEditor>> {
+        self.editors.values().find(|editor| {
+            editor.read(cx).print_preview.as_ref().is_some_and(|host| host.view.entity_id() == id)
+        }).cloned()
+    }
+
+    pub(super) fn print_dock_destination(
+        &self, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App,
+    ) -> Option<Entity<note_print::PrintPreview>> {
+        self.editors.values().find_map(|editor| {
+            let note = editor.read(cx);
+            let host = note.print_preview.as_ref()?;
+            (note.open && note.mount.is_current() && !note.transition_pending
+                && host.dock_matches(receipt, window)).then(|| host.view.clone())
+        })
+    }
+
     pub(super) fn print_preview_windows(&self, cx: &App) -> Vec<AnyWindowHandle> {
-        self.editors.values().filter_map(|editor| editor.read(cx).print_preview.as_ref().map(|host| host.window)).collect()
+        self.editors.values().filter_map(|editor| editor.read(cx).print_preview.as_ref().and_then(|host| host.native_window())).collect()
     }
 
     pub(super) fn take_print_preview_windows(&self, cx: &mut App) -> Vec<AnyWindowHandle> {
@@ -1513,6 +1530,12 @@ impl NoteEditor {
             0
         };
         self.link_revision.fetch_add(1, Ordering::AcqRel);
+        if let Some(host) = &self.print_preview {
+            host.view.update(cx, |preview, cx| {
+                preview.invalidate_output();
+                cx.notify();
+            });
+        }
         self.message = recovery_warning;
         cx.notify();
         Ok(())
@@ -3085,6 +3108,7 @@ impl Render for NoteEditor {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
+            | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
@@ -4396,6 +4420,7 @@ impl RootWindow {
             }),
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
+            | floating_workspace::FloatingWindowKey::NotePrint(_)
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
