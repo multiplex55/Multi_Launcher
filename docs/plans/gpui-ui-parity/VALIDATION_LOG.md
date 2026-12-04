@@ -1733,3 +1733,7 @@ Locked fast-dev launcher check passed in 2m 07s. Browse displays up to eight Tod
 ### Matched Windows Todo-link replay
 
 The initial build stalled and was canceled. The single-job retry (`cargo build --locked --profile fast-dev --bin multi_launcher -j 1`) passed in 6m 16s, artifact SHA-256 `366BA13695B67E361C7860F0E75073EFDAE75FAE3A4990947F1900687C56C91F`. The matched stock egui artifact was `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099`. Both used separate copies of a dark 1516 × 937 disposable profile with both Paste Sequence shortcuts unset. Both showed `@todo:fixture-todo Synthetic Todo` below the Link to todo separator, appended the reference and refreshed the Browse preview. Both saved notes had identical SHA-256 `FA0876710BEA5A101556DF2221EC9D5EC5E9C84DDE821CDF69EFAA5014E190A9`. GPUI still lacks the egui row's tags and backlink count. Popped-out and stale-choice replay remain open.
+
+## P0.09 Quick Notes Browse row metadata
+
+Locked fast-dev launcher check with one Cargo job passed in 35.15s. GPUI Browse builds slug, tags, backlink count and checkbox count off-thread. Notes and backlink counts come from one canonical cache revision, and both frontends use the same label formatter and checkbox predicate. The native fixture is `target/notes-metadata-replay-dcd7bd91`; matched compact and resized replay remain pending.

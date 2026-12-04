@@ -239,11 +239,7 @@ fn checkbox_count(content: &str) -> usize {
         if observing {
             visited_lines = visited_lines.saturating_add(1);
         }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("- [ ] ")
-            || trimmed.starts_with("- [x] ")
-            || trimmed.starts_with("- [X] ")
-        {
+        if crate::plugins::note::is_quick_note_checkbox_line(line) {
             count += 1;
         }
     }
@@ -310,34 +306,20 @@ fn build_row_metadata(
         .iter()
         .enumerate()
         .map(|(original_index, note)| {
-            let mut meta = vec![format!(
-                "slug: {}",
-                if note.slug.is_empty() {
-                    "unsaved"
-                } else {
-                    &note.slug
-                }
-            )];
-            if !note.tags.is_empty() {
-                meta.push(format!("tags: {}", note.tags.join(", ")));
-            }
-            if backlinks_enabled && !note.slug.is_empty() {
+            let backlinks = if backlinks_enabled && !note.slug.is_empty() {
                 #[cfg(test)]
                 if observing {
                     backlink_queries = backlink_queries.saturating_add(1);
                 }
-                meta.push(format!("{} backlinks", note_backlink_count(&note.slug)?));
-            }
-            if task_lists_enabled {
-                let count = checkbox_count(&note.content);
-                if count > 0 {
-                    meta.push(format!("{count} checkboxes"));
-                }
-            }
+                Some(note_backlink_count(&note.slug)?)
+            } else {
+                None
+            };
+            let checkboxes = if task_lists_enabled { checkbox_count(&note.content) } else { 0 };
             let row = NoteRowMetadata {
                 original_index,
                 display_title: display_title(note).to_owned(),
-                meta: meta.join(" · "),
+                meta: crate::plugins::note::quick_note_metadata(note, backlinks, checkboxes),
                 preview: short_preview(&note.content),
             };
             #[cfg(test)]

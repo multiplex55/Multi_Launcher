@@ -66,6 +66,7 @@ struct Row {
     note: Note,
     search: String,
     preview: String,
+    metadata: String,
 }
 
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -234,6 +235,7 @@ pub(super) struct QuickNotesView {
     filter: Entity<InputState>,
     body: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
+    note_settings: multi_launcher::settings::NoteSettings,
     note_owner: Arc<Mutex<Option<Arc<NotePlugin>>>>,
     reload_error: Arc<Mutex<Option<String>>>,
     notes_wake: Arc<HashWakeSignal>,
@@ -261,6 +263,7 @@ impl QuickNotesView {
         host_authority: Arc<quick_notes_host::HostAuthority>,
         visibility: RootVisibility,
         admission: Arc<RestartAdmission>,
+        note_settings: multi_launcher::settings::NoteSettings,
         note_owner: Arc<Mutex<Option<Arc<NotePlugin>>>>,
         reload_error: Arc<Mutex<Option<String>>>,
         notes_wake: Arc<HashWakeSignal>,
@@ -300,6 +303,7 @@ impl QuickNotesView {
             filter,
             body,
             _subscriptions: subscriptions,
+            note_settings,
             note_owner,
             reload_error,
             notes_wake,
@@ -1781,19 +1785,24 @@ impl QuickNotesView {
         self.loading = true;
         self.advance_open_projection_generation();
         let mount = self.mount.clone();
+        let backlinks_enabled = self.note_settings.backlinks_enabled;
+        let task_lists_enabled = self.note_settings.task_lists_enabled;
         let task = cx.background_executor().spawn(async move {
-            note::note_cache_snapshot_with_version().map(|(version, notes)| {
-                (
-                    version,
-                    notes
-                        .into_iter()
-                        .map(|note| Row {
-                            search: note::quick_note_search_text(&note),
-                            preview: note::quick_note_preview(&note.content),
-                            note,
-                        })
-                        .collect::<Vec<_>>(),
-                )
+            note::quick_note_browse_snapshot().map(|(version, notes)| {
+                let rows = notes.into_iter().map(|(note, backlinks)| {
+                    let checkboxes = if task_lists_enabled {
+                        note.content.lines().filter(|line| note::is_quick_note_checkbox_line(line)).count()
+                    } else {
+                        0
+                    };
+                    Row {
+                        search: note::quick_note_search_text(&note),
+                        preview: note::quick_note_preview(&note.content),
+                        metadata: note::quick_note_metadata(&note, backlinks_enabled.then_some(backlinks), checkboxes),
+                        note,
+                    }
+                }).collect::<Vec<_>>();
+                (version, rows)
             })
         });
         cx.spawn(async move |weak, cx| {
@@ -2859,7 +2868,7 @@ impl Render for QuickNotesView {
                                 .flex()
                                 .flex_col()
                                 .child(header)
-                                .child(Label::new(format!("Slug: {}", row.note.slug)))
+                                .child(Label::new(row.metadata))
                                 .child(
                                     div().max_h(px(36.0)).overflow_hidden().child(
                                         Label::new(row.preview).id(SharedString::from(format!(
@@ -3184,6 +3193,7 @@ impl RootWindow {
             let visibility = self.root_visibility.clone();
             let admission = self.restart_admission.clone();
             let host_authority = self.quick_notes_host_authority.clone();
+            let note_settings = self.search_catalog.note_settings.clone();
             let note_owner = self.search_catalog.providers.notes_owner();
             let reload_error = self.search_catalog.providers.notes_error.clone();
             let notes_wake = self.search_catalog.providers.notes_wake.clone();
@@ -3196,6 +3206,7 @@ impl RootWindow {
                     host_authority,
                     visibility,
                     admission,
+                    note_settings,
                     note_owner,
                     reload_error,
                     notes_wake,
@@ -3361,6 +3372,7 @@ mod tests {
             note: expected.clone(),
             search: "alpha meeting notes".into(),
             preview: "meeting notes".into(),
+            metadata: String::new(),
         }];
         assert!(super::open_row_receipt_current(
             &mount,

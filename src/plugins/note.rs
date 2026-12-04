@@ -1533,6 +1533,38 @@ pub fn note_cache_snapshot_with_version() -> anyhow::Result<(u64, Vec<Note>)> {
     Ok((version, notes))
 }
 
+/// Snapshot Browse rows and their backlink counts under one cache revision.
+pub fn quick_note_browse_snapshot() -> anyhow::Result<(u64, Vec<(Note, usize)>)> {
+    let cache = CACHE.lock()
+        .map_err(|_| anyhow::anyhow!("note cache lock poisoned while taking a Browse snapshot"))?;
+    let version = NOTE_VERSION.load(Ordering::SeqCst);
+    let rows = cache.notes.iter().map(|note| {
+        let backlinks = cache.links.get(&note.slug).map_or(0, Vec::len);
+        (note.clone(), backlinks)
+    }).collect();
+    Ok((version, rows))
+}
+
+pub fn quick_note_metadata(note: &Note, backlinks: Option<usize>, checkboxes: usize) -> String {
+    let slug = if note.slug.is_empty() { "unsaved" } else { &note.slug };
+    let mut meta = format!("slug: {slug}");
+    if !note.tags.is_empty() {
+        meta.push_str(&format!(" · tags: {}", note.tags.join(", ")));
+    }
+    if let Some(backlinks) = backlinks.filter(|_| !note.slug.is_empty()) {
+        meta.push_str(&format!(" · {backlinks} backlinks"));
+    }
+    if checkboxes > 0 {
+        meta.push_str(&format!(" · {checkboxes} checkboxes"));
+    }
+    meta
+}
+
+pub fn is_quick_note_checkbox_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ")
+}
+
 /// Return a snapshot of notes from the in-memory cache without hitting disk.
 ///
 /// This compatibility wrapper retains the historical empty-on-poison behavior;
