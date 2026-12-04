@@ -2025,3 +2025,7 @@ Locked fast-dev launcher Nextest run `e3904b3d-d325-4a64-9941-43f487c6dbd8` pass
 ### P0.09 numeric drag at the pressed control boundary
 
 Locked fast-dev Nextest run `d894de09-70b3-42f5-8bd0-3ebbf3576a98` passed all 10 selected Table, image width and shared numeric drag cases. The new case covers leaving the pressed control before the movement threshold and preserves click classification and release behavior. Independent source review checked overlay hit testing and field identity across repaints. A scoped launcher check passed after an image-popup activation observer was added to cancel unfinished gestures. Paired Windows replay and egui's additional near-edge hit tolerance remain open.
+
+### P0.09 Windows replay controller preflight
+
+On December 4, a fresh disposable profile disabled both Paste Sequence shortcuts and launched the previously linked GPUI activation candidate `BB41656BBE87E79D16CDA94C9D50216CA9865FCB6AC7A6D4FA12817DA5C25038`. Windows process metadata showed the running launcher and a main window. Computer Use omitted that candidate on two window inventories, and the matching application entry returned zero windows. The owned candidate was stopped without sending UI input. This checks target discovery for the replay environment. The Table and image changes still await paired interaction replay on a current linked build.
