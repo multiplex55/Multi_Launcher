@@ -644,7 +644,7 @@ struct MarkdownMenu {
     mount: utility_mount::MountReceipt,
     preview_image: bool,
     _dismiss: Subscription,
-    _input: Option<Subscription>,
+    _input: Option<(Subscription, Subscription)>,
 }
 
 pub(super) struct NoteEditor {

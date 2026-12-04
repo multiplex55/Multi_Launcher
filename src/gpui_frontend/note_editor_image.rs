@@ -214,6 +214,100 @@ fn wheel_image_width(rendered: Pixels, delta: Pixels) -> Option<f32> {
         .then(|| (rendered + delta).clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH).round())
 }
 
+const IMAGE_WIDTH_DRAG_CLICK_DISTANCE: f32 = 6.0;
+
+fn bounded_image_width(width: f32) -> f32 {
+    if width.is_nan() {
+        MIN_IMAGE_WIDTH
+    } else {
+        width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH).round()
+    }
+}
+
+fn edited_image_width(text: &str) -> Option<f32> {
+    let width = text.trim().parse::<f32>().ok()?;
+    (!width.is_nan()).then(|| bounded_image_width(width))
+}
+
+struct ImageWidthDrag {
+    origin_x: f32,
+    origin_y: f32,
+    last_x: f32,
+    last_y: f32,
+    precise_width: f64,
+    last_width: f32,
+    dragged: bool,
+}
+
+impl ImageWidthDrag {
+    fn new(position: Point<Pixels>, width: f32) -> Self {
+        let (origin_x, origin_y) = (f32::from(position.x), f32::from(position.y));
+        let width = bounded_image_width(width);
+        Self {
+            origin_x,
+            origin_y,
+            last_x: origin_x,
+            last_y: origin_y,
+            precise_width: f64::from(width),
+            last_width: width,
+            dragged: false,
+        }
+    }
+
+    fn update(&mut self, position: Point<Pixels>, slow: bool, scale_factor: f32) -> Option<f32> {
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        if !self.dragged {
+            let dx = x - self.origin_x;
+            let dy = y - self.origin_y;
+            if dx * dx + dy * dy < IMAGE_WIDTH_DRAG_CLICK_DISTANCE.powi(2) {
+                self.last_x = x;
+                self.last_y = y;
+                return None;
+            }
+            self.dragged = true;
+        }
+
+        let delta_x = x - self.last_x;
+        let delta_y = y - self.last_y;
+        self.last_x = x;
+        self.last_y = y;
+        let speed = if slow { 0.1 } else { 1.0 };
+        let delta_value = f64::from(delta_x - delta_y) * speed;
+        if delta_value == 0.0 {
+            return None;
+        }
+        self.precise_width += delta_value;
+        let aim_radius = 1.0 / f64::from(scale_factor.max(f32::MIN_POSITIVE));
+        let aim_delta = aim_radius * speed;
+        let aimed_width = eframe::egui::emath::smart_aim::best_in_range_f64(
+            self.precise_width - aim_delta,
+            self.precise_width + aim_delta,
+        );
+        let auto_decimals = ((aim_radius / speed).log10().ceil().clamp(0.0, 15.0) as usize)
+            + if slow { 1 } else { 0 };
+        let factor = 10.0_f64.powi(auto_decimals.min(15) as i32);
+        let aimed_width = (aimed_width * factor).round() / factor;
+        let width = aimed_width
+            .clamp(f64::from(MIN_IMAGE_WIDTH), f64::from(MAX_IMAGE_WIDTH))
+            .round() as f32;
+        (width != self.last_width).then(|| {
+            self.last_width = width;
+            width
+        })
+    }
+
+    fn classify_release(&mut self, position: Point<Pixels>) {
+        let (x, y) = (f32::from(position.x), f32::from(position.y));
+        if !self.dragged {
+            let dx = x - self.origin_x;
+            let dy = y - self.origin_y;
+            self.dragged = dx * dx + dy * dy >= IMAGE_WIDTH_DRAG_CLICK_DISTANCE.powi(2);
+        }
+        self.last_x = x;
+        self.last_y = y;
+    }
+}
+
 pub(super) fn preview_image_width(target: &str) -> Option<Pixels> {
     split_note_image_target(target)
         .1
@@ -253,6 +347,12 @@ impl ImageSizeTarget {
         };
         PreparedMarkdownEdit::prepare(&self.source, self.range.clone(), replacement).ok()
     }
+
+    fn accept(&mut self, source: SharedString, replacement_len: usize, width: Option<f32>) {
+        self.source = source;
+        self.range.end = self.range.start + replacement_len;
+        self.width = width;
+    }
 }
 
 pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::ImageSource {
@@ -277,10 +377,10 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 #[cfg(test)]
 mod tests {
     use super::{
-        ImageSizeTarget, image_preview_link_range, preview_image_source, preview_image_width,
-        project_note_preview, wheel_image_width,
+        ImageSizeTarget, ImageWidthDrag, edited_image_width, image_preview_link_range,
+        preview_image_source, preview_image_width, project_note_preview, wheel_image_width,
     };
-    use gpui_kit::{ImageSource, Resource, px};
+    use gpui_kit::{ImageSource, Resource, point, px};
     use multi_launcher::notes_markdown::links::project_wiki_links;
     use std::path::Path;
 
@@ -333,6 +433,71 @@ mod tests {
         assert_eq!(wheel_image_width(px(4080.0), px(40.0)), Some(4096.0));
         assert_eq!(wheel_image_width(px(180.0), px(0.0)), None);
         assert_eq!(wheel_image_width(px(0.0), px(40.0)), None);
+    }
+
+    #[test]
+    fn image_width_drag_matches_stock_threshold_direction_shift_and_range() {
+        let mut click = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
+        assert_eq!(click.update(point(px(14.0), px(10.0)), false, 1.0), None);
+        assert!(!click.dragged);
+        assert_eq!(click.update(point(px(15.0), px(10.0)), false, 1.0), None);
+        assert_eq!(click.update(point(px(16.0), px(10.0)), false, 1.0), None);
+        assert_eq!(click.update(point(px(17.0), px(10.0)), false, 1.0), Some(102.0));
+        assert!(click.dragged);
+
+        let mut release = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
+        assert_eq!(release.update(point(px(4.0), px(0.0)), false, 1.0), None);
+        release.classify_release(point(px(7.0), px(0.0)));
+        assert!(release.dragged);
+        assert_eq!(release.precise_width, 100.0);
+        assert_eq!(release.last_width, 100.0);
+
+        let mut diagonal = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
+        assert_eq!(diagonal.update(point(px(6.0), px(0.0)), false, 1.0), Some(106.0));
+        assert_eq!(diagonal.update(point(px(12.0), px(6.0)), false, 1.0), None);
+        assert_eq!(diagonal.precise_width, 106.0);
+
+        let mut upward = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
+        assert_eq!(upward.update(point(px(10.0), px(4.0)), false, 1.0), Some(106.0));
+
+        let mut slow = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
+        assert_eq!(slow.update(point(px(10.0), px(0.0)), true, 1.0), Some(101.0));
+
+        let mut bounded = ImageWidthDrag::new(point(px(0.0), px(0.0)), 4094.0);
+        assert_eq!(bounded.update(point(px(10.0), px(0.0)), false, 1.0), Some(4096.0));
+        assert_eq!(bounded.update(point(px(20.0), px(0.0)), false, 1.0), None);
+        assert_eq!(bounded.update(point(px(5.0), px(0.0)), false, 1.0), None);
+        assert_eq!(bounded.update(point(px(0.0), px(0.0)), false, 1.0), Some(4094.0));
+    }
+
+    #[test]
+    fn image_width_text_clamps_valid_edits_and_ignores_transient_invalid_values() {
+        assert_eq!(edited_image_width("321"), Some(321.0));
+        assert_eq!(edited_image_width("3"), Some(20.0));
+        assert_eq!(edited_image_width("5000"), Some(4096.0));
+        assert_eq!(edited_image_width(""), None);
+        assert_eq!(edited_image_width("-"), None);
+        assert_eq!(edited_image_width("NaN"), None);
+    }
+
+    #[test]
+    fn successive_live_image_width_edits_keep_the_exact_markdown_range() {
+        let image = "![Cat](assets/cat.png|320)";
+        let source = format!("before\n{image}\nafter");
+        let start = source.find(image).unwrap();
+        let mut target = ImageSizeTarget::at_source(source.clone().into(), start..start + image.len()).unwrap();
+
+        for width in [400.0, 512.0] {
+            let edit = target.edit(Some(width)).unwrap();
+            let applied = edit.apply(&target.source).unwrap();
+            target.accept(applied.source.into(), edit.replacement().len(), Some(width));
+        }
+
+        assert_eq!(target.range.end - target.range.start, "![Cat](assets/cat.png|512)".len());
+        assert_eq!(
+            target.edit(Some(640.0)).unwrap().apply(&target.source).unwrap().source,
+            "before\n![Cat](assets/cat.png|640)\nafter",
+        );
     }
 
     #[test]
@@ -607,9 +772,7 @@ impl NoteEditor {
             if &edit.expected_source()[edit.range()] != edit.replacement() {
                 input.set_selected_range_with_direction(edit.range(), false, cx);
                 input.replace(edit.replacement().to_owned(), window, cx);
-                target.source = input.value();
-                target.range.end = target.range.start + edit.replacement().len();
-                target.width = width;
+                target.accept(input.value(), edit.replacement().len(), width);
             }
             true
         })
@@ -642,53 +805,255 @@ impl NoteEditor {
         let Some(target) = self.preview_image_target(span, window, cx) else {
             return false;
         };
-        let initial_width = target.width.filter(|width| width.is_finite() && *width > 0.0)
-            .unwrap_or_else(|| f32::from(rendered_width));
+        let initial_width = bounded_image_width(
+            target.width.filter(|width| width.is_finite() && *width > 0.0)
+                .unwrap_or_else(|| f32::from(rendered_width)),
+        );
         let width_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(format!("{:.0}", initial_width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH)))
+                .default_value(format!("{initial_width:.0}"))
                 .min(f64::from(MIN_IMAGE_WIDTH))
                 .max(f64::from(MAX_IMAGE_WIDTH))
-                .step(1.0)
         });
-        let target = RefCell::new(target);
+        let target = Rc::new(RefCell::new(target));
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         let action_mount = mount.clone();
         let presentation = self.presentation_epoch;
-        let apply = Rc::new(move |width, window: &mut Window, app: &mut App| {
-            let _ = owner.update(app, |view, cx| {
+        let menu_id = Rc::new(Cell::new(None::<gpui_kit::EntityId>));
+        let popup_focus = Rc::new(RefCell::new(None::<FocusHandle>));
+        let action_menu_id = menu_id.clone();
+        let apply_owner = owner.clone();
+        let apply_target = target.clone();
+        let apply = Rc::new(move |width, window: &mut Window, app: &mut App| -> bool {
+            apply_owner.update(app, |view, cx| {
+                let expected_menu = action_menu_id.get();
                 if !view.preview_image_menu_available()
                     || !action_mount.matches(&view.mount)
                     || view.presentation_epoch != presentation
-                    || view.markdown_menu.as_ref().is_none_or(|menu| !menu.preview_image)
+                    || !view.markdown_menu.as_ref().is_some_and(|menu| {
+                        menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
+                    })
                     || !view.current(window, cx)
                 {
-                    return;
+                    return false;
                 }
-                view.apply_preview_image_size(&mut target.borrow_mut(), width, window, cx);
-            });
+                view.apply_preview_image_size(&mut apply_target.borrow_mut(), width, window, cx)
+            })
+            .unwrap_or(false)
         });
         let width_apply = apply.clone();
+        let enter_owner = owner.clone();
+        let enter_mount = mount.clone();
+        let enter_menu_id = menu_id.clone();
+        let enter_focus = popup_focus.clone();
+        let enter_presentation = presentation;
         let input_subscription = window.subscribe(&width_input, cx,
             move |input, event: &InputEvent, window, app| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let value = input.read(app).value();
-                    if let Ok(width) = value.trim().parse::<f32>()
-                        && (MIN_IMAGE_WIDTH..=MAX_IMAGE_WIDTH).contains(&width)
+                if matches!(event, InputEvent::Focus) {
+                    input.update(app, |input, cx| input.select_all(window, cx));
+                    return;
+                }
+                if !matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let is_enter = matches!(event, InputEvent::PressEnter { .. });
+                if let Some(width) = edited_image_width(&input.read(app).value()) {
+                    let accepted = width_apply(Some(width), window, app);
+                    if is_enter && accepted {
+                        input.update(app, |input, cx| {
+                            input.set_value(format!("{width:.0}"), window, cx);
+                        });
+                    }
+                }
+                if is_enter {
+                    let expected_menu = enter_menu_id.get();
+                    let still_current = enter_owner.update(app, |view, cx| {
+                        view.preview_image_menu_available()
+                            && enter_mount.matches(&view.mount)
+                            && view.presentation_epoch == enter_presentation
+                            && view.markdown_menu.as_ref().is_some_and(|menu| {
+                                menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
+                            })
+                            && view.current(window, cx)
+                    }).unwrap_or(false);
+                    if still_current
+                        && let Some(focus) = enter_focus.borrow().as_ref()
                     {
-                        width_apply(Some(width.round()), window, app);
+                        focus.focus(window, app);
                     }
                 }
             });
+        let step_apply = apply.clone();
+        let step_target = target.clone();
+        let step_input = width_input.clone();
+        let step_subscription = window.subscribe(&width_input, cx,
+            move |_, event: &gpui_kit::component::input::NumberInputEvent, window, app| {
+                use gpui_kit::component::input::{NumberInputEvent, StepAction};
+                let NumberInputEvent::Step(action) = event;
+                let current = step_target
+                    .borrow()
+                    .width
+                    .map(bounded_image_width)
+                    .unwrap_or(initial_width);
+                let width = match action {
+                    StepAction::Increment => (current + 1.0).min(MAX_IMAGE_WIDTH),
+                    StepAction::Decrement => (current - 1.0).max(MIN_IMAGE_WIDTH),
+                };
+                if step_apply(Some(width), window, app) {
+                    step_input.update(app, |input, cx| {
+                        input.set_value(format!("{width:.0}"), window, cx);
+                    });
+                }
+            });
+        let drag = Rc::new(RefCell::new(None::<ImageWidthDrag>));
+        let popup_owner = owner.clone();
+        let popup_mount = mount.clone();
+        let popup_menu_id = menu_id.clone();
+        let popup_target = target.clone();
+        let popup_input = width_input.clone();
+        let popup_apply = apply.clone();
+        let reset_apply = apply.clone();
         let popup = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.action_context(focus)
-                .item(PopupMenuItem::element(move |_, _| NumberInput::new(&width_input)
-                    .accessibility_label("Image width").w(px(94.0))).disabled(true))
+                .item(PopupMenuItem::element(move |_, _| {
+                    let start_drag = drag.clone();
+                    let start_owner = popup_owner.clone();
+                    let start_input = popup_input.clone();
+                    let start_target = popup_target.clone();
+                    let start_mount = popup_mount.clone();
+                    let start_menu_id = popup_menu_id.clone();
+                    let start_presentation = presentation;
+
+                    let move_drag = drag.clone();
+                    let move_apply = popup_apply.clone();
+                    let move_input = popup_input.clone();
+                    let release_drag = drag.clone();
+                    let release_input = popup_input.clone();
+                    let release_owner = popup_owner.clone();
+                    let release_mount = popup_mount.clone();
+                    let release_menu_id = popup_menu_id.clone();
+                    let release_presentation = presentation;
+                    let pointer_capture = canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            let move_drag = move_drag.clone();
+                            let move_apply = move_apply.clone();
+                            let move_input = move_input.clone();
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                if event.pressed_button != Some(MouseButton::Left) {
+                                    move_drag.borrow_mut().take();
+                                    return;
+                                }
+                                let width = move_drag.borrow_mut().as_mut().and_then(|drag| {
+                                    drag.update(
+                                        event.position,
+                                        event.modifiers.shift,
+                                        window.scale_factor(),
+                                    )
+                                });
+                                let Some(width) = width else { return };
+                                if move_apply(Some(width), window, app) {
+                                    move_input.update(app, |input, cx| {
+                                        input.set_value(format!("{width:.0}"), window, cx);
+                                    });
+                                }
+                            });
+
+                            let release_drag = release_drag.clone();
+                            let release_input = release_input.clone();
+                            let release_owner = release_owner.clone();
+                            let release_mount = release_mount.clone();
+                            let release_menu_id = release_menu_id.clone();
+                            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                                    return;
+                                }
+                                let clicked = {
+                                    let mut drag = release_drag.borrow_mut();
+                                    if let Some(drag) = drag.as_mut() {
+                                        drag.classify_release(event.position);
+                                    }
+                                    let clicked = drag.as_ref().is_some_and(|drag| !drag.dragged);
+                                    drag.take();
+                                    clicked
+                                };
+                                if clicked {
+                                    let expected_menu = release_menu_id.get();
+                                    let _ = release_owner.update(app, |view, cx| {
+                                        if !view.preview_image_menu_available()
+                                            || !release_mount.matches(&view.mount)
+                                            || view.presentation_epoch != release_presentation
+                                            || !view.markdown_menu.as_ref().is_some_and(|menu| {
+                                                menu.preview_image
+                                                    && Some(menu.menu.entity_id()) == expected_menu
+                                            })
+                                            || !view.current(window, cx)
+                                        {
+                                            return;
+                                        }
+                                        release_input.update(cx, |input, cx| {
+                                            input.focus(window, cx);
+                                            input.select_all(window, cx);
+                                        });
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size(px(0.0));
+
+                    let width = NumberInput::new(&popup_input)
+                        .accessibility_label("Image width")
+                        .stepper(false)
+                        .w(px(94.0));
+                    div()
+                        .relative()
+                        .cursor_col_resize()
+                        .capture_any_mouse_down(move |event, window, app| {
+                            if event.button != MouseButton::Left
+                                || start_input.read(app).focus_handle(app).is_focused(window)
+                            {
+                                return;
+                            }
+                            let expected_menu = start_menu_id.get();
+                            let did_start = start_owner.update(app, |view, cx| {
+                                if !view.preview_image_menu_available()
+                                    || !start_mount.matches(&view.mount)
+                                    || view.presentation_epoch != start_presentation
+                                    || !view.markdown_menu.as_ref().is_some_and(|menu| {
+                                        menu.preview_image
+                                            && Some(menu.menu.entity_id()) == expected_menu
+                                    })
+                                    || !view.current(window, cx)
+                                {
+                                    return false;
+                                }
+                                let width = start_target
+                                    .borrow()
+                                    .width
+                                    .unwrap_or(initial_width);
+                                *start_drag.borrow_mut() = Some(ImageWidthDrag::new(event.position, width));
+                                true
+                            }).unwrap_or(false);
+                            if did_start {
+                                window.prevent_default();
+                                app.stop_propagation();
+                            }
+                        })
+                        .child(width)
+                        .child(pointer_capture)
+                }).disabled(true))
                 .item(PopupMenuItem::new("Reset size").on_click(move |_, window, cx| {
-                    apply(None, window, cx);
+                    reset_apply(None, window, cx);
                 }))
         });
+        menu_id.set(Some(popup.entity_id()));
+        *popup_focus.borrow_mut() = Some(popup.focus_handle(cx));
         let owner = cx.weak_entity();
         let dismiss = window.subscribe(&popup, cx, move |dismissed, _: &DismissEvent, _, app| {
             let _ = owner.update(app, |view, cx| {
@@ -700,7 +1065,7 @@ impl NoteEditor {
         });
         self.markdown_menu = Some(MarkdownMenu {
             position, menu: popup.clone(), mount, preview_image: true, _dismiss: dismiss,
-            _input: Some(input_subscription),
+            _input: Some((input_subscription, step_subscription)),
         });
         popup.focus_handle(cx).focus(window, cx);
         cx.notify();

@@ -14,3 +14,5 @@ Select `open_note_panel_reuses_existing_panel_for_same_slug`, `native_notes_and_
 ## Visual evidence
 
 [Windows Note Editor recovery captures](../evidence/visual/note-editor/README.md) record the GPUI Render and Split views for the synthetic Quick Notes fixture.
+
+The rendered-image context menu uses one width field for live numeric editing and drag resizing. It follows the stock movement threshold, drag direction, Shift fine adjustment and DPI-aware rounding. Successive edits carry the same checked Markdown image range. Paired Windows replay remains open for mouse drag, keyboard editing, Escape and focus return in both editor presentations. [Focused evidence](../VALIDATION_LOG.md#p009-note-editor-rendered-image-width-control)

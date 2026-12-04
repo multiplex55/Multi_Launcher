@@ -2005,3 +2005,7 @@ Locked fast-dev launcher Nextest run `43cf193b-7c01-49d7-b36f-8aa676e18fcb` pass
 ### P0.09 Quick Notes Wrap links in a separate Note Editor
 
 Locked fast-dev launcher Nextest run `43831097-102b-4f71-98c8-b7271e340137` passed all 13 selected tests. The three exact save and host cases passed again on the final source in run `05058ed5-54e1-4b9b-955e-33223cc5aa73`. New cases cover source authority during background Wrap, ordinary Save authority, and a committed Wrap carrying across recovery of the same editor while rejecting a stale save or replacement owner. Source review also checked that failed writes preserve the editor's draft and that a successful write releases save-pending before lost-host recovery. Matched Windows replay remains open.
+
+### P0.09 Note Editor rendered-image width control
+
+Locked fast-dev launcher Nextest run `12e0372a-178b-4c5d-b97f-22b7d15174b8` passed all 10 image-module tests. The added cases cover the stock drag threshold, incremental direction and Shift adjustment, zero-motion and release handling, text parsing and bounds, and successive edits of the same Markdown image. Source review checked popup and editor ownership, edit focus on click and keyboard entry, Enter return to the popup, and window capture lifetime. Native drag, keyboard and dismiss replay in both editor presentations remains open.
