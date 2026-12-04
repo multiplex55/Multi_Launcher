@@ -195,7 +195,7 @@ pub(super) struct QuickNotesBare {
     projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, Vec<(Action, Arc<multi_launcher::plugins::note::Note>)>>)>>,
     remove_projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, (Action, Arc<multi_launcher::plugins::note::Note>)>)>>,
     new_projected: std::sync::Mutex<Option<(String, u64, Vec<Action>)>>,
-    templates_projected: std::sync::Mutex<Option<(String, Vec<Action>)>>,
+    note_queries_projected: std::sync::Mutex<Option<(String, Vec<Action>)>>,
 }
 impl multi_launcher::plugin::Plugin for QuickNotesBare {
     fn name(&self) -> &str { "notes" }
@@ -211,12 +211,17 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             vec![multi_launcher::plugins::note::quick_notes_action()]
         } else {
             let command = query.trim().split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
-            if matches!(command.as_str(), "templates" | "template") {
+            let bare_new = command == "new" && query.split_whitespace().count() == 2;
+            if bare_new || matches!(command.as_str(), "templates" | "template") {
                 let rows = self.owner.lock().ok().and_then(|owner| owner.clone())
                     .map_or_else(Vec::new, |plugin| plugin.search(query).into_iter()
-                        .filter(|row| row.action == "query:note new " && template_list_name(row).is_some())
+                        .filter(|row| row.action == "query:note new " && if bare_new {
+                            row.label == "note new" && row.args.is_none()
+                        } else {
+                            template_list_name(row).is_some()
+                        })
                         .collect());
-                if let Ok(mut projection) = self.templates_projected.lock() {
+                if let Ok(mut projection) = self.note_queries_projected.lock() {
                     *projection = Some((query.to_owned(), rows.clone()));
                 }
                 return rows;
@@ -746,11 +751,21 @@ impl InstalledLauncherProviders {
     pub(super) fn note_remove_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
         self.quick_notes.note_remove_source(effective, action)
     }
-    pub(super) fn note_template_list_row(&self, effective: &str, action: &Action) -> bool {
-        let Some(name) = template_list_name(action) else { return false; };
-        self.quick_notes.templates_projected.lock().ok().is_some_and(|projection| {
+    pub(super) fn note_query_row(&self, effective: &str, action: &Action, templates_enabled: bool) -> bool {
+        if action.action != "query:note new " {
+            return false;
+        }
+        if action.args.is_some() {
+            let Some(name) = template_list_name(action) else { return false; };
+            if !templates_enabled || multi_launcher::plugins::note::get_template(&name).is_none() {
+                return false;
+            }
+        } else if action.label != "note new" {
+            return false;
+        }
+        self.quick_notes.note_queries_projected.lock().ok().is_some_and(|projection| {
             projection.as_ref().is_some_and(|(query, rows)| query == effective && rows.contains(action))
-        }) && multi_launcher::plugins::note::get_template(&name).is_some()
+        })
     }
     pub(super) fn note_new_source(&self, effective: &str, action: &Action) -> Option<u64> {
         let slot = self.quick_notes.new_projected.lock().ok()?;

@@ -1794,3 +1794,7 @@ The locked fast-dev launcher build passed in 1m 00s, SHA-256 `565FA03F25C0D71412
 ### Notes Search template list
 
 The locked fast-dev launcher build passed in 1m 20s, SHA-256 `CDA6D2A554C14EE85408E8B8D0572C906014A64F2783740C991D468CBE46450D`. In matched Windows replay, both egui and GPUI listed `weekly` for `note templates week`. Clicking the row replaced Search with `note new ` in both frontends. GPUI also accepted `notes template list week`; typing `x` immediately after selection produced `note new x` and its new-note result. The bare `note new` suggestion visible after selection in egui is still absent in GPUI. Template management commands remain open.
+
+### Notes Search new-note suggestion
+
+The locked fast-dev build passed in 1m 08s for the initial replay. Selecting `weekly` from `note templates week` displayed the stock bare `note new` suggestion in GPUI. The same replay showed that entering the template delete review with Cancel focused caused a Windows stack overflow when pressing Enter. Deferring dismissal also reproduced the exit. The focus experiment was removed and the final locked launcher check passed in 15.13s. The fixture `weekly.md` retained SHA-256 `849E508D245A636609ADD9895F07C0B869B2C3560254C013351B44C2E09FAFB9`. Keyboard Cancel focus remains open. The egui provider emits template management rows, but the typed parser has no corresponding command handlers.
