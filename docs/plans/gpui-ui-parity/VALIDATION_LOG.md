@@ -1725,3 +1725,7 @@ Locked fast-dev launcher check passed in 8.08s and link in 43.98s, SHA-256 `10EF
 ### Browse Meta with an attached live Note Editor
 
 Locked fast-dev launcher check passed in 39.19s and link in 59.66s, SHA-256 `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099`. In the same disposable profile, a synthetic editor draft received a new URL without saving. Browse → Meta → Wrap links in note used the live buffer, saved the new Markdown link alongside the prior links, and left the same Note Editor open in Edit mode. File readback confirmed all three links. Editing in a separate native host while activating the action from Browse still requires cross-window admission and replay.
+
+## P0.09 Quick Notes Browse Link to todo
+
+Locked fast-dev launcher check passed in 2m 07s. Browse displays up to eight Todo choices below the existing actions and shares the egui reference-ID rule. The selected Todo must still match before the checked write appends its reference to the selected note. The disposable Windows fixture is in `target/notes-link-todo-replay-0c248371`. Native readback and stale-choice replay remain pending.

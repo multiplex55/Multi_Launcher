@@ -163,6 +163,13 @@ pub struct TodoEntry {
     pub entity_refs: Vec<EntityRef>,
 }
 
+impl TodoEntry {
+    /// Identifier written into a note's Todo reference.
+    pub fn note_reference_id(&self) -> &str {
+        if self.id.is_empty() { &self.text } else { &self.id }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TodoAddActionPayload {
     pub text: String,

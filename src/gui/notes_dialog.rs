@@ -3076,11 +3076,7 @@ impl NotesDialog {
                                                         .into_iter()
                                                         .take(8)
                                                     {
-                                                        let todo_id = if todo.id.is_empty() {
-                                                            todo.text.clone()
-                                                        } else {
-                                                            todo.id.clone()
-                                                        };
+                                                        let todo_id = todo.note_reference_id();
                                                         let label = format!("@todo:{todo_id} {}", todo.text);
                                                         let choice = ui.scope_builder(
                                                             egui::UiBuilder::new().id(ui.id().with(("quick-notes-todo", &todo_id))),

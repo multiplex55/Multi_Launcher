@@ -1,6 +1,7 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
+use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 
 struct NoteReservation { flag: Arc<AtomicBool>, committed: bool }
 impl NoteReservation {
@@ -114,7 +115,7 @@ pub(super) struct BrowseNoteReceipt {
     pub(super) note: Note,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum BrowseNoteAction {
     Open,
     Edit,
@@ -123,6 +124,7 @@ enum BrowseNoteAction {
     CopySlug,
     WrapLinks,
     Remove,
+    LinkTodo(TodoEntry),
 }
 
 struct QuickNotesMenu {
@@ -1946,10 +1948,10 @@ impl QuickNotesView {
         else {
             return;
         };
-        let text = match action {
+        let text = match &action {
             BrowseNoteAction::CopyLink => Some(format!("[[{}]]", note.slug)),
             BrowseNoteAction::CopySlug => Some(note.slug.clone()),
-            BrowseNoteAction::OpenExternally | BrowseNoteAction::WrapLinks => None,
+            BrowseNoteAction::OpenExternally | BrowseNoteAction::WrapLinks | BrowseNoteAction::LinkTodo(_) => None,
             BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::Remove => return,
         };
         let wrap_links = matches!(action, BrowseNoteAction::WrapLinks);
@@ -1972,6 +1974,7 @@ impl QuickNotesView {
                 return;
             }
         }
+        let writes_note = wrap_links || matches!(action, BrowseNoteAction::LinkTodo(_));
         let reservations = root.read(cx).note_editors.save_reservation_registry();
         let notes_wake = self.notes_wake.clone();
         let clipboard = text.is_some();
@@ -2031,21 +2034,34 @@ impl QuickNotesView {
                     &current,
                 ).map(|()| None);
             }
-            if wrap_links {
-                let report = multi_launcher::notes_markdown::links::wrap_plain_urls(&note.content);
-                if report.wrapped == 0 {
-                    return Ok(Some("No unwrapped links found.".to_owned()));
-                }
+            if writes_note {
+                let (content, message) = match action {
+                    BrowseNoteAction::WrapLinks => {
+                        let report = multi_launcher::notes_markdown::links::wrap_plain_urls(&note.content);
+                        if report.wrapped == 0 {
+                            return Ok(Some("No unwrapped links found.".to_owned()));
+                        }
+                        (report.content, format!("Wrapped {} links.", report.wrapped))
+                    }
+                    BrowseNoteAction::LinkTodo(todo) => {
+                        if !current() || !load_todos_or_last_good(TODO_FILE).contains(&todo) {
+                            return Err("The selected todo changed. Choose it again.".to_owned());
+                        }
+                        (format!("{}\n@todo:{}", note.content, todo.note_reference_id()),
+                            "Linked todo.".to_owned())
+                    }
+                    _ => unreachable!("only Browse note writes enter this branch"),
+                };
                 let result = note::write_quick_note_if(
-                    QuickNoteDraft::Editor { original: &note, content: &report.content },
+                    QuickNoteDraft::Editor { original: &note, content: &content },
                     || current() && note::note_version() == version
                         && !super::note_editor::reservation_blocks_note(&reservations, &note.slug, &note.path),
                 ).map_err(|error| error.to_string())?;
                 notes_wake.notify();
                 return match result {
-                    QuickNoteWrite::Published(_) => Ok(Some(format!("Wrapped {} links.", report.wrapped))),
+                    QuickNoteWrite::Published(_) => Ok(Some(message)),
                     QuickNoteWrite::Committed { cache_error, .. } => Err(format!(
-                        "Links were written, but Notes could not refresh its cache: {cache_error:#}"
+                        "The note was written, but Notes could not refresh its cache: {cache_error:#}"
                     )),
                 };
             }
@@ -2063,7 +2079,7 @@ impl QuickNotesView {
                     match result {
                         Ok(Some(message)) => {
                             view.message = Some(message);
-                            if wrap_links {
+                            if writes_note {
                                 view.refresh(cx);
                             }
                         }
@@ -2095,24 +2111,32 @@ impl QuickNotesView {
         let selected = Rc::new(RefCell::new(None));
         let clicked = selected.clone();
         let menu_focus_context = return_focus.clone();
+        let todos = load_todos_or_last_good(TODO_FILE).into_iter().take(8);
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
-            let item = move |label, action| {
+            let item = move |label: SharedString, action: BrowseNoteAction| {
                 let clicked = clicked.clone();
                 PopupMenuItem::new(label).on_click(move |_, _, _| {
-                    *clicked.borrow_mut() = Some(action);
+                    *clicked.borrow_mut() = Some(action.clone());
                 })
             };
-            let remove = item("Remove Note", BrowseNoteAction::Remove);
-            menu.action_context(menu_focus_context)
-                .item(item("Open", BrowseNoteAction::Open))
-                .item(item("Edit", BrowseNoteAction::Edit))
-                .item(item("Open externally", BrowseNoteAction::OpenExternally))
-                .item(item("Copy link", BrowseNoteAction::CopyLink))
-                .item(item("Copy slug", BrowseNoteAction::CopySlug))
+            let todo_item = item.clone();
+            let remove = item("Remove Note".into(), BrowseNoteAction::Remove);
+            let menu = menu.action_context(menu_focus_context)
+                .item(item("Open".into(), BrowseNoteAction::Open))
+                .item(item("Edit".into(), BrowseNoteAction::Edit))
+                .item(item("Open externally".into(), BrowseNoteAction::OpenExternally))
+                .item(item("Copy link".into(), BrowseNoteAction::CopyLink))
+                .item(item("Copy slug".into(), BrowseNoteAction::CopySlug))
                 .submenu("Meta", window, cx, move |menu, _, _| {
-                    menu.item(item("Wrap links in note", BrowseNoteAction::WrapLinks))
+                    menu.item(item("Wrap links in note".into(), BrowseNoteAction::WrapLinks))
                 })
                 .item(remove)
+                .separator()
+                .label("Link to todo");
+            todos.fold(menu, |menu, todo| {
+                let label = format!("@todo:{} {}", todo.note_reference_id(), todo.text);
+                menu.item(todo_item(label.into(), BrowseNoteAction::LinkTodo(todo)))
+            })
         });
         let owner = cx.weak_entity();
         let popup_focus = menu.focus_handle(cx);
