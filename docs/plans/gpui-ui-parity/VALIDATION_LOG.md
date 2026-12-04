@@ -1687,3 +1687,9 @@ Editable Text conflict decisions, native Folder-child watcher replay and formal 
 `cargo check --locked --profile fast-dev --bin multi_launcher` passed on Windows in 2m 39s. The draft menu uses the shared egui timestamp format. The action checks the active mount, draft generation, textarea identity and captured source before inserting at the selection head. This is compile evidence. The matched native reference and GPUI replay, Shift+F10, focus restoration and Browse menu remain open.
 
 The follow-up pointer/Shift+F10 menu and Escape routing built with cargo build --locked --profile fast-dev --bin multi_launcher in 1m 44s. Candidate SHA-256: 6963D2304E694336C012483A0FF40419200832B80BD2715321C00582F4655DF6. Matched native interaction remains pending.
+
+## P0.09 Quick Notes draft popup native replay
+
+Windows replay used a disposable dark 1516 × 937 launcher profile, one synthetic note, and both Paste Sequence shortcuts unset. On baseline artifact `6963D2304E694336C012483A0FF40419200832B80BD2715321C00582F4655DF6`, egui displayed the Browse header menu and its inline Insert timestamp menu, and inserted the timestamp. GPUI had no Browse header menu, showed overlapping menus on right-click, and lost draft focus and rejected insertion while the popup owned focus.
+
+Corrected artifact `845039F99979A07DDC25D8A84D00F580F91D8012FA42EDEFC375E82418C08CD0` linked with locked fast-dev in 43.02s. GPUI right-click opened one popup and mouse selection inserted the timestamp. Ctrl+Z removed it. Shift+F10 opened the same popup and Escape dismissed it with the textarea focus indicator restored. Cancel left the synthetic note unchanged. Initial caret placement differed between the two editors in this replay. Keyboard activation on the corrected build, popped-out replay and the Browse and full Note Editor menus remain open.

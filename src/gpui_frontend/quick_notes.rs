@@ -246,7 +246,7 @@ impl QuickNotesView {
         let owner = utility_mount::MountOwner::default();
         let mount = owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes"));
-        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
+        let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(2, 6));
         let subscriptions = Self::subscribe_editors(&filter, &body, cx);
         let mut view = Self {
             open: true,
@@ -426,7 +426,7 @@ impl QuickNotesView {
                 .default_value(filter_value)
                 .placeholder("Filter notes")
         });
-        let body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 6));
+        let body = cx.new(|cx| TextareaState::new(window, cx).context_menu(false).auto_grow(2, 6));
         let copied_filter = self.filter.read(cx)
             .preflight_transfer_to(&filter.read(cx))
             .and_then(|receipt| {
@@ -833,6 +833,7 @@ impl QuickNotesView {
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .context_menu(false)
                 .default_value(body_text)
                 .auto_grow(2, 6)
         });
@@ -1847,27 +1848,15 @@ impl QuickNotesView {
         let selection = input.selected_range();
         let caret = if input.is_selection_reversed() { selection.start } else { selection.end };
         let generation = self.projection_generation.load(Ordering::Acquire);
-        let owner = cx.weak_entity();
+        let selected = Rc::new(RefCell::new(false));
+        let clicked = selected.clone();
+        let return_focus = body.focus_handle(cx);
+        let popup_context = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            menu.item(PopupMenuItem::new("Insert timestamp").on_click(move |_, window, app| {
-                let _ = owner.update(app, |view, cx| {
-                    if view.draft.is_none() || view.pending || view.rehosting
-                        || view.projection_generation.load(Ordering::Acquire) != generation
-                        || view.body != body || !view.current(window, cx)
-                    {
-                        return;
-                    }
-                    body.update(cx, |input, cx| {
-                        if input.value() != source || !source.is_char_boundary(caret)
-                            || input.marked_text_range(window, cx).is_some()
-                        {
-                            return;
-                        }
-                        input.set_selected_range_with_direction(caret..caret, false, cx);
-                        input.replace(note::format_note_timestamp(chrono::Local::now()), window, cx);
-                    });
-                });
-            }))
+            menu.action_context(popup_context)
+                .item(PopupMenuItem::new("Insert timestamp").on_click(move |_, _, _| {
+                    *clicked.borrow_mut() = true;
+                }))
         });
         let owner = cx.weak_entity();
         let focus = menu.focus_handle(cx);
@@ -1877,13 +1866,40 @@ impl QuickNotesView {
                     return;
                 }
                 view.draft_menu = None;
-                if view.draft.is_some() && view.current(window, cx)
-                    && view.projection_generation.load(Ordering::Acquire) == generation
-                    && window.is_window_active() && focus.contains_focused(window, cx)
-                {
-                    view.body.focus_handle(cx).focus(window, cx);
-                }
                 cx.notify();
+                let selected = selected.replace(false);
+                let body = body.clone();
+                let source = source.clone();
+                let return_focus = return_focus.clone();
+                let focus = focus.clone();
+                let owner = cx.weak_entity();
+                window.defer(cx, move |window, app| {
+                    let _ = owner.update(app, |view, cx| {
+                        if view.draft.is_none() || view.pending || view.rehosting
+                            || view.draft_menu.is_some()
+                            || view.projection_generation.load(Ordering::Acquire) != generation
+                            || view.body != body || !window.is_window_active()
+                            || window.focused(cx).is_some_and(|current| {
+                                current != return_focus && !focus.contains(&current, window)
+                            })
+                        {
+                            return;
+                        }
+                        return_focus.focus(window, cx);
+                        if !selected || !view.current(window, cx) {
+                            return;
+                        }
+                        body.update(cx, |input, cx| {
+                            if input.value() != source || !source.is_char_boundary(caret)
+                                || input.marked_text_range(window, cx).is_some()
+                            {
+                                return;
+                            }
+                            input.set_selected_range_with_direction(caret..caret, false, cx);
+                            input.replace(note::format_note_timestamp(chrono::Local::now()), window, cx);
+                        });
+                    });
+                });
             });
         });
         self.draft_menu = Some(DraftMenu { position, menu: menu.clone(), generation, _dismiss: dismiss });
