@@ -23,6 +23,10 @@ Find and Replace stays open across Edit, Render, and Split. The original Markdow
 
 GPUI Notes Settings exposes Enable rich Markdown and Enable split view through the checked Save action. Disabling rich Markdown moves Render and Split to Edit. Disabling Split alone moves a Split editor to Render. The editor retains its draft, undo history and Find state. Existing editors keep their normalized mode when a capability is enabled again. New editors use the persisted default subject to the enabled modes. Editing the default through GPUI Settings remains open. Paired Windows replay still needs to verify focus when a pane disappears, including during Dock and Pop Out.
 
+## Collapsible headings
+
+GPUI uses the existing Notes configuration and per-note fold state. Heading arrows in Render and Split retain nested choices. Expand all clears those choices, and Collapse all skips the matching title at the beginning of the note. The preview keeps the complete Markdown parse so visible links can resolve references defined in a folded body. Draft fold state follows the exact canonical note on a successful first save. Live GPUI Settings controls for folds, fold-aware Find centering, and paired Windows interaction replay remain open. GPUI currently preserves inline Markdown in heading labels and links. Stock egui displays the literal heading title in these rows, so matching that presentation remains open.
+
 The rendered-image context menu uses one width field for live numeric editing and drag resizing. It follows the stock movement threshold, drag direction, Shift fine adjustment and DPI-aware rounding. Successive edits carry the same checked Markdown image range. Paired Windows replay remains open for mouse drag, keyboard editing, Escape and focus return in both editor presentations. [Focused evidence](../VALIDATION_LOG.md#p009-note-editor-rendered-image-width-control)
 
 ## Custom Markdown table form

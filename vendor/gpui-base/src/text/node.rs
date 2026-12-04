@@ -4589,7 +4589,7 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.render_block_with_overlay(options, node_cx, None, window, cx)
+        self.render_block_with_overlay(options, node_cx, None, None, window, cx)
     }
 
     pub(super) fn render_block_with_overlay(
@@ -4597,6 +4597,7 @@ impl BlockNode {
         options: NodeRenderOptions,
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
+        heading: Option<(Pixels, AnyElement)>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -4666,6 +4667,11 @@ impl BlockNode {
                 } else {
                     text_size * HEADING_BOTTOM_GAP
                 };
+                let label = children.render(span.map(|span| TextLeafKey::block(span.start)), node_cx, window, cx);
+                let label = if let Some((indent, control)) = heading {
+                    h_flex().pl(indent).gap_1().items_start().child(control)
+                        .child(div().flex_1().min_w_0().child(label)).into_any_element()
+                } else { label };
 
                 div()
                     .pt(top)
@@ -4678,12 +4684,7 @@ impl BlockNode {
                         this.text_color(node_cx.style.muted_foreground())
                     })
                     .refine_style(&refinement)
-                    .child(decorate_block(children.render(
-                        span.map(|span| TextLeafKey::block(span.start)),
-                        node_cx,
-                        window,
-                        cx,
-                    ), overlay))
+                    .child(decorate_block(label, overlay))
                     .into_any_element()
             }
             BlockNode::Blockquote { children, .. } => gapped(

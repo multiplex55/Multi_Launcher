@@ -14,7 +14,7 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, Hsla, IntoElement,
+    AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, Hsla, IntoElement,
     KeyBinding, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
     Task, Window, prelude::FluentBuilder as _, px,
 };
@@ -27,7 +27,7 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
         RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskToggleHandlerFn,
         TextViewStyle,
-        document::{ParsedDocument, SourceBlockOverlay},
+        document::{ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
         format,
         node::{self, NodeContext},
         range_highlight::{
@@ -179,6 +179,7 @@ pub struct TextViewState {
     projection_revision: usize,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
     source_block_overlay: Option<SourceBlockOverlay>,
+    source_heading_controls: Option<(usize, usize, Rc<SourceHeadingControl>)>,
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
     compatible_layout_update: bool,
@@ -282,6 +283,7 @@ impl TextViewState {
             projection_revision: 0,
             range_highlights: None,
             source_block_overlay: None,
+            source_heading_controls: None,
             pending_reveal: None,
             selection_revision: 0,
             compatible_layout_update: false,
@@ -743,6 +745,27 @@ impl TextViewState {
         if let Some(overlay) = self.source_block_overlay.take() {
             overlay.on_locate.borrow_mut().take();
         }
+        self.source_heading_controls = None;
+    }
+
+    /// Add a control before each matching visible Markdown root heading in a
+    /// fit-content view. The callback receives the parsed heading's source
+    /// start and may return the left indent and the control to place there.
+    pub fn set_source_heading_controls(
+        &mut self,
+        snapshot: &RenderedText,
+        control: impl Fn(usize, &mut Window, &mut App) -> Option<(Pixels, AnyElement)> + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.format != TextViewFormat::Markdown || !self.has_current_copy_document()
+            || *snapshot != self.rendered_text() { return false; }
+        self.source_heading_controls = Some((self.committed_revision, self.projection_revision, Rc::new(control)));
+        cx.notify();
+        true
+    }
+
+    pub fn clear_source_heading_controls(&mut self, cx: &mut Context<Self>) {
+        if self.source_heading_controls.take().is_some() { cx.notify(); }
     }
 
     /// Replace the range highlights, whose ranges index the current rendered text.
@@ -877,6 +900,7 @@ impl TextViewState {
         let tail_only = append && self.full_update_revision <= self.committed_revision;
         self.committed_revision = revision;
         self.rendered_index = Arc::default();
+        self.source_heading_controls = None;
         if self.parsed_content.document.visible_root_indices.is_some() {
             self.cancel_projection_decorations();
             return;
@@ -1329,6 +1353,10 @@ impl Render for TextViewState {
                     &node_cx,
                     self.source_block_overlay.as_ref().filter(|overlay| {
                         self.max_lines.is_none() && overlay.parse_revision == self.committed_revision
+                    }),
+                    self.source_heading_controls.as_ref().and_then(|(parse, projection, factory)| {
+                        (self.max_lines.is_none() && *parse == self.committed_revision
+                            && *projection == self.projection_revision).then_some(factory.as_ref())
                     }),
                     window,
                     cx,
@@ -3563,6 +3591,30 @@ mod tests {
             let after = locate_after(cx);
             assert!(after.top() < before.top());
             assert_eq!(after.size.height, before.size.height);
+        }
+
+        #[gpui::test]
+        fn source_heading_controls_only_render_at_visible_parsed_root_headings(cx: &mut TestAppContext) {
+            let source = "# First\n\n## Hidden\n\n> # Nested quote\n\n# Last";
+            let (state, cx) = window(source, Container::Fixed, cx);
+            let rendered_controls = Rc::new(RefCell::new(Vec::new()));
+            state.update(cx, |state, cx| {
+                let snapshot = state.rendered_text();
+                let hidden = source.find("## Hidden").unwrap()..source.find("# Last").unwrap();
+                assert_eq!(snapshot.source_root_heading_ranges().count(), 3);
+                state.set_hidden_source_blocks(&snapshot, [hidden], cx).unwrap();
+                let visible = state.rendered_text();
+                let rendered_controls = rendered_controls.clone();
+                assert!(state.set_source_heading_controls(&visible, move |start, _, _| {
+                    rendered_controls.borrow_mut().push(start);
+                    Some((px(10.), div().w(px(12.)).h(px(12.)).into_any_element()))
+                }, cx));
+            });
+            draw(cx);
+            let controls = rendered_controls.borrow();
+            assert!(controls.contains(&0));
+            assert!(controls.contains(&source.find("# Last").unwrap()));
+            assert!(controls.iter().all(|&start| start == 0 || start == source.find("# Last").unwrap()));
         }
 
         #[gpui::test]

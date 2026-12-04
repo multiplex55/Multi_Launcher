@@ -51,6 +51,7 @@ impl std::fmt::Display for SourceBlockVisibilityError {
 impl std::error::Error for SourceBlockVisibilityError {}
 
 type BlockLocated = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+pub(super) type SourceHeadingControl = dyn Fn(usize, &mut Window, &mut App) -> Option<(Pixels, AnyElement)>;
 
 /// Decoration of one laid-out top-level block in a fit-content view.
 pub(super) struct SourceBlockOverlay {
@@ -403,6 +404,7 @@ impl ParsedDocument {
         list_state: Option<ListState>,
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
+        heading_control: Option<&SourceHeadingControl>,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
@@ -411,6 +413,9 @@ impl ParsedDocument {
             return div().children(self.visible_blocks().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
                 let (is_first, prev) = self.visible_flow_position(ix);
+                let heading = if let Some(control) = heading_control
+                    && let BlockNode::Heading { span: Some(span), .. } = node
+                { control(span.start, window, cx) } else { None };
                 node.render_block_with_overlay(
                     NodeRenderOptions {
                         ix,
@@ -421,6 +426,7 @@ impl ParsedDocument {
                     },
                     node_cx,
                     overlay.filter(|overlay| overlay.index == ix),
+                    heading,
                     window,
                     cx,
                 )

@@ -1,7 +1,23 @@
 use super::{
     MarkdownHeading, MarkdownSection,
+    headings,
     parse::{LineSpan, line_spans},
 };
+
+pub fn analyze_sections(content: &str) -> Vec<MarkdownSection> {
+    let lines = line_spans(content);
+    let headings = headings::parse_headings(content, &lines);
+    parse_sections_from_lines(&lines, &headings)
+}
+
+pub fn collapsed_section_key(note_slug: &str, section: &MarkdownSection) -> String {
+    format!("{}::{}::{}::{}", note_slug, section.heading.normalized_anchor,
+        section.heading.title, section.heading.line_index)
+}
+
+pub fn is_main_title_section(note_title: &str, section: &MarkdownSection) -> bool {
+    section.heading.level == 1 && section.heading.line_index == 0 && section.heading.title == note_title
+}
 
 pub fn parse_sections(headings: &[MarkdownHeading], content: &str) -> Vec<MarkdownSection> {
     let lines = line_spans(content);

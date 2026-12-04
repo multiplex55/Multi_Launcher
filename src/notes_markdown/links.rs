@@ -28,16 +28,29 @@ pub fn project_wiki_links(content: &str, current_slug: &str) -> String {
 pub fn project_wiki_links_with_source_map(
     content: &str,
     current_slug: &str,
+    copied: impl FnMut(Range<usize>, usize),
+) -> String {
+    project_wiki_links_with_rewrites(content, current_slug, copied, |_, _| {})
+}
+
+/// Project wiki links and report both copied bytes and the exact source and
+/// output spans of any whole rewrite, including the generated link syntax.
+pub fn project_wiki_links_with_rewrites(
+    content: &str,
+    current_slug: &str,
     mut copied: impl FnMut(Range<usize>, usize),
+    mut rewritten: impl FnMut(Range<usize>, Range<usize>),
 ) -> String {
     let mut projected = String::with_capacity(content.len());
     let mut cursor = 0;
     for (range, replacement) in wiki_link_replacements(content, current_slug) {
         copied(cursor..range.start, projected.len());
         projected.push_str(&content[cursor..range.start]);
-        copied(range.start + 2..range.end - 2, projected.len() + 1);
+        let output = projected.len();
+        copied(range.start + 2..range.end - 2, output + 1);
         projected.push_str(&replacement);
         cursor = range.end;
+        rewritten(range, output..projected.len());
     }
     copied(cursor..content.len(), projected.len());
     projected.push_str(&content[cursor..]);

@@ -1,6 +1,8 @@
 //! Retained existing-note editor and checked canonical open/save.
 #[path = "note_editor_find.rs"]
 mod find;
+#[path = "note_editor_sections.rs"]
+mod sections;
 #[path = "note_editor_insert_link.rs"]
 mod insert_link;
 #[path = "note_editor_image.rs"]
@@ -700,6 +702,7 @@ pub(super) struct NoteEditor {
     export_in_progress: bool,
     image_upload_in_progress: bool,
     find: find::FindOwner,
+    sections: sections::Sections,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
     preview_projection: Arc<str>,
@@ -1784,6 +1787,7 @@ impl NoteEditor {
             0
         };
         self.link_revision.fetch_add(1, Ordering::AcqRel);
+        self.sync_preview_sections(cx);
         self.refresh_find_presentation(cx);
         if let Some(host) = &self.print_preview {
             host.view.update(cx, |preview, cx| {
@@ -1874,6 +1878,7 @@ impl NoteEditor {
     fn new(
         destination: Destination,
         settings: NoteSettings,
+        note_ui_state_path: PathBuf,
         images_as_links: bool,
         save_on_close: bool,
         confirm_discard: bool,
@@ -1897,6 +1902,10 @@ impl NoteEditor {
             body.set_value(note.content.clone(), window, cx)
         });
         let preview_source = body.read(cx).value();
+        let (sections, message) = sections::Sections::new(
+            note_ui_state_path, &preview_source, &note.slug,
+            settings.collapsed_sections_persist && matches!(identity, Identity::Existing(_)),
+        );
         let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_source_map(
             &preview_source, &note.slug, images_as_links,
         );
@@ -1909,6 +1918,7 @@ impl NoteEditor {
                 view.preview_ready = ready;
                 cx.notify();
             }
+            view.sync_preview_sections(cx);
             view.sync_find_preview(cx);
         });
         let link_revision = Arc::new(AtomicU64::new(0));
@@ -1916,7 +1926,7 @@ impl NoteEditor {
         let find = find::FindOwner::new(window, cx);
         let baseline = note.content.clone();
         let mode = supported_view_mode(&settings, settings.default_view_mode);
-        Self {
+        let mut editor = Self {
             open: true,
             root,
             host: window.window_handle(),
@@ -1942,6 +1952,7 @@ impl NoteEditor {
             save_attempt: 0,
             body,
             find,
+            sections,
             preview,
             preview_scroll: ScrollHandle::new(),
             preview_projection,
@@ -1976,8 +1987,10 @@ impl NoteEditor {
             decision_epoch: Arc::new(AtomicU64::new(0)),
             focus_guard: None,
             activation_guard: None,
-            message: None,
-        }
+            message,
+        };
+        editor.sync_preview_sections(cx);
+        editor
     }
 
     fn subscribe_body_changes(
@@ -2000,7 +2013,9 @@ impl NoteEditor {
     }
     fn update_projected_preview(&mut self, cx: &mut Context<Self>) {
         self.clear_find_preview(cx);
-        self.preview_source = self.body.read(cx).value();
+        let source = self.body.read(cx).value();
+        self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
+        self.preview_source = source;
         let (projected, map) = image_upload::project_note_preview_with_source_map(
             &self.preview_source, &self.note.slug, self.images_as_links,
         );
@@ -2010,6 +2025,7 @@ impl NoteEditor {
         self.preview_ready = preview_projection_current(
             self.preview.read(cx).rendered_text().source(), &self.preview_projection,
         );
+        self.sync_preview_sections(cx);
         self.sync_find_preview(cx);
     }
 
@@ -2028,6 +2044,7 @@ impl NoteEditor {
             if self.markdown_menu.as_ref().is_some_and(|menu| menu.preview_image) {
                 self.markdown_menu = None;
             }
+            self.sync_preview_sections(cx);
             self.refresh_find_presentation(cx);
 
             let editor = cx.entity().downgrade();
@@ -2052,6 +2069,7 @@ impl NoteEditor {
                 });
             });
         }
+        self.sync_preview_sections(cx);
         cx.notify();
     }
 
@@ -3068,10 +3086,13 @@ impl NoteEditor {
                         if promoted && !same_identity(&view.identity, &new_identity) {
                             view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
                         }
+                        let canonicalized_draft = promoted && matches!(view.identity, Identity::NewDraft(_));
+                        if promoted { view.sections.rekey(&view.note.slug, &saved_note.slug); }
                         view.note = saved_note;
                         if promoted {
                             view.identity = new_identity.clone();
                         }
+                        if canonicalized_draft && view.has_folded_sections() { view.persist_section_state(); }
                         if quick_notes_wrap {
                             let Some(receipt) = view.save_attempt_receipt(editor_id) else {
                                 return false;
@@ -3482,6 +3503,7 @@ impl NoteEditor {
                                 view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
                             }
                             view.mode = mode;
+                            view.sync_preview_sections(cx);
                             view.sync_find_mode(window, cx);
                             view.focus_content(window, cx);
                             cx.notify();
@@ -3489,7 +3511,7 @@ impl NoteEditor {
                     })),
             );
         }
-        panel = panel.child(toolbar);
+        panel = panel.child(self.render_section_controls(toolbar, cx));
         if let Some(find) = self.find_panel(cx) { panel = panel.child(find); }
         panel
     }
@@ -5439,9 +5461,11 @@ impl RootWindow {
         let admission = self.restart_admission.clone();
         let notes_wake = self.search_catalog.providers.notes_wake.clone();
         let native_initial_size = self.search_catalog.note_panel_default_size;
+        let note_ui_state_path = multi_launcher::note_ui_state::path_for_settings(std::path::Path::new(&self.settings_path));
         let view = cx.new(|cx| NoteEditor::new(
             destination,
             settings,
+            note_ui_state_path,
             images_as_links,
             save,
             confirm,

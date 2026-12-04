@@ -118,6 +118,14 @@ impl RenderedText {
         &self.document.source
     }
 
+    /// Source ranges of parsed Markdown root headings, including folded ones.
+    pub fn source_root_heading_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.document.blocks.iter().filter_map(|block| match block {
+            BlockNode::Heading { span: Some(span), .. } => Some(span.start..span.end),
+            _ => None,
+        })
+    }
+
     /// The range of this text rendered from `source`, a UTF-8 byte range of
     /// [`Self::source`].
     ///

@@ -1672,13 +1672,7 @@ mod alias_warning_test_observer {
 
 impl NotePanel {
     fn section_key_for_slug(note_slug: &str, section: &MarkdownSection) -> String {
-        format!(
-            "{}::{}::{}::{}",
-            note_slug,
-            section.heading.normalized_anchor,
-            section.heading.title,
-            section.heading.line_index
-        )
+        crate::notes_markdown::sections::collapsed_section_key(note_slug, section)
     }
 
     fn section_key(&self, section: &MarkdownSection) -> String {
@@ -1686,9 +1680,7 @@ impl NotePanel {
     }
 
     fn is_main_title_section(&self, section: &MarkdownSection) -> bool {
-        section.heading.level == 1
-            && section.heading.line_index == 0
-            && section.heading.title == self.note.title
+        crate::notes_markdown::sections::is_main_title_section(&self.note.title, section)
     }
 
     fn collapsible_sections(&mut self, enabled: bool) -> Vec<MarkdownSection> {

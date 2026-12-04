@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
-use multi_launcher::notes_markdown::links::{project_wiki_links, project_wiki_links_with_source_map, unchanged_wiki_projection_range};
+use multi_launcher::notes_markdown::links::{project_wiki_links, project_wiki_links_with_rewrites, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{
@@ -19,17 +19,27 @@ const MAX_IMAGE_WIDTH: f32 = 4096.0;
 const IMAGE_LINK_PREFIX: &str = "note-image://open/";
 
 #[derive(Default)]
-pub(super) struct PreviewSourceMap(Vec<(Range<usize>, usize)>);
+pub(super) struct PreviewSourceMap {
+    copied: Vec<(Range<usize>, usize)>,
+    capped_source_len: usize,
+    image_rewrites: Vec<PreviewRewrite>,
+    wiki_rewrites: Vec<PreviewRewrite>,
+}
+
+struct PreviewRewrite {
+    source: Range<usize>,
+    output: Range<usize>,
+}
 
 impl PreviewSourceMap {
-    fn push(&mut self, source: Range<usize>, output: usize) {
+    fn push_copied(copied: &mut Vec<(Range<usize>, usize)>, source: Range<usize>, output: usize) {
         if source.is_empty() { return; }
-        if let Some((previous, start)) = self.0.last_mut()
+        if let Some((previous, start)) = copied.last_mut()
             && previous.end == source.start && *start + previous.len() == output
         {
             previous.end = source.end;
         } else {
-            self.0.push((source, output));
+            copied.push((source, output));
         }
     }
 
@@ -37,7 +47,8 @@ impl PreviewSourceMap {
         if source.is_empty() { return None; }
         let mut cursor = source.start;
         let mut begin = None;
-        for (copied, output) in &self.0[self.0.partition_point(|(range, _)| range.end <= cursor)..] {
+        let first = self.copied.partition_point(|(range, _)| range.end <= cursor);
+        for (copied, output) in &self.copied[first..] {
             if copied.start > cursor { break; }
             let start = output + (cursor - copied.start);
             let begin = *begin.get_or_insert(start);
@@ -48,18 +59,52 @@ impl PreviewSourceMap {
         }
         None
     }
+
+    /// Project a whole section of the source used to build the map through
+    /// generated Markdown, clipping to the same UTF-8 boundary as the preview.
+    /// A section boundary must be in copied text or at an outer rewrite edge.
+    pub(super) fn project_section_range(&self, original: &str, source: Range<usize>) -> Option<Range<usize>> {
+        original.get(source.clone())?;
+        let end = source.end.min(self.capped_source_len);
+        if source.start >= end { return None; }
+        let project_boundary = |position| {
+            let image = project_rewrite_boundary(&self.image_rewrites, position)?;
+            project_rewrite_boundary(&self.wiki_rewrites, image)
+        };
+        Some(project_boundary(source.start)?..project_boundary(end)?)
+    }
+}
+
+fn project_rewrite_boundary(rewrites: &[PreviewRewrite], position: usize) -> Option<usize> {
+    let next = rewrites.partition_point(|rewrite| rewrite.source.end < position);
+    if let Some(rewrite) = rewrites.get(next) && rewrite.source.start <= position {
+        return if position == rewrite.source.start {
+            Some(rewrite.output.start)
+        } else {
+            (position == rewrite.source.end).then_some(rewrite.output.end)
+        };
+    }
+    let Some(previous) = next.checked_sub(1).and_then(|ix| rewrites.get(ix)) else {
+        return Some(position);
+    };
+    Some(previous.output.end + (position - previous.source.end))
 }
 
 struct PreviewProjection<'a> {
     source: &'a str,
     text: String,
-    map: PreviewSourceMap,
+    copied: Vec<(Range<usize>, usize)>,
+    rewrites: Vec<PreviewRewrite>,
 }
 
 impl PreviewProjection<'_> {
     fn copy(&mut self, range: Range<usize>) {
-        self.map.push(range.clone(), self.text.len());
+        PreviewSourceMap::push_copied(&mut self.copied, range.clone(), self.text.len());
         self.text.push_str(&self.source[range]);
+    }
+
+    fn record_rewrite(&mut self, source: Range<usize>, output_start: usize) {
+        self.rewrites.push(PreviewRewrite { source, output: output_start..self.text.len() });
     }
 }
 
@@ -143,6 +188,7 @@ impl EnclosingPreviewLink<'_> {
             return;
         };
         projected.copy(*cursor..self.span.start);
+        let output_start = projected.text.len();
         let mut label_cursor = self.span.start + 1;
         for image in self.images {
             Self::push_link_segment(projected, source, label_cursor..image.span.start, &suffix, &self.formats);
@@ -151,6 +197,7 @@ impl EnclosingPreviewLink<'_> {
         }
         Self::push_link_segment(projected, source, label_cursor..self.label_end, &suffix, &self.formats);
         *cursor = self.span.end;
+        projected.record_rewrite(self.span, output_start);
     }
 
     fn push_link_segment(
@@ -200,12 +247,16 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
 
 pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, images_as_links: bool) -> (String, PreviewSourceMap) {
     let source = preview_source(source);
-    let mut map = PreviewSourceMap::default();
+    let mut map = PreviewSourceMap { capped_source_len: source.len(), ..PreviewSourceMap::default() };
     if !images_as_links {
-        let text = project_wiki_links_with_source_map(source, slug, |source, output| map.push(source, output));
+        let text = project_wiki_links_with_rewrites(source, slug,
+            |source, output| PreviewSourceMap::push_copied(&mut map.copied, source, output),
+            |source, output| map.wiki_rewrites.push(PreviewRewrite { source, output }));
         return (text, map);
     }
-    let mut projected = PreviewProjection { source, text: String::with_capacity(source.len()), map: PreviewSourceMap::default() };
+    let mut projected = PreviewProjection {
+        source, text: String::with_capacity(source.len()), copied: Vec::new(), rewrites: Vec::new(),
+    };
     let mut cursor = 0;
     let mut enclosing: Option<EnclosingPreviewLink<'_>> = None;
     let mut image_depth = 0usize;
@@ -253,24 +304,28 @@ pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, ima
             }
         } else if let Some(image) = image && image.span.start >= cursor {
             projected.copy(cursor..image.span.start);
+            let span = image.span.clone();
+            let output_start = projected.text.len();
             cursor = image.span.end;
             image.push_to(&mut projected);
+            projected.record_rewrite(span, output_start);
         }
     }
     projected.copy(cursor..source.len());
     let mut first = 0;
-    let text = project_wiki_links_with_source_map(&projected.text, slug, |copied, output| {
-        while let Some((original, intermediate)) = projected.map.0.get(first) {
+    let text = project_wiki_links_with_rewrites(&projected.text, slug, |copied, output| {
+        while let Some((original, intermediate)) = projected.copied.get(first) {
             let end = intermediate + original.len();
             if end <= copied.start { first += 1; continue; }
             if *intermediate >= copied.end { break; }
             let a = copied.start.max(*intermediate);
             let b = copied.end.min(end);
-            map.push(original.start + (a - intermediate)..original.start + (b - intermediate), output + (a - copied.start));
+            PreviewSourceMap::push_copied(&mut map.copied, original.start + (a - intermediate)..original.start + (b - intermediate), output + (a - copied.start));
             if end > copied.end { break; }
             first += 1;
         }
-    });
+    }, |source, output| map.wiki_rewrites.push(PreviewRewrite { source, output }));
+    map.image_rewrites = projected.rewrites;
     (text, map)
 }
 
@@ -417,6 +472,57 @@ mod tests {
         assert_eq!(&text[map.project(2..2 + "検索".len()).unwrap()], "検索");
         assert_eq!(map.project(0..2), None);
         assert_eq!(map.project(source.len() - "検索".len()..source.len()), None);
+    }
+
+    #[test]
+    fn section_projection_spans_composed_wiki_image_and_reference_rewrites() {
+        let wiki = "[[Other|表示]]";
+        let image = "![猫](assets/cat.png)";
+        let wrapped_image = "![犬](assets/dog.png)";
+        let enclosing = format!("[before {wrapped_image} after][ref]");
+        let source = format!("# Fold\n\né {wiki} {image}\n\n{enclosing}\n\n# Next\n\n[ref]: note://other");
+        let (projected, map) = project_note_preview_with_source_map(&source, "current", true);
+        let original_span = |part: &str| {
+            let start = source.find(part).unwrap();
+            start..start + part.len()
+        };
+        let body = source.find("é ").unwrap()..source.find("# Next").unwrap();
+        let output_body = projected.find("é ").unwrap()..projected.find("# Next").unwrap();
+        assert_eq!(map.project_section_range(&source, body), Some(output_body));
+
+        let wiki_span = original_span(wiki);
+        let rewritten_wiki = map.project_section_range(&source, wiki_span.clone()).unwrap();
+        assert_eq!(&projected[rewritten_wiki], "[Other|表示](note://other)");
+        assert_eq!(map.project_section_range(&source, wiki_span.start + 2..wiki_span.end), None);
+
+        let image_span = original_span(image);
+        let rewritten_image = map.project_section_range(&source, image_span.clone()).unwrap();
+        assert_eq!(&projected[rewritten_image], format!("[猫](note-image://open/{}/{})", image_span.start, image_span.end));
+        assert_eq!(map.project_section_range(&source, image_span.start..image_span.end - 1), None);
+
+        let enclosing_span = original_span(&enclosing);
+        let rewritten_reference = map.project_section_range(&source, enclosing_span.clone()).unwrap();
+        let inner_span = original_span(wrapped_image);
+        assert_eq!(&projected[rewritten_reference], format!("[before ][ref][犬](note-image://open/{}/{})[ after][ref]", inner_span.start, inner_span.end));
+        assert_eq!(map.project_section_range(&source, inner_span), None);
+        let label = original_span("犬");
+        assert_eq!(&projected[map.project(label).unwrap()], "犬");
+        let next = original_span("# Next");
+        assert_eq!(map.project_section_range(&source, next.clone()), map.project(next));
+    }
+
+    #[test]
+    fn section_projection_clips_at_preview_cap_without_splitting_unicode() {
+        let wiki = "[[Another]]\n\n";
+        let before_cap = 128 * 1024 - 1;
+        let source = format!("{wiki}{}é終", "x".repeat(before_cap - wiki.len()));
+        let (projected, map) = project_note_preview_with_source_map(&source, "current", false);
+        let section = map.project_section_range(&source, wiki.len()..source.len()).unwrap();
+        assert_eq!(section.end, projected.len());
+        assert_eq!(projected[section].len(), before_cap - wiki.len());
+        assert!(projected.ends_with('x'));
+        assert_eq!(map.project_section_range(&source, before_cap..source.len()), None);
+        assert_eq!(map.project_section_range(&source, before_cap + 1..source.len()), None);
     }
     use std::path::Path;
 
