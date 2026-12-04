@@ -2029,3 +2029,7 @@ Locked fast-dev Nextest run `d894de09-70b3-42f5-8bd0-3ebbf3576a98` passed all 10
 ### P0.09 Windows replay controller preflight
 
 On December 4, a fresh disposable profile disabled both Paste Sequence shortcuts and launched the previously linked GPUI activation candidate `BB41656BBE87E79D16CDA94C9D50216CA9865FCB6AC7A6D4FA12817DA5C25038`. Windows process metadata showed the running launcher and a main window. Computer Use omitted that candidate on two window inventories, and the matching application entry returned zero windows. The owned candidate was stopped without sending UI input. This checks target discovery for the replay environment. The Table and image changes still await paired interaction replay on a current linked build.
+
+### P0.09 retained Insert Link form
+
+Locked fast-dev launcher Nextest run `94055ffc-1d26-427b-99bb-72a90747196d` passed all nine selected cases. New cases cover captured Unicode selection and empty Text fallback, plus independent form identities and geometry keys. The selected Table cases cover dimension input, pending geometry, stale host refusal and duplicate submits after the host extraction. Independent source review checked shared host transfer, owner checks and the link replacement path. Link New still uses its existing modal route. Paired Windows interaction replay remains open.

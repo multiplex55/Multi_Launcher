@@ -1,24 +1,22 @@
 use super::*;
 use std::ops::Range;
 
-struct LinkForm {
+struct LinkNewNoteForm {
     editor: WeakEntity<NoteEditor>,
     mount: utility_mount::MountReceipt,
     revision: u64,
     source: SharedString,
     range: Range<usize>,
     text: Entity<InputState>,
-    url: Option<Entity<InputState>>,
     error: Option<String>,
     _text_subscription: Subscription,
 }
 
 impl NoteEditor {
-    pub(super) fn open_link_form(
+    pub(super) fn open_link_new_note_form(
         &mut self,
         source: SharedString,
         range: Range<usize>,
-        new_note: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -29,48 +27,42 @@ impl NoteEditor {
         if input.value() != source || input.selected_range() != range {
             return;
         }
-        let Some(selected) = source.get(range.clone()) else {
+        if source.get(range.clone()).is_none() {
             return;
-        };
-        let text = cx.new(|cx| {
-            InputState::new(window, cx).default_value(if new_note { "" } else { selected })
-        });
-        let url = (!new_note).then(|| cx.new(|cx| InputState::new(window, cx)));
+        }
+        let text = cx.new(|cx| InputState::new(window, cx));
         let editor = cx.weak_entity();
         let form = cx.new(|cx| {
-            let text_subscription =
-                cx.subscribe(&text, |form: &mut LinkForm, _, event: &InputEvent, cx| {
+            let text_subscription = cx.subscribe(
+                &text,
+                |form: &mut LinkNewNoteForm, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         form.error = None;
                         cx.notify();
                     }
-                });
-            LinkForm {
+                },
+            );
+            LinkNewNoteForm {
                 editor,
                 mount: self.mount.clone(),
                 revision: self.link_revision.load(Ordering::Acquire),
                 source,
                 range,
                 text,
-                url,
                 error: None,
                 _text_subscription: text_subscription,
             }
         });
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title(if new_note {
-                    "Link new note"
-                } else {
-                    "Insert Link"
-                })
+                .title("Link new note")
                 .overlay_closable(false)
                 .child(form.clone())
         });
     }
 }
 
-impl LinkForm {
+impl LinkNewNoteForm {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_window_active() || !window.has_active_dialog(cx) {
             return;
@@ -105,29 +97,13 @@ impl LinkForm {
             return;
         }
         let label = self.text.read(cx).value();
-        let prepared = if let Some(url) = &self.url {
-            let url = url.read(cx).value();
-            let label = if label.is_empty() {
-                &self.source[self.range.clone()]
-            } else {
-                label.as_str()
-            };
-            PreparedMarkdownEdit::prepare(
-                &self.source,
-                self.range.clone(),
-                format!("[{label}]({url})"),
-            )
-            .map(Some)
-            .map_err(|error| error.to_string())
-        } else {
-            prepare_new_note_link(
-                &self.source,
-                self.range.clone(),
-                &source_slug,
-                label.trim(),
-                || !admission.is_fenced(),
-            )
-        };
+        let prepared = prepare_new_note_link(
+            &self.source,
+            self.range.clone(),
+            &source_slug,
+            label.trim(),
+            || !admission.is_fenced(),
+        );
         let edit = match prepared {
             Ok(None) => {
                 window.close_dialog(cx);
@@ -157,28 +133,16 @@ impl LinkForm {
     }
 }
 
-impl Render for LinkForm {
+impl Render for LinkNewNoteForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let new_note = self.url.is_none();
         let empty = self.text.read(cx).value().trim().is_empty();
-        let text_label = if new_note {
-            "New note name"
-        } else {
-            "Link text"
-        };
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(if new_note { text_label } else { "Text:" }))
-            .child(Input::new(&self.text).aria_label(text_label))
-            .when_some(self.url.as_ref(), |form, url| {
-                form.child(Label::new("URL:"))
-                    .child(Input::new(url).aria_label("Link URL"))
-            })
-            .when(new_note && empty, |form| {
-                form.child(Label::new("Name is required"))
-            })
+            .child(Label::new("New note name"))
+            .child(Input::new(&self.text).aria_label("New note name"))
+            .when(empty, |form| form.child(Label::new("Name is required")))
             .children(self.error.as_ref().map(|error| Label::new(error.clone())))
             .child(
                 div()
@@ -186,8 +150,8 @@ impl Render for LinkForm {
                     .gap_1()
                     .child(
                         Button::new("note-insert-link-submit")
-                            .label(if new_note { "Link" } else { "Insert" })
-                            .disabled(new_note && empty)
+                            .label("Link")
+                            .disabled(empty)
                             .on_click(cx.listener(|form, _, window, cx| form.submit(window, cx))),
                     )
                     .child(

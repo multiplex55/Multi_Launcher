@@ -30,7 +30,7 @@ pub(super) enum UtilityKind {
     UnusedNoteAssets,
     NoteImageViewer,
     NotePrint,
-    NoteTable,
+    NoteForm,
     MarkdownStudio,
     DiagramStudio,
     DuplicateFinder,

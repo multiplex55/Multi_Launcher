@@ -2537,7 +2537,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::FolderSize => &mut root.folder_size_retiring,
         utility_mount::UtilityKind::UnusedNoteAssets => &mut root.unused_assets_retiring,
         utility_mount::UtilityKind::NoteImageViewer => &mut root.note_image_viewer_retiring,
-        utility_mount::UtilityKind::NotePrint | utility_mount::UtilityKind::NoteTable => &mut root.note_print_retiring,
+        utility_mount::UtilityKind::NotePrint | utility_mount::UtilityKind::NoteForm => &mut root.note_print_retiring,
         utility_mount::UtilityKind::MarkdownStudio => &mut root.markdown_studio_retiring,
         utility_mount::UtilityKind::DiagramStudio => &mut root.diagram_studio_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,

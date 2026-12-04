@@ -2716,7 +2716,7 @@ struct RootWindow {
     floating_workspace: floating_workspace::FloatingWorkspace,
     utility_presentations: UtilityPresentationStore,
     utility_size_store: Arc<Mutex<UtilitySizeStore>>,
-    note_table_pending_size: Option<note_editor::table_form::PendingTableSize>,
+    note_form_pending_size: [Option<note_editor::child_form::PendingFormSize>; 2],
     utility_size_polling: Arc<AtomicBool>,
     hash_docked_preferred_size: PreferredWindowSize,
     root_body_viewport: Option<AppliedWindowSize>,
@@ -5963,8 +5963,8 @@ impl RootWindow {
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
                     self.print_host_by_id(id, cx).and_then(note_editor::note_print::PreviewHost::attached_mount) == Some(mount),
-                floating_workspace::FloatingWindowKey::NoteTable(id) =>
-                    self.table_host_by_id(id, cx).and_then(note_editor::table_form::TableHost::attached_mount) == Some(mount),
+                floating_workspace::FloatingWindowKey::NoteForm(id) =>
+                    self.form_host_by_id(id, cx).and_then(note_editor::child_form::FormHost::attached_mount) == Some(mount),
                 floating_workspace::FloatingWindowKey::MultiManager => self
                     .multi_manager_view
                     .as_ref()
@@ -6266,7 +6266,7 @@ impl RootWindow {
             match key {
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::FloatingWindowKey::NotePrint(id) => self.focus_note_print(id, false, window, cx),
-                floating_workspace::FloatingWindowKey::NoteTable(id) => self.focus_note_table(id, false, window, cx),
+                floating_workspace::FloatingWindowKey::NoteForm(id) => self.focus_note_form(id, false, window, cx),
                 floating_workspace::FloatingWindowKey::NoteEditor(_) => {
                     if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
                         editor.update(cx, |view, cx| view.ensure_focus(window, cx));
@@ -6734,8 +6734,8 @@ impl RootWindow {
         match key {
             floating_workspace::FloatingWindowKey::NotePrint(id) =>
                 self.focus_note_print(id, payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
-            floating_workspace::FloatingWindowKey::NoteTable(id) =>
-                self.focus_note_table(id, payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
+            floating_workspace::FloatingWindowKey::NoteForm(id) =>
+                self.focus_note_form(id, payload.capture.kind == floating_workspace::PointerKind::Resize, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) => match payload.capture.kind {
                 floating_workspace::PointerKind::Move => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::PointerKind::Resize => self.focus_note_image_resize(id, window, cx),
@@ -7313,10 +7313,10 @@ impl RootWindow {
                 self.floating_workspace.preferred_size(key, image_crop::DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
-            floating_workspace::FloatingWindowKey::NoteTable(_) => Some((
-                note_editor::table_form::MIN_SIZE,
+            floating_workspace::FloatingWindowKey::NoteForm(_) => Some((
+                note_editor::child_form::MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
-                self.floating_workspace.preferred_size(key, note_editor::table_form::DEFAULT_SIZE),
+                self.floating_workspace.preferred_size(key, note_editor::child_form::DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::NotePrint(_) => Some((
                 note_editor::note_print::MIN_SIZE,
@@ -7347,7 +7347,7 @@ impl RootWindow {
         }
         let resize_focused = match key {
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
-            floating_workspace::FloatingWindowKey::NoteTable(id) => self.note_table_resize_focused(id, window, cx),
+            floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                 self.note_image_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::QuickNotes(_) => self
@@ -7498,7 +7498,7 @@ impl RootWindow {
                 regex_tester::floating::KEY => self.save_regex_attached_size(preferred, cx),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
-                floating_workspace::FloatingWindowKey::NoteTable(id) => self.save_note_table_attached_size(id, preferred, cx),
+                floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, preferred, cx),
                 _ => {}
             }
         }
@@ -7587,7 +7587,7 @@ impl RootWindow {
                         regex_tester::floating::KEY => self.save_regex_attached_size(size, cx),
                         child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
-                        floating_workspace::FloatingWindowKey::NoteTable(id) => self.save_note_table_attached_size(id, size, cx),
+                        floating_workspace::FloatingWindowKey::NoteForm(id) => self.save_note_form_attached_size(id, size, cx),
                         _ => {}
                     }
                 }
@@ -7612,7 +7612,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
-            | floating_workspace::FloatingWindowKey::NoteTable(_)
+            | floating_workspace::FloatingWindowKey::NoteForm(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_)
@@ -7661,8 +7661,8 @@ impl RootWindow {
         match self.floating_workspace.focused_window() {
             Some(floating_workspace::FloatingWindowKey::NotePrint(id)) =>
                 self.focus_note_print(id, false, window, cx),
-            Some(floating_workspace::FloatingWindowKey::NoteTable(id)) =>
-                self.focus_note_table(id, false, window, cx),
+            Some(floating_workspace::FloatingWindowKey::NoteForm(id)) =>
+                self.focus_note_form(id, false, window, cx),
             Some(floating_workspace::FloatingWindowKey::NoteImageViewer(id)) =>
                 self.focus_note_image_viewer(id, window, cx),
             Some(floating_workspace::FloatingWindowKey::QuickNotes(_)) => {
@@ -8297,9 +8297,9 @@ impl RootWindow {
             let search_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == search_key));
             let failures = store.take_new_write_failures();
             if let Some(failure) = failures.iter().find(|failure|
-                Some(failure.key) == note_editor::table_form::table_key())
+                note_editor::child_form::ChildKind::ALL.into_iter().any(|kind| kind.geometry_key() == Some(failure.key)))
             {
-                tracing::warn!(error = %failure.message, "Could not save custom table form geometry");
+                tracing::warn!(error = %failure.message, "Could not save Note Editor form geometry");
             }
             let preview_failure = failures.iter().find(|failure| Some(failure.key) == preview_key).map(|failure| failure.message.clone());
             let lock_failure = failures.iter().find(|failure| Some(failure.key) == lock_key).map(|failure| failure.message.clone());
@@ -8646,7 +8646,7 @@ impl RootWindow {
         }
         self.drain_hash_native_geometry(cx, false);
         self.drain_note_image_geometry(cx);
-        self.drain_note_table_geometry(cx);
+        self.drain_note_form_geometry(cx);
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
@@ -8747,17 +8747,18 @@ impl RootWindow {
             if status.pending_revision.is_some() { self.start_utility_size_ack_poll(cx); return Err("The File Search Preview window geometry is still being saved.".to_owned()); }
             if let Some((_, error)) = status.failure { return Err(format!("The File Search Preview window geometry could not be saved: {error}")); }
         }
-        if let Some(key) = note_editor::table_form::table_key() {
+        for kind in note_editor::child_form::ChildKind::ALL {
+            let Some(key) = kind.geometry_key() else { continue };
             let status = self.utility_size_store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .status(key);
             if status.pending_revision.is_some() {
                 self.start_utility_size_ack_poll(cx);
-                return Err("The custom table form geometry is still being saved.".to_owned());
+                return Err(format!("The {} window geometry is still being saved.", kind.title()));
             }
             if let Some((_, error)) = status.failure {
-                return Err(format!("The custom table form geometry could not be saved: {error}. Resize the form or move its popout to retry before restarting."));
+                return Err(format!("The {} window geometry could not be saved: {error}. Resize the form or move its popout to retry before restarting.", kind.title()));
             }
         }
         if let Some(message) = hash_clipboard_close_message(self.hash_clipboard_pending.kind()) {
@@ -8830,7 +8831,7 @@ impl RootWindow {
                 return Err("The Note Image Viewer has no checked native handle.".to_owned());
             }
         }
-        for host in self.note_editors.print_preview_windows(cx).into_iter().chain(self.studio_print_window(cx)).chain(self.note_editors.table_form_windows(cx)) {
+        for host in self.note_editors.print_preview_windows(cx).into_iter().chain(self.studio_print_window(cx)).chain(self.note_editors.note_form_windows(cx)) {
             let native = host.update(cx, |_, window, _| checked_native_window(window))
                 .map_err(|error| format!("Could not inspect Export / Print: {error}"))??;
             child_windows.push(host);
@@ -15012,7 +15013,7 @@ impl RootWindow {
             || !self.note_print_retiring.is_empty()
             || self.note_image_viewers.values().any(|session| session.native.is_some())
             || !self.note_editors.print_preview_windows(cx).is_empty()
-            || !self.note_editors.table_form_windows(cx).is_empty()
+            || !self.note_editors.note_form_windows(cx).is_empty()
             || self.studio_print_window(cx).is_some()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
@@ -15165,13 +15166,13 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
         self.drain_note_image_geometry(cx);
-        self.drain_note_table_geometry(cx);
+        self.drain_note_form_geometry(cx);
         let mut print_windows = self.note_editors.take_print_preview_windows(cx);
         if let Some(studio) = self.markdown_studio.clone() {
             use note_editor::note_print::PreviewParent as _;
             print_windows.extend(studio.update(cx, |view, cx| view.take_print_preview(cx)));
         }
-        for window in print_windows.into_iter().chain(self.note_editors.take_table_form_windows(cx)) {
+        for window in print_windows.into_iter().chain(self.note_editors.take_note_form_windows(cx)) {
             let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
             retiring_search.push(RetiringHashWindow { window, native_window });
         }
@@ -16673,8 +16674,8 @@ impl Render for RootWindow {
         let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
-            if let floating_workspace::FloatingWindowKey::NoteTable(id) = key
-                && let Some(frame) = self.render_note_table(id, window, cx, metrics, palette)
+            if let floating_workspace::FloatingWindowKey::NoteForm(id) = key
+                && let Some(frame) = self.render_note_form(id, window, cx, metrics, palette)
             {
                 workspace = workspace.child(frame);
                 continue;
@@ -18313,7 +18314,7 @@ impl RootWindow {
             utility_mount::UtilityKind::MarkdownStudio => self.markdown_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::DiagramStudio => self.diagram_studio.as_ref().is_some_and(|view| view.read(cx).accepts_dock(receipt, window)),
             utility_mount::UtilityKind::NotePrint => self.note_print_dock_destination(receipt, window, cx).is_some(),
-            utility_mount::UtilityKind::NoteTable => self.note_table_dock_current(receipt, window, cx),
+            utility_mount::UtilityKind::NoteForm => self.note_form_dock_current(receipt, window, cx),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
             }),
@@ -19534,7 +19535,7 @@ pub(crate) fn run_foundation_window(
                 floating_workspace: floating_workspace::FloatingWorkspace::default(),
                 utility_presentations: utility_presentations.clone(),
                 utility_size_store: Arc::clone(&utility_sizes_for_root),
-                note_table_pending_size: None,
+                note_form_pending_size: [None; 2],
                 utility_size_polling: Arc::clone(&utility_size_polling_for_root),
                 hash_docked_preferred_size: hash_docked_preferred_size_for_root,
                 root_body_viewport: None,
@@ -20392,7 +20393,7 @@ pub(crate) fn run_foundation_window(
                     let live_window = hash_root_view.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, false);
                         root.drain_note_image_geometry(cx);
-                        root.drain_note_table_geometry(cx);
+                        root.drain_note_form_geometry(cx);
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
@@ -21124,7 +21125,7 @@ pub(crate) fn run_foundation_window(
 
                                 let studio_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::MarkdownStudio).map(|(receipt, _)| receipt);
                                 let diagram_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::DiagramStudio).map(|(receipt, _)| receipt);
-                                let note_table_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteTable).map(|(receipt, _)| receipt);
+                                let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
@@ -21194,9 +21195,9 @@ pub(crate) fn run_foundation_window(
                                 } else if let Some(receipt) = diagram_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_diagram_studio_dock(receipt, window, cx);
-                                } else if let Some(receipt) = note_table_dock {
+                                } else if let Some(receipt) = note_form_dock {
                                     search_focus_selected = false;
-                                    utility_focus_delivered = root.focus_note_table_dock(receipt, window, cx);
+                                    utility_focus_delivered = root.focus_note_form_dock(receipt, window, cx);
                                 } else if let Some(receipt) = note_print_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_note_print_dock_destination(receipt, window, cx);

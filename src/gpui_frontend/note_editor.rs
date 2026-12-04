@@ -11,8 +11,8 @@ mod plain_links;
 mod note_export;
 #[path = "note_editor_print.rs"]
 pub(super) mod note_print;
-#[path = "note_editor_table_form.rs"]
-pub(super) mod table_form;
+#[path = "note_editor_child_form.rs"]
+pub(super) mod child_form;
 #[path = "note_editor_number_drag.rs"]
 mod number_drag;
 #[path = "note_editor_tags.rs"]
@@ -697,7 +697,7 @@ pub(super) struct NoteEditor {
     presentation_epoch: u64,
     settings: NoteSettings,
     print_preview: Option<note_print::PreviewHost>,
-    table_form: Option<table_form::TableHost>,
+    child_forms: child_form::FormHosts,
     images_as_links: bool,
     native_initial_size: (f32, f32),
     save_on_close: bool,
@@ -1927,7 +1927,7 @@ impl NoteEditor {
             presentation_epoch: 1,
             settings,
             print_preview: None,
-            table_form: None,
+            child_forms: child_form::FormHosts::default(),
             images_as_links,
             native_initial_size,
             save_on_close,
@@ -2160,11 +2160,11 @@ impl NoteEditor {
                         let Some(action) = action else { return; };
                         if !view.current(window, cx) { return; }
                         if matches!(action, MarkdownInsertion::LinkNewNote) {
-                            view.open_link_form(source, selection, true, window, cx);
+                            view.open_link_new_note_form(source, selection, window, cx);
                             return;
                         }
                         if matches!(action, MarkdownInsertion::InsertLink) {
-                            view.open_link_form(source, selection, false, window, cx);
+                            view.open_child_form(child_form::ChildKind::InsertLink, source, selection, window, cx);
                             return;
                         }
                         if matches!(action, MarkdownInsertion::CustomTable) {
@@ -2558,7 +2558,7 @@ impl NoteEditor {
     }
     fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_print_preview(cx);
-        self.close_table_form(cx);
+        self.close_child_forms(cx);
         let owns = self.owns_focus(window, cx);
         let root = self.root.clone();
         let entity = cx.entity_id();
@@ -3471,7 +3471,7 @@ impl Render for NoteEditor {
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
-            | floating_workspace::FloatingWindowKey::NoteTable(_)
+            | floating_workspace::FloatingWindowKey::NoteForm(_)
             | floating_workspace::FloatingWindowKey::MarkdownStudio
             | floating_workspace::FloatingWindowKey::DiagramStudio
             | floating_workspace::FloatingWindowKey::QuickNotes(_)
@@ -4906,7 +4906,7 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::HashGenerator
             | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::NotePrint(_)
-            | floating_workspace::FloatingWindowKey::NoteTable(_)
+            | floating_workspace::FloatingWindowKey::NoteForm(_)
             | floating_workspace::FloatingWindowKey::MarkdownStudio
             | floating_workspace::FloatingWindowKey::DiagramStudio
             | floating_workspace::FloatingWindowKey::QuickNotes(_)

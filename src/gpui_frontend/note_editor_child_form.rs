@@ -6,7 +6,6 @@ use multi_launcher::notes_markdown::{
 use multi_launcher::settings::{UtilitySizePreference, UtilitySizeRevision, UtilityToolKey};
 use std::ops::Range;
 
-const TITLE: &str = "Insert custom Markdown table";
 pub(in crate::gpui_frontend) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 460.,
     height: 460.,
@@ -16,8 +15,40 @@ pub(in crate::gpui_frontend) const MIN_SIZE: PreferredWindowSize = PreferredWind
     height: 220.,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpui_frontend) enum ChildKind {
+    Table,
+    InsertLink,
+}
+
+impl ChildKind {
+    pub(in crate::gpui_frontend) const ALL: [Self; 2] = [Self::Table, Self::InsertLink];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Table => 0,
+            Self::InsertLink => 1,
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn title(self) -> &'static str {
+        match self {
+            Self::Table => "Insert custom Markdown table",
+            Self::InsertLink => "Insert Link",
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn geometry_key(self) -> Option<UtilityToolKey> {
+        UtilityToolKey::parse(match self {
+            Self::Table => "note-custom-table-builder",
+            Self::InsertLink => "note-insert-link",
+        })
+        .ok()
+    }
+}
+
 #[derive(Clone)]
-struct TableBasis {
+struct FormBasis {
     mount: utility_mount::MountReceipt,
     presentation: u64,
     revision: u64,
@@ -29,7 +60,8 @@ struct TableBasis {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TableWindow {
+struct FormWindow {
+    kind: ChildKind,
     handle: AnyWindowHandle,
     native: NativeWindow,
     form: gpui::EntityId,
@@ -37,42 +69,59 @@ struct TableWindow {
     popout: bool,
 }
 
-struct TableDock {
+struct FormDock {
     _owner: utility_mount::MountOwner,
     receipt: utility_mount::MountReceipt,
     target: AnyWindowHandle,
-    action: TableReveal,
+    action: FormReveal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TableReveal {
+enum FormReveal {
     Dock { focused: Option<usize> },
     Close { parent_presentation: u64 },
 }
 
-pub(in crate::gpui_frontend) struct TableHost {
-    view: Entity<TableForm>,
-    window: TableWindow,
-    dock: Option<TableDock>,
-    geometry: Option<TableNativeGeometry>,
+pub(in crate::gpui_frontend) struct FormHost {
+    view: Entity<ChildForm>,
+    window: FormWindow,
+    dock: Option<FormDock>,
+    geometry: Option<ChildNativeGeometry>,
 }
 
-struct TableNativeGeometry {
-    window: TableWindow,
+#[derive(Default)]
+pub(super) struct FormHosts([Option<FormHost>; 2]);
+
+impl FormHosts {
+    fn get(&self, kind: ChildKind) -> Option<&FormHost> {
+        self.0[kind.index()].as_ref()
+    }
+
+    fn slot(&mut self, kind: ChildKind) -> &mut Option<FormHost> {
+        &mut self.0[kind.index()]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &FormHost> {
+        self.0.iter().flatten()
+    }
+}
+
+struct ChildNativeGeometry {
+    window: FormWindow,
     owner: utility_mount::MountOwner,
     observer: utility_host::ShellGeometry,
     store: Arc<Mutex<UtilitySizeStore>>,
 }
 
-impl Drop for TableNativeGeometry {
+impl Drop for ChildNativeGeometry {
     fn drop(&mut self) {
         self.owner.retire();
     }
 }
 
-impl TableNativeGeometry {
-    fn drain(&self, expected: TableWindow) -> bool {
-        if !table_geometry_mount_current(
+impl ChildNativeGeometry {
+    fn drain(&self, expected: FormWindow) -> bool {
+        if !form_geometry_mount_current(
             self.window == expected,
             expected.popout,
             &self.observer.receipt,
@@ -82,7 +131,9 @@ impl TableNativeGeometry {
         let Some((sample, factory)) = self.observer.take() else {
             return false;
         };
-        let Some(key) = table_key() else { return false };
+        let Some(key) = expected.kind.geometry_key() else {
+            return false;
+        };
         let mut store = self
             .store
             .lock()
@@ -91,14 +142,14 @@ impl TableNativeGeometry {
         match store.observe_native_geometry(key, sample, factory) {
             Ok(revision) => revision.is_some(),
             Err(error) => {
-                tracing::warn!(%error, "Could not save custom table form native geometry");
+                tracing::warn!(%error, form = expected.kind.title(), "Could not save Note Editor form native geometry");
                 false
             }
         }
     }
 }
 
-fn table_geometry_mount_current(
+fn form_geometry_mount_current(
     exact: bool,
     popout: bool,
     receipt: &utility_mount::MountReceipt,
@@ -107,14 +158,14 @@ fn table_geometry_mount_current(
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::gpui_frontend) struct PendingTableSize {
+pub(in crate::gpui_frontend) struct PendingFormSize {
     size: PreferredWindowSize,
     revision: UtilitySizeRevision,
 }
 
-fn effective_table_size(
+fn effective_form_size(
     preference: UtilitySizePreference,
-    pending: Option<PendingTableSize>,
+    pending: Option<PendingFormSize>,
     acknowledged: Option<UtilitySizeRevision>,
     local_resize_is_pending: bool,
 ) -> PreferredWindowSize {
@@ -134,9 +185,9 @@ fn effective_table_size(
     }
 }
 
-impl TableHost {
+impl FormHost {
     fn key(&self) -> FloatingWindowKey {
-        FloatingWindowKey::NoteTable(self.view.entity_id())
+        FloatingWindowKey::NoteForm(self.view.entity_id())
     }
 
     pub(in crate::gpui_frontend) fn attached_mount(&self) -> Option<MountIdentity> {
@@ -149,9 +200,10 @@ impl TableHost {
 
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 
-struct TableForm {
+struct ChildForm {
     editor: WeakEntity<NoteEditor>,
-    basis: TableBasis,
+    basis: FormBasis,
+    kind: ChildKind,
     generation: u64,
     popout: bool,
     submitting: bool,
@@ -159,16 +211,49 @@ struct TableForm {
     focus: FocusHandle,
     resize_focus: FocusHandle,
     last_field: Option<usize>,
+    fields: FormFields,
+    error: Option<String>,
+    _field_subscriptions: Vec<Subscription>,
+    _dimension_activation: Option<Subscription>,
+    field_focus_subscriptions: Vec<Subscription>,
+}
+
+enum FormFields {
+    Table(TableFields),
+    InsertLink(LinkFields),
+}
+
+struct TableFields {
     restored_dimension_focus: Option<gpui::EntityId>,
     dimensions: TableDimensions,
     dimension_drag: Option<DimensionDrag>,
     columns: Entity<InputState>,
     rows: Entity<InputState>,
     headers: Vec<Entity<InputState>>,
-    error: Option<String>,
-    _dimension_subscriptions: [Subscription; 2],
-    _dimension_activation: Subscription,
-    field_focus_subscriptions: Vec<Subscription>,
+}
+
+struct LinkFields {
+    text: Entity<InputState>,
+    url: Entity<InputState>,
+}
+
+impl TableFields {
+    fn dimension_input(&self, field: DimensionField) -> &Entity<InputState> {
+        match field {
+            DimensionField::Columns => &self.columns,
+            DimensionField::Rows => &self.rows,
+        }
+    }
+}
+
+impl FormFields {
+    fn inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        let (first, second, more) = match self {
+            Self::Table(fields) => (&fields.columns, &fields.rows, fields.headers.as_slice()),
+            Self::InsertLink(fields) => (&fields.text, &fields.url, &[][..]),
+        };
+        [first, second].into_iter().chain(more)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,10 +264,11 @@ enum DimensionField {
 
 struct DimensionDrag {
     field: DimensionField,
-    host: TableWindow,
+    host: FormWindow,
     motion: NumberDrag,
 }
 
+#[derive(Clone, Copy)]
 struct TableDimensions {
     columns: usize,
     rows: usize,
@@ -208,6 +294,15 @@ struct TableDraft {
     columns: SharedString,
     rows: SharedString,
     headers: Vec<SharedString>,
+    dimensions: TableDimensions,
+}
+
+enum FormDraft {
+    Table(TableDraft),
+    InsertLink {
+        text: SharedString,
+        url: SharedString,
+    },
 }
 
 fn dimension(value: &str) -> Option<usize> {
@@ -232,11 +327,25 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_child_form(ChildKind::Table, source, range, window, cx);
+    }
+
+    pub(super) fn open_child_form(
+        &mut self,
+        kind: ChildKind,
+        source: SharedString,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.markdown_menu_available() || !self.current(window, cx) {
             return;
         }
         let input = self.body.read(cx);
-        if input.value() != source || input.selected_range() != range {
+        if input.value() != source
+            || input.selected_range() != range
+            || source.get(range.clone()).is_none()
+        {
             return;
         }
         let reversed = input.is_selection_reversed();
@@ -245,12 +354,12 @@ impl NoteEditor {
         let inherited_popout = self.presentation == note_editor_host::Presentation::Popout;
         let popout = inherited_popout
             || self.root.upgrade().is_some_and(|root| {
-                table_key().is_some_and(|key| {
+                kind.geometry_key().is_some_and(|key| {
                     root.read(cx).utility_presentations.preference(key)
                         == Some(RememberedPresentation::Popout)
                 })
             });
-        if let Some(host) = self.table_form.as_ref() {
+        if let Some(host) = self.child_forms.get(kind) {
             if host.window.popout {
                 let target = host.window;
                 if target
@@ -266,7 +375,7 @@ impl NoteEditor {
                 {
                     return;
                 }
-                self.take_table_window(cx);
+                self.take_form_window(kind, cx);
             } else if popout {
                 let receipt = host.window;
                 let view = host.view.clone();
@@ -281,17 +390,17 @@ impl NoteEditor {
                         .ok()
                         .flatten()
                 };
-                self.pop_table_form(receipt, focused, cx);
+                self.pop_child_form(receipt, focused, cx);
                 return;
             } else {
                 let focus = host.view.read(cx).focus.clone();
                 focus.focus(window, cx);
-                self.mount_table_form(cx);
+                self.mount_child_form(kind, cx);
                 return;
             }
         }
 
-        let basis = TableBasis {
+        let basis = FormBasis {
             mount: self.mount.clone(),
             presentation: self.presentation_epoch,
             revision: self.link_revision.load(Ordering::Acquire),
@@ -304,12 +413,13 @@ impl NoteEditor {
         let editor = cx.weak_entity();
         if popout {
             let close_owner = editor.clone();
-            let opened = gpui_kit::open_window(table_window_options(cx), cx, move |window, app| {
-                watch_table_close(close_owner, window, app);
-                app.new(|cx| TableForm::new(editor, basis, true, window, cx))
-            });
+            let opened =
+                gpui_kit::open_window(form_window_options(kind, cx), cx, move |window, app| {
+                    watch_form_close(close_owner, kind, window, app);
+                    app.new(|cx| ChildForm::new(editor, basis, kind, true, window, cx))
+                });
             let Ok((handle, view)) = opened else {
-                self.message = Some("Could not open the custom table form.".into());
+                self.message = Some(format!("Could not open {}.", kind.title()));
                 cx.notify();
                 return;
             };
@@ -321,28 +431,31 @@ impl NoteEditor {
                 .flatten();
             let Some(native) = native else {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
-                self.message = Some("Could not verify the custom table window.".into());
+                self.message = Some(format!("Could not verify the {} window.", kind.title()));
                 cx.notify();
                 return;
             };
-            let window = TableWindow {
+            let window = FormWindow {
+                kind,
                 handle,
                 native,
                 form: view.entity_id(),
                 generation: 1,
                 popout: true,
             };
-            self.table_form = Some(TableHost {
+            let geometry = self.attach_form_geometry(window, cx);
+            *self.child_forms.slot(kind) = Some(FormHost {
                 window,
                 view,
                 dock: None,
-                geometry: self.attach_table_geometry(window, cx),
+                geometry,
             });
-            self.remember_table_presentation(RememberedPresentation::Popout, cx);
+            self.remember_form_presentation(kind, RememberedPresentation::Popout, cx);
         } else {
-            let view = cx.new(|cx| TableForm::new(editor, basis, false, window, cx));
-            self.table_form = Some(TableHost {
-                window: TableWindow {
+            let view = cx.new(|cx| ChildForm::new(editor, basis, kind, false, window, cx));
+            *self.child_forms.slot(kind) = Some(FormHost {
+                window: FormWindow {
+                    kind,
                     handle: window.window_handle(),
                     native,
                     form: view.entity_id(),
@@ -353,17 +466,13 @@ impl NoteEditor {
                 dock: None,
                 geometry: None,
             });
-            self.mount_table_form(cx);
+            self.mount_child_form(kind, cx);
         }
         cx.notify();
     }
 }
 
-pub(in crate::gpui_frontend) fn table_key() -> Option<UtilityToolKey> {
-    UtilityToolKey::parse("note-custom-table-builder").ok()
-}
-
-fn table_window_options(cx: &App) -> WindowOptions {
+fn form_window_options(kind: ChildKind, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
             size(px(DEFAULT_SIZE.width), px(DEFAULT_SIZE.height)),
@@ -371,67 +480,89 @@ fn table_window_options(cx: &App) -> WindowOptions {
         )),
         window_min_size: Some(size(px(MIN_SIZE.width), px(MIN_SIZE.height))),
         titlebar: Some(TitlebarOptions {
-            title: Some(TITLE.into()),
+            title: Some(kind.title().into()),
             ..Default::default()
         }),
         ..Default::default()
     }
 }
 
-fn watch_table_close(editor: WeakEntity<NoteEditor>, window: &mut Window, app: &mut App) {
+fn watch_form_close(
+    editor: WeakEntity<NoteEditor>,
+    kind: ChildKind,
+    window: &mut Window,
+    app: &mut App,
+) {
     window.on_window_should_close(app, move |window, app| {
         let id = window.window_handle().window_id();
         let native = checked_native_window(window).ok().flatten();
         let expected = editor.upgrade().and_then(|owner| {
-            let host = owner.read(app).table_form.as_ref()?;
+            let host = owner.read(app).child_forms.get(kind)?;
             (host.window.popout
                 && host.window.handle.window_id() == id
                 && Some(host.window.native) == native)
                 .then_some(host.window)
         });
         if let Some(expected) = expected
-            && table_source_foreground(expected, window, app)
+            && form_source_foreground(expected, window, app)
         {
             let editor = editor.clone();
             window.defer(app, move |window, app| {
-                finish_table_action(editor, expected, window, app)
+                finish_form_action(editor, expected, window, app)
             });
             return false;
         }
         let _ = editor.update(app, |editor, cx| {
             if editor
-                .table_form
-                .as_ref()
+                .child_forms
+                .get(kind)
                 .is_some_and(|host| Some(host.window) == expected)
             {
-                editor.take_table_window(cx);
+                editor.take_form_window(kind, cx);
             }
         });
         true
     });
 }
 
-impl TableForm {
+impl ChildForm {
     fn new(
         editor: WeakEntity<NoteEditor>,
-        basis: TableBasis,
+        basis: FormBasis,
+        kind: ChildKind,
         popout: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = TableDraft {
-            columns: "2".into(),
-            rows: "1".into(),
-            headers: vec!["Column 1".into(), "Column 2".into()],
+        let draft = match kind {
+            ChildKind::Table => FormDraft::Table(TableDraft {
+                columns: "2".into(),
+                rows: "1".into(),
+                headers: vec!["Column 1".into(), "Column 2".into()],
+                dimensions: TableDimensions {
+                    columns: 2,
+                    rows: 1,
+                },
+            }),
+            ChildKind::InsertLink => FormDraft::InsertLink {
+                text: basis
+                    .source
+                    .get(basis.range.clone())
+                    .unwrap_or_default()
+                    .to_owned()
+                    .into(),
+                url: "".into(),
+            },
         };
-        let (columns, rows, headers, subscriptions, field_focus_subscriptions) =
-            Self::inputs(draft, window, cx);
+        let (fields, subscriptions, field_focus_subscriptions) = Self::inputs(draft, window, cx);
         let focus = cx.focus_handle();
-        let activation = Self::observe_dimension_activation(window, cx);
+        let activation =
+            (kind == ChildKind::Table).then(|| Self::observe_dimension_activation(window, cx));
         focus.focus(window, cx);
         Self {
             editor,
             basis,
+            kind,
             generation: 1,
             popout,
             submitting: false,
@@ -439,52 +570,62 @@ impl TableForm {
             focus,
             resize_focus: cx.focus_handle(),
             last_field: None,
-            restored_dimension_focus: None,
-            dimensions: TableDimensions {
-                columns: 2,
-                rows: 1,
-            },
-            dimension_drag: None,
-            columns,
-            rows,
-            headers,
+            fields,
             error: None,
-            _dimension_subscriptions: subscriptions,
+            _field_subscriptions: subscriptions,
             _dimension_activation: activation,
             field_focus_subscriptions,
         }
     }
 
     fn inputs(
-        draft: TableDraft,
+        draft: FormDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Entity<InputState>,
-        Entity<InputState>,
-        Vec<Entity<InputState>>,
-        [Subscription; 2],
-        Vec<Subscription>,
-    ) {
-        let mut number = |value| cx.new(|cx| InputState::new(window, cx).default_value(value));
-        let columns = number(draft.columns);
-        let rows = number(draft.rows);
-        let headers: Vec<_> = draft
-            .headers
-            .into_iter()
-            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
-            .collect();
-        let field_focus = std::iter::once(&columns)
-            .chain(std::iter::once(&rows))
-            .chain(headers.iter())
+    ) -> (FormFields, Vec<Subscription>, Vec<Subscription>) {
+        let mut make = |value| cx.new(|cx| InputState::new(window, cx).default_value(value));
+        let fields = match draft {
+            FormDraft::Table(draft) => FormFields::Table(TableFields {
+                columns: make(draft.columns),
+                rows: make(draft.rows),
+                headers: draft.headers.into_iter().map(make).collect(),
+                dimensions: draft.dimensions,
+                restored_dimension_focus: None,
+                dimension_drag: None,
+            }),
+            FormDraft::InsertLink { text, url } => FormFields::InsertLink(LinkFields {
+                text: make(text),
+                url: make(url),
+            }),
+        };
+        let field_focus = fields
+            .inputs()
             .enumerate()
             .map(|(index, field)| Self::track_field_focus(index, field, cx))
             .collect();
-        let dimension_subscriptions = [
-            Self::track_dimension(DimensionField::Columns, &columns, window, cx),
-            Self::track_dimension(DimensionField::Rows, &rows, window, cx),
-        ];
-        (columns, rows, headers, dimension_subscriptions, field_focus)
+        let subscriptions = match &fields {
+            FormFields::Table(fields) => vec![
+                Self::track_dimension(DimensionField::Columns, &fields.columns, window, cx),
+                Self::track_dimension(DimensionField::Rows, &fields.rows, window, cx),
+            ],
+            FormFields::InsertLink(fields) => [&fields.text, &fields.url]
+                .into_iter()
+                .map(|input| {
+                    cx.subscribe(input, |form, input, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change)
+                            && form
+                                .fields
+                                .inputs()
+                                .any(|current| current.entity_id() == input.entity_id())
+                        {
+                            form.error = None;
+                            cx.notify();
+                        }
+                    })
+                })
+                .collect(),
+        };
+        (fields, subscriptions, field_focus)
     }
 
     fn track_dimension(
@@ -497,9 +638,13 @@ impl TableForm {
             input,
             window,
             move |form, input, event: &InputEvent, window, cx| {
-                if form.dimension_input(field) != input || form.rehosting || form.submitting {
+                let FormFields::Table(fields) = &mut form.fields else {
+                    return;
+                };
+                if fields.dimension_input(field) != input || form.rehosting || form.submitting {
                     return;
                 }
+                let value = fields.dimensions.value(field);
                 match event {
                     InputEvent::Change => {
                         if let Some(value) = dimension(&input.read(cx).value()) {
@@ -507,18 +652,18 @@ impl TableForm {
                         }
                     }
                     InputEvent::Focus => {
-                        if form.restored_dimension_focus.take() != Some(input.entity_id())
+                        if fields.restored_dimension_focus.take() != Some(input.entity_id())
                             && input.focus_handle(cx).is_focused(window)
                         {
                             input.update(cx, |input, cx| input.select_all(window, cx));
                         }
                     }
                     InputEvent::PressEnter { .. } => {
-                        form.write_dimension(field, form.dimensions.value(field), window, cx);
+                        form.write_dimension(field, value, window, cx);
                         form.focus.focus(window, cx);
                     }
                     InputEvent::Blur => {
-                        form.write_dimension(field, form.dimensions.value(field), window, cx);
+                        form.write_dimension(field, value, window, cx);
                     }
                 }
             },
@@ -527,17 +672,12 @@ impl TableForm {
 
     fn observe_dimension_activation(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
         cx.observe_window_activation(window, |form, window, _| {
-            if !window.is_window_active() {
-                form.dimension_drag = None;
+            if !window.is_window_active()
+                && let FormFields::Table(fields) = &mut form.fields
+            {
+                fields.dimension_drag = None;
             }
         })
-    }
-
-    fn dimension_input(&self, field: DimensionField) -> &Entity<InputState> {
-        match field {
-            DimensionField::Columns => &self.columns,
-            DimensionField::Rows => &self.rows,
-        }
     }
 
     fn accept_dimension(
@@ -547,21 +687,24 @@ impl TableForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dimensions.value(field) == value {
+        let FormFields::Table(fields) = &mut self.fields else {
+            return;
+        };
+        if fields.dimensions.value(field) == value {
             return;
         }
-        self.dimensions.accept(field, value);
+        fields.dimensions.accept(field, value);
         if matches!(field, DimensionField::Columns) {
-            self.headers.truncate(value);
+            fields.headers.truncate(value);
             self.field_focus_subscriptions.truncate(value + 2);
-            while self.headers.len() < value {
+            while fields.headers.len() < value {
                 let header = cx.new(|cx| InputState::new(window, cx));
                 self.field_focus_subscriptions.push(Self::track_field_focus(
-                    self.headers.len() + 2,
+                    fields.headers.len() + 2,
                     &header,
                     cx,
                 ));
-                self.headers.push(header);
+                fields.headers.push(header);
             }
         }
         cx.notify();
@@ -574,7 +717,10 @@ impl TableForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let accepted = self.dimension_input(field).update(cx, |input, cx| {
+        let FormFields::Table(fields) = &self.fields else {
+            return;
+        };
+        let accepted = fields.dimension_input(field).update(cx, |input, cx| {
             let text = input.value();
             let next = value.to_string();
             if input.marked_text_range(window, cx).is_some() {
@@ -594,6 +740,7 @@ impl TableForm {
     fn dimension_control(
         &self,
         field: DimensionField,
+        input: &Entity<InputState>,
         label: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -601,7 +748,6 @@ impl TableForm {
             DimensionField::Columns => "note-table-columns",
             DimensionField::Rows => "note-table-rows",
         };
-        let input = self.dimension_input(field);
         let input_id = input.entity_id();
         let press_owner = cx.weak_entity();
         let motion_owner = press_owner.clone();
@@ -615,8 +761,7 @@ impl TableForm {
                 move |event, window, app| {
                     if press_owner
                         .update(app, |form, cx| {
-                            form.dimension_input(field).entity_id() == input_id
-                                && form.start_dimension_drag(field, event.position, window, cx)
+                            form.start_dimension_drag(field, input_id, event.position, window, cx)
                         })
                         .unwrap_or(false)
                     {
@@ -654,22 +799,31 @@ impl TableForm {
         field: DimensionField,
         input_id: gpui::EntityId,
     ) -> bool {
-        self.dimension_drag
+        let FormFields::Table(fields) = &self.fields else {
+            return false;
+        };
+        fields
+            .dimension_drag
             .as_ref()
             .is_some_and(|drag| drag.field == field)
-            && self.dimension_input(field).entity_id() == input_id
+            && fields.dimension_input(field).entity_id() == input_id
     }
 
     fn start_dimension_drag(
         &mut self,
         field: DimensionField,
+        input_id: gpui::EntityId,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.submitting
+        let FormFields::Table(fields) = &self.fields else {
+            return false;
+        };
+        if fields.dimension_input(field).entity_id() != input_id
+            || self.submitting
             || self.rehosting
-            || self
+            || fields
                 .dimension_input(field)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -679,10 +833,13 @@ impl TableForm {
         let Some(host) = self.current(window, cx) else {
             return false;
         };
-        self.dimension_drag = Some(DimensionDrag {
+        let FormFields::Table(fields) = &mut self.fields else {
+            return false;
+        };
+        fields.dimension_drag = Some(DimensionDrag {
             field,
             host,
-            motion: table_dimension_drag(position, self.dimensions.value(field)),
+            motion: table_dimension_drag(position, fields.dimensions.value(field)),
         });
         if !host.popout {
             let root = self
@@ -693,11 +850,11 @@ impl TableForm {
                 if let Some(root) = root {
                     let _ = root.update(app, |root, cx| {
                         if root
-                            .table_host_by_id(host.form, cx)
+                            .form_host_by_id(host.form, cx)
                             .is_some_and(|current| current.window == host)
                         {
                             root.floating_workspace
-                                .raise(FloatingWindowKey::NoteTable(host.form));
+                                .raise(FloatingWindowKey::NoteForm(host.form));
                             cx.notify();
                         }
                     });
@@ -714,7 +871,10 @@ impl TableForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut drag) = self.dimension_drag.take() else {
+        let FormFields::Table(fields) = &mut self.fields else {
+            return;
+        };
+        let Some(mut drag) = fields.dimension_drag.take() else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left)
@@ -735,7 +895,9 @@ impl TableForm {
         {
             self.write_dimension(drag.field, value as usize, window, cx);
         }
-        self.dimension_drag = Some(drag);
+        if let FormFields::Table(fields) = &mut self.fields {
+            fields.dimension_drag = Some(drag);
+        }
     }
 
     fn release_dimension_drag(
@@ -745,17 +907,22 @@ impl TableForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.dimension_drag.take() else {
+        let FormFields::Table(fields) = &mut self.fields else {
+            return;
+        };
+        let Some(drag) = fields.dimension_drag.take() else {
             return;
         };
         if self.current(window, cx) != Some(drag.host) || self.submitting || self.rehosting {
             return;
         }
         if drag.motion.is_click(event.position, pointer_inside) {
-            self.dimension_input(drag.field).update(cx, |input, cx| {
-                input.focus(window, cx);
-                input.select_all(window, cx);
-            });
+            if let FormFields::Table(fields) = &self.fields {
+                fields.dimension_input(drag.field).update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.select_all(window, cx);
+                });
+            }
         }
     }
 
@@ -772,35 +939,42 @@ impl TableForm {
     }
 
     fn focused_field(&self, window: &Window, cx: &App) -> Option<usize> {
-        std::iter::once(&self.columns)
-            .chain(std::iter::once(&self.rows))
-            .chain(self.headers.iter())
+        self.fields
+            .inputs()
             .position(|input| input.focus_handle(cx).is_focused(window))
             .or(self
                 .last_field
-                .filter(|index| *index < self.headers.len() + 2))
+                .filter(|index| self.fields.inputs().nth(*index).is_some()))
     }
 
     fn rebind(
         &mut self,
-        host: TableWindow,
+        host: FormWindow,
         focused: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let draft = TableDraft {
-            columns: self.columns.read(cx).value(),
-            rows: self.rows.read(cx).value(),
-            headers: self
-                .headers
-                .iter()
-                .map(|header| header.read(cx).value())
-                .collect(),
+        if host.kind != self.kind || host.form != cx.entity_id() {
+            return Err("The form changed before it could move to another window.".into());
+        }
+        let draft = match &self.fields {
+            FormFields::Table(fields) => FormDraft::Table(TableDraft {
+                columns: fields.columns.read(cx).value(),
+                rows: fields.rows.read(cx).value(),
+                headers: fields
+                    .headers
+                    .iter()
+                    .map(|header| header.read(cx).value())
+                    .collect(),
+                dimensions: fields.dimensions,
+            }),
+            FormFields::InsertLink(fields) => FormDraft::InsertLink {
+                text: fields.text.read(cx).value(),
+                url: fields.url.read(cx).value(),
+            },
         };
-        let (columns, rows, headers, subscriptions, field_focus) = Self::inputs(draft, window, cx);
-        let pairs = std::iter::once((&self.columns, &columns))
-            .chain(std::iter::once((&self.rows, &rows)))
-            .chain(self.headers.iter().zip(&headers));
+        let (mut fields, subscriptions, field_focus) = Self::inputs(draft, window, cx);
+        let pairs = self.fields.inputs().zip(fields.inputs());
         let transfers = pairs
             .map(|(old, new)| {
                 let old_state = old.read(cx);
@@ -822,30 +996,23 @@ impl TableForm {
             })
             .map_err(transfer_error_feedback)?;
         }
-        (
-            self.columns,
-            self.rows,
-            self.headers,
-            self._dimension_subscriptions,
-        ) = (columns, rows, headers, subscriptions);
+        if let FormFields::Table(table) = &mut fields {
+            table.restored_dimension_focus = focused.and_then(|index| match index {
+                0 => Some(table.columns.entity_id()),
+                1 => Some(table.rows.entity_id()),
+                _ => None,
+            });
+        }
+        self.fields = fields;
+        self._field_subscriptions = subscriptions;
         self.field_focus_subscriptions = field_focus;
-        self._dimension_activation = Self::observe_dimension_activation(window, cx);
-        self.dimension_drag = None;
-        self.restored_dimension_focus = focused.and_then(|index| match index {
-            0 => Some(self.columns.entity_id()),
-            1 => Some(self.rows.entity_id()),
-            _ => None,
-        });
+        self._dimension_activation =
+            (self.kind == ChildKind::Table).then(|| Self::observe_dimension_activation(window, cx));
         self.generation = host.generation;
         self.popout = host.popout;
         self.rehosting = false;
         let focus = focused
-            .and_then(|index| {
-                std::iter::once(&self.columns)
-                    .chain(std::iter::once(&self.rows))
-                    .chain(self.headers.iter())
-                    .nth(index)
-            })
+            .and_then(|index| self.fields.inputs().nth(index))
             .map(|input| input.focus_handle(cx))
             .unwrap_or_else(|| self.focus.clone());
         focus.focus(window, cx);
@@ -855,8 +1022,8 @@ impl TableForm {
 }
 
 impl NoteEditor {
-    fn attach_table_geometry(&self, window: TableWindow, cx: &App) -> Option<TableNativeGeometry> {
-        let key = table_key()?;
+    fn attach_form_geometry(&self, window: FormWindow, cx: &App) -> Option<ChildNativeGeometry> {
+        let key = window.kind.geometry_key()?;
         let root = self.root.upgrade()?;
         let root = root.read(cx);
         let store = root.utility_size_store.clone();
@@ -878,7 +1045,7 @@ impl NoteEditor {
                 1.,
             )
         {
-            tracing::warn!(%error, "Could not restore custom table form native geometry");
+            tracing::warn!(%error, form = window.kind.title(), "Could not restore Note Editor form native geometry");
         }
         let owner = utility_mount::MountOwner::default();
         let observer = utility_host::ShellGeometry::attach(
@@ -889,10 +1056,10 @@ impl NoteEditor {
             wake,
         )
         .map_err(
-            |error| tracing::warn!(%error, "Could not observe custom table form native geometry"),
+            |error| tracing::warn!(%error, form = window.kind.title(), "Could not observe Note Editor form native geometry"),
         )
         .ok()?;
-        Some(TableNativeGeometry {
+        Some(ChildNativeGeometry {
             window,
             owner,
             observer,
@@ -900,23 +1067,28 @@ impl NoteEditor {
         })
     }
 
-    fn poll_table_geometry(&self, cx: &mut Context<Self>) {
+    fn poll_form_geometry(&self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| root.start_utility_size_ack_poll(cx));
         });
     }
 
-    fn remember_table_presentation(&self, presentation: RememberedPresentation, cx: &App) {
-        if let (Some(root), Some(key)) = (self.root.upgrade(), table_key()) {
+    fn remember_form_presentation(
+        &self,
+        kind: ChildKind,
+        presentation: RememberedPresentation,
+        cx: &App,
+    ) {
+        if let (Some(root), Some(key)) = (self.root.upgrade(), kind.geometry_key()) {
             root.read(cx)
                 .utility_presentations
                 .remember(key, presentation);
         }
     }
 
-    fn mount_table_form(&self, cx: &mut Context<Self>) {
-        let Some(host) = self.table_form.as_ref() else {
+    fn mount_child_form(&self, kind: ChildKind, cx: &mut Context<Self>) {
+        let Some(host) = self.child_forms.get(kind) else {
             return;
         };
         let Some(mount) = host.attached_mount() else {
@@ -926,12 +1098,12 @@ impl NoteEditor {
         let root = self.root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| {
-                let FloatingWindowKey::NoteTable(id) = key else {
+                let FloatingWindowKey::NoteForm(id) = key else {
                     return;
                 };
                 if root
-                    .table_host_by_id(id, cx)
-                    .and_then(TableHost::attached_mount)
+                    .form_host_by_id(id, cx)
+                    .and_then(FormHost::attached_mount)
                     != Some(mount)
                 {
                     return;
@@ -940,10 +1112,11 @@ impl NoteEditor {
                     .root_body_viewport
                     .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()))
                     .height;
-                let initial = (20., (height - DEFAULT_SIZE.height - 20.).max(0.));
+                let initial = (kind == ChildKind::Table)
+                    .then_some((20., (height - DEFAULT_SIZE.height - 20.).max(0.)));
                 root.floating_workspace
-                    .mount_at_initial_position(key, mount, Some(initial));
-                let preferred = root.table_attached_preference();
+                    .mount_at_initial_position(key, mount, initial);
+                let preferred = root.form_attached_preference(kind);
                 root.floating_workspace.seed_preferred_size(key, preferred);
                 root.floating_workspace.raise(key);
                 cx.notify();
@@ -951,7 +1124,7 @@ impl NoteEditor {
         });
     }
 
-    fn remove_table_workspace(
+    fn remove_form_workspace(
         &self,
         key: FloatingWindowKey,
         preserve: bool,
@@ -970,15 +1143,15 @@ impl NoteEditor {
         });
     }
 
-    fn pop_table_form(
+    fn pop_child_form(
         &mut self,
-        expected: TableWindow,
+        expected: FormWindow,
         focused: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         let Some(host) = self
-            .table_form
-            .as_ref()
+            .child_forms
+            .get(expected.kind)
             .filter(|host| host.window == expected && !expected.popout && host.dock.is_none())
         else {
             return;
@@ -995,20 +1168,25 @@ impl NoteEditor {
         }
         let editor = cx.weak_entity();
         let entity = view.clone();
-        let opened = gpui_kit::open_window(table_window_options(cx), cx, move |window, app| {
-            watch_table_close(editor, window, app);
-            entity
-        });
+        let opened = gpui_kit::open_window(
+            form_window_options(expected.kind, cx),
+            cx,
+            move |window, app| {
+                watch_form_close(editor, expected.kind, window, app);
+                entity
+            },
+        );
         let Ok((handle, _)) = opened else {
             view.update(cx, |form, cx| {
-                form.set_error("Could not pop out the custom table form.", cx)
+                form.set_error(format!("Could not pop out {}.", expected.kind.title()), cx)
             });
             return;
         };
         let moved = handle
             .update(cx, |_, window, app| {
                 let native = checked_native_window(window).ok().flatten()?;
-                let next = TableWindow {
+                let next = FormWindow {
+                    kind: expected.kind,
                     handle,
                     native,
                     generation: expected.generation.wrapping_add(1).max(1),
@@ -1026,28 +1204,31 @@ impl NoteEditor {
             .ok()
             .flatten();
         if let Some(window) = moved {
-            let geometry = self.attach_table_geometry(window, cx);
-            if let Some(host) = self.table_form.as_mut() {
+            let geometry = self.attach_form_geometry(window, cx);
+            if let Some(host) = self.child_forms.slot(expected.kind).as_mut() {
                 host.window = window;
                 host.geometry = geometry;
             }
-            self.remove_table_workspace(key, true, cx);
-            self.remember_table_presentation(RememberedPresentation::Popout, cx);
+            self.remove_form_workspace(key, true, cx);
+            self.remember_form_presentation(expected.kind, RememberedPresentation::Popout, cx);
             cx.notify();
         } else {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
             view.update(cx, |form, cx| {
                 if form.error.is_none() {
-                    form.set_error("Could not verify the custom table window.", cx);
+                    form.set_error(
+                        format!("Could not verify the {} window.", expected.kind.title()),
+                        cx,
+                    );
                 }
             });
         }
     }
 
-    fn reveal_table_destination(
+    fn reveal_form_destination(
         &mut self,
-        expected: TableWindow,
-        action: TableReveal,
+        expected: FormWindow,
+        action: FormReveal,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(permit) = self.admission.admit() else {
@@ -1061,7 +1242,8 @@ impl NoteEditor {
             return false;
         };
         let Some(host) = self
-            .table_form
+            .child_forms
+            .slot(expected.kind)
             .as_mut()
             .filter(|host| host.window == expected && expected.popout && host.dock.is_none())
         else {
@@ -1069,7 +1251,7 @@ impl NoteEditor {
         };
         if !self.open
             || self.transition_pending
-            || (matches!(action, TableReveal::Dock { .. }) && host.view.read(cx).submitting)
+            || (matches!(action, FormReveal::Dock { .. }) && host.view.read(cx).submitting)
         {
             return false;
         }
@@ -1084,16 +1266,19 @@ impl NoteEditor {
                 .load(Ordering::Acquire),
         };
         let Some((ack, accepted)) = root.root_visibility.request_utility_visible(
-            utility_mount::UtilityKind::NoteTable,
+            utility_mount::UtilityKind::NoteForm,
             gesture,
             receipt.clone(),
         ) else {
             host.view.update(cx, |view, cx| {
-                view.set_error("Could not show the launcher for the custom table form.", cx)
+                view.set_error(
+                    format!("Could not show the launcher for {}.", expected.kind.title()),
+                    cx,
+                )
             });
             return false;
         };
-        host.dock = Some(TableDock {
+        host.dock = Some(FormDock {
             _owner: owner,
             receipt: receipt.clone(),
             target,
@@ -1110,11 +1295,11 @@ impl NoteEditor {
             let revision = accepted.load(Ordering::Acquire);
             let retired = note
                 .update(cx, |note, cx| match action {
-                    TableReveal::Dock { focused } => {
-                        note.finish_table_dock(expected, target, &receipt, revision, focused, cx)
+                    FormReveal::Dock { focused } => {
+                        note.finish_form_dock(expected, target, &receipt, revision, focused, cx)
                     }
-                    TableReveal::Close { .. } => {
-                        let exact = note.table_form.as_ref().is_some_and(|host| {
+                    FormReveal::Close { .. } => {
+                        let exact = note.child_forms.get(expected.kind).is_some_and(|host| {
                             host.window == expected
                                 && host.dock.as_ref().is_some_and(|dock| {
                                     dock.action == action
@@ -1123,7 +1308,7 @@ impl NoteEditor {
                                 })
                         });
                         if exact {
-                            note.take_table_window(cx);
+                            note.take_form_window(expected.kind, cx);
                             if revision == 0 {
                                 note.message = Some(
                                     "The launcher could not restore focus to the Note Editor."
@@ -1161,23 +1346,28 @@ impl NoteEditor {
         true
     }
 
-    fn finish_table_dock(
+    fn finish_form_dock(
         &mut self,
-        expected: TableWindow,
+        expected: FormWindow,
         target: AnyWindowHandle,
         receipt: &utility_mount::MountReceipt,
         revision: u64,
         focused: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(host) = self.table_form.as_mut().filter(|host| {
-            host.window == expected
-                && host.dock.as_ref().is_some_and(|dock| {
-                    matches!(dock.action, TableReveal::Dock { .. })
-                        && dock.target == target
-                        && dock.receipt.matches(receipt)
-                })
-        }) else {
+        let Some(host) = self
+            .child_forms
+            .slot(expected.kind)
+            .as_mut()
+            .filter(|host| {
+                host.window == expected
+                    && host.dock.as_ref().is_some_and(|dock| {
+                        matches!(dock.action, FormReveal::Dock { .. })
+                            && dock.target == target
+                            && dock.receipt.matches(receipt)
+                    })
+            })
+        else {
             return false;
         };
         host.dock.take();
@@ -1205,7 +1395,8 @@ impl NoteEditor {
                         {
                             return None;
                         }
-                        let next = TableWindow {
+                        let next = FormWindow {
+                            kind: expected.kind,
                             handle: target,
                             native,
                             generation: expected.generation.wrapping_add(1).max(1),
@@ -1230,10 +1421,10 @@ impl NoteEditor {
                 .is_some_and(|geometry| geometry.drain(expected));
             host.window = next;
             if pending {
-                self.poll_table_geometry(cx);
+                self.poll_form_geometry(cx);
             }
-            self.mount_table_form(cx);
-            self.remember_table_presentation(RememberedPresentation::Docked, cx);
+            self.mount_child_form(expected.kind, cx);
+            self.remember_form_presentation(expected.kind, RememberedPresentation::Docked, cx);
             cx.notify();
             true
         } else {
@@ -1250,71 +1441,82 @@ impl NoteEditor {
         }
     }
 
-    pub(super) fn close_table_form(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.take_table_window(cx) {
-            cx.defer(move |app| {
-                let _ = host.update(app, |_, window, _| window.remove_window());
-            });
+    pub(super) fn close_child_forms(&mut self, cx: &mut Context<Self>) {
+        for kind in ChildKind::ALL {
+            if let Some(host) = self.take_form_window(kind, cx) {
+                cx.defer(move |app| {
+                    let _ = host.update(app, |_, window, _| window.remove_window());
+                });
+            }
         }
     }
 
-    fn take_table_window(&mut self, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
-        let mut host = self.table_form.take()?;
+    fn take_form_window(
+        &mut self,
+        kind: ChildKind,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyWindowHandle> {
+        let mut host = self.child_forms.slot(kind).take()?;
         let key = host.key();
         if host
             .geometry
             .take()
             .is_some_and(|geometry| geometry.drain(host.window))
         {
-            self.poll_table_geometry(cx);
+            self.poll_form_geometry(cx);
         }
-        self.remove_table_workspace(key, false, cx);
+        self.remove_form_workspace(key, false, cx);
         cx.notify();
         host.window.popout.then_some(host.window.handle)
     }
 }
 
 impl Owner {
-    pub(in crate::gpui_frontend) fn table_form_windows(&self, cx: &App) -> Vec<AnyWindowHandle> {
+    pub(in crate::gpui_frontend) fn note_form_windows(&self, cx: &App) -> Vec<AnyWindowHandle> {
         self.editors
             .values()
-            .filter_map(|editor| {
-                let host = editor.read(cx).table_form.as_ref()?;
-                host.window.popout.then_some(host.window.handle)
-            })
+            .flat_map(|editor| editor.read(cx).child_forms.iter())
+            .filter_map(|host| host.window.popout.then_some(host.window.handle))
             .collect()
     }
 
-    pub(in crate::gpui_frontend) fn take_table_form_windows(
+    pub(in crate::gpui_frontend) fn take_note_form_windows(
         &self,
         cx: &mut App,
     ) -> Vec<AnyWindowHandle> {
         self.editors
             .values()
-            .filter_map(|editor| editor.update(cx, |editor, cx| editor.take_table_window(cx)))
+            .flat_map(|editor| {
+                editor.update(cx, |editor, cx| {
+                    ChildKind::ALL.map(|kind| editor.take_form_window(kind, cx))
+                })
+            })
+            .flatten()
             .collect()
     }
 }
 
-impl TableForm {
+impl ChildForm {
     fn set_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
     }
 
-    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<TableWindow> {
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<FormWindow> {
         let editor = self.editor.upgrade()?;
         let parent = editor.read(cx);
-        let host = parent.table_form.as_ref()?;
+        let host = parent.child_forms.get(self.kind)?;
         if !parent.open
             || parent.admission.is_fenced()
-            || !table_window_matches(
+            || !form_window_matches(
                 (
+                    host.window.kind,
                     host.window.form,
                     host.window.generation,
                     host.window.handle.window_id(),
                 ),
                 (
+                    self.kind,
                     cx.entity_id(),
                     self.generation,
                     window.window_handle().window_id(),
@@ -1340,14 +1542,14 @@ impl TableForm {
         let editor = self.editor.clone();
         let focused = self.focused_field(window, cx);
         window.defer(cx, move |window, app| {
-            if !table_source_foreground(expected, window, app) {
+            if !form_source_foreground(expected, window, app) {
                 return;
             }
             let _ = editor.update(app, |editor, cx| {
                 if expected.popout {
-                    editor.reveal_table_destination(expected, TableReveal::Dock { focused }, cx);
+                    editor.reveal_form_destination(expected, FormReveal::Dock { focused }, cx);
                 } else {
-                    editor.pop_table_form(expected, focused, cx);
+                    editor.pop_child_form(expected, focused, cx);
                 }
             });
         });
@@ -1362,10 +1564,10 @@ impl TableForm {
         }
         let editor = self.editor.clone();
         window.defer(cx, move |window, app| {
-            if !table_source_foreground(expected, window, app) {
+            if !form_source_foreground(expected, window, app) {
                 return;
             }
-            finish_table_action(editor, expected, window, app);
+            finish_form_action(editor, expected, window, app);
         });
     }
 
@@ -1373,28 +1575,10 @@ impl TableForm {
         let Some(expected) = self.current(window, cx) else {
             return;
         };
-        if !begin_table_submit(&mut self.submitting, self.rehosting) {
+        if !begin_form_submit(&mut self.submitting, self.rehosting) {
             return;
         }
-        self.dimension_drag = None;
-        for field in [DimensionField::Columns, DimensionField::Rows] {
-            let typed = dimension(&self.dimension_input(field).read(cx).value());
-            if let Some(value) = typed {
-                self.accept_dimension(field, value, window, cx);
-            }
-        }
-        let headers: Vec<_> = self
-            .headers
-            .iter()
-            .map(|input| input.read(cx).value().to_string())
-            .collect();
-        let result = prepare_insert_table_with_rows(
-            &self.basis.source,
-            self.basis.range.start,
-            &headers,
-            self.dimensions.rows,
-        )
-        .map_err(|error| error.to_string());
+        let result = self.prepare_edit(window, cx);
         let edit = match result {
             Ok(edit) => edit,
             Err(error) => {
@@ -1407,12 +1591,12 @@ impl TableForm {
         let view = cx.weak_entity();
         let basis = self.basis.clone();
         window.defer(cx, move |child_window, app| {
-            let accepted = table_source_foreground(expected, child_window, app)
+            let accepted = form_source_foreground(expected, child_window, app)
                 && editor.upgrade().is_some_and(|owner| {
                     let parent = owner.read(app).host;
                     let apply = |window: &mut Window, app: &mut App| {
                         owner.update(app, |editor, cx| {
-                            editor.apply_table_form(expected, &basis, edit, window, cx)
+                            editor.apply_child_form(expected, &basis, edit, window, cx)
                         })
                     };
                     if parent == expected.handle {
@@ -1424,7 +1608,7 @@ impl TableForm {
                     }
                 });
             if accepted {
-                finish_table_action(editor, expected, child_window, app);
+                finish_form_action(editor, expected, child_window, app);
             } else {
                 let _ = view.update(app, |form, cx| {
                     form.submitting = false;
@@ -1437,9 +1621,67 @@ impl TableForm {
         });
         cx.notify();
     }
+
+    fn prepare_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PreparedMarkdownEdit, String> {
+        match &mut self.fields {
+            FormFields::InsertLink(fields) => prepare_insert_link(
+                &self.basis.source,
+                self.basis.range.clone(),
+                &fields.text.read(cx).value(),
+                &fields.url.read(cx).value(),
+            ),
+            FormFields::Table(fields) => {
+                fields.dimension_drag = None;
+                let counts = [DimensionField::Columns, DimensionField::Rows].map(|field| {
+                    (
+                        field,
+                        dimension(&fields.dimension_input(field).read(cx).value()),
+                    )
+                });
+                for (field, typed) in counts {
+                    if let Some(value) = typed {
+                        self.accept_dimension(field, value, window, cx);
+                    }
+                }
+                let FormFields::Table(fields) = &self.fields else {
+                    return Err("The form changed before the table could be inserted.".into());
+                };
+                let headers: Vec<_> = fields
+                    .headers
+                    .iter()
+                    .map(|input| input.read(cx).value().to_string())
+                    .collect();
+                prepare_insert_table_with_rows(
+                    &self.basis.source,
+                    self.basis.range.start,
+                    &headers,
+                    fields.dimensions.rows,
+                )
+                .map_err(|error| error.to_string())
+            }
+        }
+    }
 }
 
-fn begin_table_submit(submitting: &mut bool, rehosting: bool) -> bool {
+fn prepare_insert_link(
+    source: &str,
+    range: Range<usize>,
+    text: &str,
+    url: &str,
+) -> Result<PreparedMarkdownEdit, String> {
+    let selection = source
+        .get(range.clone())
+        .ok_or("The selected link text is no longer valid.")?;
+    let text = if text.is_empty() { selection } else { text };
+    PreparedMarkdownEdit::prepare(source, range, format!("[{text}]({url})"))
+        .map_err(|error| error.to_string())
+}
+
+fn begin_form_submit(submitting: &mut bool, rehosting: bool) -> bool {
     if rehosting || *submitting {
         return false;
     }
@@ -1447,14 +1689,14 @@ fn begin_table_submit(submitting: &mut bool, rehosting: bool) -> bool {
     true
 }
 
-fn table_window_matches(
-    current: (gpui::EntityId, u64, WindowId),
-    issued: (gpui::EntityId, u64, WindowId),
+fn form_window_matches(
+    current: (ChildKind, gpui::EntityId, u64, WindowId),
+    issued: (ChildKind, gpui::EntityId, u64, WindowId),
 ) -> bool {
     current == issued
 }
 
-fn table_source_foreground(expected: TableWindow, window: &mut Window, app: &mut App) -> bool {
+fn form_source_foreground(expected: FormWindow, window: &mut Window, app: &mut App) -> bool {
     expected.handle == window.window_handle()
         && window.is_window_active()
         && checked_native_window(window).ok().flatten() == Some(expected.native)
@@ -1462,18 +1704,18 @@ fn table_source_foreground(expected: TableWindow, window: &mut Window, app: &mut
         && !window.has_active_dialog(app)
 }
 
-fn finish_table_action(
+fn finish_form_action(
     editor: WeakEntity<NoteEditor>,
-    expected: TableWindow,
+    expected: FormWindow,
     child: &mut Window,
     app: &mut App,
 ) {
-    let source_current = table_source_foreground(expected, child, app);
+    let source_current = form_source_foreground(expected, child, app);
     let settled = editor
         .update(app, |editor, cx| {
             if editor
-                .table_form
-                .as_ref()
+                .child_forms
+                .get(expected.kind)
                 .is_none_or(|host| host.window != expected)
             {
                 return None;
@@ -1482,9 +1724,9 @@ fn finish_table_action(
             if source_current
                 && expected.popout
                 && editor.presentation == note_editor_host::Presentation::Docked
-                && editor.reveal_table_destination(
+                && editor.reveal_form_destination(
                     expected,
-                    TableReveal::Close {
+                    FormReveal::Close {
                         parent_presentation: editor.presentation_epoch,
                     },
                     cx,
@@ -1492,7 +1734,7 @@ fn finish_table_action(
             {
                 return None;
             }
-            editor.take_table_window(cx);
+            editor.take_form_window(expected.kind, cx);
             if source_current && parent == expected.handle {
                 editor.focus_content(child, cx);
                 let root = editor.root.clone();
@@ -1546,17 +1788,17 @@ fn finish_table_action(
 }
 
 impl NoteEditor {
-    fn apply_table_form(
+    fn apply_child_form(
         &mut self,
-        expected: TableWindow,
-        basis: &TableBasis,
+        expected: FormWindow,
+        basis: &FormBasis,
         edit: PreparedMarkdownEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(host) = self
-            .table_form
-            .as_ref()
+            .child_forms
+            .get(expected.kind)
             .filter(|host| host.window == expected && host.dock.is_none())
         else {
             return false;
@@ -1597,10 +1839,30 @@ impl NoteEditor {
     }
 }
 
-impl Render for TableForm {
+impl Render for ChildForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (submit_id, cancel_id, controls) = match &self.fields {
+            FormFields::Table(fields) => (
+                "note-custom-table-submit",
+                "note-custom-table-cancel",
+                self.table_controls(fields, cx),
+            ),
+            FormFields::InsertLink(fields) => (
+                "note-insert-link-submit",
+                "note-insert-link-cancel",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Label::new("Text:"))
+                    .child(Input::new(&fields.text).aria_label("Link text"))
+                    .child(Label::new("URL:"))
+                    .child(Input::new(&fields.url).aria_label("Link URL"))
+                    .into_any_element(),
+            ),
+        };
         div()
-            .id("note-table-form")
+            .id("note-editor-child-form")
             .track_focus(&self.focus)
             .capture_action(
                 cx.listener(|form, _: &gpui_kit::base::input::Escape, window, cx| {
@@ -1622,15 +1884,19 @@ impl Render for TableForm {
                     "down" => -1,
                     _ => return,
                 };
+                let FormFields::Table(fields) = &form.fields else {
+                    return;
+                };
                 if let Some(field) = [DimensionField::Columns, DimensionField::Rows]
                     .into_iter()
                     .find(|field| {
-                        form.dimension_input(*field)
+                        fields
+                            .dimension_input(*field)
                             .focus_handle(cx)
                             .is_focused(window)
                     })
                 {
-                    let next = dimension_step(form.dimensions.value(field), step);
+                    let next = dimension_step(fields.dimensions.value(field), step);
                     form.write_dimension(field, next, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1650,7 +1916,7 @@ impl Render for TableForm {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("note-table-presentation")
+                        Button::new("note-child-form-presentation")
                             .label(if self.popout { "Dock" } else { "Pop out" })
                             .disabled(self.submitting || self.rehosting)
                             .on_click(
@@ -1666,49 +1932,14 @@ impl Render for TableForm {
             )
             .child(
                 div()
-                    .id("note-table-fields")
+                    .id("note-child-form-fields")
                     .flex()
                     .flex_col()
                     .gap_1()
                     .min_h(px(0.))
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Label::new("Columns"))
-                            .child(self.dimension_control(DimensionField::Columns, "Columns", cx)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Label::new("Data rows (excluding header)"))
-                            .child(self.dimension_control(DimensionField::Rows, "Data rows", cx)),
-                    )
-                    .children(self.headers.iter().enumerate().map(|(index, input)| {
-                        let label = format!("Column {}", index + 1);
-                        div()
-                            .id(("note-table-header", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(84.))
-                                    .flex_shrink_0()
-                                    .child(Label::new(label.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .child(Input::new(input).aria_label(format!("{label} header"))),
-                            )
-                    }))
+                    .child(controls)
                     .children(self.error.as_ref().map(|error| Label::new(error.clone()))),
             )
             .child(
@@ -1717,18 +1948,74 @@ impl Render for TableForm {
                     .flex_shrink_0()
                     .gap_1()
                     .child(
-                        Button::new("note-custom-table-submit")
+                        Button::new(submit_id)
                             .label("Insert")
                             .disabled(self.submitting || self.rehosting)
                             .on_click(cx.listener(|form, _, window, cx| form.submit(window, cx))),
                     )
                     .child(
-                        Button::new("note-custom-table-cancel")
+                        Button::new(cancel_id)
                             .label("Cancel")
                             .disabled(self.submitting)
                             .on_click(cx.listener(|form, _, window, cx| form.cancel(window, cx))),
                     ),
             )
+    }
+}
+
+impl ChildForm {
+    fn table_controls(&self, fields: &TableFields, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Columns"))
+                    .child(self.dimension_control(
+                        DimensionField::Columns,
+                        &fields.columns,
+                        "Columns",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("Data rows (excluding header)"))
+                    .child(self.dimension_control(
+                        DimensionField::Rows,
+                        &fields.rows,
+                        "Data rows",
+                        cx,
+                    )),
+            )
+            .children(fields.headers.iter().enumerate().map(|(index, input)| {
+                let label = format!("Column {}", index + 1);
+                div()
+                    .id(("note-table-header", index))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .flex_shrink_0()
+                            .child(Label::new(label.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Input::new(input).aria_label(format!("{label} header"))),
+                    )
+            }))
+            .into_any_element()
     }
 }
 
@@ -1749,8 +2036,8 @@ fn table_dimension_drag(position: Point<Pixels>, value: usize) -> NumberDrag {
 }
 
 impl RootWindow {
-    fn table_attached_preference(&self) -> PreferredWindowSize {
-        let Some(key) = table_key() else {
+    fn form_attached_preference(&self, kind: ChildKind) -> PreferredWindowSize {
+        let Some(key) = kind.geometry_key() else {
             return DEFAULT_SIZE;
         };
         let mut store = self
@@ -1758,22 +2045,25 @@ impl RootWindow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.track_key(key);
-        effective_table_size(
+        effective_form_size(
             store.preference(key),
-            self.note_table_pending_size,
+            self.note_form_pending_size[kind.index()],
             store.acknowledged_revision(key),
             store.has_local_resize(key) && store.status(key).failure.is_none(),
         )
     }
 
-    pub(in crate::gpui_frontend) fn save_note_table_attached_size(
+    pub(in crate::gpui_frontend) fn save_note_form_attached_size(
         &mut self,
         id: gpui::EntityId,
         size: PreferredWindowSize,
         cx: &mut Context<Self>,
     ) {
-        let Some(key) = table_key() else { return };
-        let Some(host) = self.table_host_by_id(id, cx) else {
+        let Some(host) = self.form_host_by_id(id, cx) else {
+            return;
+        };
+        let kind = host.window.kind;
+        let Some(key) = kind.geometry_key() else {
             return;
         };
         let Some(mount) = host.attached_mount() else {
@@ -1789,19 +2079,25 @@ impl RootWindow {
             .set_preferred_size(key, size);
         match result {
             Ok(revision) => {
-                self.note_table_pending_size = Some(PendingTableSize { size, revision });
+                self.note_form_pending_size[kind.index()] =
+                    Some(PendingFormSize { size, revision });
                 self.start_utility_size_ack_poll(cx);
             }
-            Err(error) => tracing::warn!(%error, "Could not save custom table form attached size"),
+            Err(error) => {
+                tracing::warn!(%error, form = kind.title(), "Could not save Note Editor form attached size")
+            }
         }
     }
 
-    pub(in crate::gpui_frontend) fn drain_note_table_geometry(&self, cx: &mut Context<Self>) {
+    pub(in crate::gpui_frontend) fn drain_note_form_geometry(&self, cx: &mut Context<Self>) {
         let mut pending = false;
-        for editor in self.note_editors.editors.values() {
-            if let Some(host) = editor.read(cx).table_form.as_ref()
-                && let Some(geometry) = &host.geometry
-            {
+        for host in self
+            .note_editors
+            .editors
+            .values()
+            .flat_map(|editor| editor.read(cx).child_forms.iter())
+        {
+            if let Some(geometry) = &host.geometry {
                 pending |= geometry.drain(host.window);
             }
         }
@@ -1810,34 +2106,32 @@ impl RootWindow {
         }
     }
 
-    pub(in crate::gpui_frontend) fn table_host_by_id<'a>(
+    pub(in crate::gpui_frontend) fn form_host_by_id<'a>(
         &self,
         id: gpui::EntityId,
         cx: &'a App,
-    ) -> Option<&'a TableHost> {
-        self.table_owner(id, cx)?.read(cx).table_form.as_ref()
+    ) -> Option<&'a FormHost> {
+        let (owner, kind) = self.form_owner(id, cx)?;
+        owner.read(cx).child_forms.get(kind)
     }
 
-    fn table_owner(&self, id: gpui::EntityId, cx: &App) -> Option<Entity<NoteEditor>> {
-        self.note_editors
-            .editors
-            .values()
-            .find(|editor| {
-                editor
-                    .read(cx)
-                    .table_form
-                    .as_ref()
-                    .is_some_and(|host| host.view.entity_id() == id)
-            })
-            .cloned()
+    fn form_owner(&self, id: gpui::EntityId, cx: &App) -> Option<(Entity<NoteEditor>, ChildKind)> {
+        self.note_editors.editors.values().find_map(|editor| {
+            editor
+                .read(cx)
+                .child_forms
+                .iter()
+                .find(|host| host.view.entity_id() == id)
+                .map(|host| (editor.clone(), host.window.kind))
+        })
     }
 
-    fn table_dock_owner(
+    fn form_dock_owner(
         &self,
         receipt: &utility_mount::MountReceipt,
         window: WindowId,
         cx: &App,
-    ) -> Option<(Entity<NoteEditor>, TableReveal)> {
+    ) -> Option<(Entity<NoteEditor>, ChildKind, FormReveal)> {
         if self
             .root_window
             .is_none_or(|root| root.window_id() != window)
@@ -1846,58 +2140,59 @@ impl RootWindow {
         }
         self.note_editors.editors.values().find_map(|owner| {
             let editor = owner.read(cx);
-            let host = editor.table_form.as_ref()?;
-            let dock = host.dock.as_ref()?;
-            let destination_current = match dock.action {
-                TableReveal::Dock { .. } => true,
-                TableReveal::Close {
-                    parent_presentation,
-                } => {
-                    editor.host == dock.target
-                        && editor.presentation_epoch == parent_presentation
-                        && !editor.transition_pending
-                }
-            };
-            (editor.open
-                && host.window.popout
-                && dock.target.window_id() == window
-                && dock.receipt.matches(receipt)
-                && dock.receipt.is_current()
-                && destination_current)
-                .then(|| (owner.clone(), dock.action))
+            editor.child_forms.iter().find_map(|host| {
+                let dock = host.dock.as_ref()?;
+                let destination_current = match dock.action {
+                    FormReveal::Dock { .. } => true,
+                    FormReveal::Close {
+                        parent_presentation,
+                    } => {
+                        editor.host == dock.target
+                            && editor.presentation_epoch == parent_presentation
+                            && !editor.transition_pending
+                    }
+                };
+                (editor.open
+                    && host.window.popout
+                    && dock.target.window_id() == window
+                    && dock.receipt.matches(receipt)
+                    && dock.receipt.is_current()
+                    && destination_current)
+                    .then(|| (owner.clone(), host.window.kind, dock.action))
+            })
         })
     }
 
-    pub(in crate::gpui_frontend) fn note_table_dock_current(
+    pub(in crate::gpui_frontend) fn note_form_dock_current(
         &self,
         receipt: &utility_mount::MountReceipt,
         window: WindowId,
         cx: &App,
     ) -> bool {
-        self.table_dock_owner(receipt, window, cx).is_some()
+        self.form_dock_owner(receipt, window, cx).is_some()
     }
 
-    pub(in crate::gpui_frontend) fn focus_note_table_dock(
+    pub(in crate::gpui_frontend) fn focus_note_form_dock(
         &mut self,
         receipt: &utility_mount::MountReceipt,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        let Some((owner, action)) =
-            self.table_dock_owner(receipt, window.window_handle().window_id(), cx)
+        let Some((owner, kind, action)) =
+            self.form_dock_owner(receipt, window.window_handle().window_id(), cx)
         else {
             return false;
         };
         match action {
-            TableReveal::Dock { .. } => {
-                let Some(host) = owner.read(cx).table_form.as_ref() else {
+            FormReveal::Dock { .. } => {
+                let Some(host) = owner.read(cx).child_forms.get(kind) else {
                     return false;
                 };
                 let focus = host.view.read(cx).focus.clone();
                 focus.focus(window, cx);
                 focus.is_focused(window)
             }
-            TableReveal::Close { .. } => {
+            FormReveal::Close { .. } => {
                 self.floating_workspace.raise(owner.read(cx).floating_key);
                 owner.update(cx, |editor, cx| {
                     editor.focus_content(window, cx);
@@ -1907,7 +2202,7 @@ impl RootWindow {
         }
     }
 
-    pub(in crate::gpui_frontend) fn focus_note_table(
+    pub(in crate::gpui_frontend) fn focus_note_form(
         &self,
         id: gpui::EntityId,
         resize: bool,
@@ -1915,7 +2210,7 @@ impl RootWindow {
         cx: &mut App,
     ) {
         if let Some(host) = self
-            .table_host_by_id(id, cx)
+            .form_host_by_id(id, cx)
             .filter(|host| host.attached_mount().is_some())
         {
             let view = host.view.read(cx);
@@ -1930,31 +2225,31 @@ impl RootWindow {
         }
     }
 
-    pub(in crate::gpui_frontend) fn note_table_resize_focused(
+    pub(in crate::gpui_frontend) fn note_form_resize_focused(
         &self,
         id: gpui::EntityId,
         window: &Window,
         cx: &App,
     ) -> bool {
-        self.table_host_by_id(id, cx).is_some_and(|host| {
+        self.form_host_by_id(id, cx).is_some_and(|host| {
             host.attached_mount().is_some() && host.view.read(cx).resize_focus.is_focused(window)
         })
     }
 
-    pub(in crate::gpui_frontend) fn note_table_owns_focus(
+    pub(in crate::gpui_frontend) fn note_form_owns_focus(
         &self,
         id: gpui::EntityId,
         window: &Window,
         cx: &App,
     ) -> bool {
-        self.table_host_by_id(id, cx).is_some_and(|host| {
+        self.form_host_by_id(id, cx).is_some_and(|host| {
             let view = host.view.read(cx);
             host.attached_mount().is_some()
                 && (view.focus.contains_focused(window, cx) || view.resize_focus.is_focused(window))
         })
     }
 
-    pub(in crate::gpui_frontend) fn render_note_table(
+    pub(in crate::gpui_frontend) fn render_note_form(
         &mut self,
         id: gpui::EntityId,
         window: &Window,
@@ -1962,7 +2257,8 @@ impl RootWindow {
         metrics: multi_launcher::gui::theme::ThemeMetrics,
         palette: multi_launcher::gui::theme::SemanticPalette,
     ) -> Option<AnyElement> {
-        let host = self.table_host_by_id(id, cx)?;
+        let host = self.form_host_by_id(id, cx)?;
+        let kind = host.window.kind;
         let mount = host.attached_mount()?;
         let key = host.key();
         let view = host.view.clone();
@@ -1988,7 +2284,7 @@ impl RootWindow {
             .flex_1()
             .h_full()
             .items_center()
-            .child(Label::new(TITLE).text_size(px(metrics.heading_text_size)));
+            .child(Label::new(kind.title()).text_size(px(metrics.heading_text_size)));
         let title = div()
             .flex()
             .flex_shrink_0()
@@ -2001,19 +2297,19 @@ impl RootWindow {
             .child(
                 Button::new(("note-table-close", id))
                     .label("×")
-                    .accessibility_label("Close custom table form")
+                    .accessibility_label(format!("Close {}", kind.title()))
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, window, cx| {
                         if root
-                            .table_host_by_id(id, cx)
-                            .and_then(TableHost::attached_mount)
+                            .form_host_by_id(id, cx)
+                            .and_then(FormHost::attached_mount)
                             == Some(mount)
-                            && let Some(owner) = root.table_owner(id, cx)
+                            && let Some((owner, kind)) = root.form_owner(id, cx)
                         {
                             let form = owner
                                 .read(cx)
-                                .table_form
-                                .as_ref()
+                                .child_forms
+                                .get(kind)
                                 .map(|host| host.view.clone());
                             if let Some(form) = form {
                                 form.update(cx, |form, cx| form.cancel(window, cx));
@@ -2031,7 +2327,7 @@ impl RootWindow {
             .track_focus(&resize_focus)
             .tab_index(0)
             .role(Role::Button)
-            .aria_label("Resize custom table form")
+            .aria_label(format!("Resize {}", kind.title()))
             .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers == Modifiers::default()
                     && root.resize_floating_workspace_by_key(
@@ -2048,8 +2344,8 @@ impl RootWindow {
             .child(Label::new("↘"));
         Some(
             floating_workspace::floating_frame(
-                SharedString::from(format!("note-table-form-{id}")),
-                TITLE,
+                SharedString::from(format!("note-editor-form-{id}")),
+                kind.title(),
                 fitted,
                 appearance::to_hsla(palette.panel_surface),
                 appearance::to_hsla(if focused {
@@ -2098,9 +2394,10 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SIZE, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, MIN_SIZE, PendingTableSize,
-        begin_table_submit, dimension, dimension_step, effective_table_size, table_dimension_drag,
-        table_geometry_mount_current, table_window_matches,
+        ChildKind, DEFAULT_SIZE, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, MIN_SIZE, PendingFormSize,
+        begin_form_submit, dimension, dimension_step, effective_form_size,
+        form_geometry_mount_current, form_window_matches, prepare_insert_link,
+        table_dimension_drag,
     };
     use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::{EntityId, WindowId, point, px};
@@ -2111,26 +2408,62 @@ mod tests {
     #[test]
     fn custom_table_submit_is_single_and_refuses_transfer() {
         let mut submitting = false;
-        assert!(!begin_table_submit(&mut submitting, true));
-        assert!(begin_table_submit(&mut submitting, false));
-        assert!(!begin_table_submit(&mut submitting, false));
+        assert!(!begin_form_submit(&mut submitting, true));
+        assert!(begin_form_submit(&mut submitting, false));
+        assert!(!begin_form_submit(&mut submitting, false));
         submitting = false;
-        assert!(begin_table_submit(&mut submitting, false));
+        assert!(begin_form_submit(&mut submitting, false));
     }
 
     #[test]
     fn custom_table_receipt_refuses_replaced_form_and_previous_window_generation() {
-        let original = (EntityId::from(7), 1, WindowId::from(3));
-        assert!(table_window_matches(original, original));
-        assert!(!table_window_matches(
-            (EntityId::from(8), 1, original.2),
+        let original = (ChildKind::Table, EntityId::from(7), 1, WindowId::from(3));
+        assert!(form_window_matches(original, original));
+        assert!(!form_window_matches(
+            (original.0, EntityId::from(8), 1, original.3),
             original
         ));
-        assert!(!table_window_matches(
-            (original.0, 2, WindowId::from(4)),
+        assert!(!form_window_matches(
+            (original.0, original.1, 2, WindowId::from(4)),
             original
         ));
-        assert!(!table_window_matches((original.0, 2, original.2), original));
+        assert!(!form_window_matches(
+            (original.0, original.1, 2, original.3),
+            original
+        ));
+        assert!(!form_window_matches(
+            (ChildKind::InsertLink, original.1, original.2, original.3),
+            original
+        ));
+    }
+
+    #[test]
+    fn note_child_form_kinds_keep_independent_slot_and_geometry_identities() {
+        let table = ChildKind::Table;
+        let link = ChildKind::InsertLink;
+        assert_ne!(table.index(), link.index());
+        assert_eq!(
+            table.geometry_key().unwrap().as_str(),
+            "note-custom-table-builder"
+        );
+        assert_eq!(link.geometry_key().unwrap().as_str(), "note-insert-link");
+    }
+
+    #[test]
+    fn insert_link_preserves_unicode_selection_and_empty_text_falls_back_to_it() {
+        let source = "a é🙂 b";
+        let edit = prepare_insert_link(source, 2..8, "", "https://example.com/a").unwrap();
+        assert_eq!(
+            edit.apply(source).unwrap().source,
+            "a [é🙂](https://example.com/a) b"
+        );
+        let edit = prepare_insert_link(source, 2..8, "replacement", "some url").unwrap();
+        assert_eq!(
+            edit.apply(source).unwrap().source,
+            "a [replacement](some url) b"
+        );
+        assert!(edit.apply("a changed source").is_err());
+        assert!(prepare_insert_link(source, 3..8, "text", "url").is_err());
     }
 
     #[test]
@@ -2191,7 +2524,7 @@ mod tests {
             width: 600.,
             height: 450.,
         };
-        let pending = PendingTableSize {
+        let pending = PendingFormSize {
             size: PreferredWindowSize {
                 width: 740.,
                 height: 530.,
@@ -2200,7 +2533,7 @@ mod tests {
         };
         let preference = UtilitySizePreference::Preferred(committed);
         assert_eq!(
-            effective_table_size(
+            effective_form_size(
                 preference,
                 Some(pending),
                 Some(UtilitySizeRevision(7)),
@@ -2209,7 +2542,7 @@ mod tests {
             pending.size
         );
         assert_eq!(
-            effective_table_size(
+            effective_form_size(
                 preference,
                 Some(pending),
                 Some(UtilitySizeRevision(8)),
@@ -2218,7 +2551,7 @@ mod tests {
             committed
         );
         assert_eq!(
-            effective_table_size(
+            effective_form_size(
                 UtilitySizePreference::Reset,
                 Some(pending),
                 Some(UtilitySizeRevision(9)),
@@ -2231,7 +2564,7 @@ mod tests {
             height: 90.,
         };
         assert_eq!(
-            effective_table_size(
+            effective_form_size(
                 UtilitySizePreference::Preferred(undersized),
                 None,
                 None,
@@ -2245,12 +2578,12 @@ mod tests {
     fn custom_table_geometry_rejects_other_hosts_and_retired_native_receipts() {
         let owner = MountOwner::default();
         let previous = owner.attach();
-        assert!(table_geometry_mount_current(true, true, &previous));
+        assert!(form_geometry_mount_current(true, true, &previous));
         let current = owner.attach();
-        assert!(!table_geometry_mount_current(true, true, &previous));
-        assert!(!table_geometry_mount_current(false, true, &current));
-        assert!(!table_geometry_mount_current(true, false, &current));
+        assert!(!form_geometry_mount_current(true, true, &previous));
+        assert!(!form_geometry_mount_current(false, true, &current));
+        assert!(!form_geometry_mount_current(true, false, &current));
         owner.retire();
-        assert!(!table_geometry_mount_current(true, true, &current));
+        assert!(!form_geometry_mount_current(true, true, &current));
     }
 }
