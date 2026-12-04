@@ -113,6 +113,7 @@ pub enum ScopedSetting {
     ClipboardModifyHideAfterApply,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    NoteImagesAsLinks,
     PasteSequencesKeepDialogVisible,
     PasteSequencesEscapeCancelEnabled,
 }
@@ -243,6 +244,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => ("plugin_settings", Some("hide_launcher_after_apply")),
             Self::ColorPickerColor => ("plugin_settings", Some("color_picker")),
             Self::CalculatorSaveOnEnter => ("plugin_settings", Some("calculator")),
+            Self::NoteImagesAsLinks => ("note_images_as_links", None),
             Self::PasteSequencesKeepDialogVisible => ("paste_sequence", Some("keep_dialog_visible_during_playback")),
             Self::PasteSequencesEscapeCancelEnabled => ("paste_sequence", Some("escape_cancel_enabled")),
             mouse => ("plugin_settings", mouse.mouse_key()),
@@ -280,6 +282,7 @@ impl ScopedSetting {
             Self::ClipboardModifyHideAfterApply => Bool(settings.plugin_settings.get("clipboard_modify").and_then(|value| serde_json::from_value::<ClipboardModifyPluginSettings>(value.clone()).ok()).unwrap_or_default().hide_launcher_after_apply),
             Self::ColorPickerColor => Color(effective_color_picker_color(settings)),
             Self::CalculatorSaveOnEnter => Bool(settings.plugin_settings.get("calculator").and_then(|value| value.get("save_on_enter")).and_then(serde_json::Value::as_bool).unwrap_or(false)),
+            Self::NoteImagesAsLinks => Bool(settings.note_images_as_links),
             Self::PasteSequencesKeepDialogVisible => Bool(settings.paste_sequence.keep_dialog_visible_during_playback),
             Self::PasteSequencesEscapeCancelEnabled => Bool(settings.paste_sequence.escape_cancel_enabled),
             mouse => mouse.mouse_value(&effective_mouse_gesture_settings(settings).unwrap_or_default()),
@@ -311,7 +314,8 @@ impl ScopedSetting {
                 | Self::GridRespectCapability
                 | Self::PasteSequencesEscapeCancelEnabled
                 | Self::PasteSequencesKeepDialogVisible
-                | Self::CalculatorSaveOnEnter,
+                | Self::CalculatorSaveOnEnter
+                | Self::NoteImagesAsLinks,
                 Bool(_),
             ) => true,
             (Self::FollowMouse | Self::StaticLocationEnabled | Self::MouseGesturesEnabled | Self::MouseGesturesPracticeMode | Self::MouseGesturesDebugLogging | Self::MouseGesturesShowTrail | Self::MouseGesturesShowHint | Self::ClipboardModifyHideAfterApply,
@@ -1096,9 +1100,10 @@ impl Settings {
         let clipboard_group = seen.contains(&ScopedSetting::ClipboardModifyHideAfterApply);
         let color_picker_group = seen.contains(&ScopedSetting::ColorPickerColor);
         let calculator_group = seen.contains(&ScopedSetting::CalculatorSaveOnEnter);
+        let note_images_group = seen.contains(&ScopedSetting::NoteImagesAsLinks);
         let paste_field = [ScopedSetting::PasteSequencesKeepDialogVisible, ScopedSetting::PasteSequencesEscapeCancelEnabled]
             .into_iter().find(|field| seen.contains(field));
-        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || paste_field.is_some()
+        let strict_group = dedicated_mouse || clipboard_group || color_picker_group || calculator_group || note_images_group || paste_field.is_some()
             || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive);
         let strict_conflict_field = if dedicated_mouse {
@@ -1109,6 +1114,8 @@ impl Settings {
             ScopedSetting::ColorPickerColor
         } else if calculator_group {
             ScopedSetting::CalculatorSaveOnEnter
+        } else if note_images_group {
+            ScopedSetting::NoteImagesAsLinks
         } else if let Some(field) = paste_field {
             field
         } else if seen.contains(&ScopedSetting::PreserveCommand) {
@@ -1145,7 +1152,7 @@ impl Settings {
         } else { None };
         let positional_root = positional.as_ref().zip(fields.as_ref())
             .map(|(values, fields)| positional_settings_object(values, fields));
-        if (paste_field.is_some() || seen.contains(&ScopedSetting::PreserveCommand)
+        if (paste_field.is_some() || note_images_group || seen.contains(&ScopedSetting::PreserveCommand)
             || seen.contains(&ScopedSetting::RequireConfirmDestructive))
             && positional.is_none()
             && !bytes.iter().all(u8::is_ascii_whitespace)

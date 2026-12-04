@@ -38,7 +38,9 @@ pub(super) enum Target {
     ScreenshotAutoSave,
     ColorPickerColor,
     CalculatorSaveOnEnter,
+    NoteImagesAsLinks,
 }
+
 impl Target {
     fn from_id(id: &str) -> Option<Self> {
         Some(match id {
@@ -75,6 +77,7 @@ impl Target {
             "plugin.screenshot.auto_save" => Self::ScreenshotAutoSave,
             "plugin.color_picker.color" => Self::ColorPickerColor,
             "plugin.calculator.save_on_enter" => Self::CalculatorSaveOnEnter,
+            "notes.images_as_links" => Self::NoteImagesAsLinks,
             _ => return None,
         })
     }
@@ -98,6 +101,7 @@ impl Target {
             Self::ScreenshotDirectory | Self::ScreenshotSaveFile | Self::ScreenshotUseEditor | Self::ScreenshotAutoSave => Some(MainSection::Screenshot),
             Self::ColorPickerColor => Some(MainSection::ColorPicker),
             Self::CalculatorSaveOnEnter => Some(MainSection::Calculator),
+            Self::NoteImagesAsLinks => Some(MainSection::Notes),
             Self::LauncherHotkey => Some(MainSection::Hotkeys),
             Self::PasteSequences => Some(MainSection::PasteSequences),
             Self::OmniCategories => Some(MainSection::Omni),
@@ -540,7 +544,7 @@ impl NavigationDelivery {
                 MainSection::LauncherWindow | MainSection::SearchResults => root.settings_search.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
-                MainSection::ActionsFeedback | MainSection::PasteSequences => root.settings_actions.as_ref().is_some_and(|view| {
+                MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes => root.settings_actions.as_ref().is_some_and(|view| {
                     view.update(cx, |view, cx| view.focus_control(self.target, window, cx))
                 }),
                 MainSection::Omni => root.settings_omni.as_ref().is_some_and(|view| {
@@ -592,7 +596,7 @@ fn target_available(root: &RootWindow, target: Target, cx: &App) -> bool {
         None => root.settings_dashboard_action_available(cx),
         Some(MainSection::Hotkeys) => root.settings_hotkey.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::LauncherWindow | MainSection::SearchResults) => root.settings_search.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
-        Some(MainSection::ActionsFeedback | MainSection::PasteSequences) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
+        Some(MainSection::ActionsFeedback | MainSection::PasteSequences | MainSection::Notes) => root.settings_actions.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::Omni) => root.settings_omni.as_ref().is_some_and(|view| view.read(cx).can_focus()),
         Some(MainSection::Screenshot) => root.settings_screenshot.as_ref().is_some_and(|view| view.read(cx).can_focus(target)),
         Some(MainSection::ColorPicker) => root.settings_color_picker.as_ref().is_some_and(|view| view.read(cx).can_focus()),
@@ -702,6 +706,17 @@ impl Render for SettingsNavigation {
 #[cfg(test)]
 mod tests {
     use super::{DeliverySerial, MainSection, Target, current_provider, navigation_receipt_current};
+
+    #[test]
+    fn notes_image_preference_routes_to_notes_settings() {
+        let catalog = multi_launcher::settings_editor::catalog::SettingsCatalog::default();
+        let entry = catalog.search("display images as links").into_iter()
+            .find(|entry| entry.id.as_str() == "notes.images_as_links")
+            .expect("the stock Notes Settings search entry is registered");
+        let target = Target::from_id(entry.id.as_str());
+        assert_eq!(target, Some(Target::NoteImagesAsLinks));
+        assert_eq!(target.and_then(Target::main_section), Some(MainSection::Notes));
+    }
     use multi_launcher::plugin::Plugin;
     use multi_launcher::settings_editor::catalog::ids;
     use std::collections::{HashMap, HashSet};

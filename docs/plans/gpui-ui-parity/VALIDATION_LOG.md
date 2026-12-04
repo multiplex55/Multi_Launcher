@@ -1896,3 +1896,7 @@ The locked fast-dev Nextest run `0ebcdebe-ebeb-4a7e-9580-48195a4b285b` passed al
 ### Note Editor images-as-links preference
 
 The locked fast-dev Nextest run `3fd989dc-3fe1-4ad5-8683-b2f9e63598cb` passed all five selected image tests. The projection regression covers the default rendered Markdown path, literal alt text, asset-path fallback, exact original byte spans for two distinct assets, and Markdown code left intact. The GPUI startup reads the existing preference and rich preview routes linked inline images through the same checked per-path viewer. Native on/off and activation replay, live GPUI Settings editing, nested image link cases and viewer presentation remain open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Notes Settings images-as-links control
+
+The locked fast-dev Nextest run `a61ce6f3-e4e1-4a31-9350-663b8618c632` passed the three selected tests for the checked sparse write, stock Settings Search routing, and linked-image projection. The existing Actions and common Settings filter passed 16 tests. The Notes section uses the shared Settings save owner with a separate save scope. An exact acknowledgement updates open editors and the startup value for new editors, while the retained note inputs keep their drafts and history. Native Settings checkbox, save and discard, and live refresh in attached and popped-out editors remain pending under the [windowing contract](DAILY_DRIVER_WINDOWING.md).

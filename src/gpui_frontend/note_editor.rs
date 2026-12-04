@@ -671,6 +671,26 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn set_images_as_links(&self, enabled: bool, cx: &mut App) {
+        for editor in self.editors.values() {
+            editor.update(cx, |view, cx| {
+                if view.images_as_links == enabled { return; }
+                view.images_as_links = enabled;
+                view.markdown_menu = None;
+                view.link_revision.fetch_add(1, Ordering::AcqRel);
+                let projected = image_upload::project_note_preview(
+                    view.body.read(cx).value().as_str(), &view.note.slug, enabled,
+                );
+                view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
+                view.preview_projection = projected.into();
+                view.preview_ready = preview_projection_current(
+                    view.preview.read(cx).rendered_text().source(), &view.preview_projection,
+                );
+                cx.notify();
+            });
+        }
+    }
+
     fn editor(&self, identity: &Identity) -> Option<Entity<NoteEditor>> {
         self.editors.get(identity).cloned()
     }

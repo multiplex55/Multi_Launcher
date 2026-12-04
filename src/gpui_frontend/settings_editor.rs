@@ -219,10 +219,11 @@ pub(super) enum MainSection {
     Screenshot,
     ColorPicker,
     Calculator,
+    Notes,
 }
 
 impl MainSection {
-    pub(super) const ORDER: [Self; 9] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker, Self::Calculator];
+    pub(super) const ORDER: [Self; 10] = [Self::Hotkeys, Self::PasteSequences, Self::LauncherWindow, Self::SearchResults, Self::ActionsFeedback, Self::Omni, Self::Screenshot, Self::ColorPicker, Self::Calculator, Self::Notes];
 
     fn index(self) -> usize {
         self as usize
@@ -239,6 +240,7 @@ impl MainSection {
             Self::Screenshot => "Screenshot",
             Self::ColorPicker => "Color Picker",
             Self::Calculator => "Calculator",
+            Self::Notes => "Notes",
         }
     }
 
@@ -250,7 +252,7 @@ impl MainSection {
             Self::LauncherWindow => Stock::LauncherWindow,
             Self::SearchResults => Stock::SearchResults,
             Self::ActionsFeedback => Stock::ActionsFeedback,
-            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator => Stock::Plugins,
+            Self::Omni | Self::Screenshot | Self::ColorPicker | Self::Calculator | Self::Notes => Stock::Plugins,
         }.default_open()
     }
 
@@ -435,6 +437,7 @@ impl RootWindow {
             MainSection::Screenshot => self.settings_screenshot.is_some(),
             MainSection::ColorPicker => self.settings_color_picker.is_some(),
             MainSection::Calculator => self.settings_calculator.is_some(),
+            MainSection::Notes => self.settings_actions.is_some(),
         }
     }
 
@@ -836,6 +839,7 @@ impl RenderOnce for SettingsEditorPanel {
         let playback_save = self.disclosure.expanded[MainSection::PasteSequences.index()]
             .then(|| self.actions.clone()).flatten()
             .map(|owner| settings_actions::PastePlaybackSave { owner });
+        let notes = self.actions.as_ref().map(|owner| settings_actions::NotesSettings { owner: owner.clone() }.into_any_element());
         let bodies = [
             self.hotkey.map(IntoElement::into_any_element),
             self.actions.as_ref().map(|owner| settings_actions::PastePlaybackSettings { owner: owner.clone() }.into_any_element()),
@@ -846,6 +850,7 @@ impl RenderOnce for SettingsEditorPanel {
             self.screenshot.map(IntoElement::into_any_element),
             self.color_picker.map(IntoElement::into_any_element),
             self.calculator.map(IntoElement::into_any_element),
+            notes,
         ];
         let sections = MainSection::ORDER.into_iter().zip(bodies).filter_map(|(section, body)| {
             let body = body?;

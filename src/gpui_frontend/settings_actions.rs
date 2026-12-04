@@ -14,8 +14,12 @@ fn normalize_playback_chords(chords: [Option<String>; 2]) -> [Option<String>; 2]
 
 pub(super) const WAIT: &str = "Wait for Actions and Feedback settings to finish.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveSection { Actions, Playback, Notes }
+
 #[derive(Clone, Debug, PartialEq)]
 struct Values {
+    note_images_as_links: bool,
     preserve: bool,
     clear: bool,
     hide: bool,
@@ -40,6 +44,7 @@ impl Values {
     }
     fn from_settings(settings: &Settings) -> Self {
         Self {
+            note_images_as_links: settings.note_images_as_links,
             preserve: settings.preserve_command,
             clear: settings.clear_query_after_run,
             hide: settings.hide_after_run,
@@ -57,6 +62,7 @@ impl Values {
     }
     fn changes(&self, desired: &Self) -> Vec<Change> {
         [
+            (Field::NoteImagesAsLinks, Value::Bool(self.note_images_as_links), Value::Bool(desired.note_images_as_links)),
             (Field::PreserveCommand, Value::Bool(self.preserve), Value::Bool(desired.preserve)),
             (Field::PasteSequencesKeepDialogVisible, Value::Bool(self.paste_keep_visible), Value::Bool(desired.paste_keep_visible)),
             (Field::PasteSequencesEscapeCancelEnabled, Value::Bool(self.paste_escape), Value::Bool(desired.paste_escape)),
@@ -179,6 +185,7 @@ impl ActionsSettings {
             }
         });
         let checkbox_focus = [
+            Field::NoteImagesAsLinks,
             Field::PreserveCommand,
             Field::ClearQueryAfterRun,
             Field::HideAfterRun,
@@ -267,7 +274,7 @@ impl ActionsSettings {
             return false;
         };
         match target {
-            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences => true,
+            PreserveCommand | ClearQuery | HideWindow | RequireConfirmDestructive | ClipboardHideAfterApply | Toasts | Inline | ErrorToasts | PasteSequences | NoteImagesAsLinks => true,
             Duration => draft.toasts,
             _ => false,
         }
@@ -304,13 +311,14 @@ impl ActionsSettings {
             ),
             ErrorToasts => (7, self.checkbox_focus.get(&Field::ShowErrorToasts).cloned()),
             PasteSequences => (0, self.checkbox_focus.get(&Field::PasteSequencesEscapeCancelEnabled).cloned()),
+            NoteImagesAsLinks => (0, self.checkbox_focus.get(&Field::NoteImagesAsLinks).cloned()),
             Duration => (9, Some(self.duration.focus_handle(cx))),
             _ => return false,
         };
         let Some(focus) = focus else {
             return false;
         };
-        if target != PasteSequences {
+        if !matches!(target, PasteSequences | NoteImagesAsLinks) {
             self.scroll.scroll_to_top_of_item(index);
         }
         focus.focus(window, cx);
@@ -663,7 +671,7 @@ impl ActionsSettings {
         }).detach();
         cx.notify();
     }
-    fn save(&mut self, paste_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, section: SaveSection, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || !self.mount.is_current() {
             return;
         }
@@ -673,6 +681,7 @@ impl ActionsSettings {
         else {
             return;
         };
+        let paste_only = section == SaveSection::Playback;
         if paste_only {
             let chords = normalize_playback_chords(desired.playback_chords());
             if chords != desired.playback_chords() {
@@ -681,7 +690,7 @@ impl ActionsSettings {
                 self.playback_chord_controls = None;
             }
         }
-        if !paste_only {
+        if section == SaveSection::Actions {
             let text = self.duration.read(cx).value().to_string();
             desired.duration = match resolve_duration(&text, baseline.duration, desired.toasts) {
                 Ok(duration) => duration,
@@ -693,11 +702,15 @@ impl ActionsSettings {
             };
         }
         let changes: Vec<_> = baseline.changes(&desired).into_iter()
-            .filter(|change| is_playback_field(change.field) == paste_only)
+            .filter(|change| match section {
+                SaveSection::Actions => !is_playback_field(change.field) && change.field != Field::NoteImagesAsLinks,
+                SaveSection::Playback => is_playback_field(change.field),
+                SaveSection::Notes => change.field == Field::NoteImagesAsLinks,
+            })
             .collect();
         let chord_change = paste_only && baseline.playback_chords() != desired.playback_chords();
         if changes.is_empty() && !chord_change {
-            if !paste_only {
+            if section == SaveSection::Actions {
                 self.duration.update(cx, |input, cx| {
                     input.set_value(baseline.duration.to_string(), window, cx)
                 });
@@ -783,7 +796,7 @@ impl ActionsSettings {
         self.duration
             .update(cx, |input, cx| input.set_readonly(true, cx));
         let mount = self.mount.clone();
-        let section = cx.entity_id();
+        let section_id = cx.entity_id();
         let root_owner = self.root.clone();
         cx.spawn(async move |weak, cx| {
             let _permit = permit;
@@ -833,9 +846,15 @@ impl ActionsSettings {
                                 (false, true) => "Playback preferences saved. Shortcut changes remain unsaved. Finish playback or resolve the shortcut settings before trying again.",
                                 (false, false) => "Playback Settings saved.",
                             }.into());
+                        } else if section == SaveSection::Notes {
+                            if let Some(baseline) = &mut view.baseline {
+                                baseline.note_images_as_links = desired.note_images_as_links;
+                            }
+                            view.status = Some("Notes Settings saved.".into());
                         } else {
                             desired.paste_keep_visible = baseline.paste_keep_visible;
                             desired.paste_escape = baseline.paste_escape;
+                            desired.note_images_as_links = baseline.note_images_as_links;
                             desired.set_playback_chords(baseline.playback_chords());
                             view.baseline = Some(desired.clone());
                             if let Some(draft) = &mut view.draft {
@@ -857,7 +876,11 @@ impl ActionsSettings {
                         view.status = Some(format!("Settings were written but could not be verified: {error}. Close and reopen Settings to read the file; relaunch to reconcile live behavior."));
                     }
                     Err(error) => {
-                        let section = if paste_only { "Playback Settings" } else { "Actions and Feedback" };
+                        let section = match section {
+                            SaveSection::Actions => "Actions and Feedback",
+                            SaveSection::Playback => "Playback Settings",
+                            SaveSection::Notes => "Notes Settings",
+                        };
                         view.status = Some(format!("Could not save {section}: {error}"))
                     }
                 }
@@ -868,11 +891,11 @@ impl ActionsSettings {
                 let _ = root_owner.update(cx, |root, cx| {
                     if root.settings_operation_session_current(
                         &receipt,
-                        section,
+                        section_id,
                         &mount,
                         attempt,
                     ) && root.settings_actions.as_ref().is_some_and(|current| {
-                        current.entity_id() == section
+                        current.entity_id() == section_id
                             && current.read(cx).attempt_is_current(attempt)
                     })
                     {
@@ -881,6 +904,10 @@ impl ActionsSettings {
                         }
                         if let Some(enabled) = acknowledged_escape_preference(&changes, &ack) {
                             root.apply_paste_escape_preference(enabled, cx);
+                        }
+                        if let Some((_, Value::Bool(enabled))) = ack.values.iter().find(|(field, _)| *field == Field::NoteImagesAsLinks) {
+                            root.search_catalog.note_images_as_links = *enabled;
+                            root.note_editors.set_images_as_links(*enabled, cx);
                         }
                         apply_if_acknowledged(
                             &mut root.external_launch_preferences,
@@ -1195,7 +1222,7 @@ impl Render for ActionsSettings {
                         "Save Actions and Feedback"
                     })
                     .disabled(busy)
-                    .on_click(cx.listener(|view, _, window, cx| view.save(false, window, cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Actions, window, cx))),
             );
                     let (loading, status) = self.root.upgrade().map(|root| {
                         let root = root.read(cx);
@@ -1236,7 +1263,7 @@ impl ActionsSettings {
         let subscriptions = inputs.iter().enumerate().map(|(index, input)| {
             let mount = self.mount.clone();
             cx.subscribe_in(input, window, move |view, input, event: &InputEvent, window, cx| {
-                if !matches!(event, InputEvent::Change) || !view.paste_control_current(&mount, window, cx)
+                if !matches!(event, InputEvent::Change) || !view.control_current(&mount, window, cx)
                     || view.playback_chord_controls.as_ref().is_none_or(|(current, controls, _)| {
                         *current != host || controls[index].entity_id() != input.entity_id()
                     })
@@ -1270,7 +1297,7 @@ fn playback_shortcut_control(
             .disabled(busy).accessibility_label(label)
             .on_change(move |state, _, window, app| {
                 let _ = owner.update(app, |view, cx| {
-                    if !view.paste_control_current(&mount, window, cx) { return; }
+                    if !view.control_current(&mount, window, cx) { return; }
                     let Some(draft) = &mut view.draft else { return; };
                     let mut chords = draft.playback_chords();
                     chords[index] = (state == CheckboxState::Checked).then(|| field.read(cx).value().to_string());
@@ -1295,7 +1322,7 @@ fn playback_binding_status(configured: Option<&str>, binding: (Option<Hotkey>, b
     if observer_live { "Active" } else { "Validated at startup, listener unavailable in GPUI" }
 }
 
-fn playback_checkbox(
+fn section_checkbox(
     view: &ActionsSettings, field: Field, id: &'static str, label: &'static str,
     checked: bool, cx: &mut Context<ActionsSettings>,
 ) -> impl IntoElement {
@@ -1310,13 +1337,14 @@ fn playback_checkbox(
         .accessibility_label(label)
         .on_change(move |state, _, window, app| {
             let _ = owner.update(app, |view, cx| {
-                if view.paste_control_current(&mount, window, cx)
+                if view.control_current(&mount, window, cx)
                     && let Some(draft) = &mut view.draft
                 {
                     let value = state == CheckboxState::Checked;
                     match field {
                         Field::PasteSequencesEscapeCancelEnabled => draft.paste_escape = value,
                         Field::PasteSequencesKeepDialogVisible => draft.paste_keep_visible = value,
+                        Field::NoteImagesAsLinks => draft.note_images_as_links = value,
                         _ => return,
                     }
                     view.status = None;
@@ -1378,9 +1406,9 @@ impl RenderOnce for PastePlaybackSettings {
                 .child(Label::new(format!("Saved sequence Start shortcuts · {saved_start}")))
                 .child(playback_shortcut_control(view, 0, "settings-paste-enable-next", "Enable Next shortcut", draft.paste_next_chord.is_some(), next_input, cx))
                 .child(playback_shortcut_control(view, 1, "settings-paste-enable-cancel", "Enable Cancel shortcut", draft.paste_cancel_chord.is_some(), cancel_input, cx))
-                .child(playback_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
+                .child(section_checkbox(view, Field::PasteSequencesEscapeCancelEnabled,
                     "settings-paste-escape", "Escape cancels active playback", draft.paste_escape, cx))
-                .child(playback_checkbox(view, Field::PasteSequencesKeepDialogVisible,
+                .child(section_checkbox(view, Field::PasteSequencesKeepDialogVisible,
                     "settings-paste-keep-visible", "Keep dialog visible during playback", draft.paste_keep_visible, cx))
                 .child(Label::new("Leave this editor open when starting playback into another application."));
             panel.children(view.status.clone().map(|message| Label::new(message).id("settings-paste-status")))
@@ -1390,7 +1418,7 @@ impl RenderOnce for PastePlaybackSettings {
                     .child(Button::new("settings-paste-cancel").label("Cancel changes")
                         .disabled(busy || !dirty)
                         .on_click(cx.listener(|view, _, window, cx| {
-                            if view.paste_control_current(&view.mount, window, cx)
+                            if view.control_current(&view.mount, window, cx)
                                 && let (Some(draft), Some(baseline)) = (&mut view.draft, &view.baseline)
                             {
                                 draft.paste_keep_visible = baseline.paste_keep_visible;
@@ -1401,6 +1429,31 @@ impl RenderOnce for PastePlaybackSettings {
                                 cx.notify();
                             }
                         }))))
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct NotesSettings {
+    pub owner: Entity<ActionsSettings>,
+}
+
+impl RenderOnce for NotesSettings {
+    fn render(self, _: &mut Window, app: &mut App) -> impl IntoElement {
+        self.owner.update(app, |view, cx| {
+            let Some(draft) = view.draft.as_ref() else {
+                return div().p_2().child(view.status.clone().unwrap_or_else(|| "Reading Notes Settings…".into()));
+            };
+            let enabled = draft.note_images_as_links;
+            let dirty = view.baseline.as_ref().is_some_and(|base| base.note_images_as_links != enabled);
+            div().p_2().flex().flex_col().gap_2()
+                .child(div().child("Legacy note options"))
+                .child(section_checkbox(view, Field::NoteImagesAsLinks, "notes-images-as-links",
+                    "Display images as links", enabled, cx))
+                .child(Button::new("settings-notes-save").label("Save Notes Settings").small()
+                    .disabled(view.busy() || !dirty)
+                    .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Notes, window, cx))))
+                .children(view.status.clone().map(|message| div().child(message)))
         })
     }
 }
@@ -1422,13 +1475,13 @@ impl RenderOnce for PastePlaybackSave {
                 }) { "Saving…" } else { "Save Playback Settings" })
                 .small()
                 .disabled(view.busy() || !dirty)
-                .on_click(cx.listener(|view, _, window, cx| view.save(true, window, cx)))
+                .on_click(cx.listener(|view, _, window, cx| view.save(SaveSection::Playback, window, cx)))
         })
     }
 }
 
 impl ActionsSettings {
-    fn paste_control_current(&self, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn control_current(&self, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy() || !self.mount.matches(mount) || window.has_active_dialog(cx) || !window.is_window_active() {
             return false;
         }
@@ -1667,5 +1720,29 @@ mod tests {
     fn playback_shortcut_blank_enabled_text_disables_binding_like_stock() {
         assert_eq!(super::normalize_playback_chords([Some(" \t ".into()), Some(" F14 ".into())]), [None, Some("F14".into())]);
         assert_eq!(super::normalize_playback_chords([None, Some(String::new())]), [None, None]);
+    }
+}
+
+#[cfg(test)]
+mod notes_preference_tests {
+    use super::{Change, Field, Settings, Value};
+
+    #[test]
+    fn note_images_as_links_write_preserves_other_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, br#"{"note_confirm_discard_unsaved_changes":false,"opaque":{"keep":7}}"#).unwrap();
+        let field = Field::NoteImagesAsLinks;
+        let baseline = field.value(&Settings::read_current(&path).unwrap());
+        assert_eq!(baseline, Value::Bool(false));
+        let ack = Settings::save_scoped_preferences_checked(&path, &[Change {
+            field, baseline, desired: Value::Bool(true),
+        }]).unwrap();
+        assert_eq!(ack.values, vec![(field, Value::Bool(true))]);
+        let bytes = std::fs::read(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["note_images_as_links"], true);
+        assert_eq!(saved["note_confirm_discard_unsaved_changes"], false);
+        assert_eq!(saved["opaque"]["keep"], 7);
     }
 }
