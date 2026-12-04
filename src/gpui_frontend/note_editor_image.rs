@@ -3,6 +3,7 @@ use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
 use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
+use pulldown_cmark::{Event, Parser, Tag};
 use std::{
     cell::RefCell,
     fs::File,
@@ -13,6 +14,49 @@ use std::{
 
 const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
+const IMAGE_LINK_PREFIX: &str = "note-image://open/";
+
+fn image_markup(source: &str, range: Range<usize>) -> Option<(&str, &str)> {
+    source.get(range)?.strip_prefix("![")?.strip_suffix(')')?.split_once("](")
+}
+
+pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bool) -> String {
+    let source = preview_source(source);
+    if !images_as_links {
+        return project_wiki_links(source, slug);
+    }
+    let mut projected = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (event, span) in Parser::new(source).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Image { .. })) || span.start < cursor {
+            continue;
+        }
+        let Some((alt, target)) = image_markup(source, span.clone()) else { continue };
+        let (path, _) = split_note_image_target(target);
+        if path.is_empty() {
+            continue;
+        }
+        projected.push_str(&source[cursor..span.start]);
+        projected.push('[');
+        for ch in if alt.is_empty() { path } else { alt }.chars() {
+            if ch.is_ascii_punctuation() {
+                projected.push('\\');
+            }
+            projected.push(ch);
+        }
+        use std::fmt::Write as _;
+        let _ = write!(projected, "]({IMAGE_LINK_PREFIX}{}/{})", span.start, span.end);
+        cursor = span.end;
+    }
+    projected.push_str(&source[cursor..]);
+    project_wiki_links(&projected, slug)
+}
+
+pub(super) fn image_preview_link_range(destination: &str) -> Option<Range<usize>> {
+    let (start, end) = destination.strip_prefix(IMAGE_LINK_PREFIX)?.split_once('/')?;
+    let (start, end) = (start.parse().ok()?, end.parse().ok()?);
+    (start < end).then_some(start..end)
+}
 
 fn wheel_image_width(rendered: Pixels, delta: Pixels) -> Option<f32> {
     let rendered = f32::from(rendered);
@@ -39,8 +83,11 @@ struct ImageSizeTarget {
 impl ImageSizeTarget {
     fn at_projection(source: SharedString, slug: &str, projected: Range<usize>) -> Option<Self> {
         let range = unchanged_wiki_projection_range(preview_source(&source), slug, projected)?;
-        let image = source.get(range.clone())?.strip_prefix("![")?.strip_suffix(')')?;
-        let (alt, target) = image.split_once("](")?;
+        Self::at_source(source, range)
+    }
+
+    fn at_source(source: SharedString, range: Range<usize>) -> Option<Self> {
+        let (alt, target) = image_markup(&source, range.clone())?;
         let (path, width) = split_note_image_target(target);
         if path.is_empty() {
             return None;
@@ -80,7 +127,10 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageSizeTarget, preview_image_source, preview_image_width, wheel_image_width};
+    use super::{
+        ImageSizeTarget, image_preview_link_range, preview_image_source, preview_image_width,
+        project_note_preview, wheel_image_width,
+    };
     use gpui_kit::{ImageSource, Resource, px};
     use multi_launcher::notes_markdown::links::project_wiki_links;
     use std::path::Path;
@@ -134,6 +184,27 @@ mod tests {
         assert_eq!(wheel_image_width(px(4080.0), px(40.0)), Some(4096.0));
         assert_eq!(wheel_image_width(px(180.0), px(0.0)), None);
         assert_eq!(wheel_image_width(px(0.0), px(40.0)), None);
+    }
+
+    #[test]
+    fn images_as_links_preserves_exact_attachment_targets_and_code() {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let source = "é [[Alpha]] ![Cat *one*](assets/cat.png|320)\r\n\r\n![](assets/dog.png|40)\r\n\r\n`![Code](assets/skip.png)`";
+        let projected = project_note_preview(source, "current", true);
+        let links = Parser::new(&projected)
+            .filter_map(|event| match event {
+                Event::Start(Tag::Link { dest_url, .. }) => image_preview_link_range(dest_url.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(links.len(), 2);
+        assert_eq!(&source[links[0].clone()], "![Cat *one*](assets/cat.png|320)");
+        assert_eq!(&source[links[1].clone()], "![](assets/dog.png|40)");
+        assert!(projected.contains("Cat \\*one\\*"));
+        assert!(projected.contains("assets\\/dog\\.png"));
+        assert!(projected.contains("`![Code](assets/skip.png)`"));
+        let unchanged = project_note_preview(source, "current", false);
+        assert!(unchanged.contains("![Cat *one*](assets/cat.png|320)"));
     }
 }
 
@@ -239,6 +310,29 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(target) = self.preview_image_target(span, window, cx) else { return false };
+        self.open_image_target(target, cx)
+    }
+
+    pub(super) fn open_preview_image_link(
+        &mut self,
+        span: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.preview_image_menu_available() || !self.current(window, cx) {
+            return false;
+        }
+        let source = self.body.read(cx).value();
+        if span.end > preview_source(&source).len()
+            || project_note_preview(&source, &self.note.slug, true) != self.preview_projection.as_ref()
+        {
+            return false;
+        }
+        let Some(target) = ImageSizeTarget::at_source(source, span) else { return false };
+        self.open_image_target(target, cx)
+    }
+
+    fn open_image_target(&mut self, target: ImageSizeTarget, cx: &mut Context<Self>) -> bool {
         let source = preview_image_source(&target.path, &note::notes_dir().join("assets"));
         let gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(path)) = source else {
             return false;
@@ -263,7 +357,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ImageSizeTarget> {
-        if !self.preview_image_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx)
+        if self.images_as_links || !self.preview_image_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx)
             || !preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection)
         {
             return None;

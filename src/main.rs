@@ -4776,6 +4776,7 @@ fn main() -> anyhow::Result<()> {
             color_picker_settings: settings.plugin_settings.get("color_picker").cloned(),
             omni_settings: settings.plugin_settings.get("omni_search").cloned(),
             note_settings: settings.note.clone(),
+            note_images_as_links: settings.note_images_as_links,
             note_panel_default_size: settings.note_panel_default_size,
             note_provider_settings: settings.plugin_settings.get("notes").cloned(),
             note_save_on_close: settings.note_save_on_close,

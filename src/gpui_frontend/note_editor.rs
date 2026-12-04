@@ -649,6 +649,7 @@ pub(super) struct NoteEditor {
     mode: NoteViewMode,
     presentation_epoch: u64,
     settings: NoteSettings,
+    images_as_links: bool,
     native_initial_size: (f32, f32),
     save_on_close: bool,
     confirm_discard: bool,
@@ -1565,6 +1566,7 @@ impl NoteEditor {
     fn new(
         destination: Destination,
         settings: NoteSettings,
+        images_as_links: bool,
         save_on_close: bool,
         confirm_discard: bool,
         root: WeakEntity<RootWindow>,
@@ -1586,7 +1588,7 @@ impl NoteEditor {
         body.update(cx, |body, cx| {
             body.set_value(note.content.clone(), window, cx)
         });
-        let initial_preview = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(&note.content), &note.slug);
+        let initial_preview = image_upload::project_note_preview(&note.content, &note.slug, images_as_links);
         let preview = cx.new(|cx| TextViewState::markdown(&initial_preview, cx));
         let preview_projection: Arc<str> = initial_preview.into();
         let preview_ready = preview_projection_current(preview.read(cx).rendered_text().source(), &preview_projection);
@@ -1645,6 +1647,7 @@ impl NoteEditor {
             image_upload_in_progress: false,
             presentation_epoch: 1,
             settings,
+            images_as_links,
             native_initial_size,
             save_on_close,
             confirm_discard,
@@ -1668,7 +1671,7 @@ impl NoteEditor {
                 view.link_revision.fetch_add(1, Ordering::AcqRel);
                 let content = view.body.read(cx).value().to_string();
                 let slug = view.note.slug.clone();
-                let projected = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(&content), &slug);
+                let projected = image_upload::project_note_preview(&content, &slug, view.images_as_links);
                 view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
                 view.preview_projection = projected.into();
                 view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
@@ -2104,6 +2107,10 @@ impl NoteEditor {
             || !preview_receipt_current(revision, self.link_revision.load(Ordering::Acquire), presentation, self.presentation_epoch, source_slug, source_path, &self.note) { return; }
         if !preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection)
             || self.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some()) { return; }
+        if self.images_as_links && let Some(span) = image_upload::image_preview_link_range(href) {
+            self.open_preview_image_link(span, window, cx);
+            return;
+        }
         let Ok(url) = url::Url::parse(href) else { return; };
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };
         if slug == self.note.slug { return; }
@@ -2581,7 +2588,7 @@ impl NoteEditor {
                             view.identity = new_identity;
                         }
                         view.link_revision.fetch_add(1, Ordering::AcqRel);
-                        let projected = multi_launcher::notes_markdown::links::project_wiki_links(preview_source(view.body.read(cx).value().as_str()), &view.note.slug);
+                        let projected = image_upload::project_note_preview(view.body.read(cx).value().as_str(), &view.note.slug, view.images_as_links);
                         view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
                         view.preview_projection = projected.into();
                         view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
@@ -4745,6 +4752,7 @@ impl RootWindow {
         }
         let owner = cx.entity().downgrade();
         let settings = self.search_catalog.note_settings.clone();
+        let images_as_links = self.search_catalog.note_images_as_links;
         let save = self.search_catalog.note_save_on_close;
         let confirm = self.search_catalog.note_confirm_discard;
         let visibility = self.root_visibility.clone();
@@ -4754,6 +4762,7 @@ impl RootWindow {
         let view = cx.new(|cx| NoteEditor::new(
             destination,
             settings,
+            images_as_links,
             save,
             confirm,
             owner,
