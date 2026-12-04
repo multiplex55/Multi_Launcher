@@ -50,6 +50,7 @@ pub(super) enum FloatingWindowKey {
     FolderSize,
     FileLock,
     Diff,
+    UnusedNoteAssets,
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,

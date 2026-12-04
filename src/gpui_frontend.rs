@@ -2772,6 +2772,7 @@ struct RootWindow {
     folder_size_view: Option<Entity<folder_size::FolderSizeView>>,
     file_lock_view: Option<Entity<file_lock::FileLockView>>,
     diff_view: Option<Entity<diff_view::DiffView>>,
+    unused_note_assets: Option<Entity<unused_note_assets::UnusedAssets>>,
     diff_sequence: u64,
     diff_running: Rc<std::cell::Cell<bool>>,
     duplicate_finder_view: Option<Entity<duplicate_finder::DuplicateFinderView>>,
@@ -5998,6 +5999,7 @@ impl RootWindow {
                 file_search_preview::FLOATING_KEY => self
                     .attached_file_preview(cx).is_some_and(|(_, current)| current == mount),
                 diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).mount == mount),
+                unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                     .gesture_settings.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 floating_workspace::FloatingWindowKey::TimerFinished => self
@@ -6376,6 +6378,7 @@ impl RootWindow {
                     }
                 }
                 diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+                unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
                 floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                     if let Some(view) = &self.gesture_settings {
                         view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6418,6 +6421,7 @@ impl RootWindow {
                 | floating_workspace::FloatingWindowKey::Timer
                 | floating_workspace::FloatingWindowKey::MouseGestures
                 | diff_view::KEY
+                | unused_note_assets::KEY
                 | floating_workspace::FloatingWindowKey::MouseGestureSettings
                 | floating_workspace::FloatingWindowKey::DashboardEditor
                 | favorites::KEY
@@ -6616,6 +6620,7 @@ impl RootWindow {
                 }
             }
             diff_view::KEY => { if let Some(view) = &self.diff_view { view.update(cx, |view, cx| view.focus(window, cx)); } }
+            unused_note_assets::KEY => { if let Some(view) = &self.unused_note_assets { view.update(cx, |view, cx| view.focus(window, cx)); } }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_host(window, cx));
@@ -6922,6 +6927,11 @@ impl RootWindow {
                     });
                 }
             }
+            unused_note_assets::KEY => {
+                if let Some(view) = &self.unused_note_assets {
+                    view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
+                }
+            }
             floating_workspace::FloatingWindowKey::MouseGestureSettings => {
                 if let Some(view) = &self.gesture_settings {
                     view.update(cx, |view, cx| view.focus_pointer(payload.capture.kind, window, cx));
@@ -7186,6 +7196,11 @@ impl RootWindow {
                 diff_view::MAX_SIZE,
                 self.floating_workspace.preferred_size(key, diff_view::DEFAULT_SIZE),
             )),
+            unused_note_assets::KEY => Some((
+                unused_note_assets::MIN_SIZE,
+                unused_note_assets::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, unused_note_assets::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => Some((
                 gesture_settings::FLOATING_MIN_SIZE,
                 gesture_settings::FLOATING_MAX_SIZE,
@@ -7311,6 +7326,7 @@ impl RootWindow {
             file_search_preview::FLOATING_KEY => self
                 .attached_file_preview(cx).is_some_and(|(view, _)| view.read(cx).resize_focused(window)),
             diff_view::KEY => self.diff_view.as_ref().is_some_and(|view| view.read(cx).resize_focus.is_focused(window)),
+            unused_note_assets::KEY => self.unused_note_assets.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::MouseGestureSettings => self
                 .gesture_settings.as_ref().is_some_and(|view| view.read(cx).resize_focused(window)),
             floating_workspace::FloatingWindowKey::ScreenshotEditor(id) => self
@@ -7484,6 +7500,7 @@ impl RootWindow {
             | floating_workspace::FloatingWindowKey::Timer
             | floating_workspace::FloatingWindowKey::MouseGestures
             | diff_view::KEY
+            | unused_note_assets::KEY
             | floating_workspace::FloatingWindowKey::MouseGestureSettings
             | floating_workspace::FloatingWindowKey::DashboardEditor
             | favorites::KEY
@@ -7673,6 +7690,11 @@ impl RootWindow {
             }
             Some(diff_view::KEY) => {
                 if let Some(view) = &self.diff_view {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
+            Some(unused_note_assets::KEY) => {
+                if let Some(view) = &self.unused_note_assets {
                     view.update(cx, |view, cx| view.focus(window, cx));
                 }
             }
@@ -11861,12 +11883,7 @@ impl RootWindow {
             } else if unused_note_assets::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 && let Some(native) = self.native_window
             {
-                unused_note_assets::open(
-                    unused_note_assets::Host::new(native, window, self.root_visibility.clone(), self.restart_admission.clone(), None, false),
-                    Some(self.query.focus_handle(cx)),
-                    window,
-                    cx,
-                );
+                self.open_attached_unused_note_assets(native, self.query.focus_handle(cx), None, window, cx);
             }
             return;
         }
@@ -15755,6 +15772,7 @@ impl Render for RootWindow {
         let floating_favorites_frame = favorites::render_current_frame(self, cx, metrics, palette);
         let floating_file_preview_frame = file_search_preview::render_current_frame(self, cx, metrics, palette);
         let mut floating_diff_frame = diff_view::render_frame(self, cx, metrics, palette);
+        let mut floating_unused_assets_frame = unused_note_assets::render_frame(self, cx, metrics, palette);
         let floating_gesture_settings_frame =
             gesture_settings::render_current_frame(self, cx, metrics, palette);
         let toast_log_viewer_panel = self.toast_log_viewer.open.then(|| ToastLogViewerPanel {
@@ -16200,6 +16218,7 @@ impl Render for RootWindow {
             || floating_timer.is_some()
             || floating_gesture_editor_frame.is_some()
             || floating_diff_frame.is_some()
+            || floating_unused_assets_frame.is_some()
             || floating_gesture_settings_frame.is_some()
             || floating_dashboard_editor_frame.is_some()
             || floating_favorites_frame.is_some()
@@ -16429,6 +16448,8 @@ impl Render for RootWindow {
             } else if key == mkmacro::EDITOR_KEY && let Some(frame) = floating_mkmacro_action.take() {
                 workspace = workspace.child(frame);
             } else if key == diff_view::KEY && let Some(frame) = floating_diff_frame.take() {
+                workspace = workspace.child(frame);
+            } else if key == unused_note_assets::KEY && let Some(frame) = floating_unused_assets_frame.take() {
                 workspace = workspace.child(frame);
             } else if key == gesture_settings::FLOATING_KEY
                 && let Some(frame) = floating_gesture_settings_frame.take()
@@ -19192,6 +19213,7 @@ pub(crate) fn run_foundation_window(
                 folder_size_view: None,
                 file_lock_view: None,
                 diff_view: None,
+                unused_note_assets: None,
                 diff_sequence: 0,
                 diff_running: Rc::default(),
                 duplicate_finder_view: None,

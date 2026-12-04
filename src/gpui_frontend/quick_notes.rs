@@ -2112,6 +2112,14 @@ impl QuickNotesView {
             return;
         }
         let Some(native) = self.native else { return; };
+        if !self.popout {
+            let focus = self.filter.focus_handle(cx);
+            let receipt = self.mount.clone();
+            let _ = self.root.update(cx, |root, cx| {
+                root.open_attached_unused_note_assets(native, focus, Some(receipt), window, cx);
+            });
+            return;
+        }
         super::unused_note_assets::open(
             super::unused_note_assets::Host::new(
                 native, window, self.visibility.clone(), self.admission.clone(),
