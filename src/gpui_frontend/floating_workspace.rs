@@ -19,6 +19,7 @@ pub(super) enum FloatingWindowKey {
     HashGenerator,
     QuickNotes(QuickNotesWindowId),
     NoteEditor(NoteEditorWindowId),
+    NoteImageViewer(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
     Snippets(SnippetsWindowId),

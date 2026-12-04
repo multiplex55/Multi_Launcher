@@ -530,7 +530,7 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(target) = self.preview_image_target(span, window, cx) else { return false };
-        self.open_image_target(target, cx)
+        self.open_image_target(target, window, cx)
     }
 
     pub(super) fn open_preview_image_link(
@@ -549,15 +549,16 @@ impl NoteEditor {
             return false;
         }
         let Some(target) = ImageSizeTarget::at_source(source, span) else { return false };
-        self.open_image_target(target, cx)
+        self.open_image_target(target, window, cx)
     }
 
-    fn open_image_target(&mut self, target: ImageSizeTarget, cx: &mut Context<Self>) -> bool {
+    fn open_image_target(&mut self, target: ImageSizeTarget, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let source = preview_image_source(&target.path, &note::notes_dir().join("assets"));
         let gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(path)) = source else {
             return false;
         };
-        let result = self.root.update(cx, |root, cx| root.open_note_image_viewer(path.to_path_buf(), cx));
+        let popout = self.presentation == note_editor_host::Presentation::Popout;
+        let result = self.root.update(cx, |root, cx| root.open_note_image_viewer(path.to_path_buf(), popout, window, cx));
         if let Ok(Err(error)) = result {
             self.message = Some(error);
             cx.notify();

@@ -1912,3 +1912,7 @@ The locked fast-dev Nextest run `288b3e6f-59d7-4f14-bc42-55028e57c6a3` passed si
 ### Note Editor formatting across wrapped images
 
 The locked fast-dev Nextest run `c936ebfe-4af9-4fe4-ac80-cbad689a5326` passed seven focused image tests. The new regression reparses a projected note and checks bold, nested emphasis, and strikethrough on link text across split points, plus a formatted image-only label without stray delimiters. The preview keeps independent viewer links and leaves the Markdown source intact. Native Windows rendering and activation remain pending.
+
+### Note Image Viewer attached workspace and presentation
+
+The locked fast-dev Nextest run `5ce4deed-e541-4126-af4a-37971187b1e4` passed all 23 selected Image Viewer and floating workspace tests. New viewers use the source editor's attached or native presentation. Attached viewers use the shared movement, resize, stacking and focus paths. Pop Out and Dock reuse the per-path viewer entity, including zoom, image and scroll state. Dock currently requires a visible launcher and checks its activation before retiring the native viewer. Native activation, concurrent viewer focus, geometry, Pop Out and Dock replay, hidden-launcher Dock, and Jump targets remain open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).

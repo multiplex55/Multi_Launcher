@@ -2792,7 +2792,7 @@ struct RootWindow {
     quick_notes_retiring: Vec<RetiringHashWindow>,
     quick_notes_host_authority: Arc<quick_notes_host::HostAuthority>,
     note_editors: note_editor::Owner,
-    note_image_viewers: std::collections::HashMap<std::path::PathBuf, AnyWindowHandle>,
+    note_image_viewers: std::collections::HashMap<std::path::PathBuf, note_image_viewer::Session>,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
@@ -5938,6 +5938,8 @@ impl RootWindow {
         self.floating_workspace.is_mounted(key, mount)
             && match key {
                 floating_workspace::FloatingWindowKey::HashGenerator => false,
+                floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
+                    self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::MultiManager => self
                     .multi_manager_view
                     .as_ref()
@@ -6233,6 +6235,7 @@ impl RootWindow {
         }
         if self.floating_workspace.raise(key) {
             match key {
+                floating_workspace::FloatingWindowKey::NoteImageViewer(id) => self.focus_note_image_viewer(id, window, cx),
                 floating_workspace::FloatingWindowKey::NoteEditor(_) => {
                     if let Some(editor) = self.note_editors.editor_by_window_key(key, cx) {
                         editor.update(cx, |view, cx| view.ensure_focus(window, cx));
@@ -6676,6 +6679,10 @@ impl RootWindow {
         };
         if !began { return; }
         match key {
+            floating_workspace::FloatingWindowKey::NoteImageViewer(id) => match payload.capture.kind {
+                floating_workspace::PointerKind::Move => self.focus_note_image_viewer(id, window, cx),
+                floating_workspace::PointerKind::Resize => self.focus_note_image_resize(id, window, cx),
+            },
             floating_workspace::FloatingWindowKey::QuickNotes(_) => {
                 if let Some(view) = &self.quick_notes_view {
                     view.update(cx, |view, cx| match payload.capture.kind {
@@ -7229,6 +7236,11 @@ impl RootWindow {
                 self.floating_workspace.preferred_size(key, image_crop::DEFAULT_SIZE),
             )),
             floating_workspace::FloatingWindowKey::TimerFinished => None,
+            floating_workspace::FloatingWindowKey::NoteImageViewer(_) => Some((
+                note_image_viewer::MIN_SIZE,
+                note_image_viewer::MAX_SIZE,
+                self.floating_workspace.preferred_size(key, note_image_viewer::DEFAULT_SIZE),
+            )),
             floating_workspace::FloatingWindowKey::HashGenerator => None,
         }
     }
@@ -7247,6 +7259,8 @@ impl RootWindow {
             return false;
         }
         let resize_focused = match key {
+            floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
+                self.note_image_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::QuickNotes(_) => self
                 .quick_notes_view
                 .as_ref()
@@ -7497,6 +7511,7 @@ impl RootWindow {
             }
             floating_workspace::FloatingWindowKey::QuickNotes(_)
             | floating_workspace::FloatingWindowKey::NoteEditor(_)
+            | floating_workspace::FloatingWindowKey::NoteImageViewer(_)
             | floating_workspace::FloatingWindowKey::CalculationPad
             | floating_workspace::FloatingWindowKey::ClipboardModify(_)
             | floating_workspace::FloatingWindowKey::Snippets(_)
@@ -7541,6 +7556,8 @@ impl RootWindow {
 
     fn focus_focused_floating_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.floating_workspace.focused_window() {
+            Some(floating_workspace::FloatingWindowKey::NoteImageViewer(id)) =>
+                self.focus_note_image_viewer(id, window, cx),
             Some(floating_workspace::FloatingWindowKey::QuickNotes(_)) => {
                 if let Some(view) = &self.quick_notes_view {
                     view.update(cx, |view, cx| view.ensure_floating_focus(window, cx));
@@ -8654,7 +8671,7 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
-        for host in self.note_image_viewers.values().copied() {
+        for host in self.note_image_viewers.values().filter_map(|session| session.native) {
             let native = host.update(cx, |_, window, _| checked_native_window(window))
                 .map_err(|error| format!("Could not inspect the Note Image Viewer window: {error}"))??;
             child_windows.push(host);
@@ -16377,6 +16394,12 @@ impl Render for RootWindow {
         let mut floating_file_preview_frame = floating_file_preview_frame;
         let mut floating_gesture_settings_frame = floating_gesture_settings_frame;
         for key in self.floating_workspace.mounted_order() {
+            if let floating_workspace::FloatingWindowKey::NoteImageViewer(id) = key
+                && let Some(frame) = self.render_note_image_viewer(id, window, cx, metrics, palette)
+            {
+                workspace = workspace.child(frame);
+                continue;
+            }
             #[cfg(windows)]
             if key == zip_extractor::FLOATING_KEY && let Some(frame) = floating_zip_extractor.take() {
                 workspace = workspace.child(frame);
