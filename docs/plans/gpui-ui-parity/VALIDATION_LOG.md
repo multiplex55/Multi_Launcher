@@ -1993,3 +1993,7 @@ The locked fast-dev launcher check passed. Nextest run `2e28cd20-3961-404a-aa9f-
 ### GPUI Markdown Studio Mermaid fence round-trip
 
 The final grouped locked fast-dev launcher Nextest run `489f5df6-c669-4a68-a487-2b780ee2c27a` passed 18 tests after a 31.99s build. The three new cases cover replacing only the chosen fence in a two-fence CRLF document, one undo step, stale revision rejection after Undo restores the same bytes, and preserving the active Diagram origin when a dirty replacement is canceled. Markdown and Diagram bind the handoff to the accepted origin and current host and draft. Review prompted clearing retained rehosting state on an exact failed reveal. The new preview analysis runs off the UI thread, with a revision gate for installation. A running obsolete analysis can overlap newer work, so its background concurrency still needs review before native acceptance. Native window inheritance, focus, dirty cancellation and return replay remain open. The Note Editor caller remains separate G17 work.
+
+### GPUI Markdown Studio preview work coalescing
+
+Focused locked fast-dev launcher Nextest run `b1955d17-bb21-4e33-8a2c-9552586d1155` passed all 20 Markdown and Diagram Studio tests after a 23.32s build. Two cases verify that one worker holds the lane while later requests collapse to the latest draft and base directory, stale completions cannot install, and a closed queue cannot restart. Markdown text still updates immediately and retires the old images and fence actions. Native preview and input responsiveness replay remain open.

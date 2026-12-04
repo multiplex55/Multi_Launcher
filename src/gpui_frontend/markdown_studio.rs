@@ -10,7 +10,7 @@ use gpui_kit::base::{
 };
 use multi_launcher::markdown_studio::{
     MarkdownDocument, MarkdownDocumentError, MarkdownSaveOutcome, MarkdownTransitionDecision,
-    MarkdownTransitionOutcome, StudioLocalAssets,
+    MarkdownTransitionOutcome,
 };
 
 mod authoring;
@@ -18,6 +18,7 @@ mod export;
 pub(super) mod fence;
 mod floating;
 mod outline;
+mod preview_work;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
 };
@@ -87,10 +88,9 @@ pub(super) struct Studio {
     document_epoch: u64,
     source: Entity<TextareaState>,
     preview: Entity<TextViewState>,
-    preview_images: Arc<std::collections::HashMap<String, Arc<gpui_kit::RenderImage>>>,
+    preview_images: Arc<preview_work::Images>,
     preview_fences: Option<Arc<multi_launcher::notes_markdown::MarkdownPreview>>,
-    preview_image_revision: Arc<AtomicU64>,
-    preview_image_task: Option<gpui::Task<()>>,
+    preview_work: preview_work::Queue,
     print_preview: Option<PreviewHost>,
     print_revision: Arc<AtomicU64>,
     export: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -148,8 +148,7 @@ impl Studio {
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
             preview_images: Arc::default(),
             preview_fences: None,
-            preview_image_revision: Arc::new(AtomicU64::new(0)),
-            preview_image_task: None,
+            preview_work: preview_work::Queue::default(),
             print_preview: None,
             print_revision: Arc::new(AtomicU64::new(0)),
             export: None,
@@ -826,58 +825,45 @@ impl Studio {
         self.preview
             .update(cx, |preview, cx| preview.set_text(source, cx));
 
-        let revision = self.preview_image_revision.clone();
-        let expected = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.preview_images = Arc::default();
         self.preview_fences = None;
-        self.preview_image_task = None;
-        let base = document.path().and_then(std::path::Path::parent).map(std::path::Path::to_owned);
-        let source = source.to_owned();
+        let base = document
+            .path()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_owned);
+        self.preview_work.request(source.to_owned(), base);
+        self.start_preview_work(cx);
+    }
+
+    fn start_preview_work(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.preview_work.start() else {
+            return;
+        };
+        let revision = request.revision;
         let background = cx.background_executor().clone();
-        self.preview_image_task = Some(cx.spawn(async move |studio, cx| {
-            background
-                .timer(std::time::Duration::from_millis(100))
-                .await;
-            let (images, fences) = background
-                .spawn(async move {
-                    let cancelled = || revision.load(Ordering::Acquire) != expected;
-                    let images = StudioLocalAssets::decode_preview(base.as_deref(), &source, cancelled)
-                        .into_iter()
-                        .take_while(|_| !cancelled())
-                        .filter_map(|(destination, raster)| {
-                            let mut pixels = raster.rgba.to_vec();
-                            for pixel in pixels.chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
-                            }
-                            let pixels = image_025::RgbaImage::from_raw(
-                                raster.width,
-                                raster.height,
-                                pixels,
-                            )?;
-                            let image =
-                                gpui_kit::RenderImage::new(vec![image_025::Frame::new(pixels)]);
-                            Some((destination, Arc::new(image)))
-                        })
-                        .collect();
-                    let fences = if cancelled() {
-                        None
-                    } else {
-                        multi_launcher::notes_markdown::MarkdownPreview::analyze(&source)
-                            .ok()
-                            .map(Arc::new)
-                    };
-                    (images, fences)
-                })
-                .await;
+        cx.spawn(async move |studio, cx| {
+            let delay = request.delay();
+            if !delay.is_zero() {
+                background.timer(delay).await;
+            }
+            let result = if request.cancelled() {
+                None
+            } else {
+                Some(background.spawn(async move { request.analyze() }).await)
+            };
             let _ = studio.update(cx, |studio, cx| {
-                if studio.open && studio.preview_image_revision.load(Ordering::Acquire) == expected
+                if studio.preview_work.finish(revision)
+                    && studio.open
+                    && let Some((images, fences)) = result
                 {
                     studio.preview_images = Arc::new(images);
                     studio.preview_fences = fences;
                     cx.notify();
                 }
+                studio.start_preview_work(cx);
             });
-        }));
+        })
+        .detach();
     }
 
     fn refresh_print_draft(&mut self, cx: &mut Context<Self>) {
@@ -1047,8 +1033,7 @@ impl Studio {
         self.cancel_export();
         self.close_print_preview(cx);
         self.mount_owner.retire();
-        self.preview_image_revision.fetch_add(1, Ordering::AcqRel);
-        self.preview_image_task = None;
+        self.preview_work.close();
         self.preview_images = Arc::default();
         self.preview_fences = None;
         self.open = false;

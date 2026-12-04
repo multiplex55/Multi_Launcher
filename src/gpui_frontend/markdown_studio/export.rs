@@ -1,5 +1,6 @@
 //! Export the accepted Studio draft without changing the active document or history.
 use super::*;
+use multi_launcher::markdown_studio::StudioLocalAssets;
 use multi_launcher::notes_markdown::{
     MarkdownExportArtifact, MarkdownExportFormat, MarkdownPreview, export_html, export_markdown,
     publication::{ensure_extension, publish_export_if},
