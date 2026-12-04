@@ -4,11 +4,13 @@ use std::cell::{Cell, RefCell};
 
 pub(super) enum ReferenceCatalog {
     Tags,
+    Images,
     Notes(String),
 }
 
 enum ReferenceRows {
     Tags(Vec<String>),
+    Images(Vec<String>),
     Notes {
         source_slug: String,
         targets: Vec<note::LinkMenuResult>,
@@ -62,6 +64,7 @@ pub(super) fn add_reference_picker(
         );
         let rows = match catalog {
             ReferenceCatalog::Tags => ReferenceRows::Tags(note::available_tags()),
+            ReferenceCatalog::Images => ReferenceRows::Images(note::image_files()),
             ReferenceCatalog::Notes(source_slug) => {
                 let targets: Vec<_> = note::note_link_menu_targets_snapshot()
                     .into_iter()
@@ -133,27 +136,34 @@ impl Render for ReferencePicker {
             .max_h(px(200.))
             .overflow_y_scroll();
         let (label, search_label, new_note) = match &self.rows {
-            ReferenceRows::Tags(tags) => {
+            ReferenceRows::Tags(names) | ReferenceRows::Images(names) => {
+                let images = matches!(self.rows, ReferenceRows::Images(_));
                 let query = query.to_lowercase();
                 results = results.children(
-                    tags.iter()
-                        .filter(|tag| {
+                    names
+                        .iter()
+                        .filter(|name| {
                             query.is_empty()
                                 || self
                                     .matcher
-                                    .fuzzy_match(&tag.to_lowercase(), &query)
+                                    .fuzzy_match(&name.to_lowercase(), &query)
                                     .is_some()
                         })
-                        .map(|tag| {
-                            let label = format!("#{tag}");
-                            row(
-                                label.clone().into(),
-                                label.clone().into(),
-                                MarkdownInsertion::InsertTag(label),
-                            )
+                        .map(|name| {
+                            let (label, action) = if images {
+                                (name.clone(), MarkdownInsertion::InsertImage(name.clone()))
+                            } else {
+                                let label = format!("#{name}");
+                                (label.clone(), MarkdownInsertion::InsertTag(label))
+                            };
+                            row(label.clone().into(), label.into(), action)
                         }),
                 );
-                ("Insert tag:", "Find tags", false)
+                if images {
+                    ("Insert image:", "Find images", false)
+                } else {
+                    ("Insert tag:", "Find tags", false)
+                }
             }
             ReferenceRows::Notes { ranked, .. } => {
                 if ranked.is_empty() {

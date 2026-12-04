@@ -578,6 +578,7 @@ enum MarkdownInsertion {
     InsertCallout(&'static str),
     WrapCallout,
     InsertTag(String),
+    InsertImage(String),
     InsertNoteLink(note::LinkMenuResult),
     LinkNewNote,
     LinkTodo(TodoEntry),
@@ -623,6 +624,7 @@ pub(super) struct NoteEditor {
     body: Entity<TextareaState>,
     markdown_menu: Option<MarkdownMenu>,
     tag_query: Rc<std::cell::RefCell<SharedString>>,
+    image_query: Rc<std::cell::RefCell<SharedString>>,
     note_link_query: Rc<std::cell::RefCell<SharedString>>,
     export_in_progress: bool,
     find: find::FindOwner,
@@ -1630,6 +1632,7 @@ impl NoteEditor {
             mode,
             markdown_menu: None,
             tag_query: Default::default(),
+            image_query: Default::default(),
             note_link_query: Default::default(),
             export_in_progress: false,
             presentation_epoch: 1,
@@ -1714,6 +1717,8 @@ impl NoteEditor {
         let action = Rc::new(std::cell::Cell::new(None));
         let picked = action.clone();
         let tag_action = action.clone();
+        let image_action = action.clone();
+        let image_query = self.image_query.clone();
         let todo_action = action.clone();
         let tag_query = self.tag_query.clone();
         let note_link_query = self.note_link_query.clone();
@@ -1786,6 +1791,8 @@ impl NoteEditor {
                 MarkdownMenuOrigin::Source => {
                     let root_menu = cx.weak_entity();
                     let link_menu = root_menu.clone();
+                    let image_menu = root_menu.clone();
+                    let image_focus = tag_return_focus.clone();
                     let link_focus = tag_return_focus.clone();
                     menu.submenu("Markdown", window, cx, authoring_items)
                         .separator()
@@ -1793,6 +1800,11 @@ impl NoteEditor {
                             tags::add_reference_picker(menu, link_menu.clone(), note_link_action.clone(),
                                 link_focus.clone(), note_link_query.clone(),
                                 tags::ReferenceCatalog::Notes(source_slug.clone()), window, cx)
+                        })
+                        .submenu("Insert image", window, cx, move |menu, window, cx| {
+                            tags::add_reference_picker(menu, image_menu.clone(), image_action.clone(),
+                                image_focus.clone(), image_query.clone(),
+                                tags::ReferenceCatalog::Images, window, cx)
                         })
                         .submenu("Link todo", window, cx, move |menu, _, _| {
                             load_todos_or_last_good(TODO_FILE).into_iter().take(12).fold(
@@ -1915,6 +1927,12 @@ impl NoteEditor {
                                         return Some("The selected note changed. Reopen Insert link and select it again.".into());
                                     }
                                     (selection, format!("[[{}]]", target.display_title))
+                                }
+                                MarkdownInsertion::InsertImage(image) => {
+                                    if !note::assets_dir().join(&image).is_file() {
+                                        return Some("The selected image is no longer available. Reopen Insert image and try again.".into());
+                                    }
+                                    (selection, format!("![{image}](assets/{image})"))
                                 }
                                 MarkdownInsertion::InsertTag(tag) => (selection, tag),
                                 MarkdownInsertion::Timestamp => (
