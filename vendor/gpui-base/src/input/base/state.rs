@@ -1443,6 +1443,35 @@ impl<M: InputModeKind> InputBaseState<M> {
         });
     }
 
+    /// Replace an exact ASCII byte range in a multiline input with equally
+    /// many printable ASCII bytes. The current selections are retained in
+    /// both history states.
+    /// This does not interrupt composition or bypass input restrictions.
+    pub fn replace_ascii_range_preserving_selection(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_multi_line() || !self.is_editable() || self.undo_manager.is_ignoring()
+            || self.ime_marked_range.is_some() || self.ime_original_text.is_some()
+            || range.is_empty() || range.end > self.text.len() || range.len() != replacement.len()
+            || !replacement.bytes().all(|byte| byte == b' ' || byte.is_ascii_graphic())
+            || !self.text.is_char_boundary(range.start)
+            || !self.text.is_char_boundary(range.end) || self.normalize_token_range(range.clone()) != range
+        { return false; }
+        let previous = self.text.slice(range.clone()).to_string();
+        if !previous.is_ascii() || previous == replacement { return false; }
+        let selections: Vec<_> = self.selections.iter().copied().collect();
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&[(range, replacement.to_owned())], window, cx);
+        self.restore_selections(Some(selections.clone()));
+        self.undo_manager.record_selections(selections.clone(), selections);
+        self.update_preferred_column();
+        true
+    }
+
     /// Replace the selection as an atomic edit owned by `tag`.
     pub fn replace_tagged(
         &mut self,
@@ -9974,6 +10003,42 @@ mod tests {
 
                 s.redo(&Redo, window, cx);
                 assert_eq!(s.value(), "HELLO world");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn ascii_range_edit_preserves_reversed_selection_through_undo_and_redo(cx: &mut TestAppContext) {
+        let original = "- [ ] task\r\nCafé 日本";
+        let input_view = InputView::build_textarea(cx, move |state| state.default_value(original));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let source = state.value();
+                let selection = source.find("Café").unwrap()..source.len();
+                state.set_selected_range_with_direction(selection.clone(), true, cx);
+                assert!(!state.replace_ascii_range_preserving_selection(2..5, "different length", window, cx));
+                state.set_readonly(true, cx);
+                assert!(!state.replace_ascii_range_preserving_selection(2..5, "[x]", window, cx));
+                state.set_readonly(false, cx);
+                assert!(state.replace_ascii_range_preserving_selection(2..5, "[x]", window, cx));
+                assert!(state.value().starts_with("- [x]"));
+                assert_eq!(state.selected_range(), selection);
+                assert!(state.is_selection_reversed());
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), source);
+                assert_eq!(state.selected_range(), selection);
+                assert!(state.is_selection_reversed());
+                state.redo(&Redo, window, cx);
+                assert!(state.value().starts_with("- [x]"));
+                assert_eq!(state.selected_range(), selection);
+                assert!(state.is_selection_reversed());
+                state.replace_and_mark_text_in_range(None, "字", Some(0..1), window, cx);
+                let composition = state.value();
+                assert!(state.ime_marked_range.is_some());
+                assert!(!state.replace_ascii_range_preserving_selection(2..5, "[ ]", window, cx));
+                assert_eq!(state.value(), composition);
             });
         });
     }

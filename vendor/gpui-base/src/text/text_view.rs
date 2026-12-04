@@ -165,6 +165,13 @@ pub(crate) type LinkClickHandlerFn =
 pub(crate) type LinkTooltipFn =
     dyn Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync;
 pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync;
+pub(crate) type TaskToggleLabelFn = dyn Fn(&TaskToggleEvent) -> Option<SharedString> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct TaskToggleHandler {
+    pub(crate) callback: Arc<TaskToggleHandlerFn>,
+    pub(crate) label: Option<Arc<TaskToggleLabelFn>>,
+}
 
 /// A click on the checkbox of a Markdown task list item, passed to the
 /// [`TextView::on_task_toggle`] handler.
@@ -265,7 +272,7 @@ pub struct TextView {
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     link_hook: Option<Arc<LinkFn>>,
     link_tooltip: Option<Arc<LinkTooltipFn>>,
-    task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
+    task_toggle_handler: Option<TaskToggleHandler>,
     image_source: Option<Arc<ImageSourceFn>>,
     image_width: Option<Arc<ImageWidthFn>>,
     image_context: Option<Arc<ImageContextFn>>,
@@ -642,7 +649,22 @@ impl TextView {
     where
         F: Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync + 'static,
     {
-        self.task_toggle_handler = Some(Arc::new(handler));
+        self.task_toggle_handler = Some(TaskToggleHandler { callback: Arc::new(handler), label: None });
+        self
+    }
+
+    /// Make only approved task markers interactive. The label callback receives
+    /// the exact projected marker and returns its accessible name for a task
+    /// that may be activated by pointer or keyboard. Returning `None` keeps
+    /// that marker static.
+    pub fn on_eligible_task_toggle(
+        mut self,
+        label: impl Fn(&TaskToggleEvent) -> Option<SharedString> + Send + Sync + 'static,
+        handler: impl Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync + 'static,
+    ) -> Self {
+        self.task_toggle_handler = Some(TaskToggleHandler {
+            callback: Arc::new(handler), label: Some(Arc::new(label)),
+        });
         self
     }
 
@@ -1220,7 +1242,7 @@ mod tests {
     use super::{TaskToggleEvent, TextView, TextViewPlugin};
     use crate::text::{SelectionFormat, TableData, TextViewState, TextViewStyle};
     use gpui::{
-        AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Entity, InteractiveElement as _,
+        App, AppContext as _, Bounds, ClickEvent, Context, CursorStyle, Entity, InteractiveElement as _,
         IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Overflow,
         ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
         StyleRefinement, Styled as _, TestAppContext, VisualTestContext, Window, div, point,
@@ -2848,6 +2870,7 @@ mod tests {
         text_view: Entity<TextViewState>,
         toggles: Option<TaskToggles>,
         container_clicks: Arc<AtomicUsize>,
+        eligible_only: bool,
     }
 
     impl Render for TaskListTestRoot {
@@ -2864,9 +2887,16 @@ mod tests {
                 .child(TextView::new(&self.text_view).when_some(
                     self.toggles.clone(),
                     |this, toggles| {
-                        this.on_task_toggle(move |event, _, _| {
+                        let handler = move |event: &TaskToggleEvent, _: &mut Window, _: &mut App| {
                             toggles.lock().unwrap().push(event.clone());
-                        })
+                        };
+                        if self.eligible_only {
+                            this.on_eligible_task_toggle(|event| {
+                                TASK_LIST[event.item_range()].starts_with('-').then(|| "Task".into())
+                            }, handler)
+                        } else {
+                            this.on_task_toggle(handler)
+                        }
                     },
                 ))
         }
@@ -2883,6 +2913,7 @@ mod tests {
                 text_view: cx.new(|cx| TextViewState::markdown(TASK_LIST, cx)),
                 toggles,
                 container_clicks,
+                eligible_only: false,
             }
         });
         cx.run_until_parked();
@@ -2955,6 +2986,58 @@ mod tests {
             TASK_LABELS.len() + 1,
             "every click, including those on a checkbox, reaches the container"
         );
+    }
+
+    #[gpui::test]
+    fn eligible_task_checkboxes_activate_with_pointer_and_keyboard(cx: &mut TestAppContext) {
+        use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+
+        cx.update(crate::init);
+        let toggles = TaskToggles::default();
+        let container_clicks = Arc::new(AtomicUsize::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| TaskListTestRoot {
+            text_view: cx.new(|cx| TextViewState::markdown(TASK_LIST, cx)),
+            toggles: Some(toggles.clone()),
+            container_clicks: container_clicks.clone(),
+            eligible_only: true,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let checkbox = |label, cx: &mut VisualTestContext| root.read_with(cx, |root, cx| {
+            root.text_view.read(cx).selection_adapter.text_position(label, 0) - point(px(16.), px(0.))
+        });
+        let open = checkbox("Open", cx);
+        cx.simulate_click(open, Modifiers::default());
+        assert_eq!(toggles.lock().unwrap().len(), 1);
+        cx.update(|window, cx| {
+            assert!(window.focused(cx).is_some());
+            window.draw(cx).clear(cx);
+        });
+        let activate_focused = |cx: &mut VisualTestContext| {
+            let keystroke = Keystroke::parse("space").unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+        };
+        activate_focused(cx);
+        assert_eq!(toggles.lock().unwrap().len(), 2);
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.draw(cx).clear(cx);
+        });
+        activate_focused(cx);
+        let unsupported = checkbox("Plus", cx);
+        cx.simulate_click(unsupported, Modifiers::default());
+        let events = toggles.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events[..2].iter().all(|event| event.checked() && event.marker_range() == (2..5)));
+        let nested = TASK_LIST.find("[x] Nested").unwrap();
+        assert!(!events[2].checked());
+        assert_eq!(events[2].marker_range(), nested..nested + 3);
+        assert_eq!(container_clicks.load(Ordering::Relaxed), 1);
     }
 
     #[test]

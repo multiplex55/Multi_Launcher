@@ -29,6 +29,10 @@ GPUI uses the existing Notes configuration and per-note fold state. Heading arro
 
 Stock renderer-error fallback handles a panic within one egui preview fragment. Kit exposes document parse errors and the ordinary Markdown mode used by Notes has no syntax error path. A corresponding GPUI fragment error and Windows replay remain unverified.
 
+## Interactive task checkboxes
+
+Render and Split allow pointer and keyboard activation when the current Notes settings enable interactive task checkboxes. An eligible activation edits the original three-byte task marker through normal source undo history and keeps the draft’s caret and selection. The checkbox remains available when Rich Markdown is enabled on an already-open note. Stock task-row layout, task-level Find bounds and live GPUI controls for the task settings remain open. An isolated four-space-indented task is still parsed as code by Kit, while stock egui renders a task row for it. Windows activation and focus replay remain open.
+
 The rendered-image context menu uses one width field for live numeric editing and drag resizing. It follows the stock movement threshold, drag direction, Shift fine adjustment and DPI-aware rounding. Successive edits carry the same checked Markdown image range. Paired Windows replay remains open for mouse drag, keyboard editing, Escape and focus return in both editor presentations. [Focused evidence](../VALIDATION_LOG.md#p009-note-editor-rendered-image-width-control)
 
 ## Custom Markdown table form

@@ -3,6 +3,8 @@
 mod find;
 #[path = "note_editor_sections.rs"]
 mod sections;
+#[path = "note_editor_tasks.rs"]
+mod tasks;
 #[path = "note_editor_insert_link.rs"]
 mod insert_link;
 #[path = "note_editor_image.rs"]
@@ -708,6 +710,7 @@ pub(super) struct NoteEditor {
     preview_projection: Arc<str>,
     preview_source: SharedString,
     preview_source_map: image_upload::PreviewSourceMap,
+    preview_tasks: Arc<tasks::TaskMarkers>,
     preview_ready: bool,
     _preview_observer: Subscription,
     link_revision: Arc<AtomicU64>,
@@ -1909,13 +1912,19 @@ impl NoteEditor {
         let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_source_map(
             &preview_source, &note.slug, images_as_links,
         );
+        let preview_tasks = Arc::new(if settings.can_render_interactive_tasks() {
+            tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
+        } else { tasks::TaskMarkers::default() });
         let preview = cx.new(|cx| TextViewState::markdown(&initial_preview, cx));
         let preview_projection: Arc<str> = initial_preview.into();
         let preview_ready = preview_projection_current(preview.read(cx).rendered_text().source(), &preview_projection);
-        let preview_observer = cx.observe(&preview, |view: &mut Self, preview, cx| {
+        let mut observed_parse = preview.read(cx).committed_parse_revision();
+        let preview_observer = cx.observe(&preview, move |view: &mut Self, preview, cx| {
             let ready = preview_projection_current(preview.read(cx).rendered_text().source(), &view.preview_projection);
-            if ready != view.preview_ready {
+            let parse = preview.read(cx).committed_parse_revision();
+            if ready != view.preview_ready || parse != observed_parse {
                 view.preview_ready = ready;
+                observed_parse = parse;
                 cx.notify();
             }
             view.sync_preview_sections(cx);
@@ -1958,6 +1967,7 @@ impl NoteEditor {
             preview_projection,
             preview_source,
             preview_source_map,
+            preview_tasks,
             preview_ready,
             _preview_observer: preview_observer,
             link_revision,
@@ -2019,6 +2029,9 @@ impl NoteEditor {
         let (projected, map) = image_upload::project_note_preview_with_source_map(
             &self.preview_source, &self.note.slug, self.images_as_links,
         );
+        self.preview_tasks = Arc::new(if self.settings.can_render_interactive_tasks() {
+            tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
+        } else { tasks::TaskMarkers::default() });
         self.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
         self.preview_projection = projected.into();
         self.preview_source_map = map;
@@ -2030,8 +2043,14 @@ impl NoteEditor {
     }
 
     fn apply_view_settings(&mut self, settings: &NoteSettings, cx: &mut Context<Self>) {
+        let tasks_were_interactive = self.settings.can_render_interactive_tasks();
         self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
         self.settings.split_view_enabled = settings.split_view_enabled;
+        if !tasks_were_interactive && self.settings.can_render_interactive_tasks() {
+            self.preview_tasks = Arc::new(tasks::TaskMarkers::new(
+                &self.preview_source, &self.preview_projection, &self.preview_source_map,
+            ));
+        }
         let mode = supported_view_mode(&self.settings, self.mode);
         if mode != self.mode {
             let disappearing_focus = if mode == NoteViewMode::Edit {
@@ -2561,6 +2580,7 @@ impl NoteEditor {
         let revoked = lease.clone();
         let guard = cx.on_blur(&focus, window, move |_, _, _| { revoked.store(false, Ordering::Release); });
         let attempt = self.link_revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        cx.notify();
         let epoch = self.link_revision.clone();
         let worker_epoch = epoch.clone();
         let receipt = mount.clone();
@@ -3770,7 +3790,7 @@ impl Render for NoteEditor {
                         .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
-                        .child(text),
+                        .child(self.with_preview_task_activation(text, cx)),
                 );
             }
         }

@@ -25,7 +25,7 @@ use crate::{
     input::{self, SelectAll},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskToggleHandlerFn,
+        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskToggleHandler,
         TextViewStyle,
         document::{ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
         format,
@@ -146,7 +146,7 @@ pub struct TextViewState {
     /// of one document share a paragraph's state, so its key alone does not
     /// tell them apart; their bounds do.
     pub(super) link_tooltip_target: Option<((usize, Bounds<gpui::Pixels>), SharedString)>,
-    pub(super) task_toggle_handler: Option<std::sync::Arc<TaskToggleHandlerFn>>,
+    pub(super) task_toggle_handler: Option<TaskToggleHandler>,
     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
 
     pub(super) is_selecting: bool,

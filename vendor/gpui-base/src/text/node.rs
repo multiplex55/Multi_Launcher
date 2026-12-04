@@ -20,7 +20,7 @@ use crate::{
     scrollable_mask::horizontal_scroll_area,
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
-        MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandlerFn,
+        MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandler, TaskToggleHandlerFn,
         document::{NodeRenderOptions, PrevBlock, SourceBlockOverlay, decorate_block, flow_position},
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
@@ -2842,7 +2842,7 @@ pub(crate) struct NodeContext {
     /// Replaces each link before it is drawn; links are kept as written when
     /// `None`.
     pub(crate) link_hook: Option<Arc<LinkFn>>,
-    pub(crate) task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
+    pub(crate) task_toggle_handler: Option<TaskToggleHandler>,
     pub(crate) markdown_extensions: Arc<MarkdownExtensions>,
     /// This frame's streamed fade-in, when any text is still fading.
     pub(crate) stream_fade: Option<Arc<StreamFadeFrame>>,
@@ -3968,7 +3968,7 @@ impl BlockNode {
         ix: usize,
         options: NodeRenderOptions,
         checked: Option<bool>,
-        task_toggle: Option<(Arc<TaskToggleHandlerFn>, TaskToggleEvent)>,
+        task_toggle: Option<(Arc<TaskToggleHandlerFn>, TaskToggleEvent, Option<(SharedString, gpui::FocusHandle)>)>,
         style: &TextViewStyle,
         line_height: Pixels,
         indent: Pixels,
@@ -4044,7 +4044,23 @@ impl BlockNode {
                                 }),
                         )
                         .map(|checkbox| match task_toggle {
-                            Some((handler, event)) => checkbox
+                            Some((handler, event, Some((label, focus)))) => crate::Checkbox::new(("task-toggle", event.marker_range().start))
+                                .checked(checked)
+                                .accessibility_label(label)
+                                .track_focus(&focus)
+                                .child(checkbox)
+                                .on_change(move |_, activation, window, cx| {
+                                    crate::TextSelection::end(window, cx);
+                                    if !matches!(activation, gpui::ClickEvent::Keyboard(_)) {
+                                        // Pressing inside a selectable view may have focused its
+                                        // text participant. Keep the activated checkbox focused.
+                                        focus.focus(window, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    handler(&event, window, cx);
+                                })
+                                .into_any_element(),
+                            Some((handler, event, None)) => checkbox
                                 .id(("task-toggle", event.item_range().start))
                                 .on_click(move |_, window, cx| {
                                     crate::TextSelection::end(window, cx);
@@ -4090,14 +4106,22 @@ impl BlockNode {
                 let body = body_font_size(node_cx, window);
                 let indent = body * 1.4;
                 let task_toggle = match (&node_cx.task_toggle_handler, checked, span, task_marker) {
-                    (Some(handler), Some(checked), Some(item), Some(marker)) => Some((
-                        handler.clone(),
-                        TaskToggleEvent::new(
+                    (Some(handler), Some(checked), Some(item), Some(marker)) => {
+                        let event = TaskToggleEvent::new(
                             !checked,
                             item.start..item.end,
                             marker.start..marker.end,
-                        ),
-                    )),
+                        );
+                        match &handler.label {
+                            Some(label) => label(&event).map(|label| {
+                                let focus = window.use_keyed_state(
+                                    ("task-toggle-focus", marker.start), cx, |_, cx| cx.focus_handle(),
+                                ).read(cx).clone();
+                                (handler.callback.clone(), event, Some((label, focus)))
+                            }),
+                            None => Some((handler.callback.clone(), event, None)),
+                        }
+                    }
                     _ => None,
                 };
                 div()
