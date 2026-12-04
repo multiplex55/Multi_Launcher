@@ -2009,3 +2009,7 @@ Locked fast-dev launcher Nextest run `43831097-102b-4f71-98c8-b7271e340137` pass
 ### P0.09 Note Editor rendered-image width control
 
 Locked fast-dev launcher Nextest run `12e0372a-178b-4c5d-b97f-22b7d15174b8` passed all 10 image-module tests. The added cases cover the stock drag threshold, incremental direction and Shift adjustment, zero-motion and release handling, text parsing and bounds, and successive edits of the same Markdown image. Source review checked popup and editor ownership, edit focus on click and keyboard entry, Enter return to the popup, and window capture lifetime. Native drag, keyboard and dismiss replay in both editor presentations remains open.
+
+### P0.09 retained custom Markdown table form
+
+The locked fast-dev launcher check passed. Final Nextest run `96937fcb-36c6-4229-bcf7-0171e52bd6c7` passed all three focused cases for dimension bounds, stale child identity and generation, and rejecting duplicate or in-transfer submission. Independent source review checked the guarded return to a docked parent and the last-focused-field bindings for dimension and dynamic header inputs. Stock numeric drag, persisted geometry, and paired Windows verification of geometry, transfer, close, insertion, undo, and return focus remain open.

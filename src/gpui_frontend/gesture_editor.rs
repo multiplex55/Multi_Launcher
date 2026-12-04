@@ -1635,6 +1635,7 @@ fn floating_owner_has_focus(
     }
     match key {
         floating_workspace::FloatingWindowKey::NotePrint(id) => root.note_print_owns_focus(id, window, cx),
+        floating_workspace::FloatingWindowKey::NoteTable(id) => root.note_table_owns_focus(id, window, cx),
         floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
             root.note_image_viewer_owns_focus(id, window, cx),
         floating_workspace::FloatingWindowKey::QuickNotes(_) => root

@@ -21,6 +21,7 @@ pub(super) enum FloatingWindowKey {
     NoteEditor(NoteEditorWindowId),
     NoteImageViewer(super::gpui::EntityId),
     NotePrint(super::gpui::EntityId),
+    NoteTable(super::gpui::EntityId),
     CalculationPad,
     ClipboardModify(ClipboardModifyWindowId),
     Snippets(SnippetsWindowId),
