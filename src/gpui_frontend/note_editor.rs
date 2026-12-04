@@ -5,6 +5,8 @@ mod find;
 mod insert_link;
 #[path = "note_editor_plain_links.rs"]
 mod plain_links;
+#[path = "note_editor_table_form.rs"]
+mod table_form;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
@@ -564,6 +566,7 @@ enum MarkdownInsertion {
     Inline(MarkdownInlineFormat),
     Block(MarkdownBlockSnippet),
     Table(TableEditOperation),
+    CustomTable,
     InsertCallout(&'static str),
     WrapCallout,
 }
@@ -1743,7 +1746,9 @@ impl NoteEditor {
                         .submenu("Table", window, cx, move |menu, _, _| {
                             use TableEditOperation::*;
                             let table_item = |label, operation| tables(label, MarkdownInsertion::Table(operation));
-                            let menu = menu.item(table_item("Insert 2-column table", InsertTable));
+                            let menu = menu
+                                .item(table_item("Insert 2-column table", InsertTable))
+                                .item(tables("Insert custom table…", MarkdownInsertion::CustomTable));
                             if let Some((remove_row, remove_column)) = table_context {
                                 menu.separator()
                                     .item(table_item("Insert row below", InsertRowBelow))
@@ -1794,6 +1799,10 @@ impl NoteEditor {
                         if !view.current(window, cx) { return; }
                         if matches!(action, MarkdownInsertion::InsertLink) {
                             view.open_insert_link(source, selection, window, cx);
+                            return;
+                        }
+                        if matches!(action, MarkdownInsertion::CustomTable) {
+                            view.open_custom_table(source, selection, window, cx);
                             return;
                         }
                         if matches!(action, MarkdownInsertion::ConvertPlainLinks) {
@@ -1864,7 +1873,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::ConvertPlainLinks => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);
