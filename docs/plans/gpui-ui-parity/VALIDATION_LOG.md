@@ -2107,3 +2107,7 @@ Locked fast-dev launcher Nextest run `13246918-7d34-46e3-853f-89eb56d8928d` pass
 ### P0.09 Shared Note external editor commands
 
 Locked fast-dev library Nextest run `e35b3945-408c-4bcf-a752-6b3cb98e09a6` passed both selected command construction cases. The shared Note plugin now owns the editor commands used by the stock Note Editor and universal action. PowerShell’s script is fixed, and the note path arrives as child environment data. The tested WezTerm, Notepad and direct Neovim commands pass paths with spaces, punctuation and Unicode as one argument. The PowerShell-free fallback runs `nvim.exe` in a new console. Compatibility with `nvim.cmd` or `nvim.bat` as the only installed Neovim command in that configuration remains open. Command tests do not launch editors. The GPUI toolbar and checked post-save dispatch are pending. [Continuation](PROGRESS.md#current-resume-point)
+
+### P0.09 Checked Note Open Externally
+
+Locked fast-dev launcher Nextest run `789d9ed6-40fd-4d91-abfa-7ccd7d05fa55` passed all five selected tests for external delivery, current save receipts, first-save reservation and promotion, and view preferences. The external delivery case uses a fake process launch and verifies the exact canonical path, one delivery, stale receipt refusal and delivery after the ordinary refocus lease expires. Independent review confirmed the revised host and admission checks. Native editor launch, chooser cancellation, and attached and popped-out focus replay are open. [Checkpoint](CHECKPOINTS.md#p009-checked-note-open-externally)

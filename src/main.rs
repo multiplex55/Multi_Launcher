@@ -4777,6 +4777,9 @@ fn main() -> anyhow::Result<()> {
             omni_settings: settings.plugin_settings.get("omni_search").cloned(),
             note_settings: settings.note.clone(),
             note_images_as_links: settings.note_images_as_links,
+            note_external_open: settings.plugin_settings.get("note")
+                .and_then(|value| serde_json::from_value::<multi_launcher::plugins::note::NotePluginSettings>(value.clone()).ok())
+                .unwrap_or_default().external_open,
             note_panel_default_size: settings.note_panel_default_size,
             note_provider_settings: settings.plugin_settings.get("notes").cloned(),
             note_save_on_close: settings.note_save_on_close,

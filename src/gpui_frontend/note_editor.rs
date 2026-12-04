@@ -32,7 +32,7 @@ use multi_launcher::notes_markdown::{
     MarkdownBlockSnippet, MarkdownInlineFormat, PreparedMarkdownEdit, prepare_block_snippet,
     prepare_inline_format,
 };
-use multi_launcher::plugins::note::{self, CheckedNewNote, Note, QuickNoteDraft, QuickNoteWrite};
+use multi_launcher::plugins::note::{self, CheckedNewNote, Note, NoteExternalOpen, QuickNoteDraft, QuickNoteWrite};
 use multi_launcher::settings::{NoteSettings, NoteViewMode};
 use std::collections::HashMap;
 
@@ -111,9 +111,11 @@ impl Destination {
 
 #[derive(Clone)]
 enum Decision { Close }
+#[derive(Clone, Copy)]
 enum AfterSave {
     Stay,
     Close,
+    OpenExternal(NoteExternalOpen),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,11 +130,10 @@ enum QuickParentExistingAction {
     RaiseNative,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SaveCommitAck {
     Rejected,
     Settled,
-    Promoted,
+    Promoted(Option<SavedExternalOpen>),
     WrapReady,
 }
 
@@ -296,6 +297,42 @@ struct SaveAttemptReceipt {
     identity: Identity,
     host: SaveHostReceipt,
     attempt: u64,
+}
+
+struct SavedExternalOpen {
+    receipt: SaveAttemptReceipt,
+    path: PathBuf,
+    choice: NoteExternalOpen,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SavedExternalOpenOutcome {
+    Stale,
+    Skipped,
+    Launched,
+}
+
+impl SavedExternalOpen {
+    fn from_publication(after: AfterSave, published: bool, promoted: bool, issued: &SaveAttemptReceipt, note: &Note) -> Option<Self> {
+        let AfterSave::OpenExternal(choice) = after else { return None; };
+        if !published || !promoted || choice == NoteExternalOpen::Neither { return None; }
+        let receipt = SaveAttemptReceipt { identity: existing_identity(note), ..issued.clone() };
+        Some(Self { receipt, path: note.path.clone(), choice })
+    }
+
+    fn launch_if_current(
+        self, current: Option<&SaveAttemptReceipt>, current_path: &std::path::Path,
+        admitted: bool, launch: impl FnOnce(&std::path::Path, NoteExternalOpen) -> std::io::Result<()>,
+    ) -> std::io::Result<SavedExternalOpenOutcome> {
+        if current != Some(&self.receipt) || current_path != self.path {
+            return Ok(SavedExternalOpenOutcome::Stale);
+        }
+        if !admitted {
+            return Ok(SavedExternalOpenOutcome::Skipped);
+        }
+        launch(&self.path, self.choice)?;
+        Ok(SavedExternalOpenOutcome::Launched)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -694,6 +731,8 @@ pub(super) struct NoteEditor {
     mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     resize_focus: FocusHandle,
+    external_open_focus: FocusHandle,
+    external_open: NoteExternalOpen,
     save_reservations: SaveReservationRegistry,
     save_attempt: u64,
     body: Entity<TextareaState>,
@@ -1883,6 +1922,7 @@ impl NoteEditor {
         settings: NoteSettings,
         note_ui_state_path: PathBuf,
         images_as_links: bool,
+        external_open: NoteExternalOpen,
         save_on_close: bool,
         confirm_discard: bool,
         root: WeakEntity<RootWindow>,
@@ -1958,6 +1998,8 @@ impl NoteEditor {
             mount,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
+            external_open_focus: cx.focus_handle(),
+            external_open,
             save_reservations,
             save_attempt: 0,
             body,
@@ -3128,6 +3170,7 @@ impl NoteEditor {
                     } else {
                         Some("The note was saved, but its editor identity could not be promoted. Its destination remains reserved while this draft is retained.")
                     };
+                    let external = SavedExternalOpen::from_publication(after, save_message.is_none(), promoted, &issued_receipt, &saved_note);
                     let quick_notes_wrap = quick_notes_origin.is_some();
                     let wrap_settled = editor.update(cx, |view, cx| {
                         view.focus_guard = None;
@@ -3179,7 +3222,7 @@ impl NoteEditor {
                     } else if quick_notes_origin.is_some() {
                         SaveCommitAck::WrapReady
                     } else if promoted {
-                        SaveCommitAck::Promoted
+                        SaveCommitAck::Promoted(external)
                     } else {
                         SaveCommitAck::Settled
                     }
@@ -3187,9 +3230,15 @@ impl NoteEditor {
             } else {
                 SaveCommitAck::Rejected
             };
-            if acknowledgement == SaveCommitAck::Promoted {
+            if let SaveCommitAck::Promoted(external) = acknowledgement {
                 let _ = host.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
+                        if let Some(external) = external {
+                            if receipt.is_current() && receipt.matches(&view.mount) {
+                                view.launch_saved_external(external, window, cx);
+                            }
+                            return;
+                        }
                         let focus_lease_current = if presentation == note_editor_host::Presentation::Docked {
                             issued_receipt_current(
                                 &completion_lease,
@@ -3219,11 +3268,12 @@ impl NoteEditor {
                         match after {
                             AfterSave::Stay => view.focus_content(window, cx),
                             AfterSave::Close => view.retire(window, cx),
+                            AfterSave::OpenExternal(_) => {}
                         }
                         cx.notify();
                     });
                 });
-            } else if acknowledgement == SaveCommitAck::WrapReady {
+            } else if matches!(acknowledgement, SaveCommitAck::WrapReady) {
                 let committed_receipt = root
                     .update(cx, |root, cx| {
                         root.note_editors
@@ -3255,6 +3305,29 @@ impl NoteEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    #[inline(never)]
+    fn launch_saved_external(&mut self, external: SavedExternalOpen, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.save_attempt_receipt(cx.entity_id());
+        let admitted = !self.pending && self.current(window, cx) && current.as_ref().is_some_and(|receipt| {
+            self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.note_editors.save_attempt_owner_current(receipt)
+                    && root.note_save_host_owner(receipt.host).is_some_and(|owner| save_host_owner_matches(receipt.host, owner))
+            })
+        });
+        match external.launch_if_current(current.as_ref(), &self.note.path, admitted, note::spawn_external) {
+            Ok(SavedExternalOpenOutcome::Stale | SavedExternalOpenOutcome::Launched) => {}
+            Ok(SavedExternalOpenOutcome::Skipped) => {
+                self.message = Some("Saved, but the note was not opened externally because this editor is no longer active.".to_owned());
+                cx.notify();
+            }
+            Err(error) => {
+                self.message = Some(format!("Failed to open note externally: {error}"));
+                cx.notify();
+            }
+        }
     }
 }
 
@@ -3456,6 +3529,57 @@ impl AttachedFrame {
 }
 
 impl NoteEditor {
+    fn request_external_open(&mut self, choice: NoteExternalOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if choice == NoteExternalOpen::Neither || self.pending || self.decision.is_some()
+            || !self.owns_focus(window, cx) || !self.current(window, cx) || self.find_composing(window, cx)
+        { return; }
+        self.external_open_focus.focus(window, cx);
+        self.save(AfterSave::OpenExternal(choice), window, cx);
+    }
+
+    #[inline(never)]
+    fn render_open_external(&self, cx: &Context<Self>) -> AnyElement {
+        let epoch = self.presentation_epoch;
+        let disabled = self.pending || self.transition_pending || self.decision.is_some();
+        let mount = self.mount.clone();
+        let button = Button::new(("note-open-external", epoch)).label("Open Externally")
+            .tab_stop(true).track_focus(&self.external_open_focus).disabled(disabled);
+        if self.external_open != NoteExternalOpen::Neither {
+            let choice = self.external_open;
+            return button.on_click(cx.listener(move |view, _, window, cx| {
+                if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch {
+                    view.request_external_open(choice, window, cx);
+                }
+            })).into_any_element();
+        }
+
+        let owner = cx.weak_entity();
+        let focus = self.external_open_focus.clone();
+        button.dropdown_menu(move |mut menu, _, _| {
+            menu = menu.action_context(focus.clone());
+            for (label, choice) in [
+                ("Powershell", NoteExternalOpen::Powershell),
+                ("WezTerm", NoteExternalOpen::Wezterm),
+                ("Notepad", NoteExternalOpen::Notepad),
+            ] {
+                let owner = owner.clone();
+                let mount = mount.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                    let owner = owner.clone();
+                    let mount = mount.clone();
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if mount.is_current() && mount.matches(&view.mount) && epoch == view.presentation_epoch {
+                                view.request_external_open(choice, window, cx);
+                            }
+                        });
+                    });
+                }));
+            }
+            menu
+        }).into_any_element()
+    }
+
     #[inline(never)]
     fn render_header(
         &mut self,
@@ -3541,6 +3665,7 @@ impl NoteEditor {
                     ).absolute().top_0().left_0().w_full().h_full()),
             );
         }
+        toolbar = toolbar.child(self.render_open_external(cx));
         for (label, mode) in [
             ("Edit", NoteViewMode::Edit),
             ("Render", NoteViewMode::Preview),
@@ -5513,6 +5638,7 @@ impl RootWindow {
         let owner = cx.entity().downgrade();
         let settings = self.search_catalog.note_settings.clone();
         let images_as_links = self.search_catalog.note_images_as_links;
+        let external_open = self.search_catalog.note_external_open;
         let save = self.search_catalog.note_save_on_close;
         let confirm = self.search_catalog.note_confirm_discard;
         let visibility = self.root_visibility.clone();
@@ -5525,6 +5651,7 @@ impl RootWindow {
             settings,
             note_ui_state_path,
             images_as_links,
+            external_open,
             save,
             confirm,
             owner,
@@ -6124,6 +6251,60 @@ mod tests {
             aliases: vec![],
             entity_refs: vec![],
         }
+    }
+
+    #[test]
+    fn saved_external_open_uses_exact_promoted_path_and_single_effect() {
+        use super::{AfterSave, NoteExternalOpen, SaveAttemptReceipt, SaveHostReceipt,
+            SavedExternalOpen, SavedExternalOpenOutcome, issued_receipt_current};
+        use std::{cell::RefCell, path::Path, sync::atomic::AtomicBool};
+
+        let draft = SaveAttemptReceipt {
+            editor: gpui_kit::EntityId::from(12),
+            identity: Identity::NewDraft("draft".into()),
+            host: SaveHostReceipt {
+                key: super::floating_workspace::NoteEditorWindowId(4),
+                mount: super::floating_workspace::MountIdentity { generation: 1, session_epoch: 2 },
+                presentation: super::note_editor_host::Presentation::Docked,
+                window: super::WindowId::from(20),
+                native: super::NativeWindow { identity: super::ForegroundIdentity {
+                    hwnd: 30, process_id: 50, thread_id: 60,
+                } },
+                native_host: None,
+            },
+            attempt: 2,
+        };
+        let saved = note("canonical-1", r"C:\Shared Notes [x] & 日本語\canonical-1.md");
+        let current = SaveAttemptReceipt { identity: existing_identity(&saved), ..draft.clone() };
+        let requested = AfterSave::OpenExternal(NoteExternalOpen::Notepad);
+        let effect = || SavedExternalOpen::from_publication(requested, true, true, &draft, &saved).unwrap();
+        let attempts = RefCell::new(Vec::new());
+        let fake = |path: &Path, choice| { attempts.borrow_mut().push((path.to_owned(), choice)); Ok(()) };
+
+        assert!(SavedExternalOpen::from_publication(requested, false, true, &draft, &saved).is_none(),
+            "a durable commit with a publication warning cannot launch");
+        assert!(SavedExternalOpen::from_publication(requested, true, false, &draft, &saved).is_none(),
+            "a reservation or promotion conflict cannot launch");
+        assert!(SavedExternalOpen::from_publication(AfterSave::Stay, true, true, &draft, &saved).is_none());
+        assert!(SavedExternalOpen::from_publication(AfterSave::Close, true, true, &draft, &saved).is_none());
+        assert!(SavedExternalOpen::from_publication(AfterSave::OpenExternal(NoteExternalOpen::Neither),
+            true, true, &draft, &saved).is_none());
+        let newer = SaveAttemptReceipt { attempt: current.attempt + 1, ..current.clone() };
+        let rehosted = SaveAttemptReceipt { host: SaveHostReceipt { window: super::WindowId::from(21), ..current.host }, ..current.clone() };
+        for invalid in [&draft, &newer, &rehosted] {
+            assert_eq!(effect().launch_if_current(Some(invalid), &saved.path, true, fake).unwrap(),
+                SavedExternalOpenOutcome::Stale);
+        }
+        assert_eq!(effect().launch_if_current(Some(&current), Path::new("draft.md"), true, fake).unwrap(),
+            SavedExternalOpenOutcome::Stale);
+        assert_eq!(effect().launch_if_current(Some(&current), &saved.path, false, fake).unwrap(),
+            SavedExternalOpenOutcome::Skipped);
+        assert!(attempts.borrow().is_empty());
+        let refocus_lease = AtomicBool::new(false);
+        assert!(!issued_receipt_current(&refocus_lease, 14, 14));
+        assert_eq!(effect().launch_if_current(Some(&current), &saved.path, true, fake).unwrap(),
+            SavedExternalOpenOutcome::Launched);
+        assert_eq!(*attempts.borrow(), [(saved.path, NoteExternalOpen::Notepad)]);
     }
 
     #[test]
