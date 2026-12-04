@@ -2017,3 +2017,7 @@ The locked fast-dev launcher check passed. Final Nextest run `96937fcb-36c6-4229
 ### P0.09 custom Table dimension drag
 
 Locked fast-dev Nextest run `63db929c-bf07-41f4-b412-48c2dbaa1795` passed all seven selected tests. This covers integer drag speed and bounds, Shift precision, numeric parsing, click expiry, reuse by the image width control, and existing Table receipt and submit gates. The gesture drops capture on window deactivation. The short-motion transition through the control's hit boundary and paired Windows gesture replay remain open.
+
+### P0.09 custom Table geometry persistence
+
+Locked fast-dev launcher Nextest run `e3904b3d-d325-4a64-9941-43f487c6dbd8` passed all seven Table form cases, including attached size before writer acknowledgement and rejecting native samples from a different host or retired mount. Independent review checked the stock key, independent attached and native settings, checked native restore, and sampling before native Dock or close retires the observer. The scoped launcher check passed again after restart preflight began checking pending or failed Table geometry writes. Paired Windows replay of explicit resize, restart and nondefault geometry remains open.

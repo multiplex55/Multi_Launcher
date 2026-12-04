@@ -2716,6 +2716,7 @@ struct RootWindow {
     floating_workspace: floating_workspace::FloatingWorkspace,
     utility_presentations: UtilityPresentationStore,
     utility_size_store: Arc<Mutex<UtilitySizeStore>>,
+    note_table_pending_size: Option<note_editor::table_form::PendingTableSize>,
     utility_size_polling: Arc<AtomicBool>,
     hash_docked_preferred_size: PreferredWindowSize,
     root_body_viewport: Option<AppliedWindowSize>,
@@ -7497,6 +7498,7 @@ impl RootWindow {
                 regex_tester::floating::KEY => self.save_regex_attached_size(preferred, cx),
                 child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, preferred, cx),
                 file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(preferred, cx),
+                floating_workspace::FloatingWindowKey::NoteTable(id) => self.save_note_table_attached_size(id, preferred, cx),
                 _ => {}
             }
         }
@@ -7585,6 +7587,7 @@ impl RootWindow {
                         regex_tester::floating::KEY => self.save_regex_attached_size(size, cx),
                         child @ (mkmacro::CATALOG_KEY | mkmacro::EDITOR_KEY) => self.save_mkmacro_child_size(child, size, cx),
                         file_search_preview::FLOATING_KEY => self.save_file_preview_attached_size(size, cx),
+                        floating_workspace::FloatingWindowKey::NoteTable(id) => self.save_note_table_attached_size(id, size, cx),
                         _ => {}
                     }
                 }
@@ -8293,6 +8296,11 @@ impl RootWindow {
             let search_key = UtilityToolKey::parse("file-search").ok();
             let search_acknowledged = poll.as_ref().is_ok_and(|poll| poll.accepted.iter().any(|ack| Some(ack.acknowledgement.key) == search_key));
             let failures = store.take_new_write_failures();
+            if let Some(failure) = failures.iter().find(|failure|
+                Some(failure.key) == note_editor::table_form::table_key())
+            {
+                tracing::warn!(error = %failure.message, "Could not save custom table form geometry");
+            }
             let preview_failure = failures.iter().find(|failure| Some(failure.key) == preview_key).map(|failure| failure.message.clone());
             let lock_failure = failures.iter().find(|failure| Some(failure.key) == lock_key).map(|failure| failure.message.clone());
             let zip_failure = failures.iter().find(|failure| Some(failure.key) == zip_key).map(|failure| failure.message.clone());
@@ -8638,6 +8646,7 @@ impl RootWindow {
         }
         self.drain_hash_native_geometry(cx, false);
         self.drain_note_image_geometry(cx);
+        self.drain_note_table_geometry(cx);
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
@@ -8737,6 +8746,19 @@ impl RootWindow {
             let status = self.utility_size_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(key);
             if status.pending_revision.is_some() { self.start_utility_size_ack_poll(cx); return Err("The File Search Preview window geometry is still being saved.".to_owned()); }
             if let Some((_, error)) = status.failure { return Err(format!("The File Search Preview window geometry could not be saved: {error}")); }
+        }
+        if let Some(key) = note_editor::table_form::table_key() {
+            let status = self.utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .status(key);
+            if status.pending_revision.is_some() {
+                self.start_utility_size_ack_poll(cx);
+                return Err("The custom table form geometry is still being saved.".to_owned());
+            }
+            if let Some((_, error)) = status.failure {
+                return Err(format!("The custom table form geometry could not be saved: {error}. Resize the form or move its popout to retry before restarting."));
+            }
         }
         if let Some(message) = hash_clipboard_close_message(self.hash_clipboard_pending.kind()) {
             return Err(format!("{message} Then retry the egui restart."));
@@ -15143,6 +15165,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
         self.drain_note_image_geometry(cx);
+        self.drain_note_table_geometry(cx);
         let mut print_windows = self.note_editors.take_print_preview_windows(cx);
         if let Some(studio) = self.markdown_studio.clone() {
             use note_editor::note_print::PreviewParent as _;
@@ -19511,6 +19534,7 @@ pub(crate) fn run_foundation_window(
                 floating_workspace: floating_workspace::FloatingWorkspace::default(),
                 utility_presentations: utility_presentations.clone(),
                 utility_size_store: Arc::clone(&utility_sizes_for_root),
+                note_table_pending_size: None,
                 utility_size_polling: Arc::clone(&utility_size_polling_for_root),
                 hash_docked_preferred_size: hash_docked_preferred_size_for_root,
                 root_body_viewport: None,
@@ -20368,6 +20392,7 @@ pub(crate) fn run_foundation_window(
                     let live_window = hash_root_view.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, false);
                         root.drain_note_image_geometry(cx);
+                        root.drain_note_table_geometry(cx);
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);

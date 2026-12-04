@@ -3,6 +3,7 @@ use super::*;
 use multi_launcher::notes_markdown::{
     MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, prepare_insert_table_with_rows,
 };
+use multi_launcher::settings::{UtilitySizePreference, UtilitySizeRevision, UtilityToolKey};
 use std::ops::Range;
 
 const TITLE: &str = "Insert custom Markdown table";
@@ -53,6 +54,84 @@ pub(in crate::gpui_frontend) struct TableHost {
     view: Entity<TableForm>,
     window: TableWindow,
     dock: Option<TableDock>,
+    geometry: Option<TableNativeGeometry>,
+}
+
+struct TableNativeGeometry {
+    window: TableWindow,
+    owner: utility_mount::MountOwner,
+    observer: utility_host::ShellGeometry,
+    store: Arc<Mutex<UtilitySizeStore>>,
+}
+
+impl Drop for TableNativeGeometry {
+    fn drop(&mut self) {
+        self.owner.retire();
+    }
+}
+
+impl TableNativeGeometry {
+    fn drain(&self, expected: TableWindow) -> bool {
+        if !table_geometry_mount_current(
+            self.window == expected,
+            expected.popout,
+            &self.observer.receipt,
+        ) {
+            return false;
+        }
+        let Some((sample, factory)) = self.observer.take() else {
+            return false;
+        };
+        let Some(key) = table_key() else { return false };
+        let mut store = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let factory = factory.filter(|_| store.effective_native_geometry(key).is_none());
+        match store.observe_native_geometry(key, sample, factory) {
+            Ok(revision) => revision.is_some(),
+            Err(error) => {
+                tracing::warn!(%error, "Could not save custom table form native geometry");
+                false
+            }
+        }
+    }
+}
+
+fn table_geometry_mount_current(
+    exact: bool,
+    popout: bool,
+    receipt: &utility_mount::MountReceipt,
+) -> bool {
+    exact && utility_host::shell_geometry_mount_is_current(popout, receipt)
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpui_frontend) struct PendingTableSize {
+    size: PreferredWindowSize,
+    revision: UtilitySizeRevision,
+}
+
+fn effective_table_size(
+    preference: UtilitySizePreference,
+    pending: Option<PendingTableSize>,
+    acknowledged: Option<UtilitySizeRevision>,
+    local_resize_is_pending: bool,
+) -> PreferredWindowSize {
+    let size = pending
+        .filter(|pending| {
+            local_resize_is_pending
+                && acknowledged.is_none_or(|revision| revision < pending.revision)
+        })
+        .map(|pending| pending.size)
+        .unwrap_or_else(|| match preference {
+            UtilitySizePreference::Preferred(size) => size,
+            _ => DEFAULT_SIZE,
+        });
+    PreferredWindowSize {
+        width: size.width.clamp(MIN_SIZE.width, FLOATING_MAX_SIZE.width),
+        height: size.height.clamp(MIN_SIZE.height, FLOATING_MAX_SIZE.height),
+    }
 }
 
 impl TableHost {
@@ -225,14 +304,10 @@ impl NoteEditor {
         let editor = cx.weak_entity();
         if popout {
             let close_owner = editor.clone();
-            let opened = gpui_kit::open_window(
-                table_window_options(cx, DEFAULT_SIZE),
-                cx,
-                move |window, app| {
-                    watch_table_close(close_owner, window, app);
-                    app.new(|cx| TableForm::new(editor, basis, true, window, cx))
-                },
-            );
+            let opened = gpui_kit::open_window(table_window_options(cx), cx, move |window, app| {
+                watch_table_close(close_owner, window, app);
+                app.new(|cx| TableForm::new(editor, basis, true, window, cx))
+            });
             let Ok((handle, view)) = opened else {
                 self.message = Some("Could not open the custom table form.".into());
                 cx.notify();
@@ -250,16 +325,18 @@ impl NoteEditor {
                 cx.notify();
                 return;
             };
+            let window = TableWindow {
+                handle,
+                native,
+                form: view.entity_id(),
+                generation: 1,
+                popout: true,
+            };
             self.table_form = Some(TableHost {
-                window: TableWindow {
-                    handle,
-                    native,
-                    form: view.entity_id(),
-                    generation: 1,
-                    popout: true,
-                },
+                window,
                 view,
                 dock: None,
+                geometry: self.attach_table_geometry(window, cx),
             });
             self.remember_table_presentation(RememberedPresentation::Popout, cx);
         } else {
@@ -274,6 +351,7 @@ impl NoteEditor {
                 },
                 view,
                 dock: None,
+                geometry: None,
             });
             self.mount_table_form(cx);
         }
@@ -281,14 +359,14 @@ impl NoteEditor {
     }
 }
 
-fn table_key() -> Option<multi_launcher::settings::UtilityToolKey> {
-    multi_launcher::settings::UtilityToolKey::parse("note-custom-table-builder").ok()
+pub(in crate::gpui_frontend) fn table_key() -> Option<UtilityToolKey> {
+    UtilityToolKey::parse("note-custom-table-builder").ok()
 }
 
-fn table_window_options(cx: &App, preferred: PreferredWindowSize) -> WindowOptions {
+fn table_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(
-            size(px(preferred.width), px(preferred.height)),
+            size(px(DEFAULT_SIZE.width), px(DEFAULT_SIZE.height)),
             cx,
         )),
         window_min_size: Some(size(px(MIN_SIZE.width), px(MIN_SIZE.height))),
@@ -767,6 +845,58 @@ impl TableForm {
 }
 
 impl NoteEditor {
+    fn attach_table_geometry(&self, window: TableWindow, cx: &App) -> Option<TableNativeGeometry> {
+        let key = table_key()?;
+        let root = self.root.upgrade()?;
+        let root = root.read(cx);
+        let store = root.utility_size_store.clone();
+        let sequence = root.hash_geometry_sequence.clone();
+        let wake = root.hash_wake_signal.clone();
+        let remembered = {
+            let mut store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.effective_native_geometry(key)
+        };
+        if let Some(geometry) = remembered
+            && let Some(target) = checked_geometry_target(window.native)
+            && let Err(error) = restore_native_window_geometry(
+                target,
+                Some(geometry),
+                (MIN_SIZE.width as i32, MIN_SIZE.height as i32),
+                1.,
+            )
+        {
+            tracing::warn!(%error, "Could not restore custom table form native geometry");
+        }
+        let owner = utility_mount::MountOwner::default();
+        let observer = utility_host::ShellGeometry::attach(
+            window.native,
+            key,
+            owner.attach(),
+            sequence,
+            wake,
+        )
+        .map_err(
+            |error| tracing::warn!(%error, "Could not observe custom table form native geometry"),
+        )
+        .ok()?;
+        Some(TableNativeGeometry {
+            window,
+            owner,
+            observer,
+            store,
+        })
+    }
+
+    fn poll_table_geometry(&self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        cx.defer(move |app| {
+            let _ = root.update(app, |root, cx| root.start_utility_size_ack_poll(cx));
+        });
+    }
+
     fn remember_table_presentation(&self, presentation: RememberedPresentation, cx: &App) {
         if let (Some(root), Some(key)) = (self.root.upgrade(), table_key()) {
             root.read(cx)
@@ -803,6 +933,8 @@ impl NoteEditor {
                 let initial = (20., (height - DEFAULT_SIZE.height - 20.).max(0.));
                 root.floating_workspace
                     .mount_at_initial_position(key, mount, Some(initial));
+                let preferred = root.table_attached_preference();
+                root.floating_workspace.seed_preferred_size(key, preferred);
                 root.floating_workspace.raise(key);
                 cx.notify();
             });
@@ -851,21 +983,12 @@ impl NoteEditor {
         {
             return;
         }
-        let preferred = self.root.upgrade().map_or(DEFAULT_SIZE, |root| {
-            root.read(cx)
-                .floating_workspace
-                .preferred_size(key, DEFAULT_SIZE)
-        });
         let editor = cx.weak_entity();
         let entity = view.clone();
-        let opened = gpui_kit::open_window(
-            table_window_options(cx, preferred),
-            cx,
-            move |window, app| {
-                watch_table_close(editor, window, app);
-                entity
-            },
-        );
+        let opened = gpui_kit::open_window(table_window_options(cx), cx, move |window, app| {
+            watch_table_close(editor, window, app);
+            entity
+        });
         let Ok((handle, _)) = opened else {
             view.update(cx, |form, cx| {
                 form.set_error("Could not pop out the custom table form.", cx)
@@ -893,8 +1016,10 @@ impl NoteEditor {
             .ok()
             .flatten();
         if let Some(window) = moved {
+            let geometry = self.attach_table_geometry(window, cx);
             if let Some(host) = self.table_form.as_mut() {
                 host.window = window;
+                host.geometry = geometry;
             }
             self.remove_table_workspace(key, true, cx);
             self.remember_table_presentation(RememberedPresentation::Popout, cx);
@@ -1089,7 +1214,14 @@ impl NoteEditor {
                     .flatten()
             });
         if let Some(next) = next {
+            let pending = host
+                .geometry
+                .take()
+                .is_some_and(|geometry| geometry.drain(expected));
             host.window = next;
+            if pending {
+                self.poll_table_geometry(cx);
+            }
             self.mount_table_form(cx);
             self.remember_table_presentation(RememberedPresentation::Docked, cx);
             cx.notify();
@@ -1117,8 +1249,16 @@ impl NoteEditor {
     }
 
     fn take_table_window(&mut self, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
-        let host = self.table_form.take()?;
-        self.remove_table_workspace(host.key(), false, cx);
+        let mut host = self.table_form.take()?;
+        let key = host.key();
+        if host
+            .geometry
+            .take()
+            .is_some_and(|geometry| geometry.drain(host.window))
+        {
+            self.poll_table_geometry(cx);
+        }
+        self.remove_table_workspace(key, false, cx);
         cx.notify();
         host.window.popout.then_some(host.window.handle)
     }
@@ -1600,6 +1740,67 @@ fn table_dimension_drag(position: Point<Pixels>, value: usize) -> NumberDrag {
 }
 
 impl RootWindow {
+    fn table_attached_preference(&self) -> PreferredWindowSize {
+        let Some(key) = table_key() else {
+            return DEFAULT_SIZE;
+        };
+        let mut store = self
+            .utility_size_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.track_key(key);
+        effective_table_size(
+            store.preference(key),
+            self.note_table_pending_size,
+            store.acknowledged_revision(key),
+            store.has_local_resize(key) && store.status(key).failure.is_none(),
+        )
+    }
+
+    pub(in crate::gpui_frontend) fn save_note_table_attached_size(
+        &mut self,
+        id: gpui::EntityId,
+        size: PreferredWindowSize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = table_key() else { return };
+        let Some(host) = self.table_host_by_id(id, cx) else {
+            return;
+        };
+        let Some(mount) = host.attached_mount() else {
+            return;
+        };
+        if !self.floating_workspace.is_mounted(host.key(), mount) {
+            return;
+        }
+        let result = self
+            .utility_size_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_preferred_size(key, size);
+        match result {
+            Ok(revision) => {
+                self.note_table_pending_size = Some(PendingTableSize { size, revision });
+                self.start_utility_size_ack_poll(cx);
+            }
+            Err(error) => tracing::warn!(%error, "Could not save custom table form attached size"),
+        }
+    }
+
+    pub(in crate::gpui_frontend) fn drain_note_table_geometry(&self, cx: &mut Context<Self>) {
+        let mut pending = false;
+        for editor in self.note_editors.editors.values() {
+            if let Some(host) = editor.read(cx).table_form.as_ref()
+                && let Some(geometry) = &host.geometry
+            {
+                pending |= geometry.drain(host.window);
+            }
+        }
+        if pending {
+            self.start_utility_size_ack_poll(cx);
+        }
+    }
+
     pub(in crate::gpui_frontend) fn table_host_by_id<'a>(
         &self,
         id: gpui::EntityId,
@@ -1888,10 +2089,15 @@ impl RootWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, begin_table_submit, dimension, dimension_step,
-        table_dimension_drag, table_window_matches,
+        DEFAULT_SIZE, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, MIN_SIZE, PendingTableSize,
+        begin_table_submit, dimension, dimension_step, effective_table_size, table_dimension_drag,
+        table_geometry_mount_current, table_window_matches,
     };
+    use crate::gpui_frontend::utility_mount::MountOwner;
     use gpui_kit::{EntityId, WindowId, point, px};
+    use multi_launcher::settings::{
+        PreferredWindowSize, UtilitySizePreference, UtilitySizeRevision,
+    };
 
     #[test]
     fn custom_table_submit_is_single_and_refuses_transfer() {
@@ -1956,5 +2162,74 @@ mod tests {
             dimension("99999"),
             Some(MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION)
         );
+    }
+
+    #[test]
+    fn custom_table_attached_size_uses_pending_resize_until_current_acknowledgement() {
+        let committed = PreferredWindowSize {
+            width: 600.,
+            height: 450.,
+        };
+        let pending = PendingTableSize {
+            size: PreferredWindowSize {
+                width: 740.,
+                height: 530.,
+            },
+            revision: UtilitySizeRevision(8),
+        };
+        let preference = UtilitySizePreference::Preferred(committed);
+        assert_eq!(
+            effective_table_size(
+                preference,
+                Some(pending),
+                Some(UtilitySizeRevision(7)),
+                true
+            ),
+            pending.size
+        );
+        assert_eq!(
+            effective_table_size(
+                preference,
+                Some(pending),
+                Some(UtilitySizeRevision(8)),
+                true
+            ),
+            committed
+        );
+        assert_eq!(
+            effective_table_size(
+                UtilitySizePreference::Reset,
+                Some(pending),
+                Some(UtilitySizeRevision(9)),
+                false
+            ),
+            DEFAULT_SIZE
+        );
+        let undersized = PreferredWindowSize {
+            width: 100.,
+            height: 90.,
+        };
+        assert_eq!(
+            effective_table_size(
+                UtilitySizePreference::Preferred(undersized),
+                None,
+                None,
+                false
+            ),
+            MIN_SIZE
+        );
+    }
+
+    #[test]
+    fn custom_table_geometry_rejects_other_hosts_and_retired_native_receipts() {
+        let owner = MountOwner::default();
+        let previous = owner.attach();
+        assert!(table_geometry_mount_current(true, true, &previous));
+        let current = owner.attach();
+        assert!(!table_geometry_mount_current(true, true, &previous));
+        assert!(!table_geometry_mount_current(false, true, &current));
+        assert!(!table_geometry_mount_current(true, false, &current));
+        owner.retire();
+        assert!(!table_geometry_mount_current(true, true, &current));
     }
 }
