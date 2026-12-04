@@ -1697,3 +1697,7 @@ Corrected artifact `845039F99979A07DDC25D8A84D00F580F91D8012FA42EDEFC375E82418C0
 ## P0.09 Quick Notes Browse Open and Edit
 
 Locked fast-dev launcher check passed in 12.16s and build in 47.94s. Windows artifact `C3FC703241F6F603DBBD8D4416243F09FFC1E6A35F826660545AADB4E896FBA3` reused the dark 1516 × 937 disposable Quick Notes profile with both Paste Sequence shortcuts unset. Right-click on the synthetic note title displayed Open then Edit. Edit opened the expected inline Markdown draft, Cancel returned to Browse, and Open on the same header opened the rendered Note Editor for the exact synthetic note. The menu shares the checked receipt and dispatch path used by the direct row buttons. Remaining menu actions, keyboard invocation, stale dismissal replay, layout reconciliation and popped-out replay remain open.
+
+## P0.09 Quick Notes Browse external-open and copy actions
+
+Locked fast-dev launcher check passed in 17.13s. Browse now adds Open externally, Copy link and Copy slug after Open and Edit. The actions resolve the selected row receipt after menu dismissal and recheck the mount, projection, foreground and effect lease before writing or requesting the registered Windows association. Clipboard writes use the existing checked launcher backend. This checkpoint has compile evidence. Native association and exact clipboard payload replay remain pending.

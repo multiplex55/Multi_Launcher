@@ -26,3 +26,5 @@ The draft now has a GPUI right-click **Insert timestamp** action. The source inv
 The keyboard follow-up now routes Shift+F10 and right-click through one draft popup and guards Quick Notes pane Escape while the popup is open. Replay both entry points, keyboard choice, Escape focus return and rehost against stock. Browse header and full Note Editor menus remain open.
 
 Browse now implements right-click **Open** and **Edit** on the exact row. See the [Windows replay](../VALIDATION_LOG.md#p009-quick-notes-browse-open-and-edit) for verified scope and remaining menu criteria.
+
+Browse now includes **Open externally**, **Copy link**, and **Copy slug** in stock order. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-browse-external-open-and-copy-actions)

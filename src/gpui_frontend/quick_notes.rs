@@ -115,6 +115,15 @@ struct BrowseNoteReceipt {
     note: Note,
 }
 
+#[derive(Clone, Copy)]
+enum BrowseNoteAction {
+    Open,
+    Edit,
+    OpenExternally,
+    CopyLink,
+    CopySlug,
+}
+
 struct DraftMenu {
     menu: Entity<PopupMenu>,
     position: Point<Pixels>,
@@ -1843,7 +1852,7 @@ impl QuickNotesView {
     fn activate_browse_note(
         &mut self,
         receipt: BrowseNoteReceipt,
-        edit: bool,
+        action: BrowseNoteAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1853,9 +1862,16 @@ impl QuickNotesView {
         {
             return;
         }
-        if edit {
-            self.begin_edit(Some(note), window, cx);
-            return;
+        match action {
+            BrowseNoteAction::Edit => {
+                self.begin_edit(Some(note), window, cx);
+                return;
+            }
+            BrowseNoteAction::Open => {}
+            _ => {
+                self.run_browse_note_effect(note, action, window, cx);
+                return;
+            }
         }
         let root = self.root.clone();
         if self.popout {
@@ -1882,6 +1898,100 @@ impl QuickNotesView {
                 });
             });
         }
+    }
+
+    fn run_browse_note_effect(
+        &mut self,
+        note: Note,
+        action: BrowseNoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(root), Some(native), Some(permit)) =
+            (self.root.upgrade(), self.native, self.admission.admit())
+        else {
+            return;
+        };
+        let text = match action {
+            BrowseNoteAction::CopyLink => Some(format!("[[{}]]", note.slug)),
+            BrowseNoteAction::CopySlug => Some(note.slug),
+            BrowseNoteAction::OpenExternally => None,
+            BrowseNoteAction::Open | BrowseNoteAction::Edit => return,
+        };
+        let clipboard = text.is_some();
+        let lease = Arc::new(AtomicBool::new(true));
+        let admitted = root.update(cx, |root, cx| {
+            if clipboard && (root.clipboard_modify_startup.pending
+                || root.clipboard_modify_view.as_ref().is_some_and(|view| view.read(cx).blocks_close()))
+            {
+                return false;
+            }
+            if !root.external_launch.begin_auxiliary_effect(lease.clone(), clipboard) {
+                return false;
+            }
+            if clipboard && let Some(modify) = &root.clipboard_modify_view {
+                modify.update(cx, |view, cx| {
+                    view.retire_read_for_effect();
+                    cx.notify();
+                });
+            }
+            true
+        });
+        if !admitted {
+            self.message = Some("Another external action is still active.".into());
+            cx.notify();
+            return;
+        }
+        let projection = self.projection_generation.clone();
+        let generation = projection.load(Ordering::Acquire);
+        let mount = self.mount.clone();
+        let visibility = self.visibility.clone();
+        let revision = visibility.request_revision.load(Ordering::Acquire);
+        let popout = self.popout;
+        let worker_lease = lease.clone();
+        let admission = self.admission.clone();
+        let focus = window.focused(cx);
+        let blur_lease = lease.clone();
+        let blur = focus.map(|focus| cx.on_blur(&focus, window, move |_, _, _| {
+            blur_lease.store(false, Ordering::Release);
+        }));
+        let activation_lease = lease.clone();
+        let activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                activation_lease.store(false, Ordering::Release);
+            }
+        });
+        let task = cx.background_executor().spawn(async move {
+            let current = || {
+                worker_lease.load(Ordering::Acquire) && !admission.is_fenced()
+                    && projection.load(Ordering::Acquire) == generation && mount.is_current()
+                    && json_utility::native_host_current(&visibility, revision, Some(native), popout)
+                    && current_foreground_identity() == Some(native.identity)
+            };
+            if let Some(text) = text {
+                return super::external_launch::copy_if_current(
+                    &multi_launcher::clipboard_modify::ArboardClipboardBackend,
+                    &text,
+                    &current,
+                ).map(|_| ());
+            }
+            multi_launcher::actions::exec::checked_local_file(&note.path).map_err(|error| error.to_string())?;
+            multi_launcher::actions::exec::launch_association_if_current(note.path.as_os_str(), current).map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |view, cx| {
+            let _permit = permit;
+            let _guards = (blur, activation);
+            let result = task.await;
+            let _ = root.update(cx, |root, _| root.external_launch.finish_auxiliary_effect(&lease));
+            if let Err(error) = result {
+                let _ = view.update(cx, |view, cx| {
+                    if view.projection_generation.load(Ordering::Acquire) == generation {
+                        view.message = Some(format!("Quick Notes action failed: {error}"));
+                        cx.notify();
+                    }
+                });
+            }
+        }).detach();
     }
 
     fn open_draft_menu(
@@ -2512,7 +2622,7 @@ impl Render for QuickNotesView {
                                     .disabled(!controls_enabled)
                                     .on_click(move |_, window, app| {
                                         let _ = edit_owner.update(app, |view, cx| {
-                                            view.activate_browse_note(edit_receipt.clone(), true, window, cx);
+                                            view.activate_browse_note(edit_receipt.clone(), BrowseNoteAction::Edit, window, cx);
                                         });
                                     }),
                             )
@@ -2522,13 +2632,19 @@ impl Render for QuickNotesView {
                                     .disabled(!controls_enabled)
                                     .on_click(move |_, window, app| {
                                         let _ = open_owner.update(app, |view, cx| {
-                                            view.activate_browse_note(open_receipt.clone(), false, window, cx);
+                                            view.activate_browse_note(open_receipt.clone(), BrowseNoteAction::Open, window, cx);
                                         });
                                     }),
                             );
                         let header = if controls_enabled {
                             header.context_menu(move |menu, _, _| {
-                                [("Open", false), ("Edit", true)].into_iter().fold(menu, |menu, (label, edit)| {
+                                [
+                                    ("Open", BrowseNoteAction::Open),
+                                    ("Edit", BrowseNoteAction::Edit),
+                                    ("Open externally", BrowseNoteAction::OpenExternally),
+                                    ("Copy link", BrowseNoteAction::CopyLink),
+                                    ("Copy slug", BrowseNoteAction::CopySlug),
+                                ].into_iter().fold(menu, |menu, (label, action)| {
                                     let receipt = receipt.clone();
                                     let owner = menu_owner.clone();
                                     menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
@@ -2536,7 +2652,7 @@ impl Render for QuickNotesView {
                                         let owner = owner.clone();
                                         window.defer(app, move |window, app| {
                                             let _ = owner.update(app, |view, cx| {
-                                                view.activate_browse_note(receipt, edit, window, cx);
+                                                view.activate_browse_note(receipt, action, window, cx);
                                             });
                                         });
                                     }))
