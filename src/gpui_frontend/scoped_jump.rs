@@ -132,7 +132,8 @@ pub(super) fn dispatch(
     let json = context_stack_has_primary(contexts, "JsonUtilityWindow");
     let xml = context_stack_has_primary(contexts, "XmlUtilityWindow");
     let regex = context_stack_has_primary(contexts, "RegexUtilityWindow");
-    if !dialog && !json && !xml && !regex {
+    let image = context_stack_has_primary(contexts, "NoteImageViewer");
+    if !dialog && !json && !xml && !regex && !image {
         return false;
     }
     root.update(app, |root, cx| {
@@ -151,6 +152,9 @@ pub(super) fn dispatch(
         }
         if popup {
             return false;
+        }
+        if image {
+            return root.handle_note_image_jump(receipt, window, cx);
         }
         if json {
             let Some(view) = root.json_view.clone() else {

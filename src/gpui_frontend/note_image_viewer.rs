@@ -2,8 +2,10 @@
 
 use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
+use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
+use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{RenderImage, img};
+use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
 use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -15,6 +17,35 @@ pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 160.,
 };
 pub(super) const MAX_SIZE: PreferredWindowSize = note_editor::FLOATING_MAX_SIZE;
+
+const JUMP_SURFACE: &str = "note-image-viewer";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JumpControl {
+    Presentation,
+    Zoom,
+    External,
+    Close,
+}
+
+impl JumpControl {
+    const ALL: [Self; 4] = [Self::Presentation, Self::Zoom, Self::External, Self::Close];
+
+    fn metadata(self) -> (&'static str, &'static str, TargetKind) {
+        match self {
+            Self::Presentation => ("presentation", "Dock or pop out", TargetKind::Button),
+            Self::Zoom => ("zoom", "Image zoom", TargetKind::Slider),
+            Self::External => ("external", "Open in Default Viewer", TargetKind::Button),
+            Self::Close => ("close", "Close image", TargetKind::Button),
+        }
+    }
+
+    fn from_target(target: &TargetId, generation: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|control| {
+            *target == scoped_jump::target_id(JUMP_SURFACE, generation, control.metadata().0)
+        })
+    }
+}
 
 pub(super) struct Session {
     view: Entity<NoteImageViewer>,
@@ -64,6 +95,8 @@ struct NoteImageViewer {
     scroll: ScrollHandle,
     popout: bool,
     docking: bool,
+    jump: scoped_jump::ScopedJump,
+    jump_focus: [FocusHandle; 4],
     zoom_control: Entity<SliderState>,
     zoom: f32,
     image: Option<ViewerImage>,
@@ -73,7 +106,12 @@ struct NoteImageViewer {
 }
 
 impl NoteImageViewer {
-    fn new(path: PathBuf, root: WeakEntity<RootWindow>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        path: PathBuf,
+        root: WeakEntity<RootWindow>,
+        jump: JumpModeController,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let zoom_control = cx.new(|_| {
             SliderState::new()
                 .min(0.1)
@@ -111,6 +149,10 @@ impl NoteImageViewer {
             scroll: ScrollHandle::new(),
             popout: false,
             docking: false,
+            jump: scoped_jump::ScopedJump::new(JUMP_SURFACE, jump),
+            jump_focus: std::array::from_fn(|index| {
+                cx.focus_handle().tab_index(index as isize).tab_stop(true)
+            }),
             zoom_control,
             zoom: 1.0,
             image: None,
@@ -132,12 +174,164 @@ impl NoteImageViewer {
             window.remove_window();
         }
     }
+
+    fn retire_jump(&mut self) {
+        self.jump = scoped_jump::ScopedJump::new(JUMP_SURFACE, self.jump.controller.fresh());
+    }
+
+    fn handle_jump(
+        &mut self,
+        receipt: PhysicalKeydown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.jump.controller.should_process_key_down(receipt) {
+            return false;
+        }
+        let frame = self.jump.frame.clone();
+        let frame = frame.borrow();
+        let retired = self.jump.controller.reconcile_frame(frame.as_ref());
+        let outcome =
+            self.jump
+                .controller
+                .process_key_down(receipt, frame.as_ref(), self.jump.generation);
+        if let Some(target) = outcome.selected_target
+            && frame
+                .as_ref()
+                .is_some_and(|frame| frame.has_target(&target))
+            && let Some(control) = JumpControl::from_target(&target, self.jump.generation)
+        {
+            self.jump_focus[control as usize].focus(window, cx);
+        }
+        if retired || outcome.repaint {
+            cx.notify();
+        }
+        outcome.consumed
+    }
+
+    fn zoom_slider(&self, cx: &App) -> impl IntoElement {
+        use gpui_kit::base::LogicalStyledExt as _;
+        let palette = appearance::current(cx).palette;
+        let track = appearance::to_hsla(palette.control_border);
+        let thumb = appearance::to_hsla(palette.accent);
+        let progress = gpui::relative(self.zoom_control.read(cx).percentage().end);
+        Slider::new(&self.zoom_control)
+            .track_focus(&self.jump_focus[JumpControl::Zoom as usize])
+            .accessibility_label("Image zoom")
+            .w(px(140.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .child(
+                SliderTrack::new(&self.zoom_control)
+                    .w_full()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        SliderIndicator::new(&self.zoom_control)
+                            .relative()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(track)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_s(px(0.), cx)
+                                    .h_full()
+                                    .w(progress)
+                                    .rounded_full()
+                                    .bg(thumb),
+                            )
+                            .child(
+                                SliderThumb::new(&self.zoom_control)
+                                    .absolute()
+                                    .inset_s(progress, cx)
+                                    .top(px(-3.))
+                                    .ms(px(-6.), cx)
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(thumb),
+                            ),
+                    ),
+            )
+    }
 }
 
 impl Render for NoteImageViewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let draft = (!self.docking).then(|| self.jump.begin()).flatten();
+        let generation = self.jump.generation;
+        let host = window.window_handle().window_id();
+        let publisher = draft.clone().map(|draft| {
+            self.jump
+                .publish(draft, cx, move |view, frame, window, cx, changed| {
+                    if generation != view.jump.generation
+                        || host != window.window_handle().window_id()
+                    {
+                        return;
+                    }
+                    if view.docking || !view.focus.contains_focused(window, cx) {
+                        if view.jump.controller.retire() {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if view.jump.controller.reconcile_frame(Some(frame))
+                        || (changed
+                            && view.jump.controller.is_active()
+                            && frame.matches_active_session)
+                    {
+                        cx.notify();
+                    }
+                })
+        });
+        let wrap = |element: AnyElement, control: JumpControl| {
+            let (name, label, kind) = control.metadata();
+            self.jump.wrap(
+                element,
+                name.into(),
+                label,
+                kind,
+                control as u64,
+                draft.clone(),
+                cx,
+            )
+        };
+        let presentation = Button::new("note-image-presentation")
+            .track_focus(&self.jump_focus[JumpControl::Presentation as usize])
+            .label(if self.popout { "Dock" } else { "Pop Out" })
+            .disabled(self.docking)
+            .on_click(cx.listener(|view, _, window, cx| {
+                if !window.is_window_active() || window.has_active_dialog(cx) {
+                    return;
+                }
+                let root = view.root.clone();
+                let path = view.path.clone();
+                let id = cx.entity_id();
+                window.defer(cx, move |window, app| {
+                    let _ = root.update(app, |root, cx| {
+                        root.rehost_note_image_viewer(&path, id, window, cx)
+                    });
+                });
+            }));
+        let external = Button::new("note-image-external")
+            .track_focus(&self.jump_focus[JumpControl::External as usize])
+            .label("Open in Default Viewer")
+            .on_click(cx.listener(|view, _, _, cx| {
+                if let Err(error) = open::that(&view.path) {
+                    view.error = Some(format!("Could not open image: {error}"));
+                    cx.notify();
+                }
+            }));
+        let close = Button::new("note-image-close")
+            .track_focus(&self.jump_focus[JumpControl::Close as usize])
+            .label("Close")
+            .on_click(cx.listener(|view, _, window, cx| view.close(window, cx)));
         div()
             .id("note-image-viewer")
+            .key_context("NoteImageViewer")
             .track_focus(&self.focus)
             .size_full()
             .flex()
@@ -149,47 +343,24 @@ impl Render for NoteImageViewer {
                     view.close(window, cx)
                 }),
             )
-            .child(
-                Button::new("note-image-presentation")
-                    .label(if self.popout { "Dock" } else { "Pop Out" })
-                    .disabled(self.docking)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        if !window.is_window_active() || window.has_active_dialog(cx) {
-                            return;
-                        }
-                        let root = view.root.clone();
-                        let path = view.path.clone();
-                        let id = cx.entity_id();
-                        window.defer(cx, move |window, app| {
-                            let _ = root.update(app, |root, cx| {
-                                root.rehost_note_image_viewer(&path, id, window, cx);
-                            });
-                        });
-                    })),
-            )
+            .child(wrap(
+                presentation.into_any_element(),
+                JumpControl::Presentation,
+            ))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child("Zoom")
-                    .child(Slider::new(&self.zoom_control).w(px(140.0)))
-                    .child(
-                        Button::new("note-image-external")
-                            .label("Open in Default Viewer")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Err(error) = open::that(&view.path) {
-                                    view.error = Some(format!("Could not open image: {error}"));
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("note-image-close")
-                            .label("Close")
-                            .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
-                    ),
+                    .child(wrap(
+                        self.zoom_slider(cx).into_any_element(),
+                        JumpControl::Zoom,
+                    ))
+                    .child(wrap(external.into_any_element(), JumpControl::External))
+                    .child(wrap(close.into_any_element(), JumpControl::Close)),
             )
+            .children(publisher)
             .children(self.error.as_ref().map(|error| div().child(error.clone())))
             .child(
                 div()
@@ -216,6 +387,39 @@ impl Render for NoteImageViewer {
 }
 
 impl RootWindow {
+    pub(super) fn handle_note_image_jump(
+        &mut self,
+        receipt: PhysicalKeydown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) {
+            return false;
+        }
+        let window_id = window.window_handle().window_id();
+        let view = self.note_image_viewers.values().find_map(|session| {
+            let host = session.native.or(self.root_window)?;
+            let view = session.view.read(cx);
+            let visible = session.native.is_some()
+                || (self.root_visibility.active.load(Ordering::Acquire)
+                    && self.root_visibility.visible.load(Ordering::Acquire));
+            (visible
+                && host.window_id() == window_id
+                && !view.docking
+                && view.focus.contains_focused(window, cx))
+            .then(|| session.view.clone())
+        });
+        if !scoped_jump::host_matches(
+            checked_native_window(window).ok().flatten(),
+            view.is_some(),
+            true,
+            window.is_window_active(),
+            receipt,
+        ) {
+            return false;
+        }
+        view.is_some_and(|view| view.update(cx, |view, cx| view.handle_jump(receipt, window, cx)))
+    }
     pub(super) fn note_image_viewer_session(&self, id: gpui::EntityId) -> Option<&Session> {
         self.note_image_viewers
             .values()
@@ -374,7 +578,8 @@ impl RootWindow {
             return Err(format!("Unsupported image format: {}", path.display()));
         }
         let root = cx.weak_entity();
-        let view = cx.new(|cx| NoteImageViewer::new(path.clone(), root, cx));
+        let jump = self.search_jump_mode.fresh();
+        let view = cx.new(|cx| NoteImageViewer::new(path.clone(), root, jump, cx));
         let mut session = Session {
             view: view.clone(),
             native: None,
@@ -445,6 +650,7 @@ impl RootWindow {
         session.generation = session.generation.wrapping_add(1).max(1);
         view.update(cx, |view, cx| {
             view.popout = true;
+            view.retire_jump();
             view.error = None;
             cx.notify();
         });
@@ -532,6 +738,7 @@ impl RootWindow {
         session.dock_receipt = Some(receipt.clone());
         session.view.update(cx, |view, cx| {
             view.docking = true;
+            view.retire_jump();
             view.error = None;
             cx.notify();
         });
@@ -757,6 +964,20 @@ fn image_title(path: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use super::ViewerImage;
+
+    #[test]
+    fn image_jump_target_rejects_another_surface_or_viewer_mount() {
+        use super::{JUMP_SURFACE, JumpControl, scoped_jump::target_id};
+
+        let target = target_id(JUMP_SURFACE, 7, "close");
+        assert_eq!(
+            JumpControl::from_target(&target, 7),
+            Some(JumpControl::Close)
+        );
+        assert_eq!(JumpControl::from_target(&target, 8), None);
+        let unrelated = target_id("note-editor", 7, "close");
+        assert_eq!(JumpControl::from_target(&unrelated, 7), None);
+    }
 
     #[cfg(windows)]
     #[test]

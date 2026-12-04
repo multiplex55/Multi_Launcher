@@ -1920,3 +1920,7 @@ The locked fast-dev Nextest run `5ce4deed-e541-4126-af4a-37971187b1e4` passed al
 ### Image Viewer hidden-launcher Dock
 
 The locked fast-dev Nextest run `f6525187-8c69-4718-b388-e04feeb9cfb8` passed all five selected viewer and launcher Dock tests. The viewer uses the shared launcher reveal request and retains the source window until the exact pending mount receives acknowledgement. Closing or superseding the staged request revokes its authority. The native window is tracked through retirement and included in launcher close handling. Foreground and virtual-desktop replay from a hidden launcher, and verification of failed reveal behavior on Windows, remain pending.
+
+### Image Viewer Jump Mode controls
+
+The locked fast-dev Nextest run `dd092ed1-fee8-4e90-9099-456ab2a8df3e` passed all five selected viewer and scoped Jump tests. Jump Mode registers the stock presentation, zoom, Open in Default Viewer and Close targets. Resolution rejects other surfaces and viewer generations. A selection focuses the actual control. The zoom slider accepts keyboard adjustment. Native Jump leader and hint selection, keyboard zoom, and concurrent viewer and Dock/Pop Out replay remain pending.
