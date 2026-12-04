@@ -1,6 +1,8 @@
 //! Retained existing-note editor and checked canonical open/save.
 #[path = "note_editor_find.rs"]
 mod find;
+#[path = "note_editor_plain_links.rs"]
+mod plain_links;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
@@ -551,6 +553,7 @@ struct PreparedPresentation {
 enum MarkdownInsertion {
     Checkbox,
     Timestamp,
+    ConvertPlainLinks,
 }
 
 struct MarkdownMenu {
@@ -1689,6 +1692,7 @@ impl NoteEditor {
         let action = Rc::new(std::cell::Cell::new(None));
         let checkbox = action.clone();
         let timestamp = action.clone();
+        let plain_links = action.clone();
         let return_focus = body.focus_handle(cx);
         let action_context = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
@@ -1698,6 +1702,9 @@ impl NoteEditor {
                 }))
                 .item(PopupMenuItem::new("Insert Timestamp").on_click(move |_, _, _| {
                     timestamp.set(Some(MarkdownInsertion::Timestamp));
+                }))
+                .item(PopupMenuItem::new("Convert plain links").on_click(move |_, _, _| {
+                    plain_links.set(Some(MarkdownInsertion::ConvertPlainLinks));
                 }))
         });
         let popup_focus = menu.focus_handle(cx);
@@ -1730,6 +1737,12 @@ impl NoteEditor {
                         return_focus.focus(window, cx);
                         let Some(action) = action else { return; };
                         if !view.current(window, cx) { return; }
+                        if matches!(action, MarkdownInsertion::ConvertPlainLinks) {
+                            if body.read(cx).value() == source {
+                                view.review_plain_links(window, cx);
+                            }
+                            return;
+                        }
                         body.update(cx, |input, cx| {
                             if input.value() != source || input.marked_text_range(window, cx).is_some()
                                 || !source.is_char_boundary(selection.start) || !source.is_char_boundary(selection.end)
@@ -1745,6 +1758,7 @@ impl NoteEditor {
                                     selection,
                                     chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string(),
                                 ),
+                                MarkdownInsertion::ConvertPlainLinks => return,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);

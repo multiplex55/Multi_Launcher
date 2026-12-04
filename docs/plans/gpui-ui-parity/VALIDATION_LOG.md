@@ -1802,3 +1802,7 @@ The locked fast-dev build passed in 1m 08s for the initial replay. Selecting `we
 ### Note Editor Markdown insertion menu
 
 The focused launcher check and locked fast-dev build passed. The build took 1m 33s, SHA-256 `9E62E5B7CB2F2B5FF2030A874BA2A727F96202DB692C809C529D6CFE86398FE9`. Windows attached Edit replay opened the source menu by right-click and by Shift+F10. Add Checkbox inserted the Markdown prefix at the caret; Insert Timestamp inserted the stock compact millisecond format. Escape dismissed the popup and left the editor open. Undo reverted both edits, and closing the draft created no note file. Remaining stock menu actions and native and Split replay are open.
+
+### Note Editor plain link conversion
+
+The locked fast-dev build passed in 51.36s, SHA-256 `DFC69D2682273321574B03FF967B7121ACB1CB317CC131D6901C2BCD0EC777A4`. The first Windows replay exposed duplicate accessibility IDs for equal count labels. Giving each review row its own ID resolved the crash. In attached Edit, the review displayed one web link and four zero counts. Cancel preserved both URLs. Convert changed only the plain URL into the stock Markdown link and preserved the inline-code URL. One Undo restored the original source, and the on-disk fixture retained SHA-256 `814BE3251847C0061774F9DB64E4A029A0DF7E9F174539353673B72C9A2F8407`. Path cases, native and Split replay, and the stock review placement remain open.
