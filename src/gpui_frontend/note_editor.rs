@@ -1863,9 +1863,9 @@ impl NoteEditor {
             let ready = preview_projection_current(preview.read(cx).rendered_text().source(), &view.preview_projection);
             if ready != view.preview_ready {
                 view.preview_ready = ready;
-                view.sync_find_preview(cx);
                 cx.notify();
             }
+            view.sync_find_preview(cx);
         });
         let link_revision = Arc::new(AtomicU64::new(0));
         let subscription = Self::subscribe_body_changes(&body, window, cx);
@@ -3591,8 +3591,8 @@ impl Render for NoteEditor {
                                 let find_owner = find_owner.clone();
                                 let receipt = receipt.clone();
                                 move |window, app| {
-                                    let _ = find_owner.update(app, |view, _| {
-                                        view.preview_find_center(&receipt, line, window);
+                                    let _ = find_owner.update(app, |view, cx| {
+                                        view.preview_find_center(&receipt, line, window, cx);
                                     });
                                 }
                             });

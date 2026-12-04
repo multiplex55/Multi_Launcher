@@ -2,8 +2,10 @@ use futures::Stream as _;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 use std::{
+    cell::RefCell,
     ops::{Range, RangeInclusive},
     pin::Pin,
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
     time::Duration,
@@ -12,7 +14,7 @@ use std::{
 use web_time::Instant;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, IntoElement,
+    App, AppContext as _, Bounds, Context, CursorStyle, EntityId, FocusHandle, Hsla, IntoElement,
     KeyBinding, ListState, ParentElement as _, Pixels, Point, Render, SharedString, Styled as _,
     Task, Window, prelude::FluentBuilder as _, px,
 };
@@ -25,7 +27,7 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
         RangeHighlight, RangeHighlightError, RenderedText, TableActionsFn, TaskToggleHandlerFn,
         TextViewStyle,
-        document::ParsedDocument,
+        document::{ParsedDocument, SourceBlockOverlay},
         format,
         node::{self, NodeContext},
         range_highlight::{
@@ -175,6 +177,7 @@ pub struct TextViewState {
     /// The rendered text of `parsed_content`, built when first read.
     rendered_index: Arc<OnceLock<RenderedIndex>>,
     range_highlights: Option<Arc<RangeHighlightFrame>>,
+    source_block_overlay: Option<SourceBlockOverlay>,
     pub(super) pending_reveal: Option<PendingReveal>,
     pub(super) selection_revision: usize,
     compatible_layout_update: bool,
@@ -276,6 +279,7 @@ impl TextViewState {
             full_update_revision: 0,
             rendered_index: Arc::default(),
             range_highlights: None,
+            source_block_overlay: None,
             pending_reveal: None,
             selection_revision: 0,
             compatible_layout_update: false,
@@ -679,6 +683,11 @@ impl TextViewState {
         )
     }
 
+    /// Revision of the parsed document backing [`Self::rendered_text`].
+    pub fn committed_parse_revision(&self) -> usize {
+        self.committed_revision
+    }
+
     /// Replace the range highlights, whose ranges index the current rendered text.
     ///
     /// Compute ranges from the current [`Self::rendered_text`] and set them in
@@ -762,6 +771,42 @@ impl TextViewState {
     /// Cancel an outstanding reveal before changing the application selection.
     pub fn cancel_range_reveal(&mut self) {
         self.pending_reveal = None;
+    }
+
+    /// Decorate the unique top-level block containing `source_range` in the
+    /// currently parsed source of a fit-content view. The caller determines
+    /// whether its source range is visibly rendered. `on_locate` receives the
+    /// painted payload bounds once, even if the block is already visible.
+    pub fn set_source_block_overlay(
+        &mut self,
+        source_range: Range<usize>,
+        fill: Hsla,
+        stroke: Hsla,
+        on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let document = &self.parsed_content.document;
+        let Some(index) = document.source_block(source_range) else { return false; };
+        let next = SourceBlockOverlay {
+            parse_revision: self.committed_revision,
+            index,
+            fill,
+            stroke,
+            on_locate: Rc::new(RefCell::new(Some(Box::new(on_locate)))),
+        };
+        if let Some(previous) = self.source_block_overlay.replace(next) {
+            previous.on_locate.borrow_mut().take();
+        }
+        cx.notify();
+        true
+    }
+
+    /// Remove the block overlay and its outstanding locate request.
+    pub fn clear_source_block_overlay(&mut self, cx: &mut Context<Self>) {
+        if let Some(overlay) = self.source_block_overlay.take() {
+            overlay.on_locate.borrow_mut().take();
+            cx.notify();
+        }
     }
 
     /// Carry the range highlights over to `new`, the document the update of
@@ -1221,6 +1266,9 @@ impl Render for TextViewState {
                         None
                     },
                     &node_cx,
+                    self.source_block_overlay.as_ref().filter(|overlay| {
+                        self.max_lines.is_none() && overlay.parse_revision == self.committed_revision
+                    }),
                     window,
                     cx,
                 )),
@@ -3343,6 +3391,44 @@ mod tests {
 
         fn draw(cx: &mut VisualTestContext) {
             cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        #[gpui::test]
+        fn source_block_overlay_locates_a_whole_list_once(cx: &mut TestAppContext) {
+            use std::cell::Cell;
+
+            let source = "first\n\n- match\n- another item\n\nfollowing";
+            let (state, cx) = window(source, Container::Div(ScrollHandle::default()), cx);
+            let list = Rc::new(Cell::new(None));
+            let next = Rc::new(Cell::new(None));
+            let calls = Rc::new(Cell::new(0));
+            let decorate = |needle: &str, locate: Rc<Cell<Option<Bounds<Pixels>>>>, cx: &mut VisualTestContext| {
+                state.update(cx, |state, cx| {
+                    let start = source.find(needle).unwrap();
+                    let calls = calls.clone();
+                    assert!(state.set_source_block_overlay(
+                        start..start + needle.len(),
+                        gpui::transparent_black(),
+                        gpui::transparent_black(),
+                        move |bounds, _, _| {
+                            calls.set(calls.get() + 1);
+                            locate.set(Some(bounds));
+                        },
+                        cx,
+                    ));
+                });
+            };
+            decorate("match", list.clone(), cx);
+            draw(cx);
+            draw(cx);
+            assert_eq!(calls.get(), 1);
+            decorate("following", next.clone(), cx);
+            draw(cx);
+            let list = list.get().unwrap();
+            let next = next.get().unwrap();
+            assert!(list.size.height >= next.size.height * 2.);
+            assert!(list.bottom() < next.top(), "the outline excludes inter-block spacing");
+            assert_eq!(calls.get(), 2);
         }
 
         /// Asks to reveal the first occurrence of `needle`, then runs `then`

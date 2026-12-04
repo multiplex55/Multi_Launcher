@@ -2045,3 +2045,7 @@ Locked fast-dev launcher Nextest run `cfe0d620-a5d6-4929-905a-16d6e713dad5` pass
 ### P0.09 Render Find replacement history invalidation
 
 All 11 `input::undo_manager::tests` passed with the vendored dependency copied outside the workspace, using its locked dependencies offline and its `test-support` feature. The copy alone redirected an unrelated documentation fixture to its package README. Tests cover consecutive tagged replacements, no-op edits, invalidated tagged redo after ordinary replay, and ordinary typing followed by Undo without reviving older Render replacement history. Untagged coalescing and ordinary undo tests passed in the same run. The scoped fast-dev launcher check passed on the final source. The stock outline, collapsed sections, plain preview, and paired Windows replay remain open.
+
+### P0.09 Note Editor Find segment outline
+
+Locked fast-dev launcher Nextest run `b7425941-4b26-4e65-801d-f330f167423d` passed all 15 selected cases. Both `source_block` tests passed from the isolated locked Kit copy with `test-support`. They cover selecting the top-level list by source position, rejecting a cross-block range, and receiving the actual laid-out list bounds once. Source review checked parse-revision fencing, block payload spacing, and a paint layer without a hit box. Task and callout segment bounds, collapsed sections, renderer error fallback, and paired Windows replay remain open.

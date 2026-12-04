@@ -21,7 +21,7 @@ use crate::{
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
         MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandlerFn,
-        document::{NodeRenderOptions, PrevBlock, flow_position},
+        document::{NodeRenderOptions, PrevBlock, SourceBlockOverlay, decorate_block, flow_position},
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
@@ -2698,6 +2698,7 @@ impl CodeBlock {
         &self,
         options: &NodeRenderOptions,
         node_cx: &NodeContext,
+        overlay: Option<&SourceBlockOverlay>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -2813,7 +2814,7 @@ impl CodeBlock {
         };
 
         gapped(
-            block,
+            decorate_block(block, overlay),
             if options.is_last {
                 rems(0.)
             } else {
@@ -4271,6 +4272,7 @@ impl BlockNode {
         item: &BlockNode,
         options: &NodeRenderOptions,
         node_cx: &NodeContext,
+        overlay: Option<&SourceBlockOverlay>,
         text_size: Pixels,
         window: &mut Window,
         cx: &mut App,
@@ -4396,7 +4398,7 @@ impl BlockNode {
         div()
             .pb(block_gap(options, style))
             .w_full()
-            .child(body)
+            .child(decorate_block(body, overlay))
             // Custom actions row (e.g. copy / download) rendered below the
             // table. The hook's element spans full width; alignment is up to
             // the caller (e.g. `h_flex().justify_end()`). The gap keeps hover
@@ -4587,6 +4589,17 @@ impl BlockNode {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        self.render_block_with_overlay(options, node_cx, None, window, cx)
+    }
+
+    pub(super) fn render_block_with_overlay(
+        &self,
+        options: NodeRenderOptions,
+        node_cx: &NodeContext,
+        overlay: Option<&SourceBlockOverlay>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let mb = block_gap(&options, &node_cx.style);
 
         match self {
@@ -4614,12 +4627,12 @@ impl BlockNode {
                 }))
                 .into_any_element(),
             BlockNode::Paragraph(paragraph) => gapped(
-                paragraph.render(
+                decorate_block(paragraph.render(
                     paragraph.span.map(|span| TextLeafKey::block(span.start)),
                     node_cx,
                     window,
                     cx,
-                ),
+                ), overlay),
                 mb,
             ),
             BlockNode::Heading {
@@ -4665,16 +4678,16 @@ impl BlockNode {
                         this.text_color(node_cx.style.muted_foreground())
                     })
                     .refine_style(&refinement)
-                    .child(children.render(
+                    .child(decorate_block(children.render(
                         span.map(|span| TextLeafKey::block(span.start)),
                         node_cx,
                         window,
                         cx,
-                    ))
+                    ), overlay))
                     .into_any_element()
             }
             BlockNode::Blockquote { children, .. } => gapped(
-                div()
+                decorate_block(div()
                     .w_full()
                     .text_color(node_cx.style.muted_foreground())
                     .border_l_2()
@@ -4704,7 +4717,7 @@ impl BlockNode {
                             )
                         })
                     })
-                    .into_any_element(),
+                    .into_any_element(), overlay),
                 mb,
             ),
             BlockNode::Surface { name, children, .. } => {
@@ -4756,11 +4769,8 @@ impl BlockNode {
                 ordered,
                 start,
                 ..
-            } => div()
-                .w_full()
-                .min_w_0()
-                .pb(mb)
-                .children({
+            } => {
+                let items = {
                     let mut items = Vec::with_capacity(children.len());
                     let mut item_index = 0;
                     for (ix, item) in children.into_iter().enumerate() {
@@ -4785,9 +4795,15 @@ impl BlockNode {
                         }
                     }
                     items
-                })
-                .into_any_element(),
-            BlockNode::CodeBlock(code_block) => code_block.render(&options, node_cx, window, cx),
+                };
+                let list = div().w_full().min_w_0().pb(mb);
+                if overlay.is_some() {
+                    list.child(decorate_block(div().children(items).into_any_element(), overlay))
+                } else {
+                    list.children(items)
+                }.into_any_element()
+            }
+            BlockNode::CodeBlock(code_block) => code_block.render(&options, node_cx, overlay, window, cx),
             BlockNode::Custom { node, state } => {
                 let inner = match node_cx.markdown_extensions.render_block(node, window, cx) {
                     Some(rendered) => rendered,
@@ -4819,7 +4835,7 @@ impl BlockNode {
                         ..Default::default()
                     }),
                     |window| {
-                        Self::render_table(self, &options, node_cx, text_size, window, cx)
+                        Self::render_table(self, &options, node_cx, overlay, text_size, window, cx)
                             .into_any_element()
                     },
                 )

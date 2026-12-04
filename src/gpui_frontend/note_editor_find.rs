@@ -22,6 +22,7 @@ pub(super) struct PreviewFindReceipt {
     epoch: u64,
     presentation: u64,
     revision: u64,
+    parse_revision: usize,
     content: u64,
     query: u64,
     navigation: u64,
@@ -43,19 +44,20 @@ fn byte_offset_for_char(text: &str, index: usize) -> usize {
     text.char_indices().nth(index).map_or(text.len(), |(offset, _)| offset)
 }
 
-fn visible_match_range(
+fn visible_match_ranges(
     original: &str,
     source_range: Range<usize>,
     projection: &str,
     rendered: &gpui_kit::base::text::RenderedText,
     map: &super::image_upload::PreviewSourceMap,
-) -> Option<Range<usize>> {
+) -> Option<(Range<usize>, Range<usize>)> {
     if rendered.source() != projection { return None; }
     let source_text = original.get(source_range.clone())?;
-    let range = rendered.range_for_source(map.project(source_range)?)?;
+    let projected = map.project(source_range)?;
+    let range = rendered.range_for_source(projected.clone())?;
     // Kit includes partial source overlaps. A hidden piece of a literal match
     // does not make the whole match visible in the preview.
-    (rendered.as_str().get(range.clone()) == Some(source_text)).then_some(range)
+    (rendered.as_str().get(range.clone()) == Some(source_text)).then_some((projected, range))
 }
 
 pub(super) struct FindOwner {
@@ -162,11 +164,12 @@ impl FindOwner {
     }
 }
 impl NoteEditor {
-    fn preview_find_key(&self) -> PreviewFindReceipt {
+    fn preview_find_key(&self, cx: &App) -> PreviewFindReceipt {
         PreviewFindReceipt {
             epoch: self.find.epoch,
             presentation: self.presentation_epoch,
             revision: self.link_revision.load(Ordering::Acquire),
+            parse_revision: self.preview.read(cx).committed_parse_revision(),
             content: self.find.model.content_revision(),
             query: self.find.model.query_revision(),
             navigation: self.find.model.navigation_revision(),
@@ -181,18 +184,18 @@ impl NoteEditor {
     }
 
     pub(super) fn preview_find_center(
-        &self, receipt: &PreviewFindReceipt, line: Bounds<Pixels>, window: &mut Window,
+        &self, receipt: &PreviewFindReceipt, bounds: Bounds<Pixels>, window: &mut Window, cx: &App,
     ) {
         if !self.open || !self.mount.is_current() || self.transition_pending
             || self.admission.is_fenced() || self.pending || self.decision.is_some()
             || self.host.window_id() != window.window_handle().window_id()
             || !self.find.model.is_open() || !self.preview_ready || self.mode == NoteViewMode::Edit
-            || !preview_reveal_current(receipt, &self.preview_find_key(), self.find.preview_match.as_ref())
+            || !preview_reveal_current(receipt, &self.preview_find_key(cx), self.find.preview_match.as_ref())
         { return; }
         let scroll = &self.preview_scroll;
         let viewport = scroll.bounds();
         let offset = scroll.offset();
-        let dy = viewport.center().y - line.center().y;
+        let dy = viewport.center().y - bounds.center().y;
         let next = (offset.y + dy).clamp(-scroll.max_offset().y, px(0.));
         if next != offset.y {
             scroll.set_offset(point(offset.x, next));
@@ -205,6 +208,7 @@ impl NoteEditor {
             self.preview.update(cx, |preview, cx| {
                 preview.cancel_range_reveal();
                 preview.clear_range_highlights(cx);
+                preview.clear_source_block_overlay(cx);
             });
         }
     }
@@ -217,7 +221,7 @@ impl NoteEditor {
             self.clear_find_preview(cx);
             return;
         }
-        let key = self.preview_find_key();
+        let key = self.preview_find_key(cx);
         if self.find.preview_match.as_ref().is_some_and(|status| status.receipt() == &key) { return; }
         let source = self.body.read(cx).value();
         if source != self.preview_source {
@@ -225,7 +229,6 @@ impl NoteEditor {
             return;
         }
         let found = self.find.model.current_match(&source).map(|m| m.byte_range.clone());
-        let key = self.preview_find_key();
         self.clear_find_preview(cx);
         let Some(found) = found else {
             self.find.preview_match = Some(PreviewMatch::Missing(key));
@@ -233,17 +236,32 @@ impl NoteEditor {
         };
         let rendered = self.preview.read(cx).rendered_text();
         if rendered.source() != self.preview_projection.as_ref() { return; }
-        let range = visible_match_range(&source, found, &self.preview_projection, &rendered, &self.preview_source_map);
-        if let Some(range) = range {
-            let background = gpui_kit::base::Theme::global(cx).tokens.colors.selection;
+        let ranges = visible_match_ranges(&source, found, &self.preview_projection, &rendered, &self.preview_source_map);
+        if let Some((projected, range)) = ranges {
+            let palette = super::super::appearance::current(cx).palette;
+            let background = super::super::appearance::to_hsla(palette.selection_fill);
+            let mut fill = background;
+            fill.a *= 0.15;
+            let stroke = super::super::appearance::to_hsla(palette.selection_border);
+            let owner = cx.entity().downgrade();
+            let receipt = key.clone();
             self.preview.update(cx, |preview, cx| {
-                let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
-                let _ = preview.reveal_range(range, cx);
+                if !preview.set_source_block_overlay(projected, fill, stroke, move |bounds, window, app| {
+                    window.defer(app, move |window, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            view.preview_find_center(&receipt, bounds, window, cx);
+                        });
+                    });
+                }, cx) {
+                    let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
+                    let _ = preview.reveal_range(range, cx);
+                }
             });
             self.find.preview_match = Some(PreviewMatch::Visible(key));
         } else {
             self.find.preview_match = Some(PreviewMatch::SourceOnly(key));
         }
+        cx.notify();
     }
 
     pub(super) fn suspend_find(&mut self, cx: &mut Context<Self>) {
@@ -426,7 +444,7 @@ mod tests {
 
     #[test]
     fn preview_find_reveal_rejects_stale_navigation_rehost_and_hidden_match() {
-        let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, content: 4, query: 5, navigation: 6 };
+        let issued = PreviewFindReceipt { epoch: 1, presentation: 2, revision: 3, parse_revision: 4, content: 5, query: 6, navigation: 7 };
         let visible = PreviewMatch::Visible(issued.clone());
         assert!(preview_reveal_current(&issued, &issued, Some(&visible)));
         let missing = PreviewMatch::SourceOnly(issued.clone());
@@ -437,6 +455,9 @@ mod tests {
         assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
         stale = issued.clone();
         stale.presentation += 1;
+        assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
+        stale = issued.clone();
+        stale.parse_revision += 1;
         assert!(!preview_reveal_current(&issued, &stale, Some(&visible)));
     }
     #[test]

@@ -1,9 +1,12 @@
 use gpui::{
-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
+    AnyElement, App, Bounds, Corners, Edges, Hsla, IntoElement, ListState, PaintQuad,
+    ParentElement as _, Pixels, SharedString, Styled as _, Window, canvas, div, px,
 };
 
 use std::{
+    cell::RefCell,
     ops::{Range, RangeInclusive},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -17,6 +20,48 @@ use crate::text::{
 pub(crate) struct ParsedDocument {
     pub(crate) source: SharedString,
     pub(crate) blocks: Arc<Vec<BlockNode>>,
+}
+
+type BlockLocated = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App)>;
+
+/// Decoration of one laid-out top-level block in a fit-content view.
+pub(super) struct SourceBlockOverlay {
+    pub(super) parse_revision: usize,
+    pub(super) index: usize,
+    pub(super) fill: Hsla,
+    pub(super) stroke: Hsla,
+    pub(super) on_locate: Rc<RefCell<Option<BlockLocated>>>,
+}
+
+pub(super) fn decorate_block(block: AnyElement, overlay: Option<&SourceBlockOverlay>) -> AnyElement {
+    let Some(overlay) = overlay else { return block; };
+    let (fill, stroke) = (overlay.fill, overlay.stroke);
+    let on_locate = overlay.on_locate.clone();
+    div()
+        .relative()
+        .min_w_0()
+        .child(block)
+        .child(canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+                    return;
+                }
+                window.paint_quad(PaintQuad {
+                    bounds,
+                    border_widths: Edges::all(px(2.)),
+                    border_color: stroke,
+                    background: fill.into(),
+                    corner_radii: Corners::all(px(3.)),
+                    border_style: Default::default(),
+                });
+                let on_locate = on_locate.borrow_mut().take();
+                if let Some(on_locate) = on_locate {
+                    on_locate(bounds, window, cx);
+                }
+            },
+        ).absolute().inset_0())
+        .into_any_element()
 }
 
 #[derive(Default, Clone, Copy)]
@@ -78,6 +123,21 @@ impl NodeRenderOptions {
 }
 
 impl ParsedDocument {
+    pub(super) fn source_block(&self, range: Range<usize>) -> Option<usize> {
+        if self.source.get(range.clone())?.is_empty() { return None; }
+        let mut matches = self.blocks.iter().enumerate().filter_map(|(ix, block)| {
+            if !matches!(block, BlockNode::Paragraph(_) | BlockNode::Heading { .. }
+                | BlockNode::Blockquote { .. } | BlockNode::List { .. } | BlockNode::Table(_)
+                | BlockNode::CodeBlock(_)) {
+                return None;
+            }
+            let span = block.span()?;
+            (span.start <= range.start && range.end <= span.end).then_some(ix)
+        });
+        let index = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::new();
         for block in self.blocks.iter() {
@@ -241,6 +301,7 @@ impl ParsedDocument {
         &self,
         list_state: Option<ListState>,
         node_cx: &NodeContext,
+        overlay: Option<&SourceBlockOverlay>,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
@@ -249,7 +310,7 @@ impl ParsedDocument {
             return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
                 let is_last = ix + 1 == blocks_len;
                 let (is_first, prev) = flow_position(&self.blocks, ix);
-                node.render_block(
+                node.render_block_with_overlay(
                     NodeRenderOptions {
                         ix,
                         is_last,
@@ -258,6 +319,7 @@ impl ParsedDocument {
                         ..Default::default()
                     },
                     node_cx,
+                    overlay.filter(|overlay| overlay.index == ix),
                     window,
                     cx,
                 )
@@ -306,6 +368,19 @@ impl ParsedDocument {
 mod tests {
     use super::{PrevBlock, flow_position};
     use crate::text::{format::markdown, node::NodeContext};
+
+    #[test]
+    fn source_block_chooses_the_top_level_list_by_source_position() {
+        let source = "repeat\n\n- first\n- repeat\n\n> repeat\n> second\n";
+        let document = markdown::parse(source, &mut NodeContext::default()).unwrap();
+        let ranges: Vec<_> = source.match_indices("repeat")
+            .map(|(start, value)| start..start + value.len()).collect();
+        assert_eq!(document.source_block(ranges[0].clone()), Some(0));
+        assert_eq!(document.source_block(ranges[1].clone()), Some(1));
+        assert_eq!(document.source_block(ranges[2].clone()), Some(2));
+        assert_eq!(document.source_block(ranges[0].start..ranges[1].end), None);
+        assert_eq!(document.source_block(0..0), None);
+    }
 
     fn positions(source: &str) -> Vec<(bool, PrevBlock)> {
         let document = markdown::parse(source, &mut NodeContext::default()).unwrap();
