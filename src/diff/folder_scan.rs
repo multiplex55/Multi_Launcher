@@ -174,8 +174,10 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     i == p.len()
 }
 
+pub type DirectoryEntries = Box<dyn Iterator<Item = io::Result<PathBuf>>>;
+
 pub trait FileSystem: Send + Sync + 'static {
-    fn read_dir(&self, p: &Path) -> io::Result<Vec<io::Result<PathBuf>>>;
+    fn read_dir(&self, p: &Path) -> io::Result<DirectoryEntries>;
     fn symlink_metadata(&self, p: &Path) -> io::Result<fs::Metadata>;
     fn entry_metadata(
         &self,
@@ -190,7 +192,7 @@ pub trait FileSystem: Send + Sync + 'static {
 pub(super) struct CheckedFileSystem;
 
 impl FileSystem for CheckedFileSystem {
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<io::Result<PathBuf>>> {
+    fn read_dir(&self, path: &Path) -> io::Result<DirectoryEntries> {
         RealFileSystem.read_dir(path)
     }
 
@@ -218,8 +220,10 @@ impl FileSystem for CheckedFileSystem {
 #[derive(Default)]
 pub struct RealFileSystem;
 impl FileSystem for RealFileSystem {
-    fn read_dir(&self, p: &Path) -> io::Result<Vec<io::Result<PathBuf>>> {
-        Ok(fs::read_dir(p)?.map(|x| x.map(|x| x.path())).collect())
+    fn read_dir(&self, p: &Path) -> io::Result<DirectoryEntries> {
+        Ok(Box::new(
+            fs::read_dir(p)?.map(|entry| entry.map(|entry| entry.path())),
+        ))
     }
     fn symlink_metadata(&self, p: &Path) -> io::Result<fs::Metadata> {
         fs::symlink_metadata(p)
@@ -228,10 +232,19 @@ impl FileSystem for RealFileSystem {
 pub struct ScanHandle {
     pub receiver: Receiver<ScanEvent>,
     cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
 }
 impl ScanHandle {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release)
+    }
+
+    /// For background callers only. Dropping the receiver also releases a
+    /// producer waiting to send into a full scan channel.
+    pub(super) fn cancel_and_wait(self) {
+        self.cancel();
+        drop(self.receiver);
+        let _ = self.worker.join();
     }
 }
 pub fn spawn_scan(root: PathBuf, generation: u64, rules: ScanRules) -> ScanHandle {
@@ -300,10 +313,12 @@ fn spawn_scan_with_optional_activity(
         let cancel_signal = Arc::clone(&cancel);
         activity.set_cancel_handler(move || cancel_signal.store(true, Ordering::Release));
     }
-    std::thread::spawn(move || scan(fs, &root_path, generation, root, rules, c, tx, activity));
+    let worker =
+        std::thread::spawn(move || scan(fs, &root_path, generation, root, rules, c, tx, activity));
     ScanHandle {
         receiver: rx,
         cancel,
+        worker,
     }
 }
 fn send(tx: &SyncSender<ScanEvent>, e: ScanEvent, c: &AtomicBool) -> bool {
@@ -643,6 +658,74 @@ mod tests {
                 token: None
             }
         ));
+    }
+
+    #[test]
+    fn cancelling_a_backpressured_scanner_waits_for_retirement() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        struct ObservedFs {
+            visited: AtomicUsize,
+            batch_ready: mpsc::Sender<()>,
+            retired: Arc<AtomicBool>,
+        }
+
+        impl FileSystem for ObservedFs {
+            fn read_dir(&self, path: &Path) -> io::Result<DirectoryEntries> {
+                RealFileSystem.read_dir(path)
+            }
+
+            fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+                RealFileSystem.symlink_metadata(path)
+            }
+
+            fn entry_metadata(
+                &self,
+                _: &Path,
+                metadata: &fs::Metadata,
+                kind: EntryKind,
+            ) -> io::Result<EntryMetadata> {
+                if self.visited.fetch_add(1, Ordering::Relaxed) == 63 {
+                    let _ = self.batch_ready.send(());
+                }
+                Ok(EntryMetadata::from_fs(metadata, kind))
+            }
+        }
+
+        impl Drop for ObservedFs {
+            fn drop(&mut self) {
+                self.retired.store(true, Ordering::Release);
+            }
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        for index in 0..65 {
+            fs::write(fixture.path().join(format!("{index}.txt")), b"sample").unwrap();
+        }
+        let (batch_ready, ready) = mpsc::channel();
+        let retired = Arc::new(AtomicBool::new(false));
+        let scanner = spawn_scan_with(
+            Arc::new(ObservedFs {
+                visited: AtomicUsize::new(0),
+                batch_ready,
+                retired: Arc::clone(&retired),
+            }),
+            fixture.path().to_owned(),
+            1,
+            ScanRules::default(),
+            1,
+        );
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!retired.load(Ordering::Acquire));
+        // ScanStarted still occupies the only channel slot.
+        let (done, stopped) = mpsc::channel();
+        std::thread::spawn(move || {
+            scanner.cancel_and_wait();
+            let _ = done.send(());
+        });
+        stopped.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(retired.load(Ordering::Acquire));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::*;
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
 use multi_launcher::{
     diff::{
+        folder_runtime::FolderScanProgress,
         model::{
             DiffView as DomainView, DiffWorkspace, FolderChildSource, PreparedPaths,
             TextCompareOrigin, TextViewModel,
@@ -16,6 +17,7 @@ use multi_launcher::{
     plugin::Plugin,
 };
 use std::ops::Range;
+use std::sync::Mutex;
 
 #[path = "diff_folder.rs"]
 mod folder;
@@ -92,6 +94,7 @@ enum LoadedComparison {
     Folder(Vec<folder::Row>),
 }
 
+#[cfg(test)]
 fn load_paths(
     paths: [String; 2],
     settings: DiffConfigV1,
@@ -104,10 +107,20 @@ fn load_paths(
     load_prepared(prepared, settings, cancellation)
 }
 
+#[cfg(test)]
 fn load_prepared(
+    prepared: PreparedPaths,
+    settings: DiffConfigV1,
+    cancellation: &CancellationToken,
+) -> Result<LoadedPaths, String> {
+    load_with_progress(prepared, settings, cancellation, |_| {})
+}
+
+fn load_with_progress(
     mut prepared: PreparedPaths,
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
+    report: impl FnMut(FolderScanProgress),
 ) -> Result<LoadedPaths, String> {
     let comparison = match prepared.view() {
         DomainView::TextCompare(_) => {
@@ -123,7 +136,7 @@ fn load_prepared(
             LoadedComparison::Binary(Box::new(LoadedBinary::from_model(model, cancellation)?))
         }
         DomainView::FolderCompare(_) => {
-            prepared.load_folder(cancellation)?;
+            prepared.load_folder(cancellation, report)?;
             let DomainView::FolderCompare(state) = prepared.view() else {
                 return Err("Expected a Folder comparison.".into());
             };
@@ -142,6 +155,14 @@ enum PathTarget {
     Draft([String; 2]),
     FolderRow(FolderChildSource),
     FolderRescan(u64, Box<multi_launcher::diff::model::FolderCompareState>),
+}
+
+type FolderProgressSlot = Arc<Mutex<Option<FolderScanProgress>>>;
+
+struct PathRequest {
+    target: PathTarget,
+    cancellation: CancellationToken,
+    progress: FolderProgressSlot,
 }
 
 struct Comparison {
@@ -240,6 +261,68 @@ mod tests {
             ["α", "", "β"]
         );
         assert!(line_ranges("").is_empty());
+    }
+
+    #[test]
+    fn checked_folder_progress_can_cancel_before_publication() {
+        use super::{FolderScanProgress, PreparedPaths};
+        use std::time::{Duration, SystemTime};
+        let fixture = tempfile::tempdir().unwrap();
+        let paths = ["left", "right"].map(|side| {
+            let path = fixture.path().join(side);
+            std::fs::create_dir(&path).unwrap();
+            let file = path.join("paired.txt");
+            std::fs::write(&file, "paired").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            path.to_string_lossy().into_owned()
+        });
+        let token = CancellationToken::default();
+        let mut prepared =
+            PreparedPaths::resolve(paths.clone(), &DiffConfigV1::default(), &token).unwrap();
+        let mut snapshots = Vec::new();
+        prepared
+            .load_folder(&token, |snapshot| {
+                snapshots.push(snapshot);
+                if matches!(
+                    snapshot,
+                    FolderScanProgress::ComparingContents { remaining: 1, .. }
+                ) {
+                    token.cancel();
+                }
+            })
+            .expect_err("cancel must prevent publication");
+        assert!(snapshots.contains(&FolderScanProgress::Scanning {
+            visited: [1, 1],
+            complete: [true, true],
+        }));
+        assert!(snapshots.contains(&FolderScanProgress::ComparingContents {
+            checked: 0,
+            remaining: 1
+        }));
+        let super::DomainView::FolderCompare(state) = prepared.view() else {
+            panic!("expected unchanged Folder preparation")
+        };
+        assert!(state.model.entries.is_empty());
+        assert!(!state.left_scan_complete && !state.right_scan_complete);
+
+        let token = CancellationToken::default();
+        let mut retry = PreparedPaths::resolve(paths, &DiffConfigV1::default(), &token).unwrap();
+        let mut latest = None;
+        retry
+            .load_folder(&token, |snapshot| latest = Some(snapshot))
+            .unwrap();
+        assert_eq!(
+            latest,
+            Some(FolderScanProgress::ComparingContents {
+                checked: 1,
+                remaining: 0
+            })
+        );
     }
 
     #[test]
@@ -477,7 +560,7 @@ pub(super) struct DiffView {
     pub(super) resize_focus: FocusHandle,
     inputs: [Entity<TextareaState>; 2],
     paths: [Entity<InputState>; 2],
-    path_request: Option<(PathTarget, CancellationToken)>,
+    path_request: Option<PathRequest>,
     _path_subscriptions: [Subscription; 2],
     workspace: DiffWorkspace,
     pending: Option<u64>,
@@ -503,7 +586,7 @@ impl DiffView {
                     && view
                         .path_request
                         .as_ref()
-                        .is_some_and(|(target, _)| match target {
+                        .is_some_and(|request| match &request.target {
                             PathTarget::Draft(expected) => *expected != view.path_draft(cx),
                             PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
                         })
@@ -604,8 +687,8 @@ impl DiffView {
     }
 
     fn cancel_paths(&mut self) {
-        if let Some((_, request)) = self.path_request.take() {
-            request.cancel();
+        if let Some(request) = self.path_request.take() {
+            request.cancellation.cancel();
         }
     }
 
@@ -664,26 +747,34 @@ impl DiffView {
 
     fn start_paths(&mut self, target: PathTarget, cx: &mut Context<Self>) {
         let cancellation = CancellationToken::default();
-        self.path_request = Some((target.clone(), cancellation.clone()));
+        let progress = FolderProgressSlot::default();
+        self.path_request = Some(PathRequest {
+            target: target.clone(),
+            cancellation: cancellation.clone(),
+            progress: progress.clone(),
+        });
         self.error = None;
         self.running.set(true);
         let settings = self.workspace.settings.clone();
         let worker_cancellation = cancellation.clone();
+        let worker_progress = progress.clone();
         let task = cx.background_executor().spawn(async move {
-            match target {
-                PathTarget::Draft(paths) => load_paths(paths, settings, &worker_cancellation),
-                PathTarget::FolderRow(source) => {
-                    let prepared =
-                        PreparedPaths::resolve_folder_child(source, &worker_cancellation)?;
-                    load_prepared(prepared, settings, &worker_cancellation)
+            let prepared = match target {
+                PathTarget::Draft(paths) => {
+                    PreparedPaths::resolve(paths, &settings, &worker_cancellation)?
                 }
-                PathTarget::FolderRescan(_, state) => load_prepared(
-                    PreparedPaths::from_folder_rescan(*state),
-                    settings,
-                    &worker_cancellation,
-                ),
-            }
+                PathTarget::FolderRow(source) => {
+                    PreparedPaths::resolve_folder_child(source, &worker_cancellation)?
+                }
+                PathTarget::FolderRescan(_, state) => PreparedPaths::from_folder_rescan(*state),
+            };
+            load_with_progress(prepared, settings, &worker_cancellation, |snapshot| {
+                if let Ok(mut latest) = worker_progress.lock() {
+                    *latest = Some(snapshot);
+                }
+            })
         });
+        self.observe_path_progress(progress, cx);
         let owner = cx.weak_entity();
         let root = self.root.clone();
         let running = self.running.clone();
@@ -706,9 +797,10 @@ impl DiffView {
                 if cancellation.is_cancelled() {
                     return;
                 }
-                let Some((expected, _)) = view.path_request.take() else {
+                let Some(request) = view.path_request.take() else {
                     return;
                 };
+                let expected = request.target;
                 if matches!(&expected, PathTarget::Draft(paths) if *paths != view.path_draft(cx)) {
                     cx.notify();
                     return;
@@ -730,6 +822,56 @@ impl DiffView {
         })
         .detach();
         cx.notify();
+    }
+
+    fn observe_path_progress(&self, progress: FolderProgressSlot, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let mut last = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let latest = progress.try_lock().ok().and_then(|snapshot| *snapshot);
+                let live = owner.update(cx, |view, cx| {
+                    let live = view
+                        .path_request
+                        .as_ref()
+                        .is_some_and(|request| Arc::ptr_eq(&request.progress, &progress));
+                    if live && latest.is_some() && latest != last {
+                        cx.notify();
+                    }
+                    live
+                });
+                if !matches!(live, Ok(true)) {
+                    break;
+                }
+                last = latest;
+            }
+        })
+        .detach();
+    }
+
+    fn path_progress_label(&self) -> Option<String> {
+        let request = self.path_request.as_ref()?;
+        let snapshot = request.progress.try_lock().ok().and_then(|value| *value);
+        Some(match snapshot {
+            Some(FolderScanProgress::Scanning { visited, complete }) => {
+                let side = |index: usize| {
+                    let status = if complete[index] {
+                        "complete"
+                    } else {
+                        "scanning"
+                    };
+                    format!("{} entries ({status})", visited[index])
+                };
+                format!("Left: {}  ·  Right: {}", side(0), side(1))
+            }
+            Some(FolderScanProgress::ComparingContents { checked, remaining }) => {
+                format!("Comparing contents: {checked} checked · {remaining} remaining")
+            }
+            None => "Preparing comparison…".into(),
+        })
     }
 
     fn accept_paths(
@@ -1035,7 +1177,7 @@ impl DiffView {
             .children(self.error.clone().map(Label::new))
             .children(
                 (self.running.get() && self.pending.is_none() && self.path_request.is_none())
-                    .then(|| Label::new("Previous comparison is finishing.")),
+                    .then(|| Label::new("Waiting for the previous comparison to stop…")),
             )
             .children(self.render_result(cx))
             .into_any_element()
@@ -1087,11 +1229,7 @@ impl DiffView {
                             }))
                     })),
             )
-            .children(
-                self.path_request
-                    .is_some()
-                    .then(|| Label::new("Comparing files…")),
-            )
+            .children(self.path_progress_label().map(Label::new))
             .into_any_element()
     }
 }

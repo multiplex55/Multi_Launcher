@@ -223,7 +223,7 @@ pub(super) fn render(view: &DiffView, cx: &Context<DiffView>) -> AnyElement {
                 .or_else(|| view.error.clone())
                 .map(Label::new),
         )
-        .children(busy.then(|| Label::new("Rescanning folders…")))
+        .children(view.path_progress_label().map(Label::new))
         .child(
             div()
                 .flex()

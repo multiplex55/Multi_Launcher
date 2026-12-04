@@ -23,9 +23,24 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Latest work observed by the shared scan and content workers. A scan
+/// does not know the total number of entries before traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderScanProgress {
+    Scanning {
+        visited: [u64; 2],
+        complete: [bool; 2],
+    },
+    ComparingContents {
+        checked: u64,
+        remaining: usize,
+    },
+}
+
 pub(super) fn scan_prepared(
     state: &mut FolderCompareState,
     token: &CancellationToken,
+    mut report: impl FnMut(FolderScanProgress),
 ) -> Result<(), String> {
     use super::source::CheckedDirectory;
     let checkpoint = || {
@@ -34,6 +49,11 @@ pub(super) fn scan_prepared(
             .map_err(|_| "Comparison canceled.".to_owned())
     };
     checkpoint()?;
+    let starting = FolderScanProgress::Scanning {
+        visited: [0; 2],
+        complete: [false; 2],
+    };
+    report(starting);
     let mut candidate = FolderCompareState {
         model: FolderModel::default(),
         ..state.clone()
@@ -49,25 +69,61 @@ pub(super) fn scan_prepared(
     let right_root = RootIdentity::new(candidate.right_root.clone());
     runtime.ensure_scans(&mut candidate, left_root, right_root);
     let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut last = starting;
+    let mut publish = |progress| {
+        if last != progress {
+            last = progress;
+            report(progress);
+        }
+    };
     loop {
-        checkpoint()?;
+        if let Err(error) = checkpoint() {
+            runtime.stop_prepared();
+            return Err(error);
+        }
         runtime.drain_scans(&mut candidate);
-        if let Some(error) = runtime.left_error.as_ref() {
-            return Err(format!("Left folder: {error}"));
+        if let Some(error) = runtime
+            .left_error
+            .as_ref()
+            .map(|error| format!("Left folder: {error}"))
+            .or_else(|| {
+                runtime
+                    .right_error
+                    .as_ref()
+                    .map(|error| format!("Right folder: {error}"))
+            })
+        {
+            runtime.stop_prepared();
+            return Err(error);
         }
-        if let Some(error) = runtime.right_error.as_ref() {
-            return Err(format!("Right folder: {error}"));
-        }
+        publish(FolderScanProgress::Scanning {
+            visited: [runtime.left_visited, runtime.right_visited],
+            complete: [candidate.left_scan_complete, candidate.right_scan_complete],
+        });
         if candidate.left_scan_complete && candidate.right_scan_complete {
             break;
         }
         wait();
     }
+    checkpoint()?;
     runtime.pump_comparison(&mut candidate, &[]);
     while runtime.is_active() {
-        checkpoint()?;
+        publish(FolderScanProgress::ComparingContents {
+            checked: runtime.completed_comparisons,
+            remaining: runtime.comparison_queue.len() + runtime.in_flight.len(),
+        });
+        if let Err(error) = checkpoint() {
+            runtime.stop_prepared();
+            return Err(error);
+        }
         wait();
         runtime.pump(&mut candidate.model, &candidate.text_rules);
+    }
+    if runtime.completed_comparisons > 0 {
+        publish(FolderScanProgress::ComparingContents {
+            checked: runtime.completed_comparisons,
+            remaining: 0,
+        });
     }
     left.recheck()
         .and_then(|_| right.recheck())
@@ -146,6 +202,7 @@ impl FolderOperationFeedback {
 
 pub struct FolderRuntime {
     checked_sources: bool,
+    checked_refinements: HashMap<PathBuf, std::thread::JoinHandle<()>>,
     use_text_rules: bool,
     pub left_scan: Option<ScanHandle>,
     pub right_scan: Option<ScanHandle>,
@@ -201,6 +258,7 @@ impl Default for FolderRuntime {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
             checked_sources: false,
+            checked_refinements: HashMap::new(),
             use_text_rules: true,
             left_scan: None,
             right_scan: None,
@@ -229,6 +287,18 @@ impl Default for FolderRuntime {
 }
 
 impl FolderRuntime {
+    fn stop_prepared(&mut self) {
+        self.cancel();
+        for scan in [self.left_scan.take(), self.right_scan.take()]
+            .into_iter()
+            .flatten()
+        {
+            scan.cancel_and_wait();
+        }
+        for (_, worker) in self.checked_refinements.drain() {
+            let _ = worker.join();
+        }
+    }
     pub fn attach_activity_center(&mut self, center: ActivityCenter) {
         self.activity_center = Some(center);
     }
@@ -523,6 +593,7 @@ impl FolderRuntime {
                 continue;
             }
             self.in_flight.remove(&result.job.relative_path);
+            self.checked_refinements.remove(&result.job.relative_path);
             if self
                 .refinement_slots
                 .get(&result.job.relative_path)
@@ -577,7 +648,8 @@ impl FolderRuntime {
             let token = self.refinement_cancel.clone();
             let checked_sources = self.checked_sources;
             let use_text_rules = self.use_text_rules;
-            std::thread::spawn(move || {
+            let checked_path = checked_sources.then(|| job.relative_path.clone());
+            let worker = std::thread::spawn(move || {
                 let activity = activity.map(FolderRefinementActivity::new);
                 let status = compare_job_cancellable(&job, &token, checked_sources, use_text_rules);
                 if let Some(activity) = activity {
@@ -585,6 +657,9 @@ impl FolderRuntime {
                 }
                 let _ = tx.send(RefinementResult { job, status });
             });
+            if let Some(path) = checked_path {
+                self.checked_refinements.insert(path, worker);
+            }
         }
     }
 
@@ -654,6 +729,7 @@ impl FolderRuntime {
         self.comparison_queue.clear();
         self.queued.clear();
         self.in_flight.clear();
+        self.checked_refinements.clear();
         self.refinement_slots.clear();
         self.left_visited = 0;
         self.right_visited = 0;

@@ -3596,3 +3596,7 @@ Folder file rows open through the existing Text and Binary models with the order
 ## G08 P2.05 GPUI Folder Rules and rescan
 
 Folder rules control the shared scan and refinement policies. Review led to inline validation, protected pending drafts, and separate metadata and effective statuses. Windows replay initially overflowed the render stack. Separate Text and Folder rendering frames resolved the repro, and the final candidate verified invalid-input feedback, Escape, apply, plain rescan and sort retention. Independent Rules hosting and the remaining Folder controls remain open. [Tests and replay](VALIDATION_LOG.md#g08-gpui-folder-rules-and-rescan) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 live Folder progress and cancellation
+
+The shared runtime streams directory entries and reports scan and content progress to the active GPUI request. Cancel keeps the accepted result and the single-flight gate until active worker reads finish. Review led to streaming enumeration and a scanner backpressure test. Windows replay verified progress for 4,500 pairs, active cancellation, retained results and a successful retry. Continue with watcher reconciliation keyed to the accepted Folder parent and ordered root identities. [Tests and replay](VALIDATION_LOG.md#g08-live-folder-progress-and-cancellation) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)

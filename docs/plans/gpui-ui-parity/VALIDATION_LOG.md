@@ -1643,3 +1643,13 @@ The disposable dark profile enabled Diff and disabled both Paste Sequence shortc
 Progressive scan counts, live cancellation under load, independently hosted Rules, and full G08 acceptance remain open.
 
 Post-replay Nextest run `d3c6f40f-e796-4dde-b78e-0c3027a02ff6` passed the same three cases on the final render-split source (929 skipped, compile 27.51s, execution 0.687s).
+
+## G08 live Folder progress and cancellation
+
+Locked `fast-dev` Nextest run `234d2dc9-7057-4a4c-8540-e19c6d1912b8` passed five focused cases across library and launcher targets (10120 skipped, compile 13m 37s, execution 1.261s). Coverage includes scanner retirement under bounded-channel backpressure, streaming batch traversal, per-side scan counts, cancellation during refinement without publication, retry, checked admission and rules rescan.
+
+December 3 Windows replay used source based on `0ccbb044f`, runtime blob `cf5b39067ee8cbb12afac2b41374ab38106b35a8` and Diff view blob `8424af7a025a23bd0363c8d4b885f06531387313`. The locked `fast-dev` executable built in 9m 28s. SHA-256 `8347E136C43446F5C0821F4C17BD3475A6674DB9A692091BE28C8D7C476B4202`. The disposable dark profile enabled Diff and disabled both Paste Sequence shortcuts.
+
+Quoted Search first admitted the small pair with `retained.txt`. A second Search started a comparison of 4,500 paired files and left the earlier row visible. The UI reported separate left and right scanning counts and then showed 450 content checks complete and 4,050 remaining. Cancel stopped the comparison without displaying any rows from the large pair. Compare became available and the reversed small pair opened successfully. The candidate exited 0. The small file and six sampled large files matched their pre-replay hashes. [Active comparison capture](evidence/visual/diff-workbench/gpui/folder-scan-progress.jpg)
+
+Active filesystem calls can delay worker retirement. Final projection remains off-thread and still runs to completion when canceled. Watcher reconciliation and broader G08 acceptance remain open.

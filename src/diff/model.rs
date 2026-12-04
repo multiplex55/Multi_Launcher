@@ -885,11 +885,15 @@ impl PreparedPaths {
 
     /// Complete the read-only scan on the caller's background worker before
     /// publishing the prepared view through the workspace.
-    pub fn load_folder(&mut self, token: &super::worker::CancellationToken) -> Result<(), String> {
+    pub fn load_folder(
+        &mut self,
+        token: &super::worker::CancellationToken,
+        report: impl FnMut(super::folder_runtime::FolderScanProgress),
+    ) -> Result<(), String> {
         let DiffView::FolderCompare(state) = &mut self.view else {
             return Err("Expected a Folder comparison.".into());
         };
-        super::folder_runtime::scan_prepared(state, token)
+        super::folder_runtime::scan_prepared(state, token, report)
     }
 
     pub fn load_text(

@@ -90,7 +90,10 @@ impl DiffView {
         update: impl FnOnce(&mut FolderCompareState, &mut FolderPresentation),
     ) {
         if self.workspace.current_view.id == id
-            && !matches!(self.path_request, Some((PathTarget::FolderRescan(..), _)))
+            && !matches!(
+                self.path_request.as_ref().map(|request| &request.target),
+                Some(PathTarget::FolderRescan(..))
+            )
             && let DomainView::FolderCompare(state) = &mut self.workspace.current_view.view
             && let Some(presentation) = self.folders.get_mut(&id)
         {
