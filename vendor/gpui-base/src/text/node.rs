@@ -2788,6 +2788,7 @@ pub(crate) struct NodeContext {
     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,
     pub(crate) image_width: Option<Arc<super::text_view::ImageWidthFn>>,
+    pub(crate) image_context: Option<Arc<super::text_view::ImageContextFn>>,
     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     /// Replaces each link before it is drawn; links are kept as written when
     /// `None`.
@@ -3114,6 +3115,11 @@ impl Paragraph {
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))
                         .when_some(node_cx.image_width(image), |this, width| this.w(width))
+                        .when_some(image.span.zip(node_cx.image_context.clone()), |this, (span, handler)| {
+                            this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                                handler(span.start..span.end, event, window, cx);
+                            })
+                        })
                         .when_some(image_link, |this, link| {
                             let link_click_handler = link_click_handler.clone();
                             let aux_link = link.clone();
@@ -3348,6 +3354,7 @@ impl Paragraph {
                     title: image.title(),
                     width: node_cx.image_width(image),
                     height: image.height,
+                    context: image.span.zip(node_cx.image_context.clone()),
                 });
 
                 consumed += text.len();

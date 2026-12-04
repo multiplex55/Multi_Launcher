@@ -1,16 +1,64 @@
+use std::{ops::Range, sync::LazyLock};
 use url::Url;
 
 use super::parse::{fence_info, leading_spaces, line_spans};
 
-/// Project stock wiki links into Markdown while preserving their complete displayed text.
-pub fn project_wiki_links(content: &str, current_slug: &str) -> String {
-    static WIKI_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
-    WIKI_RE.replace_all(content, |caps: &regex::Captures| {
+fn wiki_link_replacements<'a>(
+    content: &'a str,
+    current_slug: &'a str,
+) -> impl Iterator<Item = (Range<usize>, String)> + 'a {
+    static WIKI_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
+    WIKI_RE.captures_iter(content).filter_map(move |caps| {
         let text = &caps[1];
         let target = text.split('|').next().unwrap_or(text).trim();
         let slug = crate::common::slug::slugify(target);
-        if slug == current_slug { caps[0].to_string() } else { format!("[{text}](note://{slug})") }
-    }).into_owned()
+        (slug != current_slug).then(|| {
+            (caps.get(0).unwrap().range(), format!("[{text}](note://{slug})"))
+        })
+    })
+}
+
+/// Project stock wiki links into Markdown while preserving their complete displayed text.
+pub fn project_wiki_links(content: &str, current_slug: &str) -> String {
+    let mut projected = String::with_capacity(content.len());
+    let mut cursor = 0;
+    for (range, replacement) in wiki_link_replacements(content, current_slug) {
+        projected.push_str(&content[cursor..range.start]);
+        projected.push_str(&replacement);
+        cursor = range.end;
+    }
+    projected.push_str(&content[cursor..]);
+    projected
+}
+
+/// Map an unchanged rendered span back to the exact UTF-8 range in the note.
+pub fn unchanged_wiki_projection_range(
+    source: &str,
+    current_slug: &str,
+    projected: Range<usize>,
+) -> Option<Range<usize>> {
+    if projected.start >= projected.end {
+        return None;
+    }
+    let mut source_cursor = 0;
+    let mut projection_cursor = 0;
+    for (range, replacement) in wiki_link_replacements(source, current_slug) {
+        let boundary = projection_cursor + (range.start - source_cursor);
+        if projected.end <= boundary {
+            break;
+        }
+        let replacement_end = boundary + replacement.len();
+        if projected.start < replacement_end {
+            return None;
+        }
+        source_cursor = range.end;
+        projection_cursor = replacement_end;
+    }
+    let start = source_cursor.checked_add(projected.start.checked_sub(projection_cursor)?)?;
+    let end = source_cursor.checked_add(projected.end.checked_sub(projection_cursor)?)?;
+    source.get(start..end)?;
+    Some(start..end)
 }
 
 /// Read the stock note URL host without changing URL parsing or classification.

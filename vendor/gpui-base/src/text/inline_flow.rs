@@ -72,6 +72,7 @@ pub(super) enum InlineFlowItem {
         title: String,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
+        context: Option<(super::node::Span, Arc<super::text_view::ImageContextFn>)>,
     },
 }
 
@@ -338,6 +339,7 @@ impl InlineFlow {
         _title: &str,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+        context: Option<(super::node::Span, Arc<super::text_view::ImageContextFn>)>,
     ) -> AnyElement {
         img(source.clone())
             .id(ix)
@@ -345,6 +347,11 @@ impl InlineFlow {
             .max_w(relative(1.))
             .w(size.width)
             .h(size.height)
+            .when_some(context, |this, (span, handler)| {
+                this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                    handler(span.start..span.end, event, window, cx);
+                })
+            })
             .when_some(link.clone(), |this, link| {
                 let aux_link = link.clone();
                 let aux_link_click_handler = link_click_handler.clone();
@@ -771,6 +778,7 @@ impl Element for InlineFlow {
                         source,
                         link,
                         title,
+                        context,
                         ..
                     } = &self.items[*item_ix]
                     else {
@@ -786,6 +794,7 @@ impl Element for InlineFlow {
                         title.as_str(),
                         fragment_size,
                         self.link_click_handler.clone(),
+                        context.clone(),
                     );
                     element.prepaint_as_root(
                         bounds.origin + origin,

@@ -106,6 +106,8 @@ pub(crate) type TableActionsFn =
 
 pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
 pub(crate) type ImageWidthFn = dyn Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync;
+pub(crate) type ImageContextFn =
+    dyn Fn(std::ops::Range<usize>, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
 
 pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
 
@@ -255,6 +257,7 @@ pub struct TextView {
     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     image_width: Option<Arc<ImageWidthFn>>,
+    image_context: Option<Arc<ImageContextFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
     markdown_extensions: Arc<MarkdownExtensions>,
     motion: Option<TextViewMotion>,
@@ -309,6 +312,7 @@ impl TextView {
             task_toggle_handler: None,
             image_source: None,
             image_width: None,
+            image_context: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -340,6 +344,7 @@ impl TextView {
             task_toggle_handler: None,
             image_source: None,
             image_width: None,
+            image_context: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -371,6 +376,7 @@ impl TextView {
             task_toggle_handler: None,
             image_source: None,
             image_width: None,
+            image_context: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -397,6 +403,16 @@ impl TextView {
         F: Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync + 'static,
     {
         self.image_width = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Handle a context click on an image with its byte range in the Markdown.
+    pub fn on_image_context<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(std::ops::Range<usize>, &gpui::MouseDownEvent, &mut Window, &mut App)
+            + Send + Sync + 'static,
+    {
+        self.image_context = Some(Arc::new(handler));
         self
     }
 
@@ -935,6 +951,7 @@ impl Element for TextView {
             state.task_toggle_handler = self.task_toggle_handler.clone();
             state.image_source = self.image_source.clone();
             state.image_width = self.image_width.clone();
+            state.image_context = self.image_context.clone();
             state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
             if let Some(motion) = &self.motion {
                 state.set_motion(motion.clone());

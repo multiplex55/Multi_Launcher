@@ -598,6 +598,7 @@ struct MarkdownMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
     mount: utility_mount::MountReceipt,
+    preview_image: bool,
     _dismiss: Subscription,
 }
 
@@ -2001,7 +2002,7 @@ impl NoteEditor {
                 });
             });
         });
-        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, _dismiss: dismiss });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -2036,7 +2037,8 @@ impl NoteEditor {
     #[inline(never)]
     fn render_markdown_menu(&mut self) -> Option<AnyElement> {
         let menu = self.markdown_menu.as_ref()?;
-        if !self.markdown_menu_available() || !menu.mount.matches(&self.mount) || !menu.mount.is_current() {
+        let available = if menu.preview_image { self.preview_image_menu_available() } else { self.markdown_menu_available() };
+        if !available || !menu.mount.matches(&self.mount) || !menu.mount.is_current() {
             self.markdown_menu = None;
             return None;
         }
@@ -3127,6 +3129,8 @@ impl Render for NoteEditor {
                 let render_slug = self.note.slug.clone();
                 let render_path = self.note.path.clone();
                 let render_mount = self.mount.clone();
+                let image_owner = weak.clone();
+                let image_mount = render_mount.clone();
                 let assets = note::notes_dir().join("assets");
                 let text = TextView::new(&self.preview)
                     .selectable(true)
@@ -3142,7 +3146,20 @@ impl Render for NoteEditor {
                         let _ = weak.update(cx, |view, cx| view.open_preview_link(&href, render_revision, render_presentation, &render_slug, &render_path, &render_mount, window, cx));
                     })
                     .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets))
-                    .image_width(|target| image_upload::preview_image_width(target.as_ref()));
+                    .image_width(|target| image_upload::preview_image_width(target.as_ref()))
+                    .on_image_context(move |span, event, window, cx| {
+                        if !render_ready { return; }
+                        let _ = image_owner.update(cx, |view, cx| {
+                            if image_mount.matches(&view.mount)
+                                && view.presentation_epoch == render_presentation
+                                && view.link_revision.load(Ordering::Acquire) == render_revision
+                                && view.open_preview_image_menu(span, event.position, window, cx)
+                            {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        });
+                    });
                 content = content.child(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))
