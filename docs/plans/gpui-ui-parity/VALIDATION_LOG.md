@@ -1916,3 +1916,7 @@ The locked fast-dev Nextest run `c936ebfe-4af9-4fe4-ac80-cbad689a5326` passed se
 ### Note Image Viewer attached workspace and presentation
 
 The locked fast-dev Nextest run `5ce4deed-e541-4126-af4a-37971187b1e4` passed all 23 selected Image Viewer and floating workspace tests. New viewers use the source editor's attached or native presentation. Attached viewers use the shared movement, resize, stacking and focus paths. Pop Out and Dock reuse the per-path viewer entity, including zoom, image and scroll state. Dock currently requires a visible launcher and checks its activation before retiring the native viewer. Native activation, concurrent viewer focus, geometry, Pop Out and Dock replay, hidden-launcher Dock, and Jump targets remain open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Image Viewer hidden-launcher Dock
+
+The locked fast-dev Nextest run `f6525187-8c69-4718-b388-e04feeb9cfb8` passed all five selected viewer and launcher Dock tests. The viewer uses the shared launcher reveal request and retains the source window until the exact pending mount receives acknowledgement. Closing or superseding the staged request revokes its authority. The native window is tracked through retirement and included in launcher close handling. Foreground and virtual-desktop replay from a hidden launcher, and verification of failed reveal behavior on Windows, remain pending.

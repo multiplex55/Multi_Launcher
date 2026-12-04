@@ -2793,6 +2793,7 @@ struct RootWindow {
     quick_notes_host_authority: Arc<quick_notes_host::HostAuthority>,
     note_editors: note_editor::Owner,
     note_image_viewers: std::collections::HashMap<std::path::PathBuf, note_image_viewer::Session>,
+    note_image_viewer_retiring: Vec<RetiringHashWindow>,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
@@ -8671,6 +8672,10 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        self.note_image_viewer_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.note_image_viewer_retiring.is_empty() {
+            return Err("Wait for the Image Viewer to finish docking before restarting.".to_owned());
+        }
         for host in self.note_image_viewers.values().filter_map(|session| session.native) {
             let native = host.update(cx, |_, window, _| checked_native_window(window))
                 .map_err(|error| format!("Could not inspect the Note Image Viewer window: {error}"))??;
@@ -14766,6 +14771,8 @@ impl RootWindow {
             || self.duplicate_finder_popup.is_some()
             || !self.file_lock_retiring.is_empty()
             || !self.unused_assets_retiring.is_empty()
+            || !self.note_image_viewer_retiring.is_empty()
+            || self.note_image_viewers.values().any(|session| session.native.is_some())
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
@@ -14912,6 +14919,11 @@ impl RootWindow {
         if let Some(view) = &self.folder_size_view { view.update(cx, |view, _| view.shutdown()); }
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
+        retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
+        for window in self.note_image_viewers.drain().filter_map(|(_, session)| session.native) {
+            let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
+            retiring_search.push(RetiringHashWindow { window, native_window });
+        }
         retiring_search.extend(std::mem::take(&mut self.duplicate_finder_retiring));
         #[cfg(windows)]
         retiring_search.extend(std::mem::take(&mut self.zip_extractor_retiring));
@@ -18013,6 +18025,7 @@ impl RootWindow {
     }
     fn utility_destination_current(&self, kind: utility_mount::UtilityKind, receipt: &utility_mount::MountReceipt, window: WindowId, cx: &App) -> bool {
         match kind {
+            utility_mount::UtilityKind::NoteImageViewer => self.note_image_dock_destination(receipt, window).is_some(),
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
             }),
@@ -19292,6 +19305,7 @@ pub(crate) fn run_foundation_window(
                 quick_notes_host_authority: Arc::new(quick_notes_host::HostAuthority::default()),
                 note_editors: note_editor::Owner::default(),
                 note_image_viewers: Default::default(),
+                note_image_viewer_retiring: Vec::new(),
                 note_native_hosts: note_editor_host::HostOwner::default(),
                 note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
@@ -20651,6 +20665,7 @@ pub(crate) fn run_foundation_window(
                                     None
                                 };
                                 let utility = dock_reveal.as_ref().and_then(|(_, _, mount)| mount.as_ref()).filter(|(mount, kind)| root.utility_destination_current(*kind, mount, window.window_handle().window_id(), cx));
+                                let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
                                 let zip_extractor_requested = utility.is_some_and(|(_, kind)| is_zip_extractor_kind(*kind));
@@ -20712,7 +20727,10 @@ pub(crate) fn run_foundation_window(
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
                                 search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
-                                if paste_settings_requested {
+                                if let Some(receipt) = note_image_dock {
+                                    search_focus_selected = false;
+                                    utility_focus_delivered = root.focus_note_image_dock_destination(receipt, window, cx);
+                                } else if paste_settings_requested {
                                     let focus = root.query.focus_handle(cx);
                                     focus.focus(window, cx);
                                     utility_focus_delivered = focus.is_focused(window);

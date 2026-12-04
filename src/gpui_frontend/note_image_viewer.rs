@@ -20,6 +20,8 @@ pub(super) struct Session {
     view: Entity<NoteImageViewer>,
     pub(super) native: Option<AnyWindowHandle>,
     generation: u64,
+    dock_owner: utility_mount::MountOwner,
+    dock_receipt: Option<utility_mount::MountReceipt>,
 }
 
 impl Session {
@@ -61,6 +63,7 @@ struct NoteImageViewer {
     resize_focus: FocusHandle,
     scroll: ScrollHandle,
     popout: bool,
+    docking: bool,
     zoom_control: Entity<SliderState>,
     zoom: f32,
     image: Option<ViewerImage>,
@@ -107,6 +110,7 @@ impl NoteImageViewer {
             resize_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             popout: false,
+            docking: false,
             zoom_control,
             zoom: 1.0,
             image: None,
@@ -148,6 +152,7 @@ impl Render for NoteImageViewer {
             .child(
                 Button::new("note-image-presentation")
                     .label(if self.popout { "Dock" } else { "Pop Out" })
+                    .disabled(self.docking)
                     .on_click(cx.listener(|view, _, window, cx| {
                         if !window.is_window_active() || window.has_active_dialog(cx) {
                             return;
@@ -277,6 +282,7 @@ impl RootWindow {
         if expected.map(|host| host.window_id()) != Some(window.window_handle().window_id()) {
             return false;
         }
+        session.dock_owner.retire();
         self.floating_workspace.retire(session.key());
         self.note_image_viewers.remove(path);
         cx.notify();
@@ -373,6 +379,8 @@ impl RootWindow {
             view: view.clone(),
             native: None,
             generation: 1,
+            dock_owner: utility_mount::MountOwner::default(),
+            dock_receipt: None,
         };
         if popout {
             session.native =
@@ -400,36 +408,27 @@ impl RootWindow {
         let Some(session) = self.note_image_viewers.get(path) else {
             return;
         };
+        let Some(source) = checked_native_window(window).ok().flatten() else {
+            return;
+        };
         let expected = session.native.or(self.root_window);
         if session.view.entity_id() != id
             || !window.is_window_active()
             || self.restart_admission.is_fenced()
-            || !checked_native_window(window)
-                .ok()
-                .flatten()
-                .is_some_and(|native| {
-                    native_window_is_valid(native)
-                        && current_foreground_identity() == Some(native.identity)
-                })
+            || !native_window_is_valid(source)
+            || current_foreground_identity() != Some(source.identity)
             || expected.map(|host| host.window_id()) != Some(window.window_handle().window_id())
         {
             return;
         }
+        if let Some(popup) = session.native {
+            self.begin_note_image_dock(path, popup, source, cx);
+            return;
+        }
         let view = session.view.clone();
         let key = session.key();
-        let result = if session.native.is_none() {
-            let preferred = self.floating_workspace.preferred_size(key, DEFAULT_SIZE);
-            self.native_note_image_viewer(path, view.clone(), preferred, cx)
-                .map(Some)
-        } else if let Some(root) = self
-            .native_window
-            .filter(|_| self.root_visibility.visible.load(Ordering::Acquire))
-        {
-            activate_native_window(root).map(|()| None)
-        } else {
-            Err("Show the launcher before docking this Image Viewer.".into())
-        };
-        let native = match result {
+        let preferred = self.floating_workspace.preferred_size(key, DEFAULT_SIZE);
+        let native = match self.native_note_image_viewer(path, view.clone(), preferred, cx) {
             Ok(native) => native,
             Err(error) => {
                 view.update(cx, |view, cx| {
@@ -442,25 +441,181 @@ impl RootWindow {
         let Some(session) = self.note_image_viewers.get_mut(path) else {
             return;
         };
-        session.native = native;
+        session.native = Some(native);
         session.generation = session.generation.wrapping_add(1).max(1);
         view.update(cx, |view, cx| {
-            view.popout = native.is_some();
+            view.popout = true;
             view.error = None;
             cx.notify();
         });
-        if let Some(mount) = session.attached_mount() {
-            self.floating_workspace.mount(key, mount);
-            if let Some(root) = self.root_window {
-                let _ = root.update(cx, |_, window, app| {
-                    view.read(app).focus.clone().focus(window, app)
-                });
-            }
-            window.remove_window();
-        } else {
-            self.floating_workspace.unmount(key);
-        }
+        self.floating_workspace.unmount(key);
         cx.notify();
+    }
+
+    pub(super) fn note_image_dock_destination(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: WindowId,
+    ) -> Option<&Session> {
+        (receipt.is_current()
+            && self
+                .root_window
+                .is_some_and(|root| root.window_id() == window))
+        .then(|| {
+            self.note_image_viewers.values().find(|session| {
+                session.native.is_some()
+                    && session
+                        .dock_receipt
+                        .as_ref()
+                        .is_some_and(|pending| receipt.matches(pending))
+            })
+        })
+        .flatten()
+    }
+
+    pub(super) fn focus_note_image_dock_destination(
+        &self,
+        receipt: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(session) =
+            self.note_image_dock_destination(receipt, window.window_handle().window_id())
+        else {
+            return false;
+        };
+        let focus = session.view.read(cx).focus.clone();
+        focus.focus(window, cx);
+        focus.is_focused(window)
+    }
+
+    fn begin_note_image_dock(
+        &mut self,
+        path: &Path,
+        popup: AnyWindowHandle,
+        source: NativeWindow,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(permit) = self.restart_admission.admit() else {
+            return;
+        };
+        let Some(session) = self.note_image_viewers.get_mut(path) else {
+            return;
+        };
+        if session.dock_receipt.is_some()
+            || self.root_window.is_none()
+            || self.native_window.is_none()
+        {
+            return;
+        }
+        let receipt = session.dock_owner.attach();
+        let gesture = hash_dock::Gesture {
+            source,
+            foreground_authorized: true,
+            visibility_revision: self
+                .root_visibility
+                .request_revision
+                .load(Ordering::Acquire),
+        };
+        let Some((ack, accepted)) = self.root_visibility.request_utility_visible(
+            utility_mount::UtilityKind::NoteImageViewer,
+            gesture,
+            receipt.clone(),
+        ) else {
+            session.dock_owner.retire();
+            session.view.update(cx, |view, cx| {
+                view.error = Some("Could not show the launcher to dock this Image Viewer.".into());
+                cx.notify();
+            });
+            return;
+        };
+        session.dock_receipt = Some(receipt.clone());
+        session.view.update(cx, |view, cx| {
+            view.docking = true;
+            view.error = None;
+            cx.notify();
+        });
+        let path = path.to_owned();
+        cx.spawn(async move |root, cx| {
+            let _permit = permit;
+            ack.wait().await;
+            let revision = accepted.load(Ordering::Acquire);
+            let docked = root
+                .update(cx, |root, cx| {
+                    root.finish_note_image_dock(&path, popup, source, &receipt, revision, cx)
+                })
+                .unwrap_or(false);
+            if docked {
+                let _ = popup.update(cx, |_, window, _| {
+                    if checked_native_window(window).ok().flatten() == Some(source) {
+                        window.remove_window();
+                    }
+                });
+                if wait_for_hash_window_retirement(cx, Some(source)).await {
+                    let _ = root.update(cx, |root, cx| {
+                        root.note_image_viewer_retiring
+                            .retain(|item| item.window != popup);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_note_image_dock(
+        &mut self,
+        path: &Path,
+        popup: AnyWindowHandle,
+        source: NativeWindow,
+        receipt: &utility_mount::MountReceipt,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.note_image_viewers.get_mut(path) else {
+            return false;
+        };
+        if session.native != Some(popup)
+            || !receipt.is_current()
+            || !session
+                .dock_receipt
+                .as_ref()
+                .is_some_and(|pending| receipt.matches(pending))
+        {
+            return false;
+        }
+        let docked = revision != 0
+            && native_window_is_valid(source)
+            && !self.restart_admission.is_fenced()
+            && self.native_window.is_some_and(|native| {
+                self.root_visibility
+                    .is_current_visible_revision(revision, native)
+                    && current_foreground_identity() == Some(native.identity)
+            });
+        session.dock_receipt = None;
+        session.dock_owner.retire();
+        let view = session.view.clone();
+        if docked {
+            self.note_image_viewer_retiring.push(RetiringHashWindow {
+                window: popup,
+                native_window: Some(source),
+            });
+            session.native = None;
+            session.generation = session.generation.wrapping_add(1).max(1);
+            if let Some(mount) = session.attached_mount() {
+                self.floating_workspace.mount(session.key(), mount);
+            }
+        }
+        view.update(cx, |view, cx| {
+            view.docking = false;
+            view.popout = !docked;
+            view.error = (!docked).then(|| {
+                "The launcher could not accept this Image Viewer. It is still open here.".into()
+            });
+            cx.notify();
+        });
+        cx.notify();
+        docked
     }
 
     pub(super) fn render_note_image_viewer(
@@ -602,6 +757,49 @@ fn image_title(path: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use super::ViewerImage;
+
+    #[cfg(windows)]
+    #[test]
+    fn retired_image_dock_reveal_cannot_receive_an_acknowledgement() {
+        use super::super::{
+            ForegroundIdentity, NativeWindow, RootVisibility, RootVisibilityRequest,
+            hash_dock::Gesture,
+            utility_mount::{MountOwner, UtilityKind},
+        };
+        use std::sync::{atomic::Ordering, mpsc};
+
+        let visibility = RootVisibility::new();
+        let (tx, _rx) = mpsc::channel();
+        visibility.bind_request_sender(tx);
+        assert!(visibility.activate());
+        let owner = MountOwner::default();
+        let receipt = owner.attach();
+        let gesture = Gesture {
+            source: NativeWindow {
+                identity: ForegroundIdentity {
+                    hwnd: 1,
+                    process_id: 2,
+                    thread_id: 3,
+                },
+            },
+            foreground_authorized: true,
+            visibility_revision: 0,
+        };
+        let (signal, accepted) = visibility
+            .request_utility_visible(UtilityKind::NoteImageViewer, gesture, receipt)
+            .unwrap();
+        let request = visibility.take_requested_visible().unwrap();
+        assert!(matches!(
+            request,
+            RootVisibilityRequest::DockUtility(UtilityKind::NoteImageViewer, _)
+        ));
+        assert!(request.is_current(0, false, false));
+        owner.retire();
+        assert!(!request.is_current(0, false, false));
+        drop(request);
+        assert!(signal.state.lock().unwrap().closed);
+        assert_eq!(accepted.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn note_image_viewer_loads_full_size_png_and_rejects_corrupt_data() {
