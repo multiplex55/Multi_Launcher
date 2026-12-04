@@ -32,6 +32,7 @@ struct ImageSizeTarget {
     source: SharedString,
     range: Range<usize>,
     prefix: String,
+    path: String,
     width: Option<f32>,
 }
 
@@ -45,7 +46,8 @@ impl ImageSizeTarget {
             return None;
         }
         let prefix = format!("![{alt}]({path}");
-        Some(Self { source, range, prefix, width })
+        let path = path.to_owned();
+        Some(Self { source, range, prefix, path, width })
     }
 
     fn edit(&self, width: Option<f32>) -> Option<PreparedMarkdownEdit> {
@@ -230,6 +232,25 @@ impl StagedImage {
 }
 
 impl NoteEditor {
+    pub(super) fn open_preview_image(
+        &mut self,
+        span: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.preview_image_target(span, window, cx) else { return false };
+        let source = preview_image_source(&target.path, &note::notes_dir().join("assets"));
+        let gpui_kit::ImageSource::Resource(gpui_kit::Resource::Path(path)) = source else {
+            return false;
+        };
+        let result = self.root.update(cx, |root, cx| root.open_note_image_viewer(path.to_path_buf(), cx));
+        if let Ok(Err(error)) = result {
+            self.message = Some(error);
+            cx.notify();
+        }
+        true
+    }
+
     pub(super) fn preview_image_menu_available(&self) -> bool {
         self.open && !self.pending && !self.transition_pending && self.decision.is_none()
             && matches!(self.mode, NoteViewMode::Preview | NoteViewMode::Split)

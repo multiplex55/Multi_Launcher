@@ -961,10 +961,16 @@ impl ImageInput {
     ) -> gpui::Stateful<gpui::Img> {
         use super::text_view::ImageInteraction;
         let mouse = self.clone();
+        let activate = self.clone();
         let scroll = self.clone();
         let mouse_bounds = bounds.clone();
+        let activate_bounds = bounds.clone();
         let scroll_bounds = bounds.clone();
-        image.track_focus(&self.focus).tab_index(0)
+        image.track_focus(&self.focus).tab_index(0).cursor_pointer()
+            .on_click(move |_, window, cx| {
+                (activate.handler)(activate.span.start..activate.span.end, activate_bounds().size.width,
+                    ImageInteraction::Activate, window, cx);
+            })
             .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
                 (mouse.handler)(mouse.span.start..mouse.span.end, mouse_bounds().size.width,
                     ImageInteraction::Context { position: event.position, focus: mouse.focus.clone() }, window, cx);
@@ -3158,7 +3164,8 @@ impl Paragraph {
                     );
                 }
                 let link_click_handler = node_cx.link_click_handler.clone();
-                let image_link = image.link.as_ref().and_then(|link| node_cx.link(link, cx));
+                let image_input = node_cx.image_input(image, cx);
+                let image_link = image.link.as_ref().filter(|_| image_input.is_none()).and_then(|link| node_cx.link(link, cx));
                 let element = img(node_cx.image_source(image))
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
@@ -3192,7 +3199,7 @@ impl Paragraph {
                                     );
                                 })
                         });
-                let element = if let Some(input) = node_cx.image_input(image, cx) {
+                let element = if let Some(input) = image_input {
                     let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
                     let measured = bounds.clone();
                     div().max_w(relative(1.))

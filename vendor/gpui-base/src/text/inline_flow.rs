@@ -341,6 +341,7 @@ impl InlineFlow {
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
         context: Option<super::node::ImageInput>,
     ) -> AnyElement {
+        let link = link.clone().filter(|_| context.is_none());
         img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
@@ -348,7 +349,7 @@ impl InlineFlow {
             .w(bounds.size.width)
             .h(bounds.size.height)
             .when_some(context, |this, input| input.attach(this, move || bounds))
-            .when_some(link.clone(), |this, link| {
+            .when_some(link, |this, link| {
                 let aux_link = link.clone();
                 let aux_link_click_handler = link_click_handler.clone();
                 this.cursor_pointer()

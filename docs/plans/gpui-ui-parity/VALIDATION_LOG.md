@@ -1888,3 +1888,7 @@ The locked fast-dev Nextest run `007512ff-9575-4a2b-bea9-039550aa095f` passed al
 ### Note Editor rendered image Shift+F10
 
 The locked fast-dev Nextest run `01f8705e-1473-4509-8044-90854aa7a0e8` compiled the launcher test target and passed all three focused image tests. When image interactions are enabled, both rendering paths now give each image a retained focus handle and tab stop. Shift+F10 dispatches the same checked menu route as a context click, anchored at the focused image, and the popup uses that image for focus restoration. Native Tab and Shift+Tab order, Shift+F10, Escape, and menu focus restoration remain unverified under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Note Editor image activation and native Image Viewer
+
+The locked fast-dev Nextest run `0ebcdebe-ebeb-4a7e-9580-48195a4b285b` passed all four selected image tests. Viewer decode preserves the source dimensions of an owned 641 × 13 PNG and rejects corrupt data. Rendered inline images route through a checked current-document image span into a per-path native GPUI viewer. The viewer decodes asynchronously and implements zoom, two-axis scrolling, Close, Escape and Open in Default Viewer. Its window is included in the frontend restart snapshot. Native click and keyboard activation, concurrent viewer and same-path reuse, zoom, scrolling, external-open and window cleanup replay remain pending. Attached Dock/Pop Out, inherited presentation, Jump targets and the images-as-links preference remain open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).

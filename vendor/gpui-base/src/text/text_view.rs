@@ -112,6 +112,7 @@ pub(crate) type ImageContextFn =
 
 /// Pointer input directed at an image with a known Markdown source range.
 pub enum ImageInteraction<'a> {
+    Activate,
     Context {
         position: gpui::Point<gpui::Pixels>,
         focus: gpui::FocusHandle,
@@ -416,7 +417,7 @@ impl TextView {
         self
     }
 
-    /// Handle image context clicks and wheel events with the Markdown range and rendered width.
+    /// Handle image activation, context clicks and wheel events with the Markdown range and rendered width.
     pub fn on_image_interaction<F>(mut self, handler: F) -> Self
     where
         F: Fn(std::ops::Range<usize>, gpui::Pixels, ImageInteraction<'_>, &mut Window, &mut App)

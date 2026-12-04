@@ -35,6 +35,7 @@ mod quick_notes;
 mod quick_notes_host;
 mod note_editor;
 mod note_editor_host;
+mod note_image_viewer;
 mod multi_manager;
 mod multi_manager_paths;
 mod file_search_handoff;
@@ -2788,6 +2789,7 @@ struct RootWindow {
     quick_notes_retiring: Vec<RetiringHashWindow>,
     quick_notes_host_authority: Arc<quick_notes_host::HostAuthority>,
     note_editors: note_editor::Owner,
+    note_image_viewers: std::collections::HashMap<std::path::PathBuf, AnyWindowHandle>,
     note_native_hosts: note_editor_host::HostOwner,
     multi_manager_view: Option<Entity<multi_manager::MultiManagerView>>,
     multi_manager_auto: Arc<multi_manager_auto::Owner>,
@@ -8649,6 +8651,16 @@ impl RootWindow {
 
         let mut child_windows = Vec::new();
         let mut native_windows = self.native_window.into_iter().collect::<Vec<_>>();
+        for host in self.note_image_viewers.values().copied() {
+            let native = host.update(cx, |_, window, _| checked_native_window(window))
+                .map_err(|error| format!("Could not inspect the Note Image Viewer window: {error}"))??;
+            child_windows.push(host);
+            if let Some(native) = native {
+                native_windows.push(native);
+            } else if cfg!(windows) {
+                return Err("The Note Image Viewer has no checked native handle.".to_owned());
+            }
+        }
         let settings_window = self.settings_restart_window()?;
         if let Some((_, receipt)) = &settings_window {
             native_windows.push(receipt.native);
@@ -19253,6 +19265,7 @@ pub(crate) fn run_foundation_window(
                 quick_notes_retiring: Vec::new(),
                 quick_notes_host_authority: Arc::new(quick_notes_host::HostAuthority::default()),
                 note_editors: note_editor::Owner::default(),
+                note_image_viewers: Default::default(),
                 note_native_hosts: note_editor_host::HostOwner::default(),
                 note_retiring_windows: Vec::new(),
                 multi_manager_view: None,
