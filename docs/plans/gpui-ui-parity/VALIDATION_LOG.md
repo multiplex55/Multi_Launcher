@@ -1705,3 +1705,7 @@ Locked fast-dev launcher check passed in 17.13s. Browse now adds Open externally
 ## P0.09 Quick Notes draft layout and keyboard replay
 
 Locked fast-dev Windows build passed in 39.31s, SHA-256 `A96D30F0EEC382854100E7408B092398DF9958A0BC6E2116E824E809F95A1D28`. The disposable 1516 × 937 dark launcher showed Pop Out above Search in Browse, and Edit note plus Save, Cancel and Pop Out in the attached draft. Shift+F10, Down and Enter appended the timestamp at the initial end caret as in the earlier stock replay. Pop Out preserved content and caret. Shift+F10 opened the native-window draft menu, Escape returned focus to the draft, and Dock retained the timestamp and caret. Cancel returned to Browse. Remaining Browse actions and full menu and geometry reconciliation stay open.
+
+## P0.09 Quick Notes Browse Remove Note
+
+Locked fast-dev launcher check passed in 21.29s. The Browse header now admits Remove Note through the existing checked preparation, confirmation and removal owner used by Search. Browse binds the review to its note, filter, mount, host and projection generation. Worker validation adds Browse ownership checks alongside canonical note version and effect gates. Confirmation follows the existing destructive-action setting. No removal was executed for this checkpoint. Native review, cancel, source retirement and disposable removal verification remain open.

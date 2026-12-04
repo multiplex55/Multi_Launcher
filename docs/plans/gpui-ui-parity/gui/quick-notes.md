@@ -28,3 +28,5 @@ The keyboard follow-up now routes Shift+F10 and right-click through one draft po
 Browse now implements right-click **Open** and **Edit** on the exact row. See the [Windows replay](../VALIDATION_LOG.md#p009-quick-notes-browse-open-and-edit) for verified scope and remaining menu criteria.
 
 Browse now includes **Open externally**, **Copy link**, and **Copy slug** in stock order. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-browse-external-open-and-copy-actions)
+
+**Remove Note** now uses the shared reviewed removal flow. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-browse-remove-note)

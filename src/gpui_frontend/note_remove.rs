@@ -1,4 +1,4 @@
-//! Checked direct-provider removal for stock `note rm` results.
+//! Checked note removal from Search and Quick Notes Browse.
 use super::*;
 use multi_launcher::plugins::note::{self, CheckedNoteRemovalOutcome, CheckedNoteRemovalRow, Note};
 
@@ -160,6 +160,15 @@ impl Owner {
 }
 
 #[derive(Clone)]
+struct BrowseSource {
+    view: WeakEntity<quick_notes::QuickNotesView>,
+    receipt: quick_notes::BrowseNoteReceipt,
+    generation: Arc<AtomicU64>,
+    expected_generation: u64,
+    popout: bool,
+}
+
+#[derive(Clone)]
 struct Request {
     serial: u64,
     generation: u64,
@@ -174,13 +183,15 @@ struct Request {
     revision: u64,
     focus: FocusHandle,
     require_confirm_destructive: bool,
+    browse: Option<BrowseSource>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct WorkerAuthority {
     version: u64,
     native: NativeWindow,
     revision: u64,
+    browse: Option<(utility_mount::MountReceipt, Arc<AtomicU64>, u64, bool)>,
 }
 
 impl From<&Request> for WorkerAuthority {
@@ -189,17 +200,23 @@ impl From<&Request> for WorkerAuthority {
             version: request.version,
             native: request.native,
             revision: request.revision,
+            browse: request.browse.as_ref().map(|browse| (
+                browse.receipt.mount.clone(), browse.generation.clone(), browse.expected_generation, browse.popout,
+            )),
         }
     }
 }
 
 fn worker_authority_current(
-    authority: WorkerAuthority,
+    authority: &WorkerAuthority,
     lease: &AtomicBool,
     visibility: &RootVisibility,
     admission: &RestartAdmission,
 ) -> bool {
     lease.load(Ordering::Acquire)
+        && authority.browse.as_ref().is_none_or(|(mount, generation, expected, _)| {
+            mount.is_current() && generation.load(Ordering::Acquire) == *expected
+        })
         && note::note_version() == authority.version
         && !admission.is_fenced()
         && current_foreground_identity() == Some(authority.native.identity)
@@ -207,7 +224,7 @@ fn worker_authority_current(
             visibility,
             authority.revision,
             Some(authority.native),
-            false,
+            authority.browse.as_ref().is_some_and(|(_, _, _, popout)| *popout),
         )
 }
 
@@ -290,12 +307,41 @@ impl RootWindow {
         }
     }
 
+    fn browse_remove_host_is_current(
+        &self,
+        request: &Request,
+        browse: &BrowseSource,
+        window: &Window,
+    ) -> bool {
+        self.note_remove.active
+            && self.note_remove.serial == request.serial
+            && self.enabled_plugins.as_ref().is_none_or(|plugins| plugins.contains("notes"))
+            && !self.plugin_membership_pending.is_some_and(|plugin| plugin.id() == "notes")
+            && !self.restart_admission.is_fenced()
+            && browse.receipt.mount.is_current()
+            && window.window_handle().window_id() == request.host
+            && window.is_window_active()
+            && current_foreground_identity() == Some(request.native.identity)
+            && json_utility::native_host_current(
+                &self.root_visibility, request.revision, Some(request.native), browse.popout,
+            )
+    }
+
     fn note_remove_request_is_current(
         &self,
         request: &Request,
         window: &Window,
         cx: &App,
     ) -> bool {
+        if let Some(browse) = &request.browse {
+            return self.browse_remove_host_is_current(request, browse, window)
+                && browse.generation.load(Ordering::Acquire) == browse.expected_generation
+                && browse.view.upgrade().is_some_and(|view| {
+                    view.read(cx).browse_removal_source_is_current(&browse.receipt, window, cx)
+                })
+                && note::note_version() == request.version
+                && !self.note_remove_target_is_draft_owned(&request.note, cx);
+        }
         let Some(binding) = self
             .note_remove
             .binding
@@ -344,7 +390,8 @@ impl RootWindow {
         self.note_remove_request_is_current(request, window, cx)
             && !window.has_active_dialog(cx)
             && request.focus.is_focused(window)
-            && self.external_owner_is_current(Some(&request.focus), window, cx)
+            && (request.browse.as_ref().is_some_and(|browse| browse.popout)
+                || self.external_owner_is_current(Some(&request.focus), window, cx))
     }
 
     fn note_remove_completion_is_live(
@@ -354,6 +401,11 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(browse) = &request.browse {
+            return lease.load(Ordering::Acquire)
+                && self.browse_remove_host_is_current(request, browse, window)
+                && request.focus.is_focused(window);
+        }
         lease.load(Ordering::Acquire)
             && self.note_remove.active
             && self.note_remove.serial == request.serial
@@ -455,14 +507,71 @@ impl RootWindow {
             revision,
             focus: focus.clone(),
             require_confirm_destructive: self.require_confirm_destructive,
+            browse: None,
         };
+        self.prepare_remove(request, permit, window, cx);
+    }
+
+    pub(super) fn start_browse_note_remove(
+        &mut self,
+        view: WeakEntity<quick_notes::QuickNotesView>,
+        receipt: quick_notes::BrowseNoteReceipt,
+        generation: Arc<AtomicU64>,
+        expected_generation: u64,
+        native: Option<NativeWindow>,
+        popout: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_remove.active || self.external_launch.operation_pending()
+            || window.has_active_dialog(cx)
+            || !view.upgrade().is_some_and(|view| {
+                view.read(cx).browse_removal_source_is_current(&receipt, window, cx)
+            })
+            || self.note_remove_target_is_draft_owned(&receipt.note, cx)
+        {
+            return;
+        }
+        let (Some(native), Some(focus), Some(permit)) =
+            (native, window.focused(cx), self.restart_admission.admit())
+        else {
+            return;
+        };
+        let request = Request {
+            serial: self.note_remove.serial.wrapping_add(1).max(1),
+            generation: 0,
+            index: 0,
+            query: String::new(),
+            effective_query: String::new(),
+            action: note::note_remove_action(&receipt.note),
+            version: receipt.version,
+            note: Arc::new(receipt.note.clone()),
+            native,
+            host: window.window_handle().window_id(),
+            revision: self.root_visibility.request_revision.load(Ordering::Acquire),
+            focus,
+            require_confirm_destructive: self.require_confirm_destructive,
+            browse: Some(BrowseSource { view, receipt, generation, expected_generation, popout }),
+        };
+        self.prepare_remove(request, permit, window, cx);
+    }
+
+    fn prepare_remove(
+        &mut self,
+        request: Request,
+        permit: EffectPermit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let serial = request.serial;
+        let focus = request.focus.clone();
         let lease = Arc::new(AtomicBool::new(true));
         let effect_gate = Arc::new(external_launch::EffectGate::default());
         self.note_remove.serial = serial;
         self.note_remove.active = true;
         self.note_remove.claimed = false;
         self.note_remove.target_slug = Some(request.note.slug.clone());
-        self.note_remove.binding = Some(SearchBinding {
+        self.note_remove.binding = request.browse.is_none().then(|| SearchBinding {
             serial,
             generation: request.generation,
             index: request.index,
@@ -510,7 +619,7 @@ impl RootWindow {
                 authority.version,
                 || {
                     worker_authority_current(
-                        authority,
+                        &authority,
                         &worker_lease,
                         &visibility,
                         &admission,
@@ -663,7 +772,7 @@ impl RootWindow {
                                 request.note.alias.as_ref().unwrap_or(&request.note.title)
                             )
                         } else {
-                            "This Remove selection changed. Cancel and search again."
+                            "This Remove selection changed. Cancel and select the note again."
                                 .to_owned()
                         }))
                         .child(
@@ -791,7 +900,7 @@ impl RootWindow {
         let task = cx.background_executor().spawn(async move {
             let is_current = || {
                 worker_authority_current(
-                    authority,
+                    &authority,
                     &worker_lease,
                     &visibility,
                     &admission,
@@ -804,7 +913,7 @@ impl RootWindow {
             let before_effect = || {
                 effect_gate.claim(|| {
                     worker_authority_current(
-                        authority,
+                        &authority,
                         &worker_lease,
                         &visibility,
                         &admission,
@@ -938,6 +1047,10 @@ impl RootWindow {
         self.launcher_search_error = None;
         if let Some(view) = self.quick_notes_view.clone() {
             view.update(cx, |view, cx| view.refresh(cx));
+        }
+        if request.browse.is_some() {
+            cx.notify();
+            return;
         }
         self.refresh_launcher_results_with_viewport(request.query.clone(), false, cx);
         if self.query.read(cx).value().as_str() != request.query

@@ -108,11 +108,11 @@ fn stage_list_scroll(
 }
 
 #[derive(Clone)]
-struct BrowseNoteReceipt {
-    mount: utility_mount::MountReceipt,
-    version: u64,
-    filter: String,
-    note: Note,
+pub(super) struct BrowseNoteReceipt {
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) version: u64,
+    pub(super) filter: String,
+    pub(super) note: Note,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +122,7 @@ enum BrowseNoteAction {
     OpenExternally,
     CopyLink,
     CopySlug,
+    Remove,
 }
 
 struct DraftMenu {
@@ -1852,6 +1853,18 @@ impl QuickNotesView {
         self.body.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    pub(super) fn browse_removal_source_is_current(
+        &self,
+        receipt: &BrowseNoteReceipt,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.host.window_id() == window.window_handle().window_id()
+            && !self.rehosting
+            && !self.transition_pending
+            && self.open_receipt_current(&receipt.mount, receipt.version, &receipt.filter, &receipt.note, cx)
+    }
+
     fn activate_browse_note(
         &mut self,
         receipt: BrowseNoteReceipt,
@@ -1859,12 +1872,28 @@ impl QuickNotesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let BrowseNoteReceipt { mount, version, filter, note } = receipt;
-        if !self.open_receipt_current(&mount, version, &filter, &note, cx)
+        if !self.browse_removal_source_is_current(&receipt, window, cx)
             || !self.current(window, cx)
         {
             return;
         }
+        if matches!(action, BrowseNoteAction::Remove) {
+            let root = self.root.clone();
+            let view = cx.weak_entity();
+            let generation = self.projection_generation.clone();
+            let expected_generation = generation.load(Ordering::Acquire);
+            let native = self.native;
+            let popout = self.popout;
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.start_browse_note_remove(
+                        view, receipt, generation, expected_generation, native, popout, window, cx,
+                    );
+                });
+            });
+            return;
+        }
+        let BrowseNoteReceipt { mount, version, filter, note } = receipt;
         match action {
             BrowseNoteAction::Edit => {
                 self.begin_edit(Some(note), window, cx);
@@ -1919,7 +1948,7 @@ impl QuickNotesView {
             BrowseNoteAction::CopyLink => Some(format!("[[{}]]", note.slug)),
             BrowseNoteAction::CopySlug => Some(note.slug),
             BrowseNoteAction::OpenExternally => None,
-            BrowseNoteAction::Open | BrowseNoteAction::Edit => return,
+            BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::Remove => return,
         };
         let clipboard = text.is_some();
         let lease = Arc::new(AtomicBool::new(true));
@@ -2642,6 +2671,7 @@ impl Render for QuickNotesView {
                                     ("Open externally", BrowseNoteAction::OpenExternally),
                                     ("Copy link", BrowseNoteAction::CopyLink),
                                     ("Copy slug", BrowseNoteAction::CopySlug),
+                                    ("Remove Note", BrowseNoteAction::Remove),
                                 ].into_iter().fold(menu, |menu, (label, action)| {
                                     let receipt = receipt.clone();
                                     let owner = menu_owner.clone();
