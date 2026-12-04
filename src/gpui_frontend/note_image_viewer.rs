@@ -6,6 +6,7 @@ use gpui_kit::base::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::{RenderImage, img};
 use multi_launcher::launcher::jump_mode::{TargetId, TargetKind};
+use multi_launcher::settings::UtilityToolKey;
 use std::path::{Path, PathBuf};
 
 pub(super) const DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -19,6 +20,7 @@ pub(super) const MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
 pub(super) const MAX_SIZE: PreferredWindowSize = note_editor::FLOATING_MAX_SIZE;
 
 const JUMP_SURFACE: &str = "note-image-viewer";
+const GEOMETRY_KEY: &str = "image-viewer";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JumpControl {
@@ -50,6 +52,7 @@ impl JumpControl {
 pub(super) struct Session {
     view: Entity<NoteImageViewer>,
     pub(super) native: Option<AnyWindowHandle>,
+    geometry: Option<utility_host::ShellGeometry>,
     generation: u64,
     dock_owner: utility_mount::MountOwner,
     dock_receipt: Option<utility_mount::MountReceipt>,
@@ -488,7 +491,14 @@ impl RootWindow {
         }
         session.dock_owner.retire();
         self.floating_workspace.retire(session.key());
-        self.note_image_viewers.remove(path);
+        let sample = self
+            .note_image_viewers
+            .remove(path)
+            .and_then(|session| session.geometry)
+            .and_then(|geometry| geometry.take());
+        if let Some(sample) = sample {
+            self.remember_note_image_geometry(sample, cx);
+        }
         cx.notify();
         true
     }
@@ -499,7 +509,16 @@ impl RootWindow {
         view: Entity<NoteImageViewer>,
         preferred: PreferredWindowSize,
         cx: &mut Context<Self>,
-    ) -> Result<AnyWindowHandle, String> {
+    ) -> Result<(AnyWindowHandle, Option<utility_host::ShellGeometry>), String> {
+        let key = UtilityToolKey::parse(GEOMETRY_KEY).map_err(|error| error.to_string())?;
+        let remembered = {
+            let mut store = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.track_key(key);
+            store.effective_native_geometry(key)
+        };
         let title = image_title(path).to_owned();
         let root = cx.weak_entity();
         let close_path = path.to_owned();
@@ -529,7 +548,72 @@ impl RootWindow {
             },
         )
         .map_err(|error| format!("Could not open image viewer: {error}"))?;
-        Ok(host)
+        let native = host
+            .update(cx, |_, window, _| {
+                checked_native_window(window).ok().flatten()
+            })
+            .ok()
+            .flatten();
+        let geometry = native.and_then(|native| {
+            if let Some(remembered) = remembered
+                && let Some(target) = checked_geometry_target(native)
+                && let Err(error) = restore_native_window_geometry(
+                    target,
+                    Some(remembered),
+                    (MIN_SIZE.width as i32, MIN_SIZE.height as i32),
+                    1.0,
+                )
+            {
+                tracing::warn!(%error, "Could not restore Image Viewer geometry");
+            }
+            utility_host::ShellGeometry::attach(
+                native,
+                key,
+                utility_mount::MountOwner::default().attach(),
+                self.hash_geometry_sequence.clone(),
+                self.hash_wake_signal.clone(),
+            )
+            .map_err(|error| tracing::warn!(%error, "Could not observe Image Viewer geometry"))
+            .ok()
+        });
+        Ok((host, geometry))
+    }
+
+    fn remember_note_image_geometry(
+        &self,
+        (sample, factory): (UtilityNativeGeometrySample, Option<PreferredWindowSize>),
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(key) = UtilityToolKey::parse(GEOMETRY_KEY) else {
+            return;
+        };
+        let result = {
+            let mut store = self
+                .utility_size_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let factory = if store.effective_native_geometry(key).is_none() {
+                factory
+            } else {
+                None
+            };
+            store.observe_native_geometry(key, sample, factory)
+        };
+        match result {
+            Ok(Some(_)) => self.start_utility_size_ack_poll(cx),
+            Err(error) => tracing::warn!(%error, "Could not save Image Viewer geometry"),
+            Ok(None) => {}
+        }
+    }
+
+    pub(super) fn drain_note_image_geometry(&self, cx: &mut Context<Self>) {
+        for sample in self
+            .note_image_viewers
+            .values()
+            .filter_map(|session| session.geometry.as_ref()?.take())
+        {
+            self.remember_note_image_geometry(sample, cx);
+        }
     }
 
     pub(super) fn open_note_image_viewer(
@@ -583,13 +667,16 @@ impl RootWindow {
         let mut session = Session {
             view: view.clone(),
             native: None,
+            geometry: None,
             generation: 1,
             dock_owner: utility_mount::MountOwner::default(),
             dock_receipt: None,
         };
         if popout {
-            session.native =
-                Some(self.native_note_image_viewer(&path, view.clone(), DEFAULT_SIZE, cx)?);
+            let (native, geometry) =
+                self.native_note_image_viewer(&path, view.clone(), DEFAULT_SIZE, cx)?;
+            session.native = Some(native);
+            session.geometry = geometry;
             view.update(cx, |view, cx| {
                 view.popout = true;
                 cx.notify();
@@ -633,20 +720,22 @@ impl RootWindow {
         let view = session.view.clone();
         let key = session.key();
         let preferred = self.floating_workspace.preferred_size(key, DEFAULT_SIZE);
-        let native = match self.native_note_image_viewer(path, view.clone(), preferred, cx) {
-            Ok(native) => native,
-            Err(error) => {
-                view.update(cx, |view, cx| {
-                    view.error = Some(error);
-                    cx.notify();
-                });
-                return;
-            }
-        };
+        let (native, geometry) =
+            match self.native_note_image_viewer(path, view.clone(), preferred, cx) {
+                Ok(native) => native,
+                Err(error) => {
+                    view.update(cx, |view, cx| {
+                        view.error = Some(error);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
         let Some(session) = self.note_image_viewers.get_mut(path) else {
             return;
         };
         session.native = Some(native);
+        session.geometry = geometry;
         session.generation = session.generation.wrapping_add(1).max(1);
         view.update(cx, |view, cx| {
             view.popout = true;
@@ -802,16 +891,21 @@ impl RootWindow {
         session.dock_receipt = None;
         session.dock_owner.retire();
         let view = session.view.clone();
+        let mut sample = None;
         if docked {
             self.note_image_viewer_retiring.push(RetiringHashWindow {
                 window: popup,
                 native_window: Some(source),
             });
             session.native = None;
+            sample = session.geometry.take().and_then(|geometry| geometry.take());
             session.generation = session.generation.wrapping_add(1).max(1);
             if let Some(mount) = session.attached_mount() {
                 self.floating_workspace.mount(session.key(), mount);
             }
+        }
+        if let Some(sample) = sample {
+            self.remember_note_image_geometry(sample, cx);
         }
         view.update(cx, |view, cx| {
             view.docking = false;

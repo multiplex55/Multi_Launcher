@@ -642,4 +642,31 @@ mod tests {
         );
         workers.join_all();
     }
+
+    #[test]
+    fn image_viewer_reopens_with_newest_observed_native_geometry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let path_text = path_string(&path);
+        Settings::default().save(&path_text).unwrap();
+        let key = UtilityToolKey::parse("image-viewer").unwrap();
+        let workers = SettingsSaveWorkerRegistry::default();
+        let mut store = UtilitySizeStore::new(path_text, workers.clone(), UtilityDialogSizes::default());
+        let observations = [
+            (12, PhysicalWindowRect { left: -1000, top: 120, right: -20, bottom: 800 }),
+            (9, PhysicalWindowRect { left: 20, top: 20, right: 600, bottom: 400 }),
+        ];
+        for (sequence, rect) in observations {
+            store.observe_native_geometry(key, UtilityNativeGeometrySample {
+                position: rect, position_scale: 1.0, position_sequence: sequence,
+                size: Some(rect), size_sequence: Some(sequence),
+            }, None).unwrap();
+        }
+        let pending = store.effective_native_geometry(key).unwrap();
+        assert_eq!(pending.position.x, -1000.0);
+        assert_eq!(pending.size, PreferredWindowSize::new(980.0, 680.0).unwrap());
+        workers.join_all();
+        let saved = Settings::read_current(&path).unwrap();
+        assert_eq!(saved.utility_dialog_sizes.native_geometry(key), Some(pending));
+    }
 }

@@ -1924,3 +1924,8 @@ The locked fast-dev Nextest run `f6525187-8c69-4718-b388-e04feeb9cfb8` passed al
 ### Image Viewer Jump Mode controls
 
 The locked fast-dev Nextest run `dd092ed1-fee8-4e90-9099-456ab2a8df3e` passed all five selected viewer and scoped Jump tests. Jump Mode registers the stock presentation, zoom, Open in Default Viewer and Close targets. Resolution rejects other surfaces and viewer generations. A selection focuses the actual control. The zoom slider accepts keyboard adjustment. Native Jump leader and hint selection, keyboard zoom, and concurrent viewer and Dock/Pop Out replay remain pending.
+
+### Image Viewer remembered native geometry
+
+The locked fast-dev launcher check passed in 14.36s. Native Image Viewers attach to the shared checked geometry observer with the stock `image-viewer` settings key. Move and resize observations use the common writer and sequence. Reopen reads the effective geometry, including an unacknowledged write, and applies the shared native restore. Closing, docking and restarting drain observations. Windows move, resize, reopen and multi-monitor restore replay remain pending.
+The locked fast-dev library Nextest run `5fd84ef7-b7d8-4d07-bb8b-436ed6d8d04e` passed both selected geometry tests. The Image Viewer test sends a newer resize and then an older observation through the common writer and reads the resulting settings file to verify the newer negative-origin position and dimensions survive.

@@ -8522,6 +8522,7 @@ impl RootWindow {
             return Err(format!("Cannot restart because {error}. Close and rerun Multi Launcher."));
         }
         self.drain_hash_native_geometry(cx, false);
+        self.drain_note_image_geometry(cx);
         self.drain_settings_native_geometry(cx, false);
         self.drain_quick_notes_geometry(cx, false);
         self.drain_timer_geometry(cx, false);
@@ -14920,6 +14921,7 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
+        self.drain_note_image_geometry(cx);
         for window in self.note_image_viewers.drain().filter_map(|(_, session)| session.native) {
             let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
             retiring_search.push(RetiringHashWindow { window, native_window });
@@ -20073,6 +20075,7 @@ pub(crate) fn run_foundation_window(
                 let _ = cx.update(|cx| {
                     let live_window = hash_root_view.update(cx, |root, cx| {
                         root.drain_hash_native_geometry(cx, false);
+                        root.drain_note_image_geometry(cx);
                         root.drain_settings_native_geometry(cx, false);
                         root.drain_quick_notes_geometry(cx, false);
                         root.drain_timer_geometry(cx, false);
