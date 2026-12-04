@@ -14,6 +14,13 @@ use std::{
 const MIN_IMAGE_WIDTH: f32 = 20.0;
 const MAX_IMAGE_WIDTH: f32 = 4096.0;
 
+fn wheel_image_width(rendered: Pixels, delta: Pixels) -> Option<f32> {
+    let rendered = f32::from(rendered);
+    let delta = f32::from(delta);
+    (rendered.is_finite() && rendered > 0.0 && delta.is_finite() && delta != 0.0)
+        .then(|| (rendered + delta).clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH).round())
+}
+
 pub(super) fn preview_image_width(target: &str) -> Option<Pixels> {
     split_note_image_target(target)
         .1
@@ -71,7 +78,7 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 
 #[cfg(test)]
 mod tests {
-    use super::{ImageSizeTarget, preview_image_source, preview_image_width};
+    use super::{ImageSizeTarget, preview_image_source, preview_image_width, wheel_image_width};
     use gpui_kit::{ImageSource, Resource, px};
     use multi_launcher::notes_markdown::links::project_wiki_links;
     use std::path::Path;
@@ -116,6 +123,15 @@ mod tests {
         assert!(ImageSizeTarget::at_projection(source.clone().into(), "current", link_start..start + image.len()).is_none());
         assert_eq!(target.edit(Some(400.0)).unwrap().apply(&source).unwrap().source,
             format!("é {image}\r\n[[Another note]] ![猫](assets/sample.png|400)"));
+    }
+
+    #[test]
+    fn image_wheel_uses_rendered_width_and_stock_bounds() {
+        assert_eq!(wheel_image_width(px(180.0), px(39.7)), Some(220.0));
+        assert_eq!(wheel_image_width(px(36.0), px(-40.0)), Some(20.0));
+        assert_eq!(wheel_image_width(px(4080.0), px(40.0)), Some(4096.0));
+        assert_eq!(wheel_image_width(px(180.0), px(0.0)), None);
+        assert_eq!(wheel_image_width(px(0.0), px(40.0)), None);
     }
 }
 
@@ -220,6 +236,64 @@ impl NoteEditor {
             && self.settings.rich_preview_enabled()
     }
 
+    fn preview_image_target(
+        &self,
+        span: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ImageSizeTarget> {
+        if !self.preview_image_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx)
+            || !preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection)
+        {
+            return None;
+        }
+        let source = self.body.read(cx).value();
+        if project_wiki_links(preview_source(&source), &self.note.slug) != self.preview_projection.as_ref() {
+            return None;
+        }
+        ImageSizeTarget::at_projection(source, &self.note.slug, span)
+    }
+
+    fn apply_preview_image_size(
+        &self,
+        target: &mut ImageSizeTarget,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = target.edit(width) else { return false };
+        self.body.update(cx, |input, cx| {
+            if input.value().as_str() != edit.expected_source()
+                || input.marked_text_range(window, cx).is_some()
+            {
+                return false;
+            }
+            if &edit.expected_source()[edit.range()] != edit.replacement() {
+                input.set_selected_range_with_direction(edit.range(), false, cx);
+                input.replace(edit.replacement().to_owned(), window, cx);
+                target.source = input.value();
+                target.range.end = target.range.start + edit.replacement().len();
+                target.width = width;
+            }
+            true
+        })
+    }
+
+    pub(super) fn resize_preview_image(
+        &self,
+        span: Range<usize>,
+        rendered_width: Pixels,
+        delta: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(width) = wheel_image_width(rendered_width, delta) else { return false };
+        let Some(mut target) = self.preview_image_target(span, window, cx) else {
+            return false;
+        };
+        self.apply_preview_image_size(&mut target, Some(width), window, cx)
+    }
+
     pub(super) fn open_preview_image_menu(
         &mut self,
         span: Range<usize>,
@@ -228,16 +302,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.preview_image_menu_available() || self.markdown_menu.is_some() || !self.current(window, cx)
-            || !preview_projection_current(self.preview.read(cx).rendered_text().source(), &self.preview_projection)
-        {
-            return false;
-        }
-        let source = self.body.read(cx).value();
-        if project_wiki_links(preview_source(&source), &self.note.slug) != self.preview_projection.as_ref() {
-            return false;
-        }
-        let Some(target) = ImageSizeTarget::at_projection(source, &self.note.slug, span) else {
+        let Some(target) = self.preview_image_target(span, window, cx) else {
             return false;
         };
         let initial_width = target.width.filter(|width| width.is_finite() && *width > 0.0)
@@ -264,21 +329,7 @@ impl NoteEditor {
                 {
                     return;
                 }
-                let mut target = target.borrow_mut();
-                let Some(edit) = target.edit(width) else { return };
-                view.body.update(cx, |input, cx| {
-                    if input.value().as_str() != edit.expected_source()
-                        || input.marked_text_range(window, cx).is_some()
-                        || edit.expected_source()[edit.range()] == *edit.replacement()
-                    {
-                        return;
-                    }
-                    input.set_selected_range_with_direction(edit.range(), false, cx);
-                    input.replace(edit.replacement().to_owned(), window, cx);
-                    target.source = input.value();
-                    target.range.end = target.range.start + edit.replacement().len();
-                    target.width = width;
-                });
+                view.apply_preview_image_size(&mut target.borrow_mut(), width, window, cx);
             });
         });
         let width_apply = apply.clone();

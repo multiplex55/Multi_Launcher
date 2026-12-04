@@ -16,7 +16,7 @@ mod tags;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
-use gpui_kit::base::text::{MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, TextView, TextViewState};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
@@ -3148,14 +3148,21 @@ impl Render for NoteEditor {
                     })
                     .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets))
                     .image_width(|target| image_upload::preview_image_width(target.as_ref()))
-                    .on_image_context(move |span, width, event, window, cx| {
+                    .on_image_interaction(move |span, width, interaction, window, cx| {
                         if !render_ready { return; }
                         let _ = image_owner.update(cx, |view, cx| {
-                            if image_mount.matches(&view.mount)
-                                && view.presentation_epoch == render_presentation
-                                && view.link_revision.load(Ordering::Acquire) == render_revision
-                                && view.open_preview_image_menu(span, width, event.position, window, cx)
-                            {
+                            if !image_mount.matches(&view.mount)
+                                || view.presentation_epoch != render_presentation
+                                || view.link_revision.load(Ordering::Acquire) != render_revision
+                            { return; }
+                            let handled = match interaction {
+                                ImageInteraction::Context(event) =>
+                                    view.open_preview_image_menu(span, width, event.position, window, cx),
+                                ImageInteraction::Scroll(event) if event.modifiers.control =>
+                                    view.resize_preview_image(span, width, event.delta.pixel_delta(px(40.0)).y, window, cx),
+                                ImageInteraction::Scroll(_) => false,
+                            };
+                            if handled {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             }

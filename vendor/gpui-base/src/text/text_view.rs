@@ -107,8 +107,14 @@ pub(crate) type TableActionsFn =
 pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
 pub(crate) type ImageWidthFn = dyn Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync;
 pub(crate) type ImageContextFn =
-    dyn Fn(std::ops::Range<usize>, gpui::Pixels, &gpui::MouseDownEvent, &mut Window, &mut App)
+    dyn Fn(std::ops::Range<usize>, gpui::Pixels, ImageInteraction<'_>, &mut Window, &mut App)
         + Send + Sync;
+
+/// Pointer input directed at an image with a known Markdown source range.
+pub enum ImageInteraction<'a> {
+    Context(&'a gpui::MouseDownEvent),
+    Scroll(&'a gpui::ScrollEvent),
+}
 
 pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
 
@@ -407,10 +413,10 @@ impl TextView {
         self
     }
 
-    /// Handle a context click with the image's Markdown byte range and rendered width.
-    pub fn on_image_context<F>(mut self, handler: F) -> Self
+    /// Handle image context clicks and wheel events with the Markdown range and rendered width.
+    pub fn on_image_interaction<F>(mut self, handler: F) -> Self
     where
-        F: Fn(std::ops::Range<usize>, gpui::Pixels, &gpui::MouseDownEvent, &mut Window, &mut App)
+        F: Fn(std::ops::Range<usize>, gpui::Pixels, ImageInteraction<'_>, &mut Window, &mut App)
             + Send + Sync + 'static,
     {
         self.image_context = Some(Arc::new(handler));

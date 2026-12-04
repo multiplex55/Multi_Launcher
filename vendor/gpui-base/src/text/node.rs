@@ -3143,8 +3143,11 @@ impl Paragraph {
                                 })
                         });
                 let element = if let Some((span, handler)) = image.span.zip(node_cx.image_context.clone()) {
+                    use super::text_view::ImageInteraction;
                     let width = std::rc::Rc::new(std::cell::Cell::new(gpui::px(0.0)));
                     let measured = width.clone();
+                    let scroll_width = width.clone();
+                    let scroll = handler.clone();
                     div().max_w(relative(1.))
                         .on_children_prepainted(move |bounds, _, _| {
                             if let Some(bounds) = bounds.first() {
@@ -3153,7 +3156,9 @@ impl Paragraph {
                         })
                         .id(ix)
                         .child(element.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                            handler(span.start..span.end, width.get(), event, window, cx);
+                            handler(span.start..span.end, width.get(), ImageInteraction::Context(event), window, cx);
+                        }).on_scroll(move |event, window, cx| {
+                            scroll(span.start..span.end, scroll_width.get(), ImageInteraction::Scroll(event), window, cx);
                         }))
                         .into_any_element()
                 } else {

@@ -348,8 +348,12 @@ impl InlineFlow {
             .w(size.width)
             .h(size.height)
             .when_some(context, |this, (span, handler)| {
+                use super::text_view::ImageInteraction;
+                let scroll = handler.clone();
                 this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                    handler(span.start..span.end, size.width, event, window, cx);
+                    handler(span.start..span.end, size.width, ImageInteraction::Context(event), window, cx);
+                }).on_scroll(move |event, window, cx| {
+                    scroll(span.start..span.end, size.width, ImageInteraction::Scroll(event), window, cx);
                 })
             })
             .when_some(link.clone(), |this, link| {

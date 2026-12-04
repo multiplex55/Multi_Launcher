@@ -1880,3 +1880,7 @@ The locked fast-dev binary check passed in 47.75s. The final fast-dev Nextest ru
 ### Note Editor rendered image width control
 
 The locked fast-dev Nextest run `cfc1cc03-879d-4b92-af14-84d60073e72c` compiled the launcher test target in 1m 26s and passed both selected image tests. The projection test checks that changing the second of two identical images writes its new width into the original Markdown and leaves the first image untouched. The numeric field initializes from the authored width or rendered image bounds. Enter commits an in-range value as one source replacement. Reset size and subsequent width edits use the checked target after each successful replacement. Native entry, focus and Undo, stock drag and Ctrl+wheel resizing, Shift+F10, and the remaining image actions stay open under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Note Editor rendered image Ctrl+wheel
+
+The locked fast-dev Nextest run `007512ff-9575-4a2b-bea9-039550aa095f` passed all three selected image tests. The wheel test covers the displayed-width baseline, rounding, both stock range limits and zero-delta fallback. Both Kit image layouts deliver the hovered image span and displayed width to the editor. Ctrl+wheel uses the same source-checked replacement as the numeric width and reset controls. Plain scrolling retains the existing route. Native wheel routing, scroll behavior, Undo and attached/popped-out viewport replay remain pending under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
