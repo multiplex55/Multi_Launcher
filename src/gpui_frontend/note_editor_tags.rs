@@ -132,7 +132,7 @@ impl Render for ReferencePicker {
             .gap_1()
             .max_h(px(200.))
             .overflow_y_scroll();
-        let (label, search_label) = match &self.rows {
+        let (label, search_label, new_note) = match &self.rows {
             ReferenceRows::Tags(tags) => {
                 let query = query.to_lowercase();
                 results = results.children(
@@ -153,7 +153,7 @@ impl Render for ReferencePicker {
                             )
                         }),
                 );
-                ("Insert tag:", "Find tags")
+                ("Insert tag:", "Find tags", false)
             }
             ReferenceRows::Notes { ranked, .. } => {
                 if ranked.is_empty() {
@@ -172,7 +172,7 @@ impl Render for ReferencePicker {
                         "Showing first 50 matches. Type to narrow results.",
                     ));
                 }
-                ("Insert link:", "Find notes to link")
+                ("Insert link:", "Find notes to link", true)
             }
         };
         div()
@@ -187,7 +187,20 @@ impl Render for ReferencePicker {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(label))
+                    .when(new_note, |header| {
+                        header.child(row(
+                            "note-link-new".into(),
+                            "Link new".into(),
+                            MarkdownInsertion::LinkNewNote,
+                        ))
+                    }),
+            )
             .child(Input::new(&self.search).aria_label(search_label))
             .child(results)
     }

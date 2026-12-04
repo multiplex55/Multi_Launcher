@@ -579,6 +579,7 @@ enum MarkdownInsertion {
     WrapCallout,
     InsertTag(String),
     InsertNoteLink(note::LinkMenuResult),
+    LinkNewNote,
     LinkTodo(TodoEntry),
 }
 
@@ -1847,8 +1848,12 @@ impl NoteEditor {
                         return_focus.focus(window, cx);
                         let Some(action) = action else { return; };
                         if !view.current(window, cx) { return; }
+                        if matches!(action, MarkdownInsertion::LinkNewNote) {
+                            view.open_link_form(source, selection, true, window, cx);
+                            return;
+                        }
                         if matches!(action, MarkdownInsertion::InsertLink) {
-                            view.open_insert_link(source, selection, window, cx);
+                            view.open_link_form(source, selection, false, window, cx);
                             return;
                         }
                         if matches!(action, MarkdownInsertion::CustomTable) {
@@ -1946,7 +1951,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);
