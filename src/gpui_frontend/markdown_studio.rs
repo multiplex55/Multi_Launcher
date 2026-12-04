@@ -15,6 +15,7 @@ use multi_launcher::markdown_studio::{
 
 mod authoring;
 mod floating;
+mod outline;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
 };
@@ -93,6 +94,10 @@ pub(super) struct Studio {
     _source_observer: Subscription,
     authoring_menu: Option<AuthoringMenu>,
     table_context_cache: Option<(u64, u64, authoring::TableIndex)>,
+    outline_index: outline::IndexCache,
+    outline_moves: outline::Moves,
+    outline_expanded: bool,
+    outline_scroll: ScrollHandle,
     mode: ViewMode,
     pub(super) open: bool,
     pub(super) popout: bool,
@@ -132,6 +137,10 @@ impl Studio {
             _source_observer: source_observer,
             authoring_menu: None,
             table_context_cache: None,
+            outline_index: outline::IndexCache::default(),
+            outline_moves: outline::Moves::default(),
+            outline_expanded: false,
+            outline_scroll: ScrollHandle::new(),
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
             preview_images: Arc::default(),
             preview_image_revision: Arc::new(AtomicU64::new(0)),
@@ -324,6 +333,241 @@ impl Studio {
                 *cached_epoch == epoch && *cached_revision == revision
             })
             .and_then(|(_, _, tables)| authoring::table_context_at(tables, selection.start))
+    }
+
+    fn outline_stamp(&self, window: &Window) -> Option<outline::Stamp> {
+        let document = self.document.as_ref()?;
+        Some(outline::Stamp {
+            host: window.window_handle().window_id(),
+            mount: self.mount.clone(),
+            document_epoch: self.document_epoch,
+            revision: document.revision()?,
+            path: document.path().map(std::path::Path::to_owned),
+        })
+    }
+
+    fn outline_owner_current(
+        &self,
+        stamp: &outline::Stamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.open
+            || self.mode == ViewMode::Preview
+            || self.busy()
+            || self.pending()
+            || self.rehosting
+            || !stamp.mount.matches(&self.mount)
+            || !stamp.mount.is_current()
+            || stamp.host != self.host.window_id()
+            || stamp.host != window.window_handle().window_id()
+            || stamp.document_epoch != self.document_epoch
+            || !self.input_owner_current(window, cx)
+        {
+            return false;
+        }
+        let Some(document) = self.document.as_ref() else {
+            return false;
+        };
+        let input = self.source.read(cx);
+        document.revision() == Some(stamp.revision)
+            && document.path() == stamp.path.as_deref()
+            && document
+                .source()
+                .is_some_and(|source| textarea_matches_source(input.text(), source))
+            && !input.has_active_composition()
+    }
+
+    fn outline_drag_request_current(
+        &mut self,
+        drag: &outline::Drag,
+        request: &outline::MoveRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(stamp) = self.outline_stamp(window) else {
+            return false;
+        };
+        if !drag.stamp.matches(&stamp)
+            || !request.stamp.matches(&stamp)
+            || request.selected != drag.selected
+            || self.outline_moves.has_review(&stamp)
+            || !self.outline_owner_current(&stamp, window, cx)
+        {
+            return false;
+        }
+        self.document
+            .as_ref()
+            .and_then(MarkdownDocument::source)
+            .is_some_and(|source| self.outline_moves.can_move(request, source))
+    }
+
+    fn outline_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.open || self.mode == ViewMode::Preview || self.busy() || self.pending() {
+            return None;
+        }
+        let stamp = self.outline_stamp(window)?;
+        let source = self.document.as_ref()?.source()?;
+        let data = self
+            .outline_index
+            .get(stamp.document_epoch, stamp.revision, source);
+        if data.headings.is_empty() {
+            return None;
+        }
+        self.outline_moves.retire_stale(&stamp);
+        let selection = self.source.read(cx).selected_range();
+        let selected = data
+            .headings
+            .iter()
+            .position(|heading| heading.byte_range.contains(&selection.start));
+        let owns_input = self.outline_owner_current(&stamp, window, cx);
+        let review = self
+            .outline_moves
+            .review(&stamp)
+            .map(|(request, prepared)| outline::ReviewSummary {
+                request: request.clone(),
+                anchor_changes: prepared.anchor_changes.clone(),
+            });
+        let [up, down] = if owns_input && review.is_none() {
+            data.sibling_requests(selected, &stamp).map(|request| {
+                request.filter(|request| self.outline_moves.can_move(request, source))
+            })
+        } else {
+            [None, None]
+        };
+        if let Some(heading_start) = self.outline_moves.take_reveal(&stamp) {
+            if let Some(index) = data
+                .headings
+                .iter()
+                .position(|heading| heading.byte_range.start == heading_start)
+            {
+                self.outline_scroll.scroll_to_item(index);
+            }
+        }
+        let drag_hover = self.outline_moves.drag_hover(&stamp);
+        Some(
+            outline::View {
+                studio: cx.entity().downgrade(),
+                stamp,
+                data,
+                selected,
+                up,
+                down,
+                review,
+                message: self.outline_moves.message().map(str::to_owned),
+                expanded: self.outline_expanded,
+                owns_input,
+                drag_hover,
+                scroll: self.outline_scroll.clone(),
+            }
+            .into_any_element(),
+        )
+    }
+
+    fn navigate_outline_heading(
+        &mut self,
+        stamp: &outline::Stamp,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.outline_owner_current(stamp, window, cx) {
+            return;
+        }
+        let Some(source) = self.document.as_ref().and_then(MarkdownDocument::source) else {
+            return;
+        };
+        if range.start >= range.end
+            || range.end > source.len()
+            || !source.is_char_boundary(range.start)
+            || !source.is_char_boundary(range.end)
+        {
+            return;
+        }
+        self.source
+            .update(cx, |input, cx| input.set_selected_range(range, cx));
+        self.source.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn complete_outline_move(
+        &mut self,
+        window: &mut Window,
+        action: outline::Action,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.open
+            || self.busy()
+            || self.pending()
+            || !self.input_owner_current(window, cx)
+            || !self.sync_source(cx)
+        {
+            return;
+        }
+        let Some(stamp) = self.outline_stamp(window) else {
+            return;
+        };
+        if !self.outline_owner_current(&stamp, window, cx) {
+            self.outline_moves.set_drag_hover(None);
+            cx.notify();
+            return;
+        }
+        let Some(source) = self.document.as_ref().and_then(MarkdownDocument::source) else {
+            return;
+        };
+        let prepared = match self.outline_moves.apply_action(&stamp, source, action) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.outline_moves.report_error(error);
+                cx.notify();
+                return;
+            }
+        };
+        let applied = match self.document.as_mut() {
+            Some(document) => document.apply_prepared_edit(&prepared.edit),
+            None => return,
+        };
+        match applied {
+            Ok(applied) => {
+                let selection = prepared.moved_selection.start;
+                self.source.update(cx, |input, cx| {
+                    input.set_value(applied.source.clone(), window, cx);
+                    input.set_selected_range(selection..selection, cx);
+                });
+                self.source.focus_handle(cx).focus(window, cx);
+                self.message = None;
+                self.refresh_preview(cx);
+                self.refresh_print_draft(cx);
+                if let Some(stamp) = self.outline_stamp(window) {
+                    self.outline_moves.record_move(stamp, selection);
+                }
+                cx.notify();
+            }
+            Err(error) => {
+                self.outline_moves.report_error(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn complete_outline_drag(
+        &mut self,
+        drag: &outline::Drag,
+        request: outline::MoveRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.outline_drag_request_current(drag, &request, window, cx) {
+            self.outline_moves.set_drag_hover(None);
+            cx.notify();
+            return;
+        }
+        self.outline_moves.set_drag_hover(None);
+        self.complete_outline_move(window, outline::Action::Prepare(request), cx);
     }
 
     fn open_authoring_menu(
@@ -1089,6 +1333,17 @@ impl PreviewParent for Studio {
         self.message = Some(message);
     }
 }
+fn textarea_matches_source(text: &gpui_kit::base::input::Rope, source: &str) -> bool {
+    let mut remaining = source;
+    for chunk in text.chunks() {
+        let Some(rest) = remaining.strip_prefix(chunk) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
+
 fn run_file_action(
     document: &mut MarkdownDocument,
     action: FileAction,
@@ -1399,6 +1654,7 @@ impl Render for Studio {
             );
         }
         modes = modes.children(authoring_controls);
+        let outline = self.outline_view(window, cx);
         let available = if self.popout {
             f32::from(window.viewport_size().width)
         } else {
@@ -1413,21 +1669,23 @@ impl Render for Studio {
             .overflow_hidden()
             .when(available < 760., |panes| panes.flex_col())
             .when(self.mode != ViewMode::Preview, |panes| {
-                panes.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .child(Label::new("Source"))
-                        .child(
-                            Textarea::new(&self.source)
-                                .h(relative(1.0))
-                                .min_h_0()
-                                .disabled(locked),
-                        ),
-                )
+                let mut source = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(Label::new("Source"))
+                    .child(
+                        Textarea::new(&self.source)
+                            .flex_1()
+                            .min_h_0()
+                            .disabled(locked),
+                    );
+                if let Some(outline) = outline {
+                    source = source.child(outline);
+                }
+                panes.child(source)
             })
             .when(self.mode != ViewMode::Edit, |panes| {
                 panes.child(
