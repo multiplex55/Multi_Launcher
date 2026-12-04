@@ -1,5 +1,7 @@
 # Supplemental Directive — Screenshot-Guided GPUI Structural and Visual Parity
 
+The [Execution Directive](EXECUTION_DIRECTIVE.md) governs exact egui replication, context menus, sequencing and acceptance. Any earlier flexibility below is superseded by that directive.
+
 Continue the existing `feat/gpui-ui-parity` migration and preserve all previously established goals, user priorities, windowing requirements, balanced agent configuration, and compilation-aware execution policies.
 
 This directive clarifies the visual and structural expectations for the GPUI migration based on my actual usage of the current implementation.

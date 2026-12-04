@@ -1,10 +1,12 @@
 # Visual design contract
 
+[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
+
 Use [actual egui references and paired GPUI captures](VISUAL_PARITY.md) to establish control placement, grouping, density and window proportions.
 
 Status: G04 appearance mapping is implemented and verified with scoped token tests and native Hash behavior on the default and egui-saved larger profiles. Comparable desktop screenshots and narrow-window visual acceptance remain pending.
 
-## Preserve the application while improving presentation
+## Replicate the egui presentation
 
 Use a coherent native desktop style with readable typography, controlled spacing, aligned controls, consistent icons, clear panels and stable hover/selection/focus/error states. The user must recognize existing tools and find the same operations without learning a different workflow.
 
@@ -32,6 +34,6 @@ At scale 1 the resolver yields 14-point body, 18-point heading, 12-point small t
 
 ## Reference and evidence
 
-Capture comparable egui and GPUI screenshots with synthetic data, equivalent theme, dimensions and scale. Record which differences are intentional polish and which are parity defects. Pixel identity is not required. Verify operation outcomes separately.
+Capture comparable egui and GPUI screenshots with synthetic data, equivalent theme, dimensions and scale. Record material differences and keep affected requirements open under the Execution Directive. Verify operation outcomes separately.
 
 When a shared visual change affects earlier screens, inspect only representative impacted layouts and specific known edge cases; re-open affected acceptance criteria. Avoid a giant screenshot-diff infrastructure solely for this migration.

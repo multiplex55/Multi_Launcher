@@ -1,5 +1,7 @@
 # AGENTS.md
 
+[The mandatory GPUI-only execution directive](docs/plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md) governs this migration.
+
 ## Purpose
 
 This repository is maintained using both human development and Codex-assisted development.

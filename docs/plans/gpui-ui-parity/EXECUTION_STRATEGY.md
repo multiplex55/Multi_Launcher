@@ -1,5 +1,7 @@
 # GPUI migration execution strategy
 
+[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
+
 Batch actual egui references and GPUI comparisons around coherent candidates using the [visual parity directive](VISUAL_PARITY.md).
 
 Read and follow this strategy before planning, implementing, reviewing, verifying, or resuming any GPUI migration work. It governs infrastructure priorities, implementation and verification scheduling, batching, and build efficiency. The [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) defines the objectives, full functional scope, and final acceptance. The [Kickstart](../../CODEX_KICKSTART_GPUI_UI_PARITY.md) defines initialization, resumption, and coordination. Repository [AGENTS.md](../../../AGENTS.md), nested instructions, and the current agent configuration govern repository engineering and agent conventions. Use the [Validation Strategy](VALIDATION_STRATEGY.md) for evidence design and record results in the [checkpoint ledger](CHECKPOINTS.md).

@@ -1,5 +1,7 @@
 # Codex Goal: complete Multi Launcher GPUI UI parity
 
+[The authoritative egui replication and execution directive](plans/gpui-ui-parity/EXECUTION_DIRECTIVE.md) governs this migration.
+
 Use the [screenshot-guided visual parity directive](plans/gpui-ui-parity/VISUAL_PARITY.md) for structural comparisons and ordinary daily-driver acceptance.
 
 **Required startup and resumption.** Every Planner, Implementer, Reviewer and orchestrator follows the [Kickstart startup sequence](CODEX_KICKSTART_GPUI_UI_PARITY.md#mandatory-startup-and-resumption). [USER_PRIORITIES.md](plans/gpui-ui-parity/USER_PRIORITIES.md) governs user-defined scheduling. The [Execution Strategy](plans/gpui-ui-parity/EXECUTION_STRATEGY.md) governs batching and verification. This Goal defines scope and final acceptance. [AGENTS.md](../AGENTS.md) governs repository-wide engineering and agent conventions.
@@ -40,11 +42,9 @@ Port every GUI, subdialog, mode, meaningful control, status, configuration path,
 
 Preserve command syntax and prefixes, defaults, validation, limits, enablement, selection, keyboard bindings, action results, save/apply/cancel behavior, remembered state, and external side effects. Keep the same information available at comparable density. Reuse names and labels unless a proven defect requires correction.
 
-### PAR-02 — Visual refresh with recognizable structure
+### PAR-02 — Faithful egui visual replication
 
-Improve typography, spacing, borders, icons, theme consistency, focus visibility, selection, and hover feedback. Preserve the organization and functional relationships the user relies on. Do not hide controls, remove advanced configuration, collapse unrelated windows, or rearrange workflows merely because a stock component is easier.
-
-Pixel-identical egui rendering is not required. Record intentional presentation changes with comparable screenshots and inspect text sizing, small windows, long content, empty/error states, and supported DPI scales.
+Match the current egui interface as closely as technically achievable. Preserve arrangement, control placement, density, typography, theme, geometry, states and interaction affordances. Keep material variance open under the Execution Directive.
 
 Use a 1516 × 937 pixel window in both frontends for primary visual and functional parity checks. Match display scaling and application state. Capture primary screenshots at that size and compare information density, control placement, spacing, alignment, and usable workspace. Compact and minimum sizes supplement this baseline. Application defaults, minimum sizes, and saved window geometry retain their existing ownership.
 

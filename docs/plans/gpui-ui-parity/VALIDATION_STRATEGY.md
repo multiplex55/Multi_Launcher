@@ -1,5 +1,7 @@
 # Validation strategy
 
+[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
+
 Record representative actual captures, their provenance and structural differences using the [visual parity directive](VISUAL_PARITY.md).
 
 **Planning status:** no validation in this document has been run. Commands below are verified source-based examples or clearly identified requirements for future tests. Evidence fields must remain pending until an execution receipt exists.

@@ -1,5 +1,7 @@
 # Checkpoints and continuation
 
+Use the [current resume point](PROGRESS.md#current-resume-point) and [Execution Directive](EXECUTION_DIRECTIVE.md). Entries below preserve historical receipts.
+
 Read and follow [EXECUTION_STRATEGY.md](EXECUTION_STRATEGY.md) before continuing, planning, implementing, reviewing, or verifying migration work. Include its link and relevant requirements in every agent handoff and continuation record.
 
 ## P00 — Planning package prepared

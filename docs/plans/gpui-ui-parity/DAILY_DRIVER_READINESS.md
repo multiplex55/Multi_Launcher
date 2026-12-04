@@ -1,5 +1,7 @@
 # Daily-Driver Readiness
 
+[The authoritative egui replication and execution directive](EXECUTION_DIRECTIVE.md) governs this migration.
+
 Stage 3 requires ordinary structural parity and a representative actual comparison alongside essential functional and native evidence. Stage 4 and Stage 5 retain broader visual acceptance. [Visual parity directive](VISUAL_PARITY.md)
 
 **Milestone open.** To complete Pass A, each of the 19 P0 workflows must reach Stage 3 with essential Windows evidence. The [windowing contract](DAILY_DRIVER_WINDOWING.md) also requires applicable tools to support floating attached windows, concurrent independent use and state-preserving native Undock/Dock where available in egui. This milestone measures regular usability. The full migration remains governed by the [Master Goal](../../CODEX_GOAL_GPUI_UI_PARITY.md) and [parity matrix](PARITY_MATRIX.md).

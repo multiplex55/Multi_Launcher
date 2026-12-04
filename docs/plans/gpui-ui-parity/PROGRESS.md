@@ -1,5 +1,9 @@
 # Progress
 
+## Current resume point
+
+Apply the [Execution Directive](EXECUTION_DIRECTIVE.md) on `feat/gpui-ui-parity`. Reconcile and settle [Diff after file-watch reconciliation](#resume-at-diff-file-watch-reconciliation), source commit `21e8094a`. Then start the P0/P1 correction pass, pairing actual egui and GPUI Notes context-menu evidence early. Earlier resume headings are checkpoint history.
+
 ## Current direction
 
 **Active checkpoint.** P2.05 G08 has scoped Windows evidence for attached Text and Binary. Continue with the checked Folder runtime and view. [Current continuation](#resume-at-diff-folder-view)
