@@ -24,3 +24,5 @@ The separate full Note Editor menus in `src/gui/note_panel.rs` also require reco
 The draft now has a GPUI right-click **Insert timestamp** action. The source inventory above describes the gap at its starting checkpoint. Verify right-click selection head, Unicode, undo, Escape and host transfers against egui. Keyboard invocation and the Browse header menu are outstanding. [Compile receipt](../VALIDATION_LOG.md#p009-quick-notes-draft-timestamp-context-action)
 
 The keyboard follow-up now routes Shift+F10 and right-click through one draft popup and guards Quick Notes pane Escape while the popup is open. Replay both entry points, keyboard choice, Escape focus return and rehost against stock. Browse header and full Note Editor menus remain open.
+
+Browse now implements right-click **Open** and **Edit** on the exact row. See the [Windows replay](../VALIDATION_LOG.md#p009-quick-notes-browse-open-and-edit) for verified scope and remaining menu criteria.

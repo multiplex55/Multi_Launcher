@@ -1,5 +1,6 @@
 //! Retained Quick Notes, using the canonical note cache and checked writer.
 use super::*;
+use gpui_kit::component::menu::ContextMenuExt;
 use multi_launcher::plugins::note::{self, Note, NotePlugin, QuickNoteDraft, QuickNoteWrite};
 
 struct NoteReservation { flag: Arc<AtomicBool>, committed: bool }
@@ -104,6 +105,14 @@ fn stage_list_scroll(
         staged_state.deferred_scroll_to_item = source_state.deferred_scroll_to_item;
     }
     staged
+}
+
+#[derive(Clone)]
+struct BrowseNoteReceipt {
+    mount: utility_mount::MountReceipt,
+    version: u64,
+    filter: String,
+    note: Note,
 }
 
 struct DraftMenu {
@@ -1831,6 +1840,50 @@ impl QuickNotesView {
         self.body.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
+    fn activate_browse_note(
+        &mut self,
+        receipt: BrowseNoteReceipt,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let BrowseNoteReceipt { mount, version, filter, note } = receipt;
+        if !self.open_receipt_current(&mount, version, &filter, &note, cx)
+            || !self.current(window, cx)
+        {
+            return;
+        }
+        if edit {
+            self.begin_edit(Some(note), window, cx);
+            return;
+        }
+        let root = self.root.clone();
+        if self.popout {
+            let Some((source, focus_guard)) =
+                self.begin_native_note_open_receipt(note, version, filter, window, cx)
+            else {
+                return;
+            };
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.open_checked_native_quick_note(source, focus_guard, window, cx);
+                });
+            });
+        } else {
+            window.defer(cx, move |window, app| {
+                let _ = root.update(app, |root, cx| {
+                    root.open_checked_note(
+                        note,
+                        version,
+                        super::note_editor::OpenOrigin::Quick { mount, version, filter },
+                        window,
+                        cx,
+                    );
+                });
+            });
+        }
+    }
+
     fn open_draft_menu(
         &mut self,
         position: Point<Pixels>,
@@ -2434,15 +2487,64 @@ impl Render for QuickNotesView {
                     .filter_map(|index| {
                         let row_index = *filtered.get(index)?;
                         let row = rows.get(row_index)?.clone();
-                        let expected = row.note.clone();
-                        let owner = weak.clone();
-                        let receipt = mount.clone();
-                        let issuing_filter = issuing_filter.clone();
-                        let open_owner = owner.clone();
-                        let open_note = expected.clone();
-                        let open_receipt = receipt.clone();
-                        let open_filter = issuing_filter.clone();
+                        let receipt = BrowseNoteReceipt {
+                            mount: mount.clone(),
+                            version,
+                            filter: issuing_filter.clone(),
+                            note: row.note.clone(),
+                        };
                         let title = row.note.alias.as_ref().unwrap_or(&row.note.title).clone();
+                        let edit_owner = weak.clone();
+                        let edit_receipt = receipt.clone();
+                        let open_owner = weak.clone();
+                        let open_receipt = receipt.clone();
+                        let menu_owner = weak.clone();
+                        let header = div()
+                            .id(("quick-note-header", row_index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(("quick-note-edit", row_index))
+                                    .label(title)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .disabled(!controls_enabled)
+                                    .on_click(move |_, window, app| {
+                                        let _ = edit_owner.update(app, |view, cx| {
+                                            view.activate_browse_note(edit_receipt.clone(), true, window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("quick-note-open", row_index))
+                                    .label("Open")
+                                    .disabled(!controls_enabled)
+                                    .on_click(move |_, window, app| {
+                                        let _ = open_owner.update(app, |view, cx| {
+                                            view.activate_browse_note(open_receipt.clone(), false, window, cx);
+                                        });
+                                    }),
+                            );
+                        let header = if controls_enabled {
+                            header.context_menu(move |menu, _, _| {
+                                [("Open", false), ("Edit", true)].into_iter().fold(menu, |menu, (label, edit)| {
+                                    let receipt = receipt.clone();
+                                    let owner = menu_owner.clone();
+                                    menu.item(PopupMenuItem::new(label).on_click(move |_, window, app| {
+                                        let receipt = receipt.clone();
+                                        let owner = owner.clone();
+                                        window.defer(app, move |window, app| {
+                                            let _ = owner.update(app, |view, cx| {
+                                                view.activate_browse_note(receipt, edit, window, cx);
+                                            });
+                                        });
+                                    }))
+                                })
+                            }).into_any_element()
+                        } else {
+                            header.into_any_element()
+                        };
                         Some(
                             div()
                                 .id(("quick-notes-row", row_index))
@@ -2450,97 +2552,7 @@ impl Render for QuickNotesView {
                                 .w_full()
                                 .flex()
                                 .flex_col()
-                                .child(div().flex().items_center().gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!("quick-note-{index}")))
-                                        .label(title)
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .disabled(!controls_enabled)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = owner.update(cx, |view, cx| {
-                                                if row_receipt_current(
-                                                    &receipt,
-                                                    &view.mount,
-                                                    version,
-                                                    view.version,
-                                                    &issuing_filter,
-                                                    view.filter.read(cx).value().as_str(),
-                                                ) && view
-                                                    .rows
-                                                    .iter()
-                                                    .any(|row| row.note == expected)
-                                                {
-                                                    view.begin_edit(
-                                                        Some(expected.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "quick-note-open-{index}"
-                                    )))
-                                    .label("Open")
-                                    .disabled(!controls_enabled)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let owner = open_owner.clone();
-                                            let note = open_note.clone();
-                                            let mount = open_receipt.clone();
-                                            let filter = open_filter.clone();
-                                            let _ = owner.update(cx, |view, cx| {
-                                                if !view.open_receipt_current(
-                                                    &mount, version, &filter, &note, cx,
-                                                ) || !view.current(window, cx)
-                                                {
-                                                    return;
-                                                }
-                                                let root = view.root.clone();
-                                                if view.popout {
-                                                    let Some((source, focus_guard)) = view.begin_native_note_open_receipt(
-                                                        note.clone(),
-                                                        version,
-                                                        filter,
-                                                        window,
-                                                        cx,
-                                                    ) else {
-                                                        return;
-                                                    };
-                                                    window.defer(cx, move |window, app| {
-                                                        let _ = root.update(app, |root, cx| {
-                                                            root.open_checked_native_quick_note(
-                                                                source,
-                                                                focus_guard,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    });
-                                                    return;
-                                                }
-                                                window.defer(cx, move |window, app| {
-                                                    let _ = root.update(app, |root, cx| {
-                                                        root.open_checked_note(
-                                                            note,
-                                                            version,
-                                                            super::note_editor::OpenOrigin::Quick {
-                                                                mount,
-                                                                version,
-                                                                filter,
-                                                            },
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                });
-                                            });
-                                        },
-                                    ),
-                                ))
+                                .child(header)
                                 .child(Label::new(format!("Slug: {}", row.note.slug)))
                                 .child(
                                     div().max_h(px(36.0)).overflow_hidden().child(
