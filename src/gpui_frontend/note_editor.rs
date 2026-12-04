@@ -1910,8 +1910,8 @@ impl NoteEditor {
             settings.collapsible_sections_enabled && settings.collapsed_sections_persist
                 && matches!(identity, Identity::Existing(_)),
         );
-        let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_source_map(
-            &preview_source, &note.slug, images_as_links,
+        let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_tasks(
+            &preview_source, &note.slug, images_as_links, settings.task_lists_enabled,
         );
         let preview_tasks = Arc::new(if settings.can_render_interactive_tasks() {
             tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
@@ -2027,8 +2027,8 @@ impl NoteEditor {
         let source = self.body.read(cx).value();
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
-        let (projected, map) = image_upload::project_note_preview_with_source_map(
-            &self.preview_source, &self.note.slug, self.images_as_links,
+        let (projected, map) = image_upload::project_note_preview_with_tasks(
+            &self.preview_source, &self.note.slug, self.images_as_links, self.settings.task_lists_enabled,
         );
         self.preview_tasks = Arc::new(if self.settings.can_render_interactive_tasks() {
             tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
@@ -2046,6 +2046,7 @@ impl NoteEditor {
     fn apply_view_settings(&mut self, settings: &NoteSettings, cx: &mut Context<Self>) {
         let tasks_were_interactive = self.settings.can_render_interactive_tasks();
         let sections_were_enabled = self.settings.collapsible_sections_enabled;
+        let task_lists_changed = self.settings.task_lists_enabled != settings.task_lists_enabled;
         self.settings.rich_markdown_enabled = settings.rich_markdown_enabled;
         self.settings.split_view_enabled = settings.split_view_enabled;
         self.settings.task_lists_enabled = settings.task_lists_enabled;
@@ -2053,7 +2054,9 @@ impl NoteEditor {
         self.settings.collapsible_sections_enabled = settings.collapsible_sections_enabled;
         self.settings.collapsed_sections_persist = settings.collapsed_sections_persist;
         let tasks_are_interactive = self.settings.can_render_interactive_tasks();
-        if tasks_were_interactive != tasks_are_interactive {
+        if task_lists_changed {
+            self.link_revision.fetch_add(1, Ordering::AcqRel);
+        } else if tasks_were_interactive != tasks_are_interactive {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
             self.preview_tasks = Arc::new(if tasks_are_interactive {
                 tasks::TaskMarkers::new(&self.preview_source, &self.preview_projection, &self.preview_source_map)
@@ -2076,7 +2079,11 @@ impl NoteEditor {
             }
             Some(disappearing_focus)
         } else { None };
-        self.sync_preview_sections(cx);
+        if task_lists_changed {
+            self.update_projected_preview(cx);
+        } else {
+            self.sync_preview_sections(cx);
+        }
         if let Some(disappearing_focus) = disappearing_focus {
             self.refresh_find_presentation(cx);
             let revision = self.link_revision.load(Ordering::Acquire);

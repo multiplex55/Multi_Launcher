@@ -1,9 +1,10 @@
 use super::*;
 use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
-use multi_launcher::notes_markdown::links::{project_wiki_links, project_wiki_links_with_rewrites, unchanged_wiki_projection_range};
+use multi_launcher::notes_markdown::links::project_wiki_links_with_rewrites;
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use multi_launcher::notes_markdown::task_list::parse_task_items;
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -24,6 +25,7 @@ pub(super) struct PreviewSourceMap {
     capped_source_len: usize,
     image_rewrites: Vec<PreviewRewrite>,
     wiki_rewrites: Vec<PreviewRewrite>,
+    task_rewrites: Vec<PreviewRewrite>,
 }
 
 struct PreviewRewrite {
@@ -60,6 +62,14 @@ impl PreviewSourceMap {
         None
     }
 
+    fn copied_source_range(&self, projected: Range<usize>) -> Option<Range<usize>> {
+        if projected.is_empty() { return None; }
+        let first = self.copied.partition_point(|(source, output)| output + source.len() <= projected.start);
+        let (source, output) = self.copied.get(first)?;
+        if *output > projected.start || projected.end > output + source.len() { return None; }
+        Some(source.start + (projected.start - output)..source.start + (projected.end - output))
+    }
+
     /// Project a whole section of the source used to build the map through
     /// generated Markdown, clipping to the same UTF-8 boundary as the preview.
     /// A section boundary must be in copied text or at an outer rewrite edge.
@@ -69,7 +79,8 @@ impl PreviewSourceMap {
         if source.start >= end { return None; }
         let project_boundary = |position| {
             let image = project_rewrite_boundary(&self.image_rewrites, position)?;
-            project_rewrite_boundary(&self.wiki_rewrites, image)
+            let wiki = project_rewrite_boundary(&self.wiki_rewrites, image)?;
+            project_rewrite_boundary(&self.task_rewrites, wiki)
         };
         Some(project_boundary(source.start)?..project_boundary(end)?)
     }
@@ -105,6 +116,23 @@ impl PreviewProjection<'_> {
 
     fn record_rewrite(&mut self, source: Range<usize>, output_start: usize) {
         self.rewrites.push(PreviewRewrite { source, output: output_start..self.text.len() });
+    }
+}
+
+// Compose an emitted copied range with the prior projection's copied bytes.
+fn rebase_copied_range(
+    earlier: &[(Range<usize>, usize)], first: &mut usize,
+    copied: Range<usize>, output: usize, final_copies: &mut Vec<(Range<usize>, usize)>,
+) {
+    while let Some((original, intermediate)) = earlier.get(*first) {
+        let end = intermediate + original.len();
+        if end <= copied.start { *first += 1; continue; }
+        if *intermediate >= copied.end { break; }
+        let a = copied.start.max(*intermediate);
+        let b = copied.end.min(end);
+        PreviewSourceMap::push_copied(final_copies, original.start + (a - intermediate)..original.start + (b - intermediate), output + (a - copied.start));
+        if end > copied.end { break; }
+        *first += 1;
     }
 }
 
@@ -241,8 +269,17 @@ impl EnclosingPreviewLink<'_> {
     }
 }
 
-pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bool) -> String {
+#[cfg(test)]
+fn project_note_preview(source: &str, slug: &str, images_as_links: bool) -> String {
     project_note_preview_with_source_map(source, slug, images_as_links).0
+}
+
+pub(super) fn project_note_preview_with_tasks(
+    source: &str, slug: &str, images_as_links: bool, task_lists: bool,
+) -> (String, PreviewSourceMap) {
+    let (text, map) = project_note_preview_with_source_map(source, slug, images_as_links);
+    if !task_lists { return (text, map); }
+    promote_missed_task_rows(source, text, map, images_as_links)
 }
 
 pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, images_as_links: bool) -> (String, PreviewSourceMap) {
@@ -314,19 +351,91 @@ pub(super) fn project_note_preview_with_source_map(source: &str, slug: &str, ima
     projected.copy(cursor..source.len());
     let mut first = 0;
     let text = project_wiki_links_with_rewrites(&projected.text, slug, |copied, output| {
-        while let Some((original, intermediate)) = projected.copied.get(first) {
-            let end = intermediate + original.len();
-            if end <= copied.start { first += 1; continue; }
-            if *intermediate >= copied.end { break; }
-            let a = copied.start.max(*intermediate);
-            let b = copied.end.min(end);
-            PreviewSourceMap::push_copied(&mut map.copied, original.start + (a - intermediate)..original.start + (b - intermediate), output + (a - copied.start));
-            if end > copied.end { break; }
-            first += 1;
-        }
+        rebase_copied_range(&projected.copied, &mut first, copied, output, &mut map.copied);
     }, |source, output| map.wiki_rewrites.push(PreviewRewrite { source, output }));
     map.image_rewrites = projected.rewrites;
     (text, map)
+}
+
+fn promote_missed_task_rows(
+    original: &str, text: String, mut map: PreviewSourceMap, images_as_links: bool,
+) -> (String, PreviewSourceMap) {
+    let capped = preview_source(original);
+    let whole_lines = if capped.len() < original.len() && !capped.ends_with('\n') {
+        capped.rfind('\n').map_or("", |end| &capped[..end + 1])
+    } else { capped };
+    let tasks = parse_task_items(whole_lines);
+    if tasks.is_empty() { return (text, map); }
+
+    let indented_code: Vec<_> = Parser::new_ext(capped, Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES)
+        .into_offset_iter()
+        .filter_map(|(event, span)| matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Indented))).then_some(span))
+        .collect();
+
+    // Work backward so an indented next row is safe only if it will also be
+    // promoted. Otherwise the list could absorb that paragraph or code.
+    let mut promotions: Vec<(Range<usize>, usize)> = Vec::new();
+    for task in tasks.into_iter().rev() {
+        if task.line_byte_range.end > map.capped_source_len { continue; }
+        let owner = indented_code.partition_point(|span| span.end <= task.marker_byte_range.start);
+        if !indented_code.get(owner).is_some_and(|span| {
+            span.start <= task.marker_byte_range.start && task.marker_byte_range.end <= span.end
+        }) { continue; }
+        let Some(marker) = map.project(task.marker_byte_range.clone()) else { continue; };
+        let Some(line) = map.project_section_range(original, task.line_byte_range.clone()) else { continue; };
+        let Some(bullet) = marker.start.checked_sub(2) else { continue; };
+        if bullet < line.start || marker.end > line.end
+            || !text.get(line.start..bullet).is_some_and(|indent| indent.bytes().all(|byte| byte == b' '))
+            || text.get(bullet..marker.start) != Some(if task.bullet_marker == "-" { "- " } else { "* " })
+        { continue; }
+        // The image pass has already executed. A raw image opener in this
+        // row might become a direct image only after the row is promoted.
+        if images_as_links && text[bullet..line.end].contains("![") { continue; }
+        let next = text[line.end..].split_inclusive('\n').scan(line.end, |offset, row| {
+            let start = *offset;
+            *offset += row.len();
+            Some((start, row))
+        }).find(|(_, row)| !row.trim().is_empty());
+        if let Some((start, row)) = next
+            && (row.starts_with("  ") || row.starts_with('\t') || row.starts_with(" \t"))
+            && !promotions.last().is_some_and(|(line, _)| line.start == start)
+        { continue; }
+        promotions.push((line, bullet));
+    }
+    if promotions.is_empty() { return (text, map); }
+
+    let mut projected = PreviewProjection {
+        source: &text, text: String::with_capacity(text.len()), copied: Vec::new(), rewrites: Vec::new(),
+    };
+    let mut cursor = 0;
+    for (line, bullet) in promotions.into_iter().rev() {
+        projected.copy(cursor..line.start);
+        let begin = projected.text.len();
+        let newline = if text[line.clone()].ends_with("\r\n") { "\r\n" } else { "\n" };
+        pad_task_boundary(&mut projected.text, newline);
+        projected.copy(bullet..line.end);
+        if line.end < text.len() { pad_task_boundary(&mut projected.text, newline); }
+        cursor = line.end;
+        // Separator ownership belongs to the complete task line. A heading or
+        // a neighboring range ending before it excludes the generated prefix.
+        projected.record_rewrite(line, begin);
+    }
+    projected.copy(cursor..text.len());
+
+    let earlier = std::mem::take(&mut map.copied);
+    let mut first = 0;
+    for (copied, output) in projected.copied {
+        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
+    }
+    map.task_rewrites = projected.rewrites;
+    (projected.text, map)
+}
+
+fn pad_task_boundary(text: &mut String, newline: &str) {
+    if text.is_empty() { return; }
+    if !text.ends_with('\n') { text.push_str(newline); }
+    let line_end = text.len() - if text.ends_with("\r\n") { 2 } else { 1 };
+    if !text[..line_end].ends_with('\n') { text.push_str(newline); }
 }
 
 pub(super) fn image_preview_link_range(destination: &str) -> Option<Range<usize>> {
@@ -391,8 +500,8 @@ struct ImageSizeTarget {
 }
 
 impl ImageSizeTarget {
-    fn at_projection(source: SharedString, slug: &str, projected: Range<usize>) -> Option<Self> {
-        let range = unchanged_wiki_projection_range(preview_source(&source), slug, projected)?;
+    fn at_projection(source: SharedString, map: &PreviewSourceMap, projected: Range<usize>) -> Option<Self> {
+        let range = map.copied_source_range(projected)?;
         Self::at_source(source, range)
     }
 
@@ -445,11 +554,10 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 mod tests {
     use super::{
         ImageSizeTarget, ImageWidthDrag, edited_image_width, image_preview_link_range,
-        preview_image_source, preview_image_width, project_note_preview,
+        preview_image_source, preview_image_width, project_note_preview, project_note_preview_with_tasks,
         project_note_preview_with_source_map, wheel_image_width,
     };
     use gpui_kit::{ImageSource, Resource, point, px};
-    use multi_launcher::notes_markdown::links::project_wiki_links;
 
     #[test]
     fn find_projection_preserves_exact_repeated_unicode_after_wiki_and_image_rewrites() {
@@ -472,6 +580,78 @@ mod tests {
         assert_eq!(&text[map.project(2..2 + "検索".len()).unwrap()], "検索");
         assert_eq!(map.project(0..2), None);
         assert_eq!(map.project(source.len() - "検索".len()..source.len()), None);
+    }
+
+    #[test]
+    fn task_row_projection_promotes_isolated_indentation_and_preserves_fold_edges_and_images() {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+
+        let image = "![猫](assets/note.png|42)";
+        let source = format!("# Fold\r\n    - [X] Café [[Other|表示]] [outside][ref]\r\n# Next\r\n\r\n{image}\r\n\r\n[ref]: https://example.test/ref\r\n");
+        let (text, map) = project_note_preview_with_tasks(&source, "current", false, true);
+        let task_start = source.find("    - ").unwrap();
+        let next_heading = source.find("# Next").unwrap();
+        let body = map.project_section_range(&source, task_start..next_heading).unwrap();
+        assert_eq!(&text[map.project_section_range(&source, 0..task_start).unwrap()], "# Fold\r\n");
+        assert_eq!(&text[body.clone()], "\r\n- [X] Café [Other|表示](note://other) [outside][ref]\r\n\r\n");
+        assert!(text[body.end..].starts_with("# Next"));
+        assert_eq!(map.project(task_start..task_start + 4), None);
+        assert_eq!(map.copied_source_range(body.start..body.start + 2), None);
+
+        let marker = source.find("[X]").unwrap();
+        let marker_projection = map.project(marker..marker + 3).unwrap();
+        assert_eq!(&text[marker_projection.clone()], "[X]");
+        let mut rendered_marker = None;
+        let mut outside_definition_resolves = false;
+        for (event, range) in Parser::new_ext(&text, Options::ENABLE_TASKLISTS).into_offset_iter() {
+            match event {
+                Event::TaskListMarker(true) => rendered_marker = Some(range.start),
+                Event::Start(Tag::Link { dest_url, .. }) if dest_url.as_ref() == "https://example.test/ref" => outside_definition_resolves = true,
+                _ => {}
+            }
+        }
+        assert_eq!(rendered_marker, Some(marker_projection.start));
+        assert!(outside_definition_resolves);
+        let image_start = text.find(image).unwrap();
+        let target = ImageSizeTarget::at_projection(source.clone().into(), &map, image_start..image_start + image.len()).unwrap();
+        assert_eq!(&source[target.range], image);
+        let (linked, _) = project_note_preview_with_tasks(&source, "current", true, true);
+        let image_ranges: Vec<_> = Parser::new(&linked).filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => image_preview_link_range(&dest_url),
+            _ => None,
+        }).collect();
+        assert_eq!(image_ranges.len(), 1);
+        assert_eq!(&source[image_ranges[0].clone()], image);
+    }
+
+    #[test]
+    fn task_row_projection_keeps_parsed_tasks_fences_and_unproved_adjacent_code() {
+        let source = "- [ ] real\n  - [X] nested\n\n```\n    - [ ] fenced\n```\n\n    - [ ] ambiguous\n    accompanying code\n\n# Tail\n    - [ ] ![pic](assets/a.png)\n";
+        let plain = project_note_preview_with_tasks(source, "current", true, false).0;
+        let (with_tasks, map) = project_note_preview_with_tasks(source, "current", true, true);
+        assert_eq!(with_tasks, plain);
+        assert!(map.task_rewrites.is_empty());
+
+        let isolated = "    - [ ] one\n    * [X] two\n\n# Tail\n";
+        let (promoted, map) = project_note_preview_with_tasks(isolated, "current", false, true);
+        assert_eq!(map.task_rewrites.len(), 2);
+        assert!(promoted.starts_with("- [ ] one\n\n* [X] two\n\n"));
+        assert_eq!(project_note_preview_with_tasks(isolated, "current", false, false).0, isolated);
+
+        let crossed = "[[opening\n    - [ ] inside wiki syntax\nending]]";
+        let (baseline, _) = project_note_preview_with_tasks(crossed, "current", false, false);
+        let (preview, map) = project_note_preview_with_tasks(crossed, "current", false, true);
+        assert_eq!(preview, baseline);
+        assert!(map.task_rewrites.is_empty());
+    }
+
+    #[test]
+    fn task_row_projection_preserves_setext_headings_and_paragraph_continuations() {
+        for source in ["Heading\n    - [ ] item\n---\n", "Paragraph\n    - [ ] still part of the paragraph\n"] {
+            let (text, map) = project_note_preview_with_tasks(source, "current", false, true);
+            assert_eq!(text, source);
+            assert!(map.task_rewrites.is_empty());
+        }
     }
 
     #[test]
@@ -553,9 +733,9 @@ mod tests {
     fn preview_reset_updates_only_the_target_after_wiki_link_projection() {
         let image = "![猫](assets/sample.png|320)";
         let source = format!("é {image}\r\n[[Another note]] {image}");
-        let projection = project_wiki_links(&source, "current");
+        let (projection, map) = project_note_preview_with_source_map(&source, "current", false);
         let start = projection.rfind(image).unwrap();
-        let target = ImageSizeTarget::at_projection(source.clone().into(), "current", start..start + image.len()).unwrap();
+        let target = ImageSizeTarget::at_projection(source.clone().into(), &map, start..start + image.len()).unwrap();
         let edit = target.edit(None).unwrap();
         assert_eq!(
             edit.apply(&source).unwrap().source,
@@ -563,7 +743,7 @@ mod tests {
         );
         assert!(edit.apply(&format!("{source}\nchanged")).is_err());
         let link_start = projection.find("[Another").unwrap();
-        assert!(ImageSizeTarget::at_projection(source.clone().into(), "current", link_start..start + image.len()).is_none());
+        assert!(ImageSizeTarget::at_projection(source.clone().into(), &map, link_start..start + image.len()).is_none());
         assert_eq!(target.edit(Some(400.0)).unwrap().apply(&source).unwrap().source,
             format!("é {image}\r\n[[Another note]] ![猫](assets/sample.png|400)"));
     }
@@ -851,8 +1031,7 @@ impl NoteEditor {
             return false;
         }
         let source = self.body.read(cx).value();
-        if span.end > preview_source(&source).len()
-            || project_note_preview(&source, &self.note.slug, true) != self.preview_projection.as_ref()
+        if span.end > preview_source(&source).len() || source != self.preview_source
         {
             return false;
         }
@@ -892,10 +1071,10 @@ impl NoteEditor {
             return None;
         }
         let source = self.body.read(cx).value();
-        if project_wiki_links(preview_source(&source), &self.note.slug) != self.preview_projection.as_ref() {
+        if source != self.preview_source {
             return None;
         }
-        ImageSizeTarget::at_projection(source, &self.note.slug, span)
+        ImageSizeTarget::at_projection(source, &self.preview_source_map, span)
     }
 
     fn apply_preview_image_size(
