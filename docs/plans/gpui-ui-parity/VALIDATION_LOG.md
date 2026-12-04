@@ -1729,3 +1729,7 @@ Locked fast-dev launcher check passed in 39.19s and link in 59.66s, SHA-256 `61F
 ## P0.09 Quick Notes Browse Link to todo
 
 Locked fast-dev launcher check passed in 2m 07s. Browse displays up to eight Todo choices below the existing actions and shares the egui reference-ID rule. The selected Todo must still match before the checked write appends its reference to the selected note. The disposable Windows fixture is in `target/notes-link-todo-replay-0c248371`. Native readback and stale-choice replay remain pending.
+
+### Matched Windows Todo-link replay
+
+The initial build stalled and was canceled. The single-job retry (`cargo build --locked --profile fast-dev --bin multi_launcher -j 1`) passed in 6m 16s, artifact SHA-256 `366BA13695B67E361C7860F0E75073EFDAE75FAE3A4990947F1900687C56C91F`. The matched stock egui artifact was `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099`. Both used separate copies of a dark 1516 × 937 disposable profile with both Paste Sequence shortcuts unset. Both showed `@todo:fixture-todo Synthetic Todo` below the Link to todo separator, appended the reference and refreshed the Browse preview. Both saved notes had identical SHA-256 `FA0876710BEA5A101556DF2221EC9D5EC5E9C84DDE821CDF69EFAA5014E190A9`. GPUI still lacks the egui row's tags and backlink count. Popped-out and stale-choice replay remain open.
