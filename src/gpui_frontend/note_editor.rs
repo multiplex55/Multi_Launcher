@@ -1913,7 +1913,7 @@ impl NoteEditor {
         let (initial_preview, preview_source_map) = image_upload::project_note_preview_with_tasks(
             &preview_source, &note.slug, images_as_links, settings.task_lists_enabled,
         );
-        let preview_tasks = Arc::new(if settings.can_render_interactive_tasks() {
+        let preview_tasks = Arc::new(if settings.task_lists_enabled {
             tasks::TaskMarkers::new(&preview_source, &initial_preview, &preview_source_map)
         } else { tasks::TaskMarkers::default() });
         let preview = cx.new(|cx| TextViewState::markdown(&initial_preview, cx));
@@ -2030,7 +2030,7 @@ impl NoteEditor {
         let (projected, map) = image_upload::project_note_preview_with_tasks(
             &self.preview_source, &self.note.slug, self.images_as_links, self.settings.task_lists_enabled,
         );
-        self.preview_tasks = Arc::new(if self.settings.can_render_interactive_tasks() {
+        self.preview_tasks = Arc::new(if self.settings.task_lists_enabled {
             tasks::TaskMarkers::new(&self.preview_source, &projected, &map)
         } else { tasks::TaskMarkers::default() });
         self.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
@@ -2058,9 +2058,6 @@ impl NoteEditor {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
         } else if tasks_were_interactive != tasks_are_interactive {
             self.link_revision.fetch_add(1, Ordering::AcqRel);
-            self.preview_tasks = Arc::new(if tasks_are_interactive {
-                tasks::TaskMarkers::new(&self.preview_source, &self.preview_projection, &self.preview_source_map)
-            } else { tasks::TaskMarkers::default() });
         }
         if sections_were_enabled && !self.settings.collapsible_sections_enabled {
             self.sections.clear_when_disabled();
@@ -3813,7 +3810,7 @@ impl Render for NoteEditor {
                         .min_h(px(0.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.preview_scroll)
-                        .child(self.with_preview_task_activation(text, cx)),
+                        .child(self.with_preview_tasks(text, cx)),
                 );
             }
         }

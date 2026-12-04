@@ -25,7 +25,7 @@ use crate::{
     input::{self, SelectAll},
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
-        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskToggleHandler,
+        RangeHighlight, RangeHighlightError, RenderedText, SourceBlockVisibilityError, TableActionsFn, TaskRowStyleFn, TaskToggleHandler,
         TextViewStyle,
         document::{ParsedDocument, SourceBlockOverlay, SourceHeadingControl},
         format,
@@ -147,6 +147,7 @@ pub struct TextViewState {
     /// tell them apart; their bounds do.
     pub(super) link_tooltip_target: Option<((usize, Bounds<gpui::Pixels>), SharedString)>,
     pub(super) task_toggle_handler: Option<TaskToggleHandler>,
+    pub(super) task_row_style: Option<Arc<TaskRowStyleFn>>,
     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
 
     pub(super) is_selecting: bool,
@@ -261,6 +262,7 @@ impl TextViewState {
             hovered_link_tooltip: None,
             link_tooltip_target: None,
             task_toggle_handler: None,
+            task_row_style: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -865,7 +867,7 @@ impl TextViewState {
         on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.set_source_block_target(source_range, Some((fill, stroke)), on_locate, cx)
+        self.set_source_block_target(source_range, false, Some((fill, stroke)), on_locate, cx)
     }
 
     /// Report the visible block's laid-out payload once, with no decoration.
@@ -876,21 +878,39 @@ impl TextViewState {
         on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.set_source_block_target(source_range, None, on_locate, cx)
+        self.set_source_block_target(source_range, false, None, on_locate, cx)
+    }
+
+    /// Decorate the row for an exact task marker in a visible parsed root list.
+    /// The located bounds include the checkbox and its single authored label
+    /// line only, excluding continuation paragraphs and nested list items.
+    pub fn set_source_task_row_overlay(
+        &mut self,
+        marker: Range<usize>,
+        fill: Hsla,
+        stroke: Hsla,
+        on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.set_source_block_target(marker, true, Some((fill, stroke)), on_locate, cx)
     }
 
     fn set_source_block_target(
         &mut self,
         source_range: Range<usize>,
+        task_row: bool,
         colors: Option<(Hsla, Hsla)>,
         on_locate: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
         let document = &self.parsed_content.document;
-        let Some(index) = document.source_block(source_range) else { return false; };
+        let index = if task_row { document.source_task_root(&source_range) }
+            else { document.source_block(source_range.clone()) };
+        let Some(index) = index else { return false; };
         let next = SourceBlockOverlay {
             parse_revision: self.committed_revision,
             index,
+            task_marker: task_row.then_some(source_range),
             colors,
             on_locate: Rc::new(RefCell::new(Some(Box::new(on_locate)))),
         };
@@ -1347,6 +1367,7 @@ impl Render for TextViewState {
             link_click_handler: self.link_click_handler.clone(),
             link_hook: self.link_hook.clone(),
             task_toggle_handler: self.task_toggle_handler.clone(),
+            task_row_style: self.task_row_style.clone(),
             image_source: self.image_source.clone(),
             image_width: self.image_width.clone(),
             image_context: self.image_context.clone(),

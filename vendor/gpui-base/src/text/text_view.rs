@@ -166,6 +166,17 @@ pub(crate) type LinkTooltipFn =
     dyn Fn(&SharedString, &mut Window, &mut App) -> AnyView + Send + Sync;
 pub(crate) type TaskToggleHandlerFn = dyn Fn(&TaskToggleEvent, &mut Window, &mut App) + Send + Sync;
 pub(crate) type TaskToggleLabelFn = dyn Fn(&TaskToggleEvent) -> Option<SharedString> + Send + Sync;
+pub(crate) type TaskRowStyleFn = dyn Fn(Range<usize>) -> Option<TaskRowStyle> + Send + Sync;
+
+/// Optional geometry for one parsed task checkbox and its label row.
+#[derive(Clone, Copy)]
+pub struct TaskRowStyle {
+    /// Desired inset from the enclosing top-level list, including the
+    /// visual indentation of any nested lists.
+    pub indent: Pixels,
+    pub checkbox_size: Pixels,
+    pub checkbox_gap: Pixels,
+}
 
 #[derive(Clone)]
 pub(crate) struct TaskToggleHandler {
@@ -273,6 +284,7 @@ pub struct TextView {
     link_hook: Option<Arc<LinkFn>>,
     link_tooltip: Option<Arc<LinkTooltipFn>>,
     task_toggle_handler: Option<TaskToggleHandler>,
+    task_row_style: Option<Arc<TaskRowStyleFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     image_width: Option<Arc<ImageWidthFn>>,
     image_context: Option<Arc<ImageContextFn>>,
@@ -329,6 +341,7 @@ impl TextView {
             link_hook: None,
             link_tooltip: None,
             task_toggle_handler: None,
+            task_row_style: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -362,6 +375,7 @@ impl TextView {
             link_hook: None,
             link_tooltip: None,
             task_toggle_handler: None,
+            task_row_style: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -395,6 +409,7 @@ impl TextView {
             link_hook: None,
             link_tooltip: None,
             task_toggle_handler: None,
+            task_row_style: None,
             image_source: None,
             image_width: None,
             image_context: None,
@@ -665,6 +680,15 @@ impl TextView {
         self.task_toggle_handler = Some(TaskToggleHandler {
             callback: Arc::new(handler), label: Some(Arc::new(label)),
         });
+        self
+    }
+
+    /// Customize only task rows whose exact source marker the caller accepts.
+    /// The task contents, selection, and checkbox activation stay unchanged.
+    pub fn task_row_style(
+        mut self, style: impl Fn(Range<usize>) -> Option<TaskRowStyle> + Send + Sync + 'static,
+    ) -> Self {
+        self.task_row_style = Some(Arc::new(style));
         self
     }
 
@@ -998,6 +1022,7 @@ impl Element for TextView {
             state.link_hook = self.link_hook.clone();
             state.link_tooltip = self.link_tooltip.clone();
             state.task_toggle_handler = self.task_toggle_handler.clone();
+            state.task_row_style = self.task_row_style.clone();
             state.image_source = self.image_source.clone();
             state.image_width = self.image_width.clone();
             state.image_context = self.image_context.clone();
@@ -3038,6 +3063,81 @@ mod tests {
         assert!(!events[2].checked());
         assert_eq!(events[2].marker_range(), nested..nested + 3);
         assert_eq!(container_clicks.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn source_task_overlay_locates_only_checkbox_and_label_and_respects_authored_indent(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        struct StyledTasks(Entity<TextViewState>);
+        impl Render for StyledTasks {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let nested = TASK_LIST.find("[x] Nested").unwrap();
+                div().w(px(300.)).child(TextView::new(&self.0).task_row_style(move |marker| {
+                    Some(super::TaskRowStyle {
+                        indent: if marker.start == nested { px(16.) } else { px(0.) },
+                        checkbox_size: px(14.), checkbox_gap: px(4.),
+                    })
+                }))
+            }
+        }
+        cx.update(crate::init);
+        let (root, cx) = cx.add_window_view(|_, cx| StyledTasks(cx.new(|cx| TextViewState::markdown(TASK_LIST, cx))));
+        cx.run_until_parked();
+        let state = root.read_with(cx, |view, _| view.0.clone());
+        let locations = Rc::new(RefCell::new(Vec::<Bounds<Pixels>>::new()));
+        let locate_row = |cx: &mut VisualTestContext, offset| {
+            state.update(cx, |state, cx| {
+                let locations = locations.clone();
+                assert!(state.set_source_task_row_overlay(offset..offset + 3, gpui::transparent_black(), gpui::transparent_black(),
+                    move |bounds, _, _| locations.borrow_mut().push(bounds), cx));
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        locate_row(cx, 2);
+        let nested = TASK_LIST.find("[x] Nested").unwrap();
+        locate_row(cx, nested);
+        let [parent, child]: [_; 2] = locations.borrow().as_slice().try_into().unwrap();
+        assert!(parent.bottom() <= child.top());
+        assert_eq!((child.left() - parent.left()).round(), px(16.));
+        assert!(parent.size.width > px(18.) && parent.size.width < px(300.));
+        let label = state.read_with(cx, |state, _| state.selection_adapter.text_position("Open", 0));
+        // The fixture's text hit position is one pixel inside the glyph.
+        assert_eq!((label.x - px(1.) - parent.left()).round(), px(18.));
+        state.update(cx, |state, cx| {
+            assert!(!state.set_source_task_row_overlay(nested..nested + 2, gpui::transparent_black(), gpui::transparent_black(), |_, _, _| {}, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn task_row_overlay_refuses_soft_break_continuation_and_preserves_root_overlay(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        cx.update(crate::init);
+        let source = "- [ ] Target\n  continuation\n\n- [ ] Next task";
+        let (root, cx) = cx.add_window_view(|_, cx| TextViewTestRoot {
+            text_view: cx.new(|cx| TextViewState::markdown(source, cx)),
+        });
+        cx.run_until_parked();
+        let state = root.read_with(cx, |view, _| view.text_view.clone());
+        let locations = Rc::new(Cell::new(0));
+        state.update(cx, |state, cx| {
+            for marker in [2..4, 2..5] {
+                assert!(!state.set_source_task_row_overlay(marker, gpui::transparent_black(), gpui::transparent_black(),
+                    |_, _, _| panic!("multiline task row was located"), cx));
+            }
+            let start = source.find("Target").unwrap();
+            let locations = locations.clone();
+            assert!(state.set_source_block_overlay(start..start + "Target".len(), gpui::transparent_black(), gpui::transparent_black(),
+                move |bounds, _, _| {
+                    assert!(bounds.size.height > px(0.));
+                    locations.set(locations.get() + 1);
+                }, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(locations.get(), 1);
     }
 
     #[test]

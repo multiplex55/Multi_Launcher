@@ -20,7 +20,7 @@ use crate::{
     scrollable_mask::horizontal_scroll_area,
     text::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
-        MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandler, TaskToggleHandlerFn,
+        MarkdownExtensions, MarkdownNode, TableActionsFn, TaskRowStyle, TaskRowStyleFn, TaskToggleEvent, TaskToggleHandler, TaskToggleHandlerFn,
         document::{NodeRenderOptions, PrevBlock, SourceBlockOverlay, decorate_block, flow_position},
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
@@ -2843,6 +2843,7 @@ pub(crate) struct NodeContext {
     /// `None`.
     pub(crate) link_hook: Option<Arc<LinkFn>>,
     pub(crate) task_toggle_handler: Option<TaskToggleHandler>,
+    pub(crate) task_row_style: Option<Arc<TaskRowStyleFn>>,
     pub(crate) markdown_extensions: Arc<MarkdownExtensions>,
     /// This frame's streamed fade-in, when any text is still fading.
     pub(crate) stream_fade: Option<Arc<StreamFadeFrame>>,
@@ -3969,12 +3970,14 @@ impl BlockNode {
         options: NodeRenderOptions,
         checked: Option<bool>,
         task_toggle: Option<(Arc<TaskToggleHandlerFn>, TaskToggleEvent, Option<(SharedString, gpui::FocusHandle)>)>,
+        task_style: Option<TaskRowStyle>,
+        overlay: Option<&SourceBlockOverlay>,
         style: &TextViewStyle,
         line_height: Pixels,
         indent: Pixels,
     ) -> Div {
-        h_flex()
-            .w_full()
+        let row = h_flex()
+            .when(task_style.is_none(), |this| this.w_full())
             .min_w_0()
             .relative()
             .items_start()
@@ -4018,10 +4021,12 @@ impl BlockNode {
                         .flex_none()
                         .items_center()
                         .justify_center()
+                            .when_some(task_style, |this, style| this.mr(style.checkbox_gap).h(style.checkbox_size))
                         .child(
                             div()
                                 .flex()
                                 .size(rems(0.9375))
+                                .when_some(task_style, |this, style| this.size(style.checkbox_size))
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(4.))
@@ -4079,12 +4084,24 @@ impl BlockNode {
                     .flex_auto()
                     .min_w_0()
                     .overflow_hidden()
-                    // A done task steps back so the open ones stand out.
-                    .when(checked == Some(true), |this| {
+                    // Kit's default uses muted completed text. An opted-in
+                    // row keeps the same label color across checkbox states.
+                    .when(checked == Some(true) && task_style.is_none(), |this| {
                         this.text_color(style.muted_foreground())
                     })
                     .child(content),
-            )
+            );
+        if let Some(style) = task_style {
+            // The surrounding list already indents nested items by its own
+            // measure. Offset only the opted-in row to the authored inset.
+            div().flex().items_start().min_w_0()
+                .ml(style.indent - options.nested_list_indent)
+                .child(decorate_block(row.into_any_element(), overlay))
+        } else if overlay.is_some() {
+            div().child(decorate_block(row.into_any_element(), overlay))
+        } else {
+            row
+        }
     }
 
     fn render_list_item(
@@ -4092,6 +4109,7 @@ impl BlockNode {
         ix: usize,
         options: NodeRenderOptions,
         node_cx: &NodeContext,
+        task_overlay: Option<&SourceBlockOverlay>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -4105,6 +4123,9 @@ impl BlockNode {
             } => {
                 let body = body_font_size(node_cx, window);
                 let indent = body * 1.4;
+                let marker_range = task_marker.map(|marker| marker.start..marker.end);
+                let task_style = marker_range.clone().and_then(|marker| node_cx.task_row_style.as_ref()?.as_ref()(marker));
+                let row_overlay = task_overlay.filter(|overlay| overlay.task_marker == marker_range);
                 let task_toggle = match (&node_cx.task_toggle_handler, checked, span, task_marker) {
                     (Some(handler), Some(checked), Some(item), Some(marker)) => {
                         let event = TaskToggleEvent::new(
@@ -4194,20 +4215,25 @@ impl BlockNode {
                                         options,
                                         *checked,
                                         task_toggle.clone(),
+                                        task_style,
+                                        row_overlay,
                                         &node_cx.style,
                                         window.line_height(),
                                         indent,
                                     ));
                                 }
                                 BlockNode::List { .. } => {
-                                    items.push(div().ml(indent).child(child.render_block(
+                                    items.push(div().ml(indent).child(child.render_block_with_overlay(
                                         NodeRenderOptions {
                                             depth: options.depth + 1,
+                                            nested_list_indent: options.nested_list_indent + indent,
                                             todo: checked.is_some(),
                                             is_last: true,
                                             ..options
                                         },
                                         node_cx,
+                                        task_overlay,
+                                        None,
                                         window,
                                         cx,
                                     )));
@@ -4239,6 +4265,8 @@ impl BlockNode {
                                             options,
                                             *checked,
                                             task_toggle.clone(),
+                                            task_style,
+                                            row_overlay,
                                             &node_cx.style,
                                             window.line_height(),
                                             indent,
@@ -4795,6 +4823,8 @@ impl BlockNode {
                 start,
                 ..
             } => {
+                let task_overlay = overlay.filter(|overlay| overlay.task_marker.is_some());
+                let list_overlay = overlay.filter(|overlay| overlay.task_marker.is_none());
                 let items = {
                     let mut items = Vec::with_capacity(children.len());
                     let mut item_index = 0;
@@ -4811,6 +4841,7 @@ impl BlockNode {
                                 ..options
                             },
                             node_cx,
+                            task_overlay,
                             window,
                             cx,
                         ));
@@ -4822,8 +4853,8 @@ impl BlockNode {
                     items
                 };
                 let list = div().w_full().min_w_0().pb(mb);
-                if overlay.is_some() {
-                    list.child(decorate_block(div().children(items).into_any_element(), overlay))
+                if list_overlay.is_some() {
+                    list.child(decorate_block(div().children(items).into_any_element(), list_overlay))
                 } else {
                     list.children(items)
                 }.into_any_element()

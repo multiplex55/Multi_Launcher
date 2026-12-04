@@ -57,6 +57,7 @@ pub(super) type SourceHeadingControl = dyn Fn(usize, &mut Window, &mut App) -> O
 pub(super) struct SourceBlockOverlay {
     pub(super) parse_revision: usize,
     pub(super) index: usize,
+    pub(super) task_marker: Option<Range<usize>>,
     pub(super) colors: Option<(Hsla, Hsla)>,
     pub(super) on_locate: Rc<RefCell<Option<BlockLocated>>>,
 }
@@ -103,6 +104,7 @@ pub(crate) struct NodeRenderOptions {
     pub(crate) ordered: bool,
     pub(crate) list_start: Option<u32>,
     pub(crate) depth: usize,
+    pub(crate) nested_list_indent: Pixels,
     pub(crate) is_last: bool,
     /// Whether this block opens its flow -- the document or a blockquote --
     /// and so takes no gap above it. An HTML block container passes it on to
@@ -224,6 +226,33 @@ impl ParsedDocument {
         });
         let index = matches.next()?;
         matches.next().is_none().then_some(index)
+    }
+
+    pub(super) fn source_task_root(&self, marker: &Range<usize>) -> Option<usize> {
+        fn has_task(block: &BlockNode, marker: &Range<usize>, source: &str) -> bool {
+            match block {
+                BlockNode::List { children, .. } => children.iter().any(|child| has_task(child, marker, source)),
+                BlockNode::ListItem { checked, task_marker, children, .. } => {
+                    // Soft/hard breaks inside the first paragraph paint in
+                    // the same row. Its bounds would include continuation
+                    // text that does not belong to the authored task line.
+                    let single_source_line = || children.first()
+                        .filter(|child| matches!(child, BlockNode::Paragraph(_)))
+                        .and_then(BlockNode::span)
+                        .and_then(|span| source.get(span.start..span.end))
+                        .is_some_and(|text| !text.trim_end_matches(['\r', '\n']).contains(['\r', '\n']));
+                    (checked.is_some()
+                        && task_marker.is_some_and(|span| span.start == marker.start && span.end == marker.end)
+                        && single_source_line())
+                        || children.iter().any(|child| has_task(child, marker, source))
+                }
+                _ => false,
+            }
+        }
+        let mut indices = self.visible_blocks().enumerate()
+            .filter_map(|(index, block)| has_task(block, marker, &self.source).then_some(index));
+        let index = indices.next()?;
+        indices.next().is_none().then_some(index)
     }
 
     pub(super) fn text(&self) -> String {

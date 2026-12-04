@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::base::text::TaskToggleEvent;
+use gpui_kit::base::text::{TaskRowStyle, TaskToggleEvent};
 use multi_launcher::notes_markdown::task_list::parse_task_items;
 use std::{collections::BTreeMap, ops::Range};
 
@@ -8,6 +8,8 @@ struct TaskMarker {
     projected: Range<usize>,
     checked: bool,
     line: usize,
+    text: Range<usize>,
+    indent: usize,
 }
 
 #[derive(Default)]
@@ -20,7 +22,14 @@ impl TaskMarkers {
             let marker = map.project(original.clone())?;
             let source_marker = source.get(original.clone())?;
             if marker.len() != 3 || projected.get(marker.clone())? != source_marker { return None; }
-            Some((marker.start, TaskMarker { original, projected: marker, checked: task.checked, line: task.line_index }))
+            let tail = source.get(original.end..task.line_byte_range.end)?;
+            let text_start = original.end + tail.len() - tail.trim_start().len();
+            let text = text_start..text_start + task.text.len();
+            if source.get(text.clone())? != task.text { return None; }
+            Some((marker.start, TaskMarker {
+                original, projected: marker, checked: task.checked, line: task.line_index,
+                text, indent: task.indent,
+            }))
         }).collect())
     }
 
@@ -32,6 +41,19 @@ impl TaskMarkers {
 
     fn target(&self, event: &TaskToggleEvent) -> Option<&TaskMarker> {
         self.checked_target(event.marker_range(), event.item_range(), event.checked())
+    }
+
+    fn row_style(&self, marker: Range<usize>) -> Option<TaskRowStyle> {
+        let task = self.0.get(&marker.start)?;
+        (task.projected == marker).then_some(TaskRowStyle {
+            indent: px(task.indent as f32 * 8.), checkbox_size: px(14.), checkbox_gap: px(4.),
+        })
+    }
+
+    pub(super) fn marker_for_visible_match(&self, source: &Range<usize>, projected: &Range<usize>) -> Option<Range<usize>> {
+        let (_, task) = self.0.range(..=projected.start).next_back()?;
+        (!source.is_empty() && task.text.start <= source.start && source.end <= task.text.end)
+            .then(|| task.projected.clone())
     }
 }
 
@@ -55,10 +77,13 @@ impl NoteEditor {
         }
     }
 
-    pub(super) fn with_preview_task_activation(&self, text: TextView, cx: &mut Context<Self>) -> TextView {
-        if !self.settings.can_render_interactive_tasks() || !self.preview_ready
+    pub(super) fn with_preview_tasks(&self, text: TextView, cx: &mut Context<Self>) -> TextView {
+        if !self.settings.task_lists_enabled || !self.preview_ready || self.preview_tasks.0.is_empty()
+        { return text; }
+        let row_marks = self.preview_tasks.clone();
+        let text = text.task_row_style(move |marker| row_marks.row_style(marker));
+        if !self.settings.can_render_interactive_tasks()
             || self.transition_pending || self.pending || self.decision.is_some()
-            || self.preview_tasks.0.is_empty()
         { return text; }
         let receipt = self.task_preview_receipt(cx);
         let marks = self.preview_tasks.clone();
@@ -133,5 +158,25 @@ mod tests {
         assert_eq!(marks.0.len(), 1);
         assert!(marks.checked_target(2..5, 0..13, true).is_none());
         assert!(marks.checked_target(2..5, 0..13, false).is_some());
+    }
+
+    #[test]
+    fn checked_task_row_metadata_targets_exact_text_of_repeated_labels() {
+        let source = "[[Other]]\r\n\r\n- [ ] 同じ\r\n  * [x] 同じ\r\n\r\n同じ outside";
+        let (projected, map) = project_note_preview_with_source_map(source, "current", false);
+        let marks = TaskMarkers::new(source, &projected, &map);
+        let targets: Vec<_> = source.match_indices("同じ").filter_map(|(start, word)| {
+            let authored = start..start + word.len();
+            marks.marker_for_visible_match(&authored, &map.project(authored.clone()).unwrap())
+        }).collect();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(targets[0], targets[1]);
+        assert_eq!(&projected[targets[0].clone()], "[ ]");
+        assert_eq!(&projected[targets[1].clone()], "[x]");
+        assert_eq!(marks.row_style(targets[0].clone()).unwrap().indent, gpui_kit::px(0.));
+        assert_eq!(marks.row_style(targets[1].clone()).unwrap().indent, gpui_kit::px(16.));
+        let marker = source.find("[x]").unwrap();
+        assert_eq!(marks.marker_for_visible_match(&(marker..marker + 3), &targets[1]), None);
+        assert!(marks.row_style(targets[1].start..targets[1].end - 1).is_none());
     }
 }

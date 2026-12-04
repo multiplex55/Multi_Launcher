@@ -251,6 +251,9 @@ impl NoteEditor {
         let receipt = key.clone();
         let mount = self.mount.clone();
         let on_locate = move |bounds, window: &mut Window, app: &mut App| {
+            let owner = owner.clone();
+            let receipt = receipt.clone();
+            let mount = mount.clone();
             window.defer(app, move |window, app| {
                 let _ = owner.update(app, |view, cx| {
                     if mount.is_current() && mount.matches(&view.mount) {
@@ -264,13 +267,17 @@ impl NoteEditor {
                 let _ = preview.locate_source_block(heading, on_locate, cx);
             });
             self.find.preview_match = Some(PreviewMatch::Collapsed(key));
-        } else if let Some((projected, range)) = visible_match_ranges(&source, found, &self.preview_projection, &rendered, &self.preview_source_map) {
+        } else if let Some((projected, range)) = visible_match_ranges(&source, found.clone(), &self.preview_projection, &rendered, &self.preview_source_map) {
+            let task_marker = self.preview_tasks.marker_for_visible_match(&found, &projected);
             let palette = super::super::appearance::current(cx).palette;
             let background = super::super::appearance::to_hsla(palette.selection_fill);
             let mut fill = background;
             fill.a *= 0.15;
             let stroke = super::super::appearance::to_hsla(palette.selection_border);
             self.preview.update(cx, |preview, cx| {
+                if task_marker.is_some_and(|marker| {
+                    preview.set_source_task_row_overlay(marker, fill, stroke, on_locate.clone(), cx)
+                }) { return; }
                 if !preview.set_source_block_overlay(projected, fill, stroke, on_locate, cx) {
                     let _ = preview.set_range_highlights([gpui_kit::base::text::RangeHighlight::new(range.clone(), background)], cx);
                     let _ = preview.reveal_range(range, cx);
