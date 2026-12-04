@@ -14,3 +14,9 @@ Select `note_root_query_returns_actions_in_order`, `quick_notes_browsing_virtual
 ## Visual reference
 
 [Paired Windows Quick Notes captures](../evidence/visual/quick-notes/README.md) record stock and GPUI browse and draft layouts.
+
+## Daily-driver context-menu reconciliation
+
+The egui Browse note header in `src/gui/notes_dialog.rs` owns Open, Edit, Open externally, Copy link, Copy slug, conditional Manage aliases and Create note from template, Meta → Wrap links in note, Remove Note, and eligible Link to todo entries in that order. The inline edit field owns Insert timestamp at the captured caret. Both anchors support Shift+F10 and Escape focus restoration. GPUI Quick Notes currently exposes standalone row actions but lacks these two owned menus. Capture equivalent disposable Browse and inline-edit states before changing the GPUI composition. Bind row actions to the exact retained note and existing checked operations. Verify keyboard invocation, stale-owner dismissal and return focus in attached and popped out hosts.
+
+The separate full Note Editor menus in `src/gui/note_panel.rs` also require reconciliation. Its text menu is selection- and document-bound, and rendered images have their own width/reset menu. Track those separately from Quick Notes and the launcher Search result menu.

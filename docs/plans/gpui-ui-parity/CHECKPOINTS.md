@@ -3614,3 +3614,7 @@ GPUI uses the shared projected-row selection and difference navigation rules. Pa
 ## G08 P2.05 retained Text and Binary file refresh
 
 The checked background loader reopens only the ordered sides of the retained view. A newer notification or retired view discards pending publication. Binary page and navigation results retire with their old model. Windows verified Text replacement, Binary edit and failed refresh recovery. [Evidence](VALIDATION_LOG.md#g08-text-and-binary-file-watch-reconciliation) · [Continuation](PROGRESS.md#resume-at-diff-file-watch-reconciliation)
+
+## G08 interim Diff checkpoint settled
+
+Source `21e8094a` supplies attached Text, Binary and Folder comparisons through the stock engine, with [focused and Windows watcher evidence](VALIDATION_LOG.md#g08-text-and-binary-file-watch-reconciliation). The earlier Folder evidence covers rules, checked drilldown and filtered navigation. This establishes Stage 2. Remaining Folder facets and large-tree projection, editable Text conflicts, Folder-child watcher replay, source pickers, independent hosts, operation previews and exports remain G08 work. The next eligible scope is [P0.09 Notes context menus](PROGRESS.md#current-resume-point).
