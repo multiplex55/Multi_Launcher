@@ -72,7 +72,7 @@ pub(super) enum InlineFlowItem {
         title: String,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
-        context: Option<(super::node::Span, Arc<super::text_view::ImageContextFn>)>,
+        context: Option<super::node::ImageInput>,
     },
 }
 
@@ -337,25 +337,17 @@ impl InlineFlow {
         source: &ImageSource,
         link: &Option<LinkMark>,
         _title: &str,
-        size: Size<Pixels>,
+        bounds: Bounds<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-        context: Option<(super::node::Span, Arc<super::text_view::ImageContextFn>)>,
+        context: Option<super::node::ImageInput>,
     ) -> AnyElement {
         img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
             .max_w(relative(1.))
-            .w(size.width)
-            .h(size.height)
-            .when_some(context, |this, (span, handler)| {
-                use super::text_view::ImageInteraction;
-                let scroll = handler.clone();
-                this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                    handler(span.start..span.end, size.width, ImageInteraction::Context(event), window, cx);
-                }).on_scroll(move |event, window, cx| {
-                    scroll(span.start..span.end, size.width, ImageInteraction::Scroll(event), window, cx);
-                })
-            })
+            .w(bounds.size.width)
+            .h(bounds.size.height)
+            .when_some(context, |this, input| input.attach(this, move || bounds))
             .when_some(link.clone(), |this, link| {
                 let aux_link = link.clone();
                 let aux_link_click_handler = link_click_handler.clone();
@@ -789,14 +781,14 @@ impl Element for InlineFlow {
                         continue;
                     };
                     let (origin, fragment_size) = (*origin, *fragment_size);
-                    let overlays =
-                        report_box(*item_ix, Bounds::new(bounds.origin + origin, fragment_size));
+                    let image_bounds = Bounds::new(bounds.origin + origin, fragment_size);
+                    let overlays = report_box(*item_ix, image_bounds);
                     let mut element = Self::image_element(
                         elements.len(),
                         source,
                         link,
                         title.as_str(),
-                        fragment_size,
+                        image_bounds,
                         self.link_click_handler.clone(),
                         context.clone(),
                     );

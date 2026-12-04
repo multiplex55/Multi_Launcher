@@ -917,6 +917,7 @@ pub struct ImageNode {
     pub width: Option<DefiniteLength>,
     pub height: Option<DefiniteLength>,
     pub(crate) span: Option<Span>,
+    pub(super) keyboard_focus: OnceLock<gpui::FocusHandle>,
     /// The image a `data:` URL carries, decoded on first render and kept for
     /// the node's lifetime so it is not decoded again every frame.
     pub(super) embedded: OnceLock<Option<Arc<Image>>>,
@@ -942,6 +943,47 @@ impl ImageNode {
             Some(image) => ImageSource::Image(image.clone()),
             None => self.url.clone().into(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ImageInput {
+    span: Span,
+    handler: Arc<super::text_view::ImageContextFn>,
+    focus: gpui::FocusHandle,
+}
+
+impl ImageInput {
+    pub(super) fn attach(
+        self,
+        image: gpui::Stateful<gpui::Img>,
+        bounds: impl Fn() -> gpui::Bounds<gpui::Pixels> + Clone + 'static,
+    ) -> gpui::Stateful<gpui::Img> {
+        use super::text_view::ImageInteraction;
+        let mouse = self.clone();
+        let scroll = self.clone();
+        let mouse_bounds = bounds.clone();
+        let scroll_bounds = bounds.clone();
+        image.track_focus(&self.focus).tab_index(0)
+            .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                (mouse.handler)(mouse.span.start..mouse.span.end, mouse_bounds().size.width,
+                    ImageInteraction::Context { position: event.position, focus: mouse.focus.clone() }, window, cx);
+            })
+            .on_scroll(move |event, window, cx| {
+                (scroll.handler)(scroll.span.start..scroll.span.end, scroll_bounds().size.width,
+                    ImageInteraction::Scroll(event), window, cx);
+            })
+            .on_key_down(move |event, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if !self.focus.is_focused(window) || event.is_held || event.keystroke.key != "f10"
+                    || !modifiers.shift || modifiers.control || modifiers.alt || modifiers.platform
+                {
+                    return;
+                }
+                let bounds = bounds();
+                (self.handler)(self.span.start..self.span.end, bounds.size.width,
+                    ImageInteraction::Context { position: bounds.origin, focus: self.focus.clone() }, window, cx);
+            })
     }
 }
 
@@ -2855,6 +2897,14 @@ impl NodeContext {
             .or(image.width)
     }
 
+    fn image_input(&self, image: &ImageNode, cx: &App) -> Option<ImageInput> {
+        Some(ImageInput {
+            span: image.span?,
+            handler: self.image_context.clone()?,
+            focus: image.keyboard_focus.get_or_init(|| cx.focus_handle()).clone(),
+        })
+    }
+
     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
         self.link_refs.insert(identifier, link);
     }
@@ -3142,24 +3192,17 @@ impl Paragraph {
                                     );
                                 })
                         });
-                let element = if let Some((span, handler)) = image.span.zip(node_cx.image_context.clone()) {
-                    use super::text_view::ImageInteraction;
-                    let width = std::rc::Rc::new(std::cell::Cell::new(gpui::px(0.0)));
-                    let measured = width.clone();
-                    let scroll_width = width.clone();
-                    let scroll = handler.clone();
+                let element = if let Some(input) = node_cx.image_input(image, cx) {
+                    let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
+                    let measured = bounds.clone();
                     div().max_w(relative(1.))
                         .on_children_prepainted(move |bounds, _, _| {
                             if let Some(bounds) = bounds.first() {
-                                measured.set(bounds.size.width);
+                                measured.set(*bounds);
                             }
                         })
                         .id(ix)
-                        .child(element.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                            handler(span.start..span.end, width.get(), ImageInteraction::Context(event), window, cx);
-                        }).on_scroll(move |event, window, cx| {
-                            scroll(span.start..span.end, scroll_width.get(), ImageInteraction::Scroll(event), window, cx);
-                        }))
+                        .child(input.attach(element, move || bounds.get()))
                         .into_any_element()
                 } else {
                     element.into_any_element()
@@ -3369,7 +3412,7 @@ impl Paragraph {
                     title: image.title(),
                     width: node_cx.image_width(image),
                     height: image.height,
-                    context: image.span.zip(node_cx.image_context.clone()),
+                    context: node_cx.image_input(image, cx),
                 });
 
                 consumed += text.len();

@@ -3156,8 +3156,8 @@ impl Render for NoteEditor {
                                 || view.link_revision.load(Ordering::Acquire) != render_revision
                             { return; }
                             let handled = match interaction {
-                                ImageInteraction::Context(event) =>
-                                    view.open_preview_image_menu(span, width, event.position, window, cx),
+                                ImageInteraction::Context { position, focus } =>
+                                    view.open_preview_image_menu(span, width, position, focus, window, cx),
                                 ImageInteraction::Scroll(event) if event.modifiers.control =>
                                     view.resize_preview_image(span, width, event.delta.pixel_delta(px(40.0)).y, window, cx),
                                 ImageInteraction::Scroll(_) => false,

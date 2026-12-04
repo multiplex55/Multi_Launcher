@@ -1884,3 +1884,7 @@ The locked fast-dev Nextest run `cfc1cc03-879d-4b92-af14-84d60073e72c` compiled 
 ### Note Editor rendered image Ctrl+wheel
 
 The locked fast-dev Nextest run `007512ff-9575-4a2b-bea9-039550aa095f` passed all three selected image tests. The wheel test covers the displayed-width baseline, rounding, both stock range limits and zero-delta fallback. Both Kit image layouts deliver the hovered image span and displayed width to the editor. Ctrl+wheel uses the same source-checked replacement as the numeric width and reset controls. Plain scrolling retains the existing route. Native wheel routing, scroll behavior, Undo and attached/popped-out viewport replay remain pending under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Note Editor rendered image Shift+F10
+
+The locked fast-dev Nextest run `01f8705e-1473-4509-8044-90854aa7a0e8` compiled the launcher test target and passed all three focused image tests. When image interactions are enabled, both rendering paths now give each image a retained focus handle and tab stop. Shift+F10 dispatches the same checked menu route as a context click, anchored at the focused image, and the popup uses that image for focus restoration. Native Tab and Shift+Tab order, Shift+F10, Escape, and menu focus restoration remain unverified under the [windowing contract](DAILY_DRIVER_WINDOWING.md).

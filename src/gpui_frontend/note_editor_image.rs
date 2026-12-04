@@ -299,6 +299,7 @@ impl NoteEditor {
         span: Range<usize>,
         rendered_width: Pixels,
         position: Point<Pixels>,
+        focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -344,7 +345,6 @@ impl NoteEditor {
                     }
                 }
             });
-        let focus = self.preview.read(cx).focus_handle().clone();
         let popup = PopupMenu::build(window, cx, move |menu, _, _| {
             menu.action_context(focus)
                 .item(PopupMenuItem::element(move |_, _| NumberInput::new(&width_input)

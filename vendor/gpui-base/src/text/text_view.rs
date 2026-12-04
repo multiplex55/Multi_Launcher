@@ -112,7 +112,10 @@ pub(crate) type ImageContextFn =
 
 /// Pointer input directed at an image with a known Markdown source range.
 pub enum ImageInteraction<'a> {
-    Context(&'a gpui::MouseDownEvent),
+    Context {
+        position: gpui::Point<gpui::Pixels>,
+        focus: gpui::FocusHandle,
+    },
     Scroll(&'a gpui::ScrollEvent),
 }
 
