@@ -3,8 +3,9 @@ use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
 use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag, TagEnd};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     fmt::Write as _,
     fs::File,
@@ -51,22 +52,32 @@ struct EnclosingPreviewLink<'a> {
     span: Range<usize>,
     label_end: usize,
     images: Vec<PreviewImageLink<'a>>,
+    implicit_reference: Option<CowStr<'a>>,
 }
 
 impl EnclosingPreviewLink<'_> {
     fn project(self, source: &str, projected: &mut String, cursor: &mut usize) {
-        let Some(suffix) = source.get(self.label_end..self.span.end) else { return };
-        if self.images.is_empty() || !suffix.starts_with("](") {
+        if self.images.is_empty() {
             return;
         }
+        let Some(authored_suffix) = source.get(self.label_end..self.span.end) else { return };
+        let suffix = if let Some(id) = self.implicit_reference {
+            // Splitting the label would change the lookup key of a collapsed
+            // or shortcut reference. Keep the parser's original identifier.
+            Cow::Owned(format!("][{id}]"))
+        } else if authored_suffix.starts_with("](") || authored_suffix.starts_with("][") {
+            Cow::Borrowed(authored_suffix)
+        } else {
+            return;
+        };
         projected.push_str(&source[*cursor..self.span.start]);
         let mut label_cursor = self.span.start + 1;
         for image in self.images {
-            Self::push_link_segment(projected, &source[label_cursor..image.span.start], suffix);
+            Self::push_link_segment(projected, &source[label_cursor..image.span.start], &suffix);
             label_cursor = image.span.end;
             image.push_to(projected);
         }
-        Self::push_link_segment(projected, &source[label_cursor..self.label_end], suffix);
+        Self::push_link_segment(projected, &source[label_cursor..self.label_end], &suffix);
         *cursor = self.span.end;
     }
 
@@ -105,11 +116,15 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
             }
             continue;
         }
-        if matches!(event, Event::Start(Tag::Link { .. })) && enclosing.is_none() && span.start >= cursor {
+        if let Event::Start(Tag::Link { link_type, ref id, .. }) = event
+            && enclosing.is_none() && span.start >= cursor
+        {
             enclosing = Some(EnclosingPreviewLink {
                 label_end: span.start + 1,
                 span,
                 images: Vec::new(),
+                implicit_reference: matches!(link_type, LinkType::Collapsed | LinkType::Shortcut)
+                    .then(|| id.clone()),
             });
             continue;
         }
@@ -303,6 +318,21 @@ mod tests {
         assert_eq!(links[3], "note://other");
         assert!(projected.contains("[before ](note://other)"));
         assert!(projected.contains("[ after](note://other)"));
+    }
+
+    #[test]
+    fn image_inside_reference_link_preserves_destination_and_title() {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let source = "[before ![Dog](assets/dog.png) after][ref]\n\n[ref]: note://other \"Title\"";
+        let projected = project_note_preview(source, "current", true);
+        let links = Parser::new(&projected).filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, title, .. }) => Some((dest_url.to_string(), title.to_string())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0], ("note://other".into(), "Title".into()));
+        assert_eq!(&source[image_preview_link_range(&links[1].0).unwrap()], "![Dog](assets/dog.png)");
+        assert_eq!(links[2], links[0]);
     }
 }
 

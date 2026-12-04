@@ -1904,3 +1904,7 @@ The locked fast-dev Nextest run `a61ce6f3-e4e1-4a31-9350-663b8618c632` passed th
 ### Note Editor images inside inline links
 
 The locked fast-dev Nextest run `9fafe485-a39e-428f-b6a5-42461f477bf4` passed all five selected Note Editor image tests. The new regression covers a sole image inside an inline link and an inline link with text on either side of its image. The preview keeps the surrounding text destination and sends the image label to the original attachment span without touching the saved source. Reference link wrappers, formatting that spans a nested image, and native paired activation replay stay open.
+
+### Note Editor images inside reference links
+
+The locked fast-dev Nextest run `288b3e6f-59d7-4f14-bc42-55028e57c6a3` passed six focused image tests. The added case verifies that a reference link split around a rendered image keeps its destination and title on both sides, and that the image link resolves the exact original attachment span. Collapsed and shortcut references use their original parsed identifier when the label is split. Native activation replay and formatting that spans a nested image remain open.
