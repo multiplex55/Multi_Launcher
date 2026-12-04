@@ -30,7 +30,7 @@ use crate::notes_markdown::{
     task_list::toggle_task_marker,
 };
 use crate::plugins::note::{
-    Note, NoteExternalOpen, NoteLinkMenuTarget, NoteTarget, append_note, assets_dir,
+    Note, NoteExternalOpen, NoteTarget, append_note, assets_dir,
     available_tags, extract_aliases, image_files, load_notes, note_alias_conflict_display_labels,
     note_cache_snapshot, note_cache_snapshot_with_version,
     note_link_menu_targets_snapshot_with_version, note_version, resolve_note_query, save_note,
@@ -63,7 +63,7 @@ use url::Url;
 const BACKLINK_PAGE_SIZE: usize = 12;
 const HEAVY_RECOMPUTE_IDLE_DEBOUNCE: Duration = Duration::from_millis(250);
 const HEAVY_RECOMPUTE_RETRY_DELAY: Duration = Duration::from_secs(1);
-const NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT: usize = 50;
+use crate::plugins::note::{LinkMenuResult, NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT, rank_note_link_targets};
 const NOTE_PANEL_VIEWPORT_ID: &str = "note-panel-editor";
 static NEXT_NOTE_PANEL_PROMPT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -508,13 +508,6 @@ struct LinkMenuResultsKey {
     notes_version: u64,
     current_slug: String,
     query: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LinkMenuResult {
-    slug: String,
-    display_title: String,
-    search_text: String,
 }
 
 static IMAGE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"!\[([^\]]*)\]\(([^)]+)\)").unwrap());
@@ -2566,11 +2559,7 @@ impl NotePanel {
         };
         self.link_menu_targets = targets
             .into_iter()
-            .map(|target: NoteLinkMenuTarget| LinkMenuResult {
-                display_title: target.display_title().to_string(),
-                search_text: target.search_text(),
-                slug: target.slug,
-            })
+            .map(LinkMenuResult::from)
             .collect();
         self.link_menu_targets_version = Some(target_revision);
         self.invalidate_link_menu_results();
@@ -2595,45 +2584,8 @@ impl NotePanel {
             return;
         }
 
-        let mut results: Vec<LinkMenuResult> = self
-            .link_menu_targets
-            .iter()
-            .filter(|target| target.slug != self.note.slug)
-            .cloned()
-            .collect();
-
-        if query.is_empty() {
-            results.sort_by(|a, b| {
-                a.display_title
-                    .to_lowercase()
-                    .cmp(&b.display_title.to_lowercase())
-                    .then_with(|| a.slug.cmp(&b.slug))
-            });
-        } else {
-            let matcher = SkimMatcherV2::default();
-            let mut scored: Vec<(i64, LinkMenuResult)> = results
-                .into_iter()
-                .filter_map(|target| {
-                    matcher
-                        .fuzzy_match(&target.search_text, &query)
-                        .map(|score| (score, target))
-                })
-                .collect();
-            scored.sort_by(|(score_a, a), (score_b, b)| {
-                score_b
-                    .cmp(score_a)
-                    .then_with(|| {
-                        a.display_title
-                            .to_lowercase()
-                            .cmp(&b.display_title.to_lowercase())
-                    })
-                    .then_with(|| a.slug.cmp(&b.slug))
-            });
-            results = scored.into_iter().map(|(_, target)| target).collect();
-        }
-
-        results.truncate(NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT);
-        self.link_menu_results = results;
+        self.link_menu_results = rank_note_link_targets(&self.link_menu_targets, &self.note.slug, &query)
+            .into_iter().cloned().collect();
         self.link_menu_results_key = Some(key);
         #[cfg(test)]
         {
@@ -22649,7 +22601,10 @@ Body with [[Other]]"
             .find(|target| target.slug == "current")
             .expect("current target should be present in the target projection");
         assert_eq!(current_target.display_title, "Primary Renamed");
-        assert!(current_target.search_text.contains("Secondary Renamed"));
+        assert_eq!(
+            rank_note_link_targets(std::slice::from_ref(current_target), "", "Secondary Renamed"),
+            vec![current_target],
+        );
         assert_eq!(panel.link_menu_targets_version, Some(note_version()));
 
         write_note(

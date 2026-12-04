@@ -2,9 +2,23 @@ use super::*;
 use fuzzy_matcher::FuzzyMatcher;
 use std::cell::{Cell, RefCell};
 
-struct TagPicker {
+pub(super) enum ReferenceCatalog {
+    Tags,
+    Notes(String),
+}
+
+enum ReferenceRows {
+    Tags(Vec<String>),
+    Notes {
+        source_slug: String,
+        targets: Vec<note::LinkMenuResult>,
+        ranked: Vec<note::LinkMenuResult>,
+    },
+}
+
+struct ReferencePicker {
     search: Entity<InputState>,
-    tags: Vec<String>,
+    rows: ReferenceRows,
     matcher: SkimMatcherV2,
     root: WeakEntity<PopupMenu>,
     action: Rc<Cell<Option<MarkdownInsertion>>>,
@@ -13,12 +27,13 @@ struct TagPicker {
     _search_subscription: Subscription,
 }
 
-pub(super) fn add_tag_picker(
+pub(super) fn add_reference_picker(
     menu: PopupMenu,
     root: WeakEntity<PopupMenu>,
     action: Rc<Cell<Option<MarkdownInsertion>>>,
     return_focus: FocusHandle,
     query: Rc<RefCell<SharedString>>,
+    catalog: ReferenceCatalog,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -26,17 +41,46 @@ pub(super) fn add_tag_picker(
         let search = cx.new(|cx| InputState::new(window, cx).default_value(query.borrow().clone()));
         let subscription = cx.subscribe(
             &search,
-            |picker: &mut TagPicker, input, event: &InputEvent, cx| {
+            |picker: &mut ReferencePicker, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    *picker.query.borrow_mut() = input.read(cx).value();
+                    let value = input.read(cx).value();
+                    if let ReferenceRows::Notes {
+                        source_slug,
+                        targets,
+                        ranked,
+                    } = &mut picker.rows
+                    {
+                        *ranked = note::rank_note_link_targets(targets, source_slug, &value)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    }
+                    *picker.query.borrow_mut() = value;
                     cx.notify();
                 }
             },
         );
-        let tags = note::available_tags();
-        TagPicker {
+        let rows = match catalog {
+            ReferenceCatalog::Tags => ReferenceRows::Tags(note::available_tags()),
+            ReferenceCatalog::Notes(source_slug) => {
+                let targets: Vec<_> = note::note_link_menu_targets_snapshot()
+                    .into_iter()
+                    .map(note::LinkMenuResult::from)
+                    .collect();
+                let ranked = note::rank_note_link_targets(&targets, &source_slug, &query.borrow())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                ReferenceRows::Notes {
+                    source_slug,
+                    targets,
+                    ranked,
+                }
+            }
+        };
+        ReferencePicker {
             search,
-            tags,
+            rows,
             matcher: SkimMatcherV2::default(),
             root,
             action,
@@ -49,44 +93,90 @@ pub(super) fn add_tag_picker(
     menu.item(PopupMenuItem::element(move |_, _| picker.clone()).disabled(true))
 }
 
-impl TagPicker {
-    fn dismiss(&self, tag: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+impl ReferencePicker {
+    fn dismiss(
+        &self,
+        action: Option<MarkdownInsertion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(menu) = self.root.upgrade() else {
             return;
         };
-        if let Some(tag) = tag {
-            *self.query.borrow_mut() = SharedString::default();
-            self.action.set(Some(MarkdownInsertion::InsertTag(tag)));
-        }
+        *self.query.borrow_mut() = if action.is_some() {
+            SharedString::default()
+        } else {
+            self.search.read(cx).value()
+        };
         self.return_focus.focus(window, cx);
+        self.action.set(action);
         menu.update(cx, |_, cx| cx.emit(DismissEvent));
     }
 }
 
-impl Render for TagPicker {
+impl Render for ReferencePicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).value().to_lowercase();
-        let rows = self
-            .tags
-            .iter()
-            .filter(|tag| {
-                query.is_empty()
-                    || self
-                        .matcher
-                        .fuzzy_match(&tag.to_lowercase(), &query)
-                        .is_some()
-            })
-            .map(|tag| {
-                let label: SharedString = format!("#{tag}").into();
-                let inserted = label.clone();
-                Button::new(label.clone())
-                    .label(label)
-                    .on_click(cx.listener(move |picker, _, window, cx| {
-                        picker.dismiss(Some(inserted.to_string()), window, cx);
-                    }))
-            });
+        let query = self.search.read(cx).value();
+        let row = |key: SharedString, label: SharedString, action: MarkdownInsertion| {
+            Button::new(key)
+                .label(label)
+                .on_click(cx.listener(move |picker, _, window, cx| {
+                    picker.dismiss(Some(action.clone()), window, cx);
+                }))
+        };
+        let mut results = div()
+            .id("note-reference-results")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .max_h(px(200.))
+            .overflow_y_scroll();
+        let (label, search_label) = match &self.rows {
+            ReferenceRows::Tags(tags) => {
+                let query = query.to_lowercase();
+                results = results.children(
+                    tags.iter()
+                        .filter(|tag| {
+                            query.is_empty()
+                                || self
+                                    .matcher
+                                    .fuzzy_match(&tag.to_lowercase(), &query)
+                                    .is_some()
+                        })
+                        .map(|tag| {
+                            let label = format!("#{tag}");
+                            row(
+                                label.clone().into(),
+                                label.clone().into(),
+                                MarkdownInsertion::InsertTag(label),
+                            )
+                        }),
+                );
+                ("Insert tag:", "Find tags")
+            }
+            ReferenceRows::Notes { ranked, .. } => {
+                if ranked.is_empty() {
+                    results = results.child(Label::new("No matching notes"));
+                }
+                let count = ranked.len();
+                results = results.children(ranked.iter().map(|target| {
+                    row(
+                        target.slug.clone().into(),
+                        target.display_title.clone().into(),
+                        MarkdownInsertion::InsertNoteLink(target.clone()),
+                    )
+                }));
+                if count == note::NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT {
+                    results = results.child(Label::new(
+                        "Showing first 50 matches. Type to narrow results.",
+                    ));
+                }
+                ("Insert link:", "Find notes to link")
+            }
+        };
         div()
-            .id("note-tag-picker")
+            .id("note-reference-picker")
             .capture_action(
                 cx.listener(|picker, _: &gpui_kit::base::input::Escape, window, cx| {
                     cx.stop_propagation();
@@ -97,18 +187,8 @@ impl Render for TagPicker {
             .flex()
             .flex_col()
             .gap_1()
-            .child(Label::new("Insert tag:"))
-            .child(Input::new(&self.search).aria_label("Find tags"))
-            .child(
-                div()
-                    .id("note-insert-tag-results")
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap_1()
-                    .max_h(px(200.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(Label::new(label))
+            .child(Input::new(&self.search).aria_label(search_label))
+            .child(results)
     }
 }

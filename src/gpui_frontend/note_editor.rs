@@ -578,6 +578,7 @@ enum MarkdownInsertion {
     InsertCallout(&'static str),
     WrapCallout,
     InsertTag(String),
+    InsertNoteLink(note::LinkMenuResult),
     LinkTodo(TodoEntry),
 }
 
@@ -621,6 +622,7 @@ pub(super) struct NoteEditor {
     body: Entity<TextareaState>,
     markdown_menu: Option<MarkdownMenu>,
     tag_query: Rc<std::cell::RefCell<SharedString>>,
+    note_link_query: Rc<std::cell::RefCell<SharedString>>,
     export_in_progress: bool,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
@@ -1627,6 +1629,7 @@ impl NoteEditor {
             mode,
             markdown_menu: None,
             tag_query: Default::default(),
+            note_link_query: Default::default(),
             export_in_progress: false,
             presentation_epoch: 1,
             settings,
@@ -1712,6 +1715,9 @@ impl NoteEditor {
         let tag_action = action.clone();
         let todo_action = action.clone();
         let tag_query = self.tag_query.clone();
+        let note_link_query = self.note_link_query.clone();
+        let note_link_action = action.clone();
+        let source_slug = self.note.slug.clone();
         let presentation_epoch = self.presentation_epoch;
         let return_focus = body.focus_handle(cx);
         let action_context = return_focus.clone();
@@ -1778,8 +1784,15 @@ impl NoteEditor {
             match origin {
                 MarkdownMenuOrigin::Source => {
                     let root_menu = cx.weak_entity();
+                    let link_menu = root_menu.clone();
+                    let link_focus = tag_return_focus.clone();
                     menu.submenu("Markdown", window, cx, authoring_items)
                         .separator()
+                        .submenu("Insert link", window, cx, move |menu, window, cx| {
+                            tags::add_reference_picker(menu, link_menu.clone(), note_link_action.clone(),
+                                link_focus.clone(), note_link_query.clone(),
+                                tags::ReferenceCatalog::Notes(source_slug.clone()), window, cx)
+                        })
                         .submenu("Link todo", window, cx, move |menu, _, _| {
                             load_todos_or_last_good(TODO_FILE).into_iter().take(12).fold(
                                 menu.label("Select existing todo"),
@@ -1793,8 +1806,8 @@ impl NoteEditor {
                             )
                         })
                         .submenu("Insert tag", window, cx, move |menu, window, cx| {
-                            tags::add_tag_picker(menu, root_menu.clone(), tag_action.clone(),
-                                tag_return_focus.clone(), tag_query.clone(), window, cx)
+                            tags::add_reference_picker(menu, root_menu.clone(), tag_action.clone(),
+                                tag_return_focus.clone(), tag_query.clone(), tags::ReferenceCatalog::Tags, window, cx)
                         })
                 }
                 MarkdownMenuOrigin::Toolbar => {
@@ -1889,6 +1902,14 @@ impl NoteEditor {
                                     let caret = if reversed { selection.start } else { selection.end };
                                     let preceding = source[..caret].chars().next_back();
                                     (caret..caret, todo.note_reference_after(preceding))
+                                }
+                                MarkdownInsertion::InsertNoteLink(target) => {
+                                    let still_current = note::note_link_menu_targets_snapshot().into_iter()
+                                        .any(|current| current.slug == target.slug && current.display_title() == target.display_title);
+                                    if !still_current {
+                                        return Some("The selected note changed. Reopen Insert link and select it again.".into());
+                                    }
+                                    (selection, format!("[[{}]]", target.display_title))
                                 }
                                 MarkdownInsertion::InsertTag(tag) => (selection, tag),
                                 MarkdownInsertion::Timestamp => (

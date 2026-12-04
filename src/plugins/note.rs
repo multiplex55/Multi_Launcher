@@ -1704,6 +1704,45 @@ fn record_note_alias_snapshot_for_test(key_entries: Option<usize>) {
     });
 }
 
+pub const NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkMenuResult {
+    pub slug: String,
+    pub display_title: String,
+    search_text: String,
+}
+
+impl From<NoteLinkMenuTarget> for LinkMenuResult {
+    fn from(target: NoteLinkMenuTarget) -> Self {
+        Self {
+            display_title: target.display_title().to_owned(),
+            search_text: target.search_text(),
+            slug: target.slug,
+        }
+    }
+}
+
+pub fn rank_note_link_targets<'a>(
+    targets: &'a [LinkMenuResult],
+    source_slug: &str,
+    query: &str,
+) -> Vec<&'a LinkMenuResult> {
+    let query = query.trim().to_lowercase();
+    let matcher = SkimMatcherV2::default();
+    let mut matches: Vec<_> = targets.iter().filter(|target| target.slug != source_slug)
+        .filter_map(|target| {
+            let score = if query.is_empty() { 0 } else { matcher.fuzzy_match(&target.search_text, &query)? };
+            Some((score, target.display_title.to_lowercase(), target))
+        }).collect();
+    matches.sort_by(|(left_score, left_title, left), (right_score, right_title, right)| {
+        right_score.cmp(left_score).then_with(|| left_title.cmp(right_title))
+            .then_with(|| left.slug.cmp(&right.slug))
+    });
+    matches.into_iter().take(NOTE_LINK_CONTEXT_MENU_RESULT_LIMIT)
+        .map(|(_, _, target)| target).collect()
+}
+
 /// Return lightweight note link menu targets from the in-memory cache without hitting disk.
 pub fn note_link_menu_targets_snapshot() -> Vec<NoteLinkMenuTarget> {
     note_link_menu_targets_snapshot_with_version()
