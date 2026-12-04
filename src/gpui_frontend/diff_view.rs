@@ -12,6 +12,7 @@ use multi_launcher::{
         query::DiffOpenPayload,
         settings::DiffConfigV1,
         text_compare::DiffRowKind,
+        watch::FilePairWatch,
         worker::CancellationToken,
     },
     plugin::Plugin,
@@ -84,6 +85,7 @@ struct LoadedPaths {
     prepared: PreparedPaths,
     comparison: LoadedComparison,
     watch: Option<Result<Box<multi_launcher::diff::watch::FolderWatch>, String>>,
+    file_watch: Option<Result<FilePairWatch, String>>,
 }
 
 enum LoadedComparison {
@@ -114,7 +116,7 @@ fn load_prepared(
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
 ) -> Result<LoadedPaths, String> {
-    load_with_progress(prepared, settings, cancellation, false, |_| {})
+    load_with_progress(prepared, settings, cancellation, false, false, |_| {})
 }
 
 fn load_with_progress(
@@ -122,9 +124,16 @@ fn load_with_progress(
     settings: DiffConfigV1,
     cancellation: &CancellationToken,
     start_watch: bool,
+    start_file_watch: bool,
     report: impl FnMut(FolderScanProgress),
 ) -> Result<LoadedPaths, String> {
     let mut watch = None;
+    let file_watch = (start_file_watch
+        && matches!(
+            prepared.view(),
+            DomainView::TextCompare(_) | DomainView::BinaryCompare(_)
+        ))
+    .then(|| prepared.watch_files());
     let comparison = match prepared.view() {
         DomainView::TextCompare(_) => {
             let model = prepared.load_text(&settings, cancellation)?;
@@ -154,12 +163,18 @@ fn load_with_progress(
         prepared,
         comparison,
         watch,
+        file_watch,
     })
 }
 
 #[derive(Clone)]
 enum PathTarget {
     Draft([String; 2]),
+    FileRefresh {
+        id: u64,
+        revision: u64,
+        view: DomainView,
+    },
     FolderRow(FolderChildSource),
     FolderRescan(
         u64,
@@ -167,6 +182,11 @@ enum PathTarget {
         Option<multi_launcher::diff::folder_runtime::FolderRoots>,
         bool,
     ),
+}
+
+struct WatchedComparison {
+    watch: FilePairWatch,
+    refresh: folder::WatchRefresh,
 }
 
 type FolderProgressSlot = Arc<Mutex<Option<FolderScanProgress>>>;
@@ -557,7 +577,21 @@ mod tests {
         };
         assert_eq!(model.left.source(), "left only");
         assert_eq!(model.right.source(), "");
-        assert_ne!(workspace.adopt_folder_child(text.prepared).unwrap(), parent);
+        let child = workspace.adopt_folder_child(text.prepared).unwrap();
+        assert_ne!(child, parent);
+        std::fs::write(left.join("left.txt"), "updated child").unwrap();
+        std::fs::write(right.join("left.txt"), "a newly present side").unwrap();
+        let retained = workspace.current_view.view.clone();
+        let prepared = super::PreparedPaths::reopen_files(retained.clone(), &cancellation).unwrap();
+        assert_eq!(prepared.view(), &retained);
+        let refreshed = super::load_prepared(prepared, settings.clone(), &cancellation).unwrap();
+        let super::LoadedComparison::Text { model, .. } = refreshed.comparison else {
+            panic!("expected refreshed Text child");
+        };
+        assert_eq!(model.left.source(), "updated child");
+        assert_eq!(model.right.source(), "");
+        assert_eq!(workspace.current_view.id, child);
+        std::fs::remove_file(right.join("left.txt")).unwrap();
         assert!(workspace.back());
         assert_eq!(workspace.current_view.id, parent);
         let super::DomainView::FolderCompare(restored) = &workspace.current_view.view else {
@@ -653,6 +687,8 @@ pub(super) struct DiffView {
     comparisons: HashMap<u64, Comparison>,
     pub(super) binary: HashMap<u64, BinaryPresentation>,
     folders: HashMap<u64, folder::FolderPresentation>,
+    file_watches: HashMap<u64, WatchedComparison>,
+    watching_files: bool,
     folder_rules: Option<folder_rules::Editor>,
     watching_folders: bool,
     error: Option<String>,
@@ -675,6 +711,7 @@ impl DiffView {
                         .as_ref()
                         .is_some_and(|request| match &request.target {
                             PathTarget::Draft(expected) => *expected != view.path_draft(cx),
+                            PathTarget::FileRefresh { .. } => false,
                             PathTarget::FolderRow(_) | PathTarget::FolderRescan(..) => true,
                         })
                 {
@@ -700,6 +737,8 @@ impl DiffView {
             comparisons: HashMap::new(),
             binary: HashMap::new(),
             folders: HashMap::new(),
+            file_watches: HashMap::new(),
+            watching_files: false,
             folder_rules: None,
             watching_folders: false,
             error: None,
@@ -851,12 +890,17 @@ impl DiffView {
                 &target,
                 PathTarget::Draft(_) | PathTarget::FolderRescan(_, _, _, true)
             );
+            let start_file_watch =
+                matches!(&target, PathTarget::Draft(_) | PathTarget::FolderRow(_));
             let prepared = match target {
                 PathTarget::Draft(paths) => {
                     PreparedPaths::resolve(paths, &settings, &worker_cancellation)?
                 }
                 PathTarget::FolderRow(source) => {
                     PreparedPaths::resolve_folder_child(source, &worker_cancellation)?
+                }
+                PathTarget::FileRefresh { view, .. } => {
+                    PreparedPaths::reopen_files(view, &worker_cancellation)?
                 }
                 PathTarget::FolderRescan(_, state, roots, _) => {
                     let mut prepared = PreparedPaths::from_folder_rescan(*state);
@@ -871,6 +915,7 @@ impl DiffView {
                 settings,
                 &worker_cancellation,
                 start_watch,
+                start_file_watch,
                 |snapshot| {
                     if let Ok(mut latest) = worker_progress.lock() {
                         *latest = Some(snapshot);
@@ -909,12 +954,22 @@ impl DiffView {
                     cx.notify();
                     return;
                 }
+                if let PathTarget::FileRefresh {
+                    id,
+                    revision,
+                    view: source,
+                } = &expected
+                    && (view.workspace.current_view.id != *id
+                        || &view.workspace.current_view.view != source
+                        || !view.file_watches.get(id).is_some_and(|watch| {
+                            !watch.watch.failed() && watch.watch.revision() == *revision
+                        }))
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
-                    Ok(LoadedPaths {
-                        prepared,
-                        comparison,
-                        watch,
-                    }) => view.accept_paths(prepared, comparison, watch, expected, cx),
+                    Ok(loaded) => view.accept_paths(loaded, expected, cx),
                     Err(error) => view.error = Some(error),
                 }
                 cx.notify();
@@ -979,14 +1034,65 @@ impl DiffView {
         })
     }
 
-    fn accept_paths(
-        &mut self,
-        prepared: PreparedPaths,
-        comparison: LoadedComparison,
-        watch: Option<Result<Box<multi_launcher::diff::watch::FolderWatch>, String>>,
-        target: PathTarget,
-        cx: &mut Context<Self>,
-    ) {
+    fn observe_file_changes(&mut self, cx: &mut Context<Self>) {
+        if self.watching_files {
+            return;
+        }
+        self.watching_files = true;
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if !matches!(
+                    owner.update(cx, |view, cx| {
+                        view.poll_file_changes(cx);
+                        view.watching_files = !view.file_watches.is_empty();
+                        view.watching_files
+                    }),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_file_changes(&mut self, cx: &mut Context<Self>) {
+        let id = self.workspace.current_view.id;
+        let Some(watched) = self.file_watches.get_mut(&id) else {
+            return;
+        };
+        if watched.watch.failed() {
+            self.file_watches.remove(&id);
+            self.error =
+                Some("File watcher stopped. Compare the files again to resume watching.".into());
+            cx.notify();
+            return;
+        }
+        let revision = watched.watch.revision();
+        if watched.refresh.ready(std::time::Instant::now(), revision) && !self.running.get() {
+            watched.refresh.mark_attempted(revision);
+            self.start_paths(
+                PathTarget::FileRefresh {
+                    id,
+                    revision,
+                    view: self.workspace.current_view.view.clone(),
+                },
+                cx,
+            );
+        }
+    }
+
+    fn accept_paths(&mut self, loaded: LoadedPaths, target: PathTarget, cx: &mut Context<Self>) {
+        let LoadedPaths {
+            prepared,
+            comparison,
+            watch,
+            file_watch,
+        } = loaded;
         if let LoadedComparison::Text { model, .. } = &comparison
             && let Some(error) = &model.comparison_error
         {
@@ -995,6 +1101,23 @@ impl DiffView {
         }
         let roots = prepared.folder_roots().cloned();
         let (id, sources) = match target {
+            PathTarget::FileRefresh { id, .. } => {
+                match comparison {
+                    LoadedComparison::Text { model, lines } => {
+                        if let Some(current) = self.comparisons.get_mut(&id) {
+                            current.model = *model;
+                            current.lines = lines;
+                        }
+                    }
+                    LoadedComparison::Binary(loaded) => {
+                        if let Some(current) = self.binary.get_mut(&id) {
+                            current.replace(*loaded);
+                        }
+                    }
+                    LoadedComparison::Folder(_) => {}
+                }
+                return;
+            }
             PathTarget::FolderRescan(id, ..) => {
                 match self.workspace.adopt_folder_rescan(id, prepared) {
                     Ok(()) => {
@@ -1016,6 +1139,7 @@ impl DiffView {
                 self.comparisons.clear();
                 self.binary.clear();
                 self.folders.clear();
+                self.file_watches.clear();
                 (self.workspace.adopt_prepared_paths(prepared), sources)
             }
             PathTarget::FolderRow(source) => match self.workspace.adopt_folder_child(prepared) {
@@ -1026,6 +1150,22 @@ impl DiffView {
                 }
             },
         };
+        match file_watch {
+            Some(Ok(watch)) => {
+                self.file_watches.insert(
+                    id,
+                    WatchedComparison {
+                        watch,
+                        refresh: Default::default(),
+                    },
+                );
+                self.observe_file_changes(cx);
+            }
+            Some(Err(error)) => {
+                self.error = Some(format!("Unable to watch comparison files: {error}"))
+            }
+            None => {}
+        }
         match comparison {
             LoadedComparison::Text { model, lines } => {
                 self.comparisons
@@ -1058,6 +1198,7 @@ impl DiffView {
         self.comparisons.remove(&retired);
         self.binary.remove(&retired);
         self.folders.remove(&retired);
+        self.file_watches.remove(&retired);
         let texts = self
             .comparisons
             .get(&self.workspace.current_view.id)

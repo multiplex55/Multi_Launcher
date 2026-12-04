@@ -81,7 +81,7 @@ struct FolderPathFilter {
 }
 
 #[derive(Default)]
-struct WatchRefresh {
+pub(super) struct WatchRefresh {
     observed: u64,
     attempted: u64,
     changed_at: Option<std::time::Instant>,
@@ -182,7 +182,7 @@ mod tests {
 }
 
 impl WatchRefresh {
-    fn ready(&mut self, now: std::time::Instant, revision: u64) -> bool {
+    pub(super) fn ready(&mut self, now: std::time::Instant, revision: u64) -> bool {
         if revision != self.observed {
             self.observed = revision;
             self.changed_at = Some(now);
@@ -191,6 +191,10 @@ impl WatchRefresh {
             && self
                 .changed_at
                 .is_some_and(|changed| now.duration_since(changed) >= Duration::from_millis(120))
+    }
+
+    pub(super) fn mark_attempted(&mut self, revision: u64) {
+        self.attempted = revision;
     }
 }
 

@@ -69,6 +69,23 @@ impl BinaryPresentation {
         }
     }
 
+    pub(super) fn replace(&mut self, mut loaded: LoadedBinary) {
+        let selection = self.selected.and_then(|(_, offset)| {
+            loaded
+                .model
+                .differences
+                .ranges
+                .iter()
+                .enumerate()
+                .find_map(|(index, range)| (range.start == offset).then_some((index, offset)))
+        });
+        loaded.model.current_difference = selection.map(|(index, _)| index);
+        let mut next = Self::new(loaded, self.sources.clone());
+        next.selected = selection;
+        next.scroll = self.scroll.clone();
+        *self = next;
+    }
+
     fn row(&self, index: usize) -> Option<&BinaryRow> {
         // UniformList also asks for the first item to measure row size.
         if index == 0 {
@@ -98,6 +115,7 @@ impl BinaryPresentation {
             .min(MAX_BINARY_PAGE_ROWS);
         self.reading = true;
         let model = self.model.clone();
+        let expected = Arc::downgrade(&model);
         let token = self.token.clone();
         let job = cx.background_executor().spawn(async move {
             model
@@ -112,6 +130,9 @@ impl BinaryPresentation {
                 let Some(binary) = view.binary.get_mut(&id) else {
                     return;
                 };
+                if !std::sync::Weak::ptr_eq(&expected, &Arc::downgrade(&binary.model)) {
+                    return;
+                }
                 binary.reading = false;
                 match result {
                     Ok(page) => {
@@ -120,8 +141,6 @@ impl BinaryPresentation {
                     }
                     Err(error) => {
                         binary.error = Some(error);
-                        binary.page.clear();
-                        binary.first_row = None;
                     }
                 }
                 cx.notify();
@@ -141,6 +160,7 @@ impl BinaryPresentation {
         }
         self.navigating = true;
         let model = self.model.clone();
+        let expected = Arc::downgrade(&model);
         let job = cx.background_executor().spawn(async move {
             let mut model = model
                 .lock()
@@ -160,6 +180,9 @@ impl BinaryPresentation {
                 let Some(binary) = view.binary.get_mut(&id) else {
                     return;
                 };
+                if !std::sync::Weak::ptr_eq(&expected, &Arc::downgrade(&binary.model)) {
+                    return;
+                }
                 binary.navigating = false;
                 match result {
                     Ok(Some((index, offset, width))) => {

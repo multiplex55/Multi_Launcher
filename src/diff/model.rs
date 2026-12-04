@@ -884,6 +884,37 @@ impl PreparedPaths {
         &self.view
     }
 
+    pub fn watch_files(&self) -> Result<super::watch::FilePairWatch, String> {
+        let files = self.files.as_ref().ok_or("Expected a prepared file comparison.")?;
+        super::watch::FilePairWatch::start(files.iter().flatten().map(|source| source.path()))
+    }
+
+    /// Reopen only the ordered sides already admitted to this read-only view.
+    pub fn reopen_files(view: DiffView, token: &super::worker::CancellationToken) -> Result<Self, String> {
+        use super::source::CheckedSource;
+        let (paths, direct, text) = match &view {
+            DiffView::TextCompare(state) if state.origin == TextCompareOrigin::FileBacked =>
+                ([state.left.as_deref(), state.right.as_deref()], state.relative_path.is_some(), true),
+            DiffView::BinaryCompare(state) =>
+                ([state.left.as_deref(), state.right.as_deref()], state.relative_path.is_some(), false),
+            _ => return Err("Expected a file-backed comparison.".into()),
+        };
+        let normalized = paths.map(|path| path.map_or_else(PathBuf::new, Path::to_owned));
+        let visible = normalized.each_ref().map(|path| path.display().to_string());
+        let mut files = [None, None];
+        for (slot, path) in files.iter_mut().zip(paths) {
+            token.checkpoint().map_err(|_| "Comparison canceled.")?;
+            let Some(path) = path else { continue };
+            let open = if direct { CheckedSource::open_folder_entry } else { CheckedSource::open };
+            let mut source = open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            if text && checked_source_is_binary(&mut source)? {
+                return Err("A Text source is now binary. Open a new comparison to change modes.".into());
+            }
+            *slot = Some(source);
+        }
+        Ok(Self { visible, normalized, view, files: Some(files), child: None, roots: None })
+    }
+
     pub fn watch_folder(&mut self) -> Result<super::watch::FolderWatch, String> {
         let DiffView::FolderCompare(state) = &self.view else {
             return Err("Expected a Folder comparison.".into());

@@ -1673,3 +1673,11 @@ Locked launcher Nextest run `9542c8b8-7a32-4704-8bf5-a6f7901bdaa3` passed three 
 The locked `fast-dev` Windows executable built from this checkpoint on parent `d64f7f2c2` in 41.54s. Its SHA-256 was `ABE2D301DDF8433F32329A40D872941E0274BD93BA1BC9EA0CB0772C8DB54E52`. The disposable dark profile had both Paste Sequence shortcuts unset. Native replay confirmed that `MATCH` hides the unrelated path, an external matching file is deferred during filter editing, Last difference gives focus to the table, six Up presses reveal the expected virtualized row, and First difference reveals the new file with the filter retained. The app exited 0. [Filtered Folder capture](evidence/visual/diff-workbench/gpui/folder-filter-selection.jpg)
 
 Modifier-click behavior has focused selection coverage. Large-tree filter projection still runs on the UI thread. Matched egui replay and formal G08 acceptance remain open.
+
+## G08 Text and Binary file watch reconciliation
+
+Locked launcher Nextest run `80d2852b-6fdb-40ab-b086-933a2816bf3f` passed three focused checks in 1.023s (934 skipped, compile 1m 41s). Coverage included real file-pair notifications, checked Text loading, and refreshing an admitted one-sided Folder child while preserving its absent side and Back parent. The two existing Binary paging and source-replacement cases also passed in a separate focused invocation.
+
+Windows replay used the locked `fast-dev` executable from this checkpoint on parent `1f666d7a4`, SHA-256 `33478382D1F84A286CF598C8B1697EB2C345D06B3C15638C642683215DBAC3B5`, with a disposable dark profile and both Paste Sequence shortcuts unset. Text displayed revised content after atomic replacement without resubmission. Binary changed from one difference to zero after an edit. Renaming the Binary source away showed a missing-file error while keeping the accepted comparison. Restoring it with different bytes cleared the error and reported one difference at the rebuilt bytes. The app exited 0. [Text capture](evidence/visual/diff-workbench/gpui/text-watch-refresh.jpg) · [Binary capture](evidence/visual/diff-workbench/gpui/binary-watch-refresh.jpg)
+
+Editable Text conflict decisions, native Folder-child watcher replay and formal G08 acceptance remain open.

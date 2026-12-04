@@ -3608,3 +3608,7 @@ Folder watchers register before scanning and retain invalidations while a Text o
 ## G08 P2.05 Folder path filter and selection
 
 GPUI uses the shared projected-row selection and difference navigation rules. Path filtering, multiselect, keyboard selection and the four difference navigation buttons are available in the attached Folder view. Windows verified filter editing, deferred refresh, both endpoints and arrow navigation through virtualized rows. [Tests and replay](VALIDATION_LOG.md#g08-folder-path-filter-and-selection) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 retained Text and Binary file refresh
+
+The checked background loader reopens only the ordered sides of the retained view. A newer notification or retired view discards pending publication. Binary page and navigation results retire with their old model. Windows verified Text replacement, Binary edit and failed refresh recovery. [Evidence](VALIDATION_LOG.md#g08-text-and-binary-file-watch-reconciliation) · [Continuation](PROGRESS.md#resume-at-diff-file-watch-reconciliation)
