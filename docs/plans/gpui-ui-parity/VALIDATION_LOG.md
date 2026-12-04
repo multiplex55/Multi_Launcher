@@ -1937,3 +1937,7 @@ The locked fast-dev launcher test run `d26a13a1-e0d0-4c46-990e-fa6a1bfd6262` pas
 ### Export / Print layout controls
 
 The locked fast-dev Nextest run `00096c5c-01f9-45d0-b2f4-5dd72fc184d0` passed both targeted print tests. The new test verifies custom landscape dimensions, margins, body text size, title and header, and rejection of impossible margins. The side panel provides paper choices, orientation, margin presets, custom margins, body/code sizes and title/header/footer. Fit and explicit zoom reuse the current scene, and warnings can be expanded. Native control interaction and raster sharpness at high zoom remain unverified. PDF and printer output and presentation parity remain open.
+
+### Export / Print Save PDF
+
+The locked fast-dev Nextest run `8301fa13-1976-4ec1-a308-d1add6e7ef97` passed all three focused print tests. The PDF test publishes a new file from a draft scene and verifies that a destination changed after review is preserved. The GPUI preview uses an owned native destination chooser and asks for explicit confirmation before replacing an existing PDF. Windows chooser, confirmation and cancellation replay remain pending.

@@ -3,6 +3,8 @@
 use super::*;
 #[path = "note_editor_print_controls.rs"]
 mod controls;
+#[path = "note_editor_print_pdf.rs"]
+mod pdf_output;
 use controls::LayoutControls;
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::{RenderImage, img};
@@ -40,6 +42,7 @@ pub(super) struct PrintPreview {
     zoom_percent: f32,
     _zoom_subscription: Subscription,
     warnings_expanded: bool,
+    pdf: pdf_output::Output,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -47,6 +50,7 @@ pub(super) struct PrintPreview {
 impl Drop for PrintPreview {
     fn drop(&mut self) {
         self.request.fetch_add(1, Ordering::AcqRel);
+        self.pdf.invalidate();
     }
 }
 
@@ -90,6 +94,7 @@ impl PrintPreview {
             zoom_percent: 100.,
             _zoom_subscription: zoom_subscription,
             warnings_expanded: false,
+            pdf: pdf_output::Output::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
         };
@@ -106,6 +111,7 @@ impl PrintPreview {
     }
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
+        self.pdf.invalidate();
         self.page = None;
         self.settings = match self.layout.settings(cx) {
             Ok(settings) => Some(settings),
@@ -205,6 +211,7 @@ impl PrintPreview {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pdf.invalidate();
         self.request.fetch_add(1, Ordering::AcqRel);
         let _ = self
             .owner
@@ -215,6 +222,7 @@ impl PrintPreview {
 
 impl Render for PrintPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.pdf.retire_stale_review();
         let viewport = window.viewport_size();
         let settings_width = ((f32::from(viewport.width) - 16.0) / 2.0).clamp(210.0, 310.0);
         let previous = self.page.as_ref().is_some_and(|page| page.page > 0);
@@ -346,6 +354,7 @@ impl Render for PrintPreview {
                     .label("Close")
                     .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
+            .child(self.render_pdf_controls(cx))
             .child(
                 div()
                     .flex()
@@ -430,7 +439,7 @@ impl NoteEditor {
             .as_ref()
             .is_some_and(|host| host.window.window_id() == window.window_handle().window_id())
         {
-            self.print_preview = None;
+            self.take_print_preview(cx);
             cx.notify();
         }
     }
@@ -445,6 +454,7 @@ impl NoteEditor {
         let host = self.print_preview.take()?;
         host.view.update(cx, |preview, _| {
             preview.request.fetch_add(1, Ordering::AcqRel);
+            preview.pdf.invalidate();
         });
         Some(host.window)
     }
