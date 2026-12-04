@@ -66,6 +66,7 @@ pub mod folder_compare;
 pub mod folder_export;
 pub mod folder_runtime;
 pub mod folder_scan;
+pub mod folder_selection;
 pub mod model;
 pub mod persistence;
 pub mod query;

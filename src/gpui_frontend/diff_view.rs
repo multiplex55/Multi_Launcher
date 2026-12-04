@@ -1005,8 +1005,10 @@ impl DiffView {
                     .insert(id, BinaryPresentation::new(*loaded, sources));
             }
             LoadedComparison::Folder(rows) => {
-                self.folders
-                    .insert(id, folder::FolderPresentation::new(rows, roots, watch));
+                self.folders.insert(
+                    id,
+                    folder::FolderPresentation::new(rows, roots, watch, cx.focus_handle()),
+                );
                 self.observe_folder_changes(cx);
             }
         }

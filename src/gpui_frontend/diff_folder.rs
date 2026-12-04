@@ -5,6 +5,7 @@ use gpui_kit::base::Selectable;
 use multi_launcher::diff::{
     folder_compare::{FolderStatus, project_folder_rows},
     folder_runtime::FolderRoots,
+    folder_selection::{DifferenceNavigation, SelectionGesture, apply_selection, difference_index},
     model::{FolderCompareState, FolderDisplayFilter},
     settings::FolderSortColumn,
     watch::FolderWatch,
@@ -17,6 +18,12 @@ pub(super) struct Row {
     branch: bool,
     status: FolderStatus,
     sizes: [Option<u64>; 2],
+}
+
+impl AsRef<std::path::Path> for Row {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 
 pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
@@ -56,6 +63,7 @@ pub(super) fn project(state: &FolderCompareState) -> Vec<Row> {
 pub(super) struct FolderPresentation {
     rows: Vec<Row>,
     scroll: gpui_kit::UniformListScrollHandle,
+    table_focus: FocusHandle,
     pub(super) roots: Option<FolderRoots>,
     watch: Option<Box<FolderWatch>>,
     pub(super) watch_error: Option<String>,
@@ -63,6 +71,13 @@ pub(super) struct FolderPresentation {
     next_root_check: std::time::Instant,
     watch_generation: u64,
     root_check_pending: bool,
+    path_filter: Option<FolderPathFilter>,
+}
+
+struct FolderPathFilter {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    focused: bool,
 }
 
 #[derive(Default)]
@@ -74,7 +89,15 @@ struct WatchRefresh {
 
 #[cfg(test)]
 mod tests {
-    use super::WatchRefresh;
+    use super::{WatchRefresh, project};
+    use multi_launcher::diff::{
+        folder_compare::{EntrySide, PathKeyPolicy},
+        folder_selection::{
+            DifferenceNavigation, SelectionGesture, apply_selection, difference_index,
+        },
+        model::FolderCompareState,
+    };
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -89,6 +112,72 @@ mod tests {
         assert!(!state.ready(now + Duration::from_millis(400), 2));
         assert!(!state.ready(now + Duration::from_millis(410), 3));
         assert!(state.ready(now + Duration::from_millis(540), 3));
+    }
+
+    #[test]
+    fn folder_filtered_projection_drives_selection_and_difference_endpoints() {
+        let mut state = FolderCompareState {
+            path_filter: "MATCH".into(),
+            ..Default::default()
+        };
+        for path in ["a-match.txt", "b-other.txt", "c-match.txt", "d-match.txt"] {
+            state
+                .model
+                .upsert(
+                    Path::new(path),
+                    EntrySide {
+                        path: path.into(),
+                        metadata: None,
+                        error: None,
+                    },
+                    true,
+                    PathKeyPolicy::Platform,
+                    Duration::from_secs(2),
+                )
+                .unwrap();
+        }
+        let rows = project(&state);
+        assert_eq!(rows.len(), 3);
+        apply_selection(
+            &mut state,
+            &rows,
+            Some(Path::new("a-match.txt")),
+            SelectionGesture::Click,
+        );
+        apply_selection(
+            &mut state,
+            &rows,
+            Some(Path::new("d-match.txt")),
+            SelectionGesture::Range,
+        );
+        assert_eq!(state.selected_paths.len(), 3);
+        assert!(!state.selected_paths.contains(Path::new("b-other.txt")));
+        apply_selection(
+            &mut state,
+            &rows,
+            Some(Path::new("c-match.txt")),
+            SelectionGesture::Toggle,
+        );
+        assert_eq!(state.selected_paths.len(), 2);
+        apply_selection(&mut state, &rows, None, SelectionGesture::MoveUp);
+        assert_eq!(
+            state.primary_selection.as_deref(),
+            Some(Path::new("c-match.txt"))
+        );
+        apply_selection(&mut state, &rows, None, SelectionGesture::SelectAll);
+        assert_eq!(state.selected_paths.len(), 3);
+        assert_eq!(
+            difference_index(rows.len(), None, DifferenceNavigation::First),
+            Some(0)
+        );
+        assert_eq!(
+            difference_index(rows.len(), None, DifferenceNavigation::Last),
+            Some(2)
+        );
+        assert_eq!(
+            difference_index(rows.len(), Some(2), DifferenceNavigation::Next),
+            Some(0)
+        );
     }
 }
 
@@ -110,10 +199,12 @@ impl FolderPresentation {
         rows: Vec<Row>,
         roots: Option<FolderRoots>,
         watch: Option<Result<Box<FolderWatch>, String>>,
+        table_focus: FocusHandle,
     ) -> Self {
         let mut presentation = Self {
             rows,
             scroll: gpui_kit::UniformListScrollHandle::default(),
+            table_focus,
             roots,
             watch: None,
             watch_error: None,
@@ -121,6 +212,7 @@ impl FolderPresentation {
             next_root_check: std::time::Instant::now() + Duration::from_secs(2),
             watch_generation: 0,
             root_check_pending: false,
+            path_filter: None,
         };
         if let Some(watch) = watch {
             presentation.set_watch(watch);
@@ -168,6 +260,65 @@ impl FolderPresentation {
 }
 
 impl DiffView {
+    fn open_folder_path_filter(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.current_view.id != id
+            || !matches!(
+                self.workspace.current_view.view,
+                DomainView::FolderCompare(_)
+            )
+            || self.folder_rescan_pending()
+        {
+            return;
+        }
+        let Some(presentation) = self.folders.get_mut(&id) else {
+            return;
+        };
+        let DomainView::FolderCompare(state) = &self.workspace.current_view.view else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx));
+        input.update(cx, |input, cx| {
+            input.set_value(state.path_filter.clone(), window, cx)
+        });
+        let subscription = cx.subscribe(&input, move |view, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Focus | InputEvent::Blur)
+                && let Some(filter) = view
+                    .folders
+                    .get_mut(&id)
+                    .and_then(|p| p.path_filter.as_mut())
+            {
+                filter.focused = matches!(event, InputEvent::Focus);
+                return;
+            }
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let text = input.read(cx).value().to_string();
+            view.update_folder(id, |state, presentation| {
+                if state.path_filter != text {
+                    state.path_filter = text;
+                    presentation.rows = project(state);
+                    presentation.reveal_anchor(state);
+                }
+            });
+            cx.notify();
+        });
+        input.focus_handle(cx).focus(window, cx);
+        presentation.path_filter = Some(FolderPathFilter {
+            input,
+            _subscription: subscription,
+            focused: true,
+        });
+        cx.notify();
+    }
+
+    fn folder_rescan_pending(&self) -> bool {
+        matches!(
+            self.path_request.as_ref().map(|request| &request.target),
+            Some(PathTarget::FolderRescan(..))
+        )
+    }
+
     pub(super) fn observe_folder_changes(&mut self, cx: &mut Context<Self>) {
         if self.watching_folders {
             return;
@@ -257,7 +408,13 @@ impl DiffView {
                 cx.notify();
                 continue;
             }
-            if presentation.refresh.ready(now, watch.revision()) && id == owner {
+            if presentation.refresh.ready(now, watch.revision())
+                && id == owner
+                && !presentation
+                    .path_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.focused)
+            {
                 refresh = true;
             }
         }
@@ -265,29 +422,58 @@ impl DiffView {
             self.rescan_folder(id, cx);
         }
     }
+    fn folder_selection_key(
+        &mut self,
+        id: u64,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.folder_rescan_pending()
+            || self
+                .folders
+                .get(&id)
+                .and_then(|p| p.path_filter.as_ref())
+                .is_some_and(|filter| filter.input.focus_handle(cx).is_focused(window))
+        {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let gesture = match event.keystroke.key.as_str() {
+            "up" if modifiers == Modifiers::default() => SelectionGesture::MoveUp,
+            "down" if modifiers == Modifiers::default() => SelectionGesture::MoveDown,
+            "a" if (modifiers.control || modifiers.platform)
+                && !modifiers.alt
+                && !modifiers.shift =>
+            {
+                SelectionGesture::SelectAll
+            }
+            _ => return,
+        };
+        self.update_folder(id, |state, presentation| {
+            apply_selection(state, &presentation.rows, None, gesture);
+            presentation.reveal_anchor(state);
+        });
+        if let Some(presentation) = self.folders.get(&id) {
+            presentation.table_focus.focus(window, cx);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn update_folder(
         &mut self,
         id: u64,
         update: impl FnOnce(&mut FolderCompareState, &mut FolderPresentation),
     ) {
         if self.workspace.current_view.id == id
-            && !matches!(
-                self.path_request.as_ref().map(|request| &request.target),
-                Some(PathTarget::FolderRescan(..))
-            )
+            && !self.folder_rescan_pending()
             && let DomainView::FolderCompare(state) = &mut self.workspace.current_view.view
             && let Some(presentation) = self.folders.get_mut(&id)
         {
             update(state, presentation);
         }
     }
-}
-
-fn select(state: &mut FolderCompareState, path: PathBuf) {
-    state.selected_paths.clear();
-    state.selected_paths.insert(path.clone());
-    state.scroll_anchor = Some(path.clone());
-    state.primary_selection = Some(path);
 }
 
 fn status_label(status: FolderStatus) -> &'static str {
@@ -336,7 +522,7 @@ pub(super) fn render(
                         .to_string_lossy()
                         .into_owned();
                     let expanded = state.expanded_nodes.contains(&path);
-                    let selected = state.primary_selection.as_ref() == Some(&path);
+                    let selected = state.selected_paths.contains(&path);
                     let select_owner = owner.downgrade();
                     let expand_owner = owner.downgrade();
                     let selected_path = path.clone();
@@ -379,11 +565,30 @@ pub(super) fn render(
                                             .small()
                                             .tab_stop(true)
                                             .selected(selected)
-                                            .on_click(move |_, _, app| {
+                                            .on_click(move |event, window, app| {
+                                                let modifiers = event.modifiers();
+                                                let gesture = if modifiers.shift {
+                                                    SelectionGesture::Range
+                                                } else if modifiers.control || modifiers.platform {
+                                                    SelectionGesture::Toggle
+                                                } else {
+                                                    SelectionGesture::Click
+                                                };
                                                 let _ = select_owner.update(app, |view, cx| {
-                                                    view.update_folder(id, |state, _| {
-                                                        select(state, selected_path.clone())
-                                                    });
+                                                    view.update_folder(
+                                                        id,
+                                                        |state, presentation| {
+                                                            apply_selection(
+                                                                state,
+                                                                &presentation.rows,
+                                                                Some(&selected_path),
+                                                                gesture,
+                                                            );
+                                                            presentation
+                                                                .table_focus
+                                                                .focus(window, cx);
+                                                        },
+                                                    );
                                                     cx.notify();
                                                 });
                                             }),
@@ -430,11 +635,21 @@ pub(super) fn render(
                 .id("diff-folder-right")
                 .truncate(),
         )
+        .capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+            view.folder_selection_key(id, event, window, cx);
+        }))
         .child(render_controls(view, presentation, state, id, cx))
         .when(presentation.rows.is_empty(), |panel| {
             panel.child(Label::new("No matching entries."))
         })
-        .child(rows)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.0))
+                .track_focus(&presentation.table_focus)
+                .child(rows),
+        )
         .into_any_element()
 }
 
@@ -447,6 +662,7 @@ fn render_controls(
     cx: &Context<DiffView>,
 ) -> AnyElement {
     let filters = render_filters(state, id, cx);
+    let path_filter = render_path_filter(view, presentation, state, id, cx);
     let actions = render_actions(view, presentation, state, id, cx);
     let sort = render_sort(state, id, cx);
     div()
@@ -454,8 +670,48 @@ fn render_controls(
         .flex_col()
         .gap_1()
         .child(filters)
+        .child(path_filter)
         .child(actions)
         .child(sort)
+        .into_any_element()
+}
+
+#[inline(never)]
+fn render_path_filter(
+    view: &DiffView,
+    presentation: &FolderPresentation,
+    state: &FolderCompareState,
+    id: u64,
+    cx: &Context<DiffView>,
+) -> AnyElement {
+    if let Some(filter) = &presentation.path_filter {
+        if view.folder_rescan_pending() {
+            return Label::new(format!("Filter paths: {}", state.path_filter))
+                .id("diff-folder-current-path-filter")
+                .into_any_element();
+        }
+        return div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .child(Label::new("Filter paths").id("diff-folder-path-filter-label"))
+            .child(
+                div().flex_1().child(
+                    Input::new(&filter.input)
+                        .aria_label("Filter paths")
+                        .tab_index(0),
+                ),
+            )
+            .into_any_element();
+    }
+    Button::new("diff-folder-open-path-filter")
+        .label("Filter paths")
+        .small()
+        .tab_stop(true)
+        .disabled(view.folder_rescan_pending())
+        .on_click(
+            cx.listener(move |view, _, window, cx| view.open_folder_path_filter(id, window, cx)),
+        )
         .into_any_element()
 }
 
@@ -567,56 +823,11 @@ fn render_actions(
                 view.open_folder_row(path, cx);
             }
         }));
-    let navigation = [("Previous difference", false), ("Next difference", true)]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (label, forward))| {
-            Button::new(("diff-folder-nav", index))
-                .label(label)
-                .small()
-                .tab_stop(true)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.update_folder(id, |state, presentation| {
-                        let rows = &presentation.rows;
-                        let selected = rows
-                            .iter()
-                            .position(|row| Some(&row.path) == state.primary_selection.as_ref());
-                        let mut differences = rows
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, row)| row.status.is_different());
-                        let target = if forward {
-                            differences
-                                .find(|(index, _)| selected.is_none_or(|old| *index > old))
-                                .or_else(|| {
-                                    rows.iter()
-                                        .enumerate()
-                                        .find(|(_, row)| row.status.is_different())
-                                })
-                        } else {
-                            differences
-                                .rfind(|(index, _)| selected.is_none_or(|old| *index < old))
-                                .or_else(|| {
-                                    rows.iter()
-                                        .enumerate()
-                                        .rfind(|(_, row)| row.status.is_different())
-                                })
-                        };
-                        if let Some((index, row)) = target {
-                            select(state, row.path.clone());
-                            presentation
-                                .scroll
-                                .scroll_to_item(index, ScrollStrategy::Nearest);
-                        }
-                    });
-                    cx.notify();
-                }))
-        });
     div()
         .flex()
         .flex_wrap()
         .gap_1()
-        .children(navigation)
+        .child(render_difference_navigation(id, cx))
         .child(open_file)
         .child(
             Button::new("diff-folder-rules")
@@ -635,6 +846,61 @@ fn render_actions(
                 .tab_stop(true)
                 .disabled(view.running.get())
                 .on_click(cx.listener(move |view, _, _, cx| view.rescan_folder(id, cx))),
+        )
+        .into_any_element()
+}
+
+#[inline(never)]
+fn render_difference_navigation(id: u64, cx: &Context<DiffView>) -> AnyElement {
+    let directions = [
+        ("First difference", DifferenceNavigation::First),
+        ("Previous difference", DifferenceNavigation::Previous),
+        ("Next difference", DifferenceNavigation::Next),
+        ("Last difference", DifferenceNavigation::Last),
+    ];
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(
+            directions
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, direction))| {
+                    Button::new(("diff-folder-nav", index))
+                        .label(label)
+                        .small()
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.update_folder(id, |state, presentation| {
+                                let rows = &presentation.rows;
+                                let differences: Vec<_> = rows
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, row)| row.status.is_different())
+                                    .collect();
+                                let at = differences.iter().position(|(_, row)| {
+                                    state.primary_selection.as_ref() == Some(&row.path)
+                                });
+                                if let Some(target) =
+                                    difference_index(differences.len(), at, direction)
+                                {
+                                    let (index, row) = differences[target];
+                                    apply_selection(
+                                        state,
+                                        rows,
+                                        Some(&row.path),
+                                        SelectionGesture::Click,
+                                    );
+                                    presentation
+                                        .scroll
+                                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                                    presentation.table_focus.focus(window, cx);
+                                }
+                            });
+                            cx.notify();
+                        }))
+                }),
         )
         .into_any_element()
 }

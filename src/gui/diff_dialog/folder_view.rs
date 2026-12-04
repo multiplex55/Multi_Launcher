@@ -4,6 +4,8 @@ use crate::diff::folder_compare::{
     project_folder_rows,
 };
 use crate::diff::model::{FolderCompareState, FolderDisplayFilter, FolderSortState};
+pub(crate) use crate::diff::folder_selection::{SelectionGesture, apply_selection};
+use crate::diff::folder_selection::{DifferenceNavigation, difference_index};
 use crate::diff::settings::FolderSortColumn;
 use crate::gui::theme::widgets::{StatusTone, semantic_status};
 use eframe::egui;
@@ -31,111 +33,6 @@ pub(super) enum MutationKind {
     CopyLeft,
     DeleteLeft,
     DeleteRight,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelectionGesture {
-    Click,
-    Toggle,
-    Range,
-    SelectAll,
-    MoveUp,
-    MoveDown,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DifferenceNavigation {
-    First,
-    Previous,
-    Next,
-    Last,
-}
-
-pub(crate) fn apply_selection(
-    state: &mut FolderCompareState,
-    rows: &[PathBuf],
-    target: Option<&Path>,
-    gesture: SelectionGesture,
-) {
-    if rows.is_empty() {
-        if gesture == SelectionGesture::SelectAll {
-            state.selected_paths.clear();
-            state.primary_selection = None;
-        }
-        return;
-    }
-    let target_index = target.and_then(|p| rows.iter().position(|r| r == p));
-    match gesture {
-        SelectionGesture::Click => {
-            if let Some(i) = target_index {
-                state.selected_paths.clear();
-                state.selected_paths.insert(rows[i].clone());
-                state.primary_selection = Some(rows[i].clone());
-            }
-        }
-        SelectionGesture::Toggle => {
-            if let Some(i) = target_index {
-                let path = rows[i].clone();
-                let removed = state.selected_paths.remove(&path);
-                if !removed {
-                    state.selected_paths.insert(path.clone());
-                }
-                // Ctrl-click changes membership without moving the range anchor.
-                // Only replace the primary selection when it no longer belongs to
-                // the selection (or when this is the first selected row).
-                if state
-                    .primary_selection
-                    .as_ref()
-                    .is_none_or(|primary| !state.selected_paths.contains(primary))
-                {
-                    state.primary_selection = if removed {
-                        state.selected_paths.iter().next().cloned()
-                    } else {
-                        Some(path)
-                    };
-                }
-            }
-        }
-        SelectionGesture::Range => {
-            if let Some(end) = target_index {
-                let start = state
-                    .primary_selection
-                    .as_ref()
-                    .and_then(|p| rows.iter().position(|r| r == p))
-                    .unwrap_or(end);
-                state.selected_paths.clear();
-                for path in &rows[start.min(end)..=start.max(end)] {
-                    state.selected_paths.insert(path.clone());
-                }
-                state.primary_selection = Some(rows[end].clone());
-            }
-        }
-        SelectionGesture::SelectAll => {
-            state.selected_paths = rows.iter().cloned().collect();
-            if state
-                .primary_selection
-                .as_ref()
-                .is_none_or(|p| !state.selected_paths.contains(p))
-            {
-                state.primary_selection = rows.first().cloned();
-            }
-        }
-        SelectionGesture::MoveUp | SelectionGesture::MoveDown => {
-            let current = state
-                .primary_selection
-                .as_ref()
-                .and_then(|p| rows.iter().position(|r| r == p));
-            let i = match (gesture, current) {
-                (SelectionGesture::MoveUp, Some(i)) => i.saturating_sub(1),
-                (SelectionGesture::MoveDown, Some(i)) => (i + 1).min(rows.len() - 1),
-                (SelectionGesture::MoveUp, None) => rows.len() - 1,
-                _ => 0,
-            };
-            state.selected_paths.clear();
-            state.selected_paths.insert(rows[i].clone());
-            state.primary_selection = Some(rows[i].clone());
-        }
-    }
-    state.scroll_anchor = state.primary_selection.clone();
 }
 
 pub(crate) fn adjacent_difference(
@@ -174,14 +71,7 @@ pub(crate) fn navigate_difference(
         return None;
     }
     let at = current.and_then(|p| differences.iter().position(|r| r.as_path() == p));
-    let index = match nav {
-        DifferenceNavigation::First => 0,
-        DifferenceNavigation::Last => differences.len() - 1,
-        DifferenceNavigation::Next => at.map_or(0, |i| (i + 1) % differences.len()),
-        DifferenceNavigation::Previous => at.map_or(differences.len() - 1, |i| {
-            if i == 0 { differences.len() - 1 } else { i - 1 }
-        }),
-    };
+    let index = difference_index(differences.len(), at, nav)?;
     Some(differences[index].clone())
 }
 

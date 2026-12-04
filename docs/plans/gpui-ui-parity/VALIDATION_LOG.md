@@ -1665,3 +1665,11 @@ The first replay verified retained-result refusal on explicit Rescan after root 
 Final focused Nextest run `4fa408f2-c05f-4eef-a368-6c91e88f4b89` passed four cases without leak reports (931 skipped, compile 20.21s, execution 0.878s). Text and Binary watcher reconciliation, wider native lifecycle coverage, and formal G08 acceptance remain open.
 
 The final native smoke candidate used source based on `24ace51d8`, watcher blob `34281ed695512077e92b880fcf395c6d18c1e979`, and Folder view blob `be3e43869ee7eee764704964e33090f491e2b74f`. The locked `fast-dev` build took 38.38s. Executable SHA-256 `4A58F0AF73C018819AD93D4A5BD7AF5CFCD5F6E4164B34A458A2DCA3E42E3A95`. Replacing the active root produced one warning automatically, kept the previously accepted rows and excluded the replacement file. The candidate exited 0. [Root replacement refusal](evidence/visual/diff-workbench/gpui/folder-watch-root-refusal.jpg)
+
+## G08 Folder path filter and selection
+
+Locked launcher Nextest run `9542c8b8-7a32-4704-8bf5-a6f7901bdaa3` passed three focused cases in 0.707s (933 skipped, compile 20.57s). It covered case-insensitive projection, range and toggle selection, arrow selection, Select All, difference endpoints and wrapping, retained child admission and checked rescan rules.
+
+The locked `fast-dev` Windows executable built from this checkpoint on parent `d64f7f2c2` in 41.54s. Its SHA-256 was `ABE2D301DDF8433F32329A40D872941E0274BD93BA1BC9EA0CB0772C8DB54E52`. The disposable dark profile had both Paste Sequence shortcuts unset. Native replay confirmed that `MATCH` hides the unrelated path, an external matching file is deferred during filter editing, Last difference gives focus to the table, six Up presses reveal the expected virtualized row, and First difference reveals the new file with the filter retained. The app exited 0. [Filtered Folder capture](evidence/visual/diff-workbench/gpui/folder-filter-selection.jpg)
+
+Modifier-click behavior has focused selection coverage. Large-tree filter projection still runs on the UI thread. Matched egui replay and formal G08 acceptance remain open.

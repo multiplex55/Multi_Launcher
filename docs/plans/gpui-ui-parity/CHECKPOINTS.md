@@ -3604,3 +3604,7 @@ The shared runtime streams directory entries and reports scan and content progre
 ## G08 P2.05 retained Folder watchers
 
 Folder watchers register before scanning and retain invalidations while a Text or Binary child is open. Checked rescans use the originally admitted root identities. Review and replay led to parent registrations, explicit watcher re-arm, background root checks, and distinct warning accessibility IDs. Windows verified refresh after Back, repeated external edits, and automatic refusal to replace the accepted result when a root changed. [Tests and replay](VALIDATION_LOG.md#g08-gpui-folder-watcher-reconciliation) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
+
+## G08 P2.05 Folder path filter and selection
+
+GPUI uses the shared projected-row selection and difference navigation rules. Path filtering, multiselect, keyboard selection and the four difference navigation buttons are available in the attached Folder view. Windows verified filter editing, deferred refresh, both endpoints and arrow navigation through virtualized rows. [Tests and replay](VALIDATION_LOG.md#g08-folder-path-filter-and-selection) · [Continuation](PROGRESS.md#resume-at-diff-folder-view)
