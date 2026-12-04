@@ -25,6 +25,20 @@ impl Origin {
     }
 }
 
+enum TemplateAction {
+    Refresh,
+    Save { name: String, content: String },
+    Open(String),
+    Delete(String),
+}
+
+enum TemplateResult {
+    List(Vec<String>),
+    Saved { names: Vec<String>, name: String },
+    Opened,
+    Deleted { names: Vec<String>, name: String },
+}
+
 struct Templates {
     name: Entity<InputState>,
     content: Entity<TextareaState>,
@@ -55,7 +69,7 @@ pub(super) fn open<T: 'static>(
         error: None,
         origin,
     });
-    view.update(cx, |view, cx| view.refresh(cx));
+    view.update(cx, |view, cx| view.refresh(window, cx));
     focus.focus(window, cx);
     window.open_dialog(cx, move |dialog, _, cx| {
         let pending = view.read(cx).pending;
@@ -100,8 +114,8 @@ impl Templates {
         self.set_draft(name, content, window, cx);
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.run(None, cx);
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(TemplateAction::Refresh, window, cx);
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -111,7 +125,14 @@ impl Templates {
         let name = self.name.read(cx).value().to_string();
         let content = self.content.read(cx).value().to_string();
         match note::validate_template_name(&name) {
-            Ok(name) => self.run(Some((name.to_owned(), content)), cx),
+            Ok(name) => self.run(
+                TemplateAction::Save {
+                    name: name.to_owned(),
+                    content,
+                },
+                window,
+                cx,
+            ),
             Err(error) => {
                 self.error = Some(error.to_string());
                 cx.notify();
@@ -119,7 +140,53 @@ impl Templates {
         }
     }
 
-    fn run(&mut self, save: Option<(String, String)>, cx: &mut Context<Self>) {
+    fn review_delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending
+            || !self.names.contains(&name)
+            || !window.is_window_active()
+            || !window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let target = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let target = target.clone();
+            let reviewed = name.clone();
+            dialog
+                .title("Delete Template?")
+                .overlay_closable(false)
+                .child(Label::new(format!("Delete template '{name}'?")))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("note-template-delete-confirm")
+                                .label("Delete")
+                                .danger()
+                                .on_click(move |_, window, app| {
+                                    let _ = target.update(app, |view, cx| {
+                                        if view.names.contains(&reviewed) {
+                                            view.run(
+                                                TemplateAction::Delete(reviewed.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                    window.close_dialog(app);
+                                }),
+                        )
+                        .child(
+                            Button::new("note-template-delete-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, app| window.close_dialog(app)),
+                        ),
+                )
+        });
+    }
+
+    fn run(&mut self, action: TemplateAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
@@ -128,8 +195,12 @@ impl Templates {
             .visibility
             .request_revision
             .load(Ordering::Acquire);
-        let permit = if save.is_some() {
-            if !self.origin.current(revision) {
+        let needs_authority = !matches!(action, TemplateAction::Refresh);
+        let permit = if needs_authority {
+            if !window.is_window_active()
+                || !window.has_active_dialog(cx)
+                || !self.origin.current(revision)
+            {
                 return;
             }
             let Some(permit) = self.origin.admission.admit() else {
@@ -142,35 +213,62 @@ impl Templates {
         self.pending = true;
         self.error = None;
         let origin = self.origin.clone();
+        let host = window.window_handle();
         let task = cx.background_executor().spawn(async move {
             let _permit = permit;
-            let saved = if let Some((name, content)) = save {
-                anyhow::ensure!(
-                    origin.current(revision),
-                    "The template editor is no longer active."
-                );
-                note::save_template(&name, &content)?;
-                Some(name)
-            } else {
-                note::reload_templates()?;
-                None
+            anyhow::ensure!(
+                !needs_authority || origin.current(revision),
+                "The template editor is no longer active."
+            );
+            let result = match action {
+                TemplateAction::Refresh => {
+                    note::reload_templates()?;
+                    TemplateResult::List(note::list_templates()?)
+                }
+                TemplateAction::Save { name, content } => {
+                    note::save_template(&name, &content)?;
+                    TemplateResult::Saved {
+                        names: note::list_templates()?,
+                        name,
+                    }
+                }
+                TemplateAction::Open(name) => {
+                    let path = note::template_path(&name)?;
+                    open::that(path)?;
+                    TemplateResult::Opened
+                }
+                TemplateAction::Delete(name) => {
+                    note::delete_template(&name)?;
+                    TemplateResult::Deleted {
+                        names: note::list_templates()?,
+                        name,
+                    }
+                }
             };
-            anyhow::Ok((note::list_templates()?, saved))
+            anyhow::Ok(result)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update(cx, |view, cx| {
-                view.pending = false;
-                match result {
-                    Ok((names, saved)) => {
-                        view.names = names;
-                        if saved.is_some() {
-                            view.selected = saved;
+            let _ = host.update(cx, |_, window, app| {
+                let _ = weak.update(app, |view, cx| {
+                    view.pending = false;
+                    match result {
+                        Ok(TemplateResult::List(names)) => view.names = names,
+                        Ok(TemplateResult::Saved { names, name }) => {
+                            view.names = names;
+                            view.selected = Some(name);
                         }
+                        Ok(TemplateResult::Opened) => {}
+                        Ok(TemplateResult::Deleted { names, name }) => {
+                            view.names = names;
+                            if view.selected.as_ref() == Some(&name) {
+                                view.clear(window, cx);
+                            }
+                        }
+                        Err(error) => view.error = Some(format!("{error:#}")),
                     }
-                    Err(error) => view.error = Some(format!("{error:#}")),
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -188,15 +286,46 @@ impl Templates {
             .overflow_y_scroll();
         for name in &self.names {
             let target = name.clone();
+            let open_name = name.clone();
+            let delete_name = name.clone();
             rows = rows.child(
-                Button::new(SharedString::from(format!("note-template-{name}")))
-                    .label(name.clone())
-                    .small()
-                    .selected(self.selected.as_ref() == Some(name))
-                    .disabled(self.pending)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.select(target.clone(), window, cx)
-                    })),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("note-template-select-{name}")))
+                            .label(name.clone())
+                            .small()
+                            .selected(self.selected.as_ref() == Some(name))
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select(target.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("note-template-open-{name}")))
+                            .label("Open")
+                            .small()
+                            .accessibility_label(format!("Open {name}"))
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.names.contains(&open_name) {
+                                    view.run(TemplateAction::Open(open_name.clone()), window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("note-template-delete-{name}")))
+                            .label("Delete")
+                            .small()
+                            .accessibility_label(format!("Delete {name}"))
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.review_delete(delete_name.clone(), window, cx)
+                            })),
+                    ),
             );
         }
         div()
@@ -285,7 +414,7 @@ impl Render for Templates {
                             .label("Refresh")
                             .small()
                             .disabled(self.pending)
-                            .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                            .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
                     ),
             )
             .child(div().flex().gap_3().child(list).child(editor))

@@ -1782,3 +1782,7 @@ The locked fast-dev launcher build passed in 42.95s, SHA-256 `645DD506BB554271EA
 ### Note Templates from Quick Notes Browse
 
 The locked fast-dev build passed in 1m 32s, SHA-256 `3D782B70833F566A55E868D3D4965753746F2EB5A9C322F8F0079E4CC186A5CD`. Windows native Quick Notes displayed Templates between Unused Assets and Close. The manager opened with the saved list and editor side by side. Direct key entry created template `p` with content `x` in the isolated template directory. Save selected its row, Clear emptied the draft, selecting the saved row reloaded both fields, and closing restored Browse filter focus. The independently read fixture file contained exactly `x`. Tool text injection did not enter text in the native name field, while direct typing worked. Clipboard replay, the independent window and Dock/Pop Out, external Open, deletion review, Search template commands and disabled-setting replay remain open.
+
+### Note Templates row actions
+
+The locked fast-dev build passed in 1m 13s, SHA-256 `779E9F84BD41EC91D4819DEF268F4675797DE676433FB51854B2C7EFB1A998EC`. Windows replay reopened the saved `p` template after restart. Its row presented Open and Delete. Delete showed a review naming `p`; Cancel returned to the saved list and the file still contained exactly `x`. Open launched `p.md` in the Windows-associated editor. Confirmed deletion, Cancel keyboard focus and independent window hosting remain open.
