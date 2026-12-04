@@ -562,6 +562,8 @@ enum MarkdownInsertion {
     ConvertPlainLinks,
     Inline(MarkdownInlineFormat),
     Block(MarkdownBlockSnippet),
+    InsertCallout(&'static str),
+    WrapCallout,
 }
 
 struct MarkdownMenu {
@@ -1732,6 +1734,11 @@ impl NoteEditor {
                                 .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
                                 .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
                         })
+                        .separator()
+                        .item(item("Insert NOTE callout", MarkdownInsertion::InsertCallout("note")))
+                        .item(item("Insert WARNING callout", MarkdownInsertion::InsertCallout("warning")))
+                        .item(item("Insert TODO callout", MarkdownInsertion::InsertCallout("todo")))
+                        .item(item("Wrap selection in callout", MarkdownInsertion::WrapCallout))
                 })
         });
         let popup_focus = menu.focus_handle(cx);
@@ -1784,6 +1791,23 @@ impl NoteEditor {
                                 MarkdownInsertion::Checkbox => {
                                     let caret = if reversed { selection.start } else { selection.end };
                                     (caret..caret, "- [ ] ".to_owned())
+                                }
+                                MarkdownInsertion::InsertCallout(kind) => {
+                                    let caret = if reversed { selection.start } else { selection.end };
+                                    (caret..caret, multi_launcher::notes_markdown::mutations::note_callout_template(kind))
+                                }
+                                MarkdownInsertion::WrapCallout => {
+                                    if selection.is_empty() {
+                                        return None;
+                                    }
+                                    let (text, body) = multi_launcher::notes_markdown::mutations::note_callout_wrap(
+                                        &source[selection.clone()], "note",
+                                    );
+                                    let selected = selection.start + body.start..selection.start + body.end;
+                                    input.set_selected_range_with_direction(selection, reversed, cx);
+                                    input.replace(text, window, cx);
+                                    input.set_selected_range_with_direction(selected, false, cx);
+                                    return None;
                                 }
                                 MarkdownInsertion::Timestamp => (
                                     selection,

@@ -645,13 +645,9 @@ fn collapse_cursor(state: &mut egui::widgets::text_edit::TextEditState, index: u
         )));
 }
 
-fn callout_insert_source(kind: &str) -> String {
-    format!("> [!{}] Title\n> Body\n", kind.to_ascii_uppercase())
-}
-
 fn insert_callout_at_char(content: &str, char_index: usize, kind: &str) -> (String, usize) {
     let byte_index = char_to_byte_index(content, char_index);
-    let insert = callout_insert_source(kind);
+    let insert = crate::notes_markdown::mutations::note_callout_template(kind);
     let mut updated = String::with_capacity(content.len() + insert.len());
     updated.push_str(&content[..byte_index]);
     updated.push_str(&insert);
@@ -800,27 +796,16 @@ fn wrap_char_range_in_callout(
 ) -> (String, std::ops::Range<usize>) {
     let (start_byte, end_byte) = char_range_to_byte_range(content, start_char, end_char);
     let start_char = clamp_char_index(content, start_char.min(end_char));
-    let selected = &content[start_byte..end_byte];
-    let mut quoted = String::new();
-    for (idx, line) in selected.split('\n').enumerate() {
-        if idx > 0 {
-            quoted.push('\n');
-        }
-        quoted.push_str("> ");
-        quoted.push_str(line);
-    }
-    let replacement = format!("> [!{}] Title\n{quoted}", kind.to_ascii_uppercase());
+    let (replacement, body) =
+        crate::notes_markdown::mutations::note_callout_wrap(&content[start_byte..end_byte], kind);
     let mut updated =
         String::with_capacity(content.len() - (end_byte - start_byte) + replacement.len());
     updated.push_str(&content[..start_byte]);
     updated.push_str(&replacement);
     updated.push_str(&content[end_byte..]);
-    let body_start = start_char
-        + format!("> [!{}] Title\n> ", kind.to_ascii_uppercase())
-            .chars()
-            .count();
-    let body_end = body_start + quoted.chars().count().saturating_sub("> ".chars().count());
-    (updated, body_start..body_end)
+    let start = start_char + replacement[..body.start].chars().count();
+    let end = start + replacement[body].chars().count();
+    (updated, start..end)
 }
 
 fn preprocess_note_links(

@@ -342,6 +342,26 @@ fn insert_at(content: &str, byte_index: usize, insertion: &str) -> Result<String
     replace_byte_range(content, byte_index..byte_index, insertion)
 }
 
+/// The note editor's template, including its editable title and body.
+pub fn note_callout_template(kind: &str) -> String {
+    format!("> [!{}] Title\n> Body\n", kind.to_ascii_uppercase())
+}
+
+/// Quote the selected source and return its new byte range within the replacement.
+pub fn note_callout_wrap(selected: &str, kind: &str) -> (String, Range<usize>) {
+    let mut replacement = format!("> [!{}] Title\n", kind.to_ascii_uppercase());
+    let body_start = replacement.len() + "> ".len();
+    for (index, line) in selected.split('\n').enumerate() {
+        if index > 0 {
+            replacement.push('\n');
+        }
+        replacement.push_str("> ");
+        replacement.push_str(line);
+    }
+    let body_end = replacement.len();
+    (replacement, body_start..body_end)
+}
+
 fn format_callout(kind: &str, title: &str, body: &str) -> String {
     let mut out = format!(
         "> [!{}]{}{}\n",
