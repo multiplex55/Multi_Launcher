@@ -8687,6 +8687,16 @@ impl RootWindow {
                 return Err("The Note Image Viewer has no checked native handle.".to_owned());
             }
         }
+        for host in self.note_editors.print_preview_windows(cx) {
+            let native = host.update(cx, |_, window, _| checked_native_window(window))
+                .map_err(|error| format!("Could not inspect Export / Print: {error}"))??;
+            child_windows.push(host);
+            if let Some(native) = native {
+                native_windows.push(native);
+            } else if cfg!(windows) {
+                return Err("Export / Print has no checked native handle.".to_owned());
+            }
+        }
         let settings_window = self.settings_restart_window()?;
         if let Some((_, receipt)) = &settings_window {
             native_windows.push(receipt.native);
@@ -14774,6 +14784,7 @@ impl RootWindow {
             || !self.unused_assets_retiring.is_empty()
             || !self.note_image_viewer_retiring.is_empty()
             || self.note_image_viewers.values().any(|session| session.native.is_some())
+            || !self.note_editors.print_preview_windows(cx).is_empty()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
@@ -14922,6 +14933,10 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         self.drain_note_image_geometry(cx);
+        for window in self.note_editors.take_print_preview_windows(cx) {
+            let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
+            retiring_search.push(RetiringHashWindow { window, native_window });
+        }
         for window in self.note_image_viewers.drain().filter_map(|(_, session)| session.native) {
             let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
             retiring_search.push(RetiringHashWindow { window, native_window });

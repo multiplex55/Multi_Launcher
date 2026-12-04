@@ -234,43 +234,30 @@ fn run(shared: Arc<Shared>) {
                         return Err("Markdown source exceeds the print size limit.".into());
                     }
                     snapshot.settings.geometry().map_err(str::to_owned)?;
-                    let resolver: Box<dyn crate::notes_markdown::LocalRasterResolver> =
-                        match &snapshot.base {
-                            AssetBase::Note(root) => {
-                                Box::new(crate::notes_markdown::publication::NoteRasterAssets::load_for_print(
-                                    &snapshot.source,
-                                    root,
-                                    &cancelled,
-                                ))
+                    let scene = match &snapshot.base {
+                        AssetBase::Note(root) => crate::notes_markdown::publication::prepare_note_print_layout(
+                            &snapshot.source, root, &snapshot.settings, &snapshot.date, &cancelled,
+                        ),
+                        AssetBase::Studio(base) => {
+                            let resolver = super::markdown_studio::LocalAssets::load_for_print(
+                                base.as_deref(), &snapshot.source, &cancelled,
+                            );
+                            if cancelled() {
+                                return Err("Preview cancelled.".into());
                             }
-                            AssetBase::Studio(base) => {
-                                Box::new(super::markdown_studio::LocalAssets::load_for_print(
-                                    base.as_deref(),
-                                    &snapshot.source,
-                                    &cancelled,
-                                ))
-                            }
-                        };
-                    if cancelled() {
-                        return Err("Preview cancelled.".into());
-                    }
-                    let scene = Arc::new(
-                        print_layout::paginate_with_assets(
-                            &snapshot.source,
-                            &snapshot.settings,
-                            &snapshot.date,
-                            Some(resolver.as_ref()),
-                            &cancelled,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
+                            print_layout::paginate_with_assets(
+                                &snapshot.source, &snapshot.settings, &snapshot.date,
+                                Some(&resolver), &cancelled,
+                            )
+                        }
+                    }.map_err(|error| error.to_string())?;
                     Arc::new(SceneReceipt {
                         stamp: snapshot.stamp,
                         settings: snapshot.settings,
                         date: snapshot.date,
                         source: snapshot.source,
                         base: snapshot.base,
-                        scene,
+                        scene: Arc::new(scene),
                     })
                 }
                 Work::Raster(receipt) => receipt,

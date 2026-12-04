@@ -9,6 +9,8 @@ mod image_upload;
 mod plain_links;
 #[path = "note_editor_export.rs"]
 mod note_export;
+#[path = "note_editor_print.rs"]
+mod note_print;
 #[path = "note_editor_table_form.rs"]
 mod table_form;
 #[path = "note_editor_tags.rs"]
@@ -573,6 +575,7 @@ enum MarkdownInsertion {
     InsertLink,
     ConvertPlainLinks,
     Export(multi_launcher::notes_markdown::MarkdownExportFormat),
+    PrintPreview,
     Inline(MarkdownInlineFormat),
     Block(MarkdownBlockSnippet),
     Table(TableEditOperation),
@@ -649,6 +652,7 @@ pub(super) struct NoteEditor {
     mode: NoteViewMode,
     presentation_epoch: u64,
     settings: NoteSettings,
+    print_preview: Option<note_print::PreviewHost>,
     images_as_links: bool,
     native_initial_size: (f32, f32),
     save_on_close: bool,
@@ -671,6 +675,14 @@ pub(super) struct Owner {
 }
 
 impl Owner {
+    pub(super) fn print_preview_windows(&self, cx: &App) -> Vec<AnyWindowHandle> {
+        self.editors.values().filter_map(|editor| editor.read(cx).print_preview.as_ref().map(|host| host.window)).collect()
+    }
+
+    pub(super) fn take_print_preview_windows(&self, cx: &mut App) -> Vec<AnyWindowHandle> {
+        self.editors.values().filter_map(|editor| editor.update(cx, |view, cx| view.take_print_preview(cx))).collect()
+    }
+
     pub(super) fn set_images_as_links(&self, enabled: bool, cx: &mut App) {
         for editor in self.editors.values() {
             editor.update(cx, |view, cx| {
@@ -1667,6 +1679,7 @@ impl NoteEditor {
             image_upload_in_progress: false,
             presentation_epoch: 1,
             settings,
+            print_preview: None,
             images_as_links,
             native_initial_size,
             save_on_close,
@@ -1695,6 +1708,9 @@ impl NoteEditor {
                 view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
                 view.preview_projection = projected.into();
                 view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                if let Some(host) = &view.print_preview {
+                    host.view.update(cx, |preview, cx| preview.replace_source(content.into(), cx));
+                }
                 cx.notify();
             }
         })
@@ -1778,6 +1794,7 @@ impl NoteEditor {
                     .when(source_too_large, |menu| menu.label("Markdown exports are limited to 1 MiB."))
                     .item(item("Export Markdown…", MarkdownInsertion::Export(MarkdownExportFormat::Markdown)).disabled(export_disabled))
                     .item(item("Export HTML…", MarkdownInsertion::Export(MarkdownExportFormat::Html)).disabled(export_disabled))
+                    .item(item("Export / Print…", MarkdownInsertion::PrintPreview).disabled(export_disabled))
                     .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
                     .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
                     .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
@@ -1922,6 +1939,10 @@ impl NoteEditor {
                             view.start_note_export(format, source, window, cx);
                             return;
                         }
+                        if matches!(action, MarkdownInsertion::PrintPreview) {
+                            view.open_print_preview(source, window, cx);
+                            return;
+                        }
                         let mut linked_todo = false;
                         let failure = body.update(cx, |input, cx| {
                             if input.value() != source || input.selected_range() != selection || input.marked_text_range(window, cx).is_some()
@@ -2009,7 +2030,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::UploadImage | MarkdownInsertion::CaptureImage | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::UploadImage | MarkdownInsertion::CaptureImage | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) | MarkdownInsertion::PrintPreview => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);
@@ -2275,6 +2296,7 @@ impl NoteEditor {
         }
     }
     fn retire(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_print_preview(cx);
         let owns = self.owns_focus(window, cx);
         let root = self.root.clone();
         let entity = cx.entity_id();

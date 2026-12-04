@@ -55,6 +55,26 @@ pub fn export_note_html(
     export_html(&preview, Some(&assets)).map_err(|error| error.to_string())
 }
 
+/// Prepare the current note draft and its local assets for the print preview.
+pub fn prepare_note_print_layout(
+    source: &str,
+    assets_root: &Path,
+    settings: &super::print_layout::PrintSettings,
+    date: &str,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<super::print_layout::PaginatedDocument, super::print_layout::PrintError> {
+    use super::print_layout::{MAX_TEXT_BYTES, PrintError, paginate_with_assets};
+    if source.len() > MAX_TEXT_BYTES {
+        return Err(PrintError::Limit("Markdown exceeds print limits"));
+    }
+    settings.geometry().map_err(|error| PrintError::InvalidSettings(error.into()))?;
+    let assets = NoteRasterAssets::load_for_print(source, assets_root, &mut cancelled);
+    if cancelled() {
+        return Err(PrintError::Cancelled);
+    }
+    paginate_with_assets(source, settings, date, Some(&assets), cancelled)
+}
+
 struct OwnedRaster {
     bytes: Vec<u8>,
     format: LocalRasterFormat,
