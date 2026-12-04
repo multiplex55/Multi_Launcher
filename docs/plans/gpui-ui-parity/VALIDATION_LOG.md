@@ -1790,3 +1790,7 @@ The locked fast-dev build passed in 1m 13s, SHA-256 `779E9F84BD41EC91D4819DEF268
 ### Notes Search aliases and explicit templates
 
 The locked fast-dev launcher build passed in 1m 00s, SHA-256 `565FA03F25C0D7141290EE1AC55E724AA428BB8CA7E82B52EC2DBB97BE249B47`. On Windows, `note aliases shared` projected two labels for the same note. Clicking either opened Alpha with its original body. `note new Sprint Brief --template weekly` opened an unsaved draft with the expanded title and template body. Closing the draft created no note file. The provider regression assertions were updated for the two aliases, explicit template parsing, and the disabled setting. Nextest was not run for this checkpoint. Template list and template management Search commands remain open.
+
+### Notes Search template list
+
+The locked fast-dev launcher build passed in 1m 20s, SHA-256 `CDA6D2A554C14EE85408E8B8D0572C906014A64F2783740C991D468CBE46450D`. In matched Windows replay, both egui and GPUI listed `weekly` for `note templates week`. Clicking the row replaced Search with `note new ` in both frontends. GPUI also accepted `notes template list week`; typing `x` immediately after selection produced `note new x` and its new-note result. The bare `note new` suggestion visible after selection in egui is still absent in GPUI. Template management commands remain open.

@@ -392,6 +392,9 @@ fn notes_provider_row_is_current(
 ) -> bool {
     quick_notes::current_provider(query, action, enabled, capabilities)
         || unused_note_assets::current_provider(query, action, enabled, capabilities)
+        || (enabled.is_none_or(|set| set.contains("notes"))
+            && multi_launcher::settings::provider_search_capability_enabled(capabilities, "notes")
+            && providers.note_template_list_row(&multi_launcher::common::query::split_action_filters(query).0, action))
         || providers
             .note_source(&multi_launcher::common::query::split_action_filters(query).0, action)
             .is_some()
@@ -710,7 +713,8 @@ impl LauncherSearchCatalog {
                 let duplicate_result = provider == "duplicate_finder" && duplicate_finder::current_provider(raw_query, &action, None, None);
                 let zip_result = zip_provider_is_current(&provider, raw_query, &action, None, None);
                 let quick_notes_result = provider == "notes" && (quick_notes::current_provider(raw_query, &action, None, None)
-                    || unused_note_assets::current_provider(raw_query, &action, None, None));
+                    || unused_note_assets::current_provider(raw_query, &action, None, None)
+                    || (self.note_settings.templates_enabled && self.providers.note_template_list_row(&note_effective, &action)));
                 let calculation_pad_result = provider == "calculator" && calculation_pad::current_provider(raw_query, &action, None, None);
                 let timer_result = provider == "timer" && matches!(parse_action(&action),
                     Ok(Command::Timer(multi_launcher::commands::TimerCommand::Start { .. } | multi_launcher::commands::TimerCommand::AlarmSet { .. })))
@@ -11883,6 +11887,20 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notes") {
             if quick_notes::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_quick_notes(window, cx);
+            } else if self.search_catalog.note_settings.templates_enabled
+                && self.enabled_plugins.as_ref().is_none_or(|enabled| enabled.contains("notes"))
+                && multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
+                && self.search_catalog.providers.note_template_list_row(
+                    &multi_launcher::common::query::split_action_filters(&query).0, &result.action,
+                )
+                && let Ok(Command::Query(command)) = parse_action(&result.action)
+                && let Some(permit) = self.restart_admission.admit()
+            {
+                let outcome = multi_launcher::commands::handlers::handle_query(&command, source);
+                if let Err(error) = self.apply_query_set_outcome(outcome, permit, window, cx) {
+                    self.launcher_search_error = Some(error);
+                }
+                cx.notify();
             } else if unused_note_assets::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
                 && let Some(native) = self.native_window
             {
