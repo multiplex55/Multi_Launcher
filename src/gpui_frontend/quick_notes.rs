@@ -118,6 +118,46 @@ pub(super) struct BrowseNoteReceipt {
 }
 
 #[derive(Clone)]
+pub(super) struct BrowseNoteActionSource {
+    pub(super) view: EntityId,
+    pub(super) mount: utility_mount::MountReceipt,
+    pub(super) host_window: AnyWindowHandle,
+    pub(super) host: Option<quick_notes_host::HostReceipt>,
+    pub(super) host_authority: Arc<quick_notes_host::HostAuthority>,
+    pub(super) source_native: NativeWindow,
+    pub(super) visibility: RootVisibility,
+    pub(super) visibility_revision: u64,
+    pub(super) version: u64,
+    pub(super) filter: String,
+    pub(super) note: Note,
+    pub(super) popout: bool,
+    pub(super) projection_generation: Arc<AtomicU64>,
+    pub(super) issued_projection_generation: u64,
+}
+
+impl BrowseNoteActionSource {
+    pub(super) fn source_is_current(&self) -> bool {
+        let host_current = if self.popout {
+            self.host.as_ref().is_some_and(|host| {
+                host.mount.matches(&self.mount)
+                    && host.window == self.host_window.window_id()
+                    && self.host_authority.current(host, host.window)
+            })
+        } else {
+            self.host.is_none()
+                && self.visibility.is_current(self.visibility_revision, true)
+        };
+        self.mount.is_current()
+            && note::note_version() == self.version
+            && self.projection_generation.load(Ordering::Acquire)
+                == self.issued_projection_generation
+            && native_window_is_valid(self.source_native)
+            && current_foreground_identity() == Some(self.source_native.identity)
+            && host_current
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct NoteTemplatesQueryReveal {
     pub(super) view: EntityId,
     pub(super) mount: utility_mount::MountReceipt,
@@ -1580,6 +1620,61 @@ impl QuickNotesView {
     fn advance_open_projection_generation(&self) {
         self.projection_generation.fetch_add(1, Ordering::AcqRel);
     }
+
+    fn browse_action_source(
+        &self,
+        view: EntityId,
+        receipt: &BrowseNoteReceipt,
+        cx: &App,
+    ) -> Option<BrowseNoteActionSource> {
+        let source = BrowseNoteActionSource {
+            view,
+            mount: receipt.mount.clone(),
+            host_window: self.host,
+            host: self.host_receipt.clone(),
+            host_authority: Arc::clone(&self.host_authority),
+            source_native: self.native?,
+            visibility: self.visibility.clone(),
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            version: receipt.version,
+            filter: receipt.filter.clone(),
+            note: receipt.note.clone(),
+            popout: self.popout,
+            projection_generation: Arc::clone(&self.projection_generation),
+            issued_projection_generation: self.projection_generation.load(Ordering::Acquire),
+        };
+        self.browse_action_source_is_current(&source, cx).then_some(source)
+    }
+
+    pub(super) fn browse_action_source_is_current(
+        &self,
+        source: &BrowseNoteActionSource,
+        cx: &App,
+    ) -> bool {
+        self.open
+            && self.popout == source.popout
+            && self.host.window_id() == source.host_window.window_id()
+            && self.native == Some(source.source_native)
+            && self.mount.matches(&source.mount)
+            && match (self.host_receipt.as_ref(), source.host.as_ref()) {
+                (Some(current), Some(issued)) => current.matches(issued),
+                (None, None) => true,
+                _ => false,
+            }
+            && Arc::ptr_eq(&self.host_authority, &source.host_authority)
+            && Arc::ptr_eq(&self.projection_generation, &source.projection_generation)
+            && self.projection_generation.load(Ordering::Acquire)
+                == source.issued_projection_generation
+            && source.source_is_current()
+            && self.open_receipt_current(
+                &source.mount,
+                source.version,
+                &source.filter,
+                &source.note,
+                cx,
+            )
+    }
+
     pub(super) fn open_receipt_current(
         &self,
         mount: &utility_mount::MountReceipt,
@@ -2001,18 +2096,18 @@ impl QuickNotesView {
             });
             return;
         }
-        let BrowseNoteReceipt { mount, version, filter, note } = receipt;
         match action {
             BrowseNoteAction::Edit => {
-                self.begin_edit(Some(note), window, cx);
+                self.begin_edit(Some(receipt.note), window, cx);
                 return;
             }
             BrowseNoteAction::Open | BrowseNoteAction::ManageAliases => {}
             _ => {
-                self.run_browse_note_effect(note, version, action, window, cx);
+                self.run_browse_note_effect(receipt, action, window, cx);
                 return;
             }
         }
+        let BrowseNoteReceipt { mount, version, filter, note } = receipt;
         let root = self.root.clone();
         if self.popout {
             let Some((source, focus_guard)) =
@@ -2094,12 +2189,19 @@ impl QuickNotesView {
 
     fn run_browse_note_effect(
         &mut self,
-        note: Note,
-        version: u64,
+        receipt: BrowseNoteReceipt,
         action: BrowseNoteAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let note = receipt.note.clone();
+        let version = receipt.version;
+        let wrap_source = matches!(action, BrowseNoteAction::WrapLinks)
+            .then(|| self.browse_action_source(cx.entity_id(), &receipt, cx))
+            .flatten();
+        if matches!(action, BrowseNoteAction::WrapLinks) && wrap_source.is_none() {
+            return;
+        }
         let (Some(root), Some(native), Some(permit)) =
             (self.root.upgrade(), self.native, self.admission.admit())
         else {
@@ -2115,11 +2217,58 @@ impl QuickNotesView {
         let wrap_links = matches!(action, BrowseNoteAction::WrapLinks);
         if wrap_links {
             if let Some(editor) = root.read(cx).note_editors.live_editor_for_note(&note, cx) {
+                let source = wrap_source.expect("WrapLinks source was checked above");
+                let Some(destination) = editor
+                    .read(cx)
+                    .quick_notes_wrap_destination(editor.entity_id())
+                else {
+                    self.message = Some("The Note Editor is changing windows or saving. Try again when it is ready.".into());
+                    cx.notify();
+                    return;
+                };
+                let destination_host = editor.read(cx).host_window();
                 let owner = cx.weak_entity();
-                window.defer(cx, move |window, app| {
-                    if !editor.update(app, |editor, cx| editor.wrap_links_from_quick_notes(window, cx)) {
+                let root = root.downgrade();
+                let same_window = destination_host.window_id() == window.window_handle().window_id();
+                window.defer(cx, move |source_window, app| {
+                    let source_current = root.update(app, |root, cx| {
+                        root.quick_notes_browse_action_source_is_current(
+                            &source,
+                            Some(&mut *source_window),
+                            cx,
+                        )
+                    }).unwrap_or(false);
+                    if !source_current {
+                        return;
+                    }
+                    let wrapped = if same_window {
+                        root.update(app, |root, cx| {
+                            root.wrap_quick_notes_editor_links(
+                                editor.clone(),
+                                source.clone(),
+                                destination.clone(),
+                                source_window,
+                                cx,
+                            )
+                        }).unwrap_or(false)
+                    } else {
+                        destination_host.update(app, |_, destination_window, app| {
+                            root.update(app, |root, cx| {
+                                root.wrap_quick_notes_editor_links(
+                                    editor.clone(),
+                                    source.clone(),
+                                    destination.clone(),
+                                    destination_window,
+                                    cx,
+                                )
+                            }).unwrap_or(false)
+                        }).unwrap_or(false)
+                    };
+                    if !wrapped {
                         let _ = owner.update(app, |view, cx| {
-                            view.message = Some("The Note Editor must be ready in this window to wrap its live draft.".into());
+                            if view.browse_action_source_is_current(&source, cx) {
+                                view.message = Some("The Note Editor changed before its live draft could be wrapped.".into());
+                            }
                             cx.notify();
                         });
                     }

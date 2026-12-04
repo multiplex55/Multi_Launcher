@@ -127,6 +127,7 @@ enum SaveCommitAck {
     Rejected,
     Settled,
     Promoted,
+    WrapReady,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -281,6 +282,26 @@ struct SaveAttemptReceipt {
     attempt: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CommittedQuickNotesWrap {
+    content: String,
+    receipt: SaveAttemptReceipt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QuickNotesWrapDestination {
+    pub(super) editor: gpui::EntityId,
+    pub(super) key: floating_workspace::NoteEditorWindowId,
+    pub(super) mount: floating_workspace::MountIdentity,
+    pub(super) presentation: note_editor_host::Presentation,
+    pub(super) window: WindowId,
+    pub(super) native: NativeWindow,
+    pub(super) native_host: Option<note_editor_host::HostReceipt>,
+    pub(super) transition: u64,
+    pub(super) presentation_epoch: u64,
+    receipt: SaveAttemptReceipt,
+}
+
 fn save_host_owner_matches(issued: SaveHostReceipt, owner: SaveHostOwner) -> bool {
     match (issued.presentation, issued.native_host, owner) {
         (
@@ -322,6 +343,25 @@ fn save_attempt_receipt_current(
         && owner_current
         && current == Some(issued)
         && host_owner.is_some_and(|owner| save_host_owner_matches(issued.host, owner))
+}
+
+fn save_worker_authority_current(
+    destination_live: bool,
+    direct_target_authority: bool,
+    quick_notes_source_authority: Option<bool>,
+) -> bool {
+    destination_live && quick_notes_source_authority.unwrap_or(direct_target_authority)
+}
+
+fn committed_wrap_identity_current(
+    committed: &SaveAttemptReceipt,
+    current: &SaveAttemptReceipt,
+) -> bool {
+    committed.editor == current.editor
+        && committed.identity == current.identity
+        && committed.host.key == current.host.key
+        && committed.host.mount == current.host.mount
+        && committed.attempt == current.attempt
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -659,6 +699,7 @@ pub(super) struct NoteEditor {
     save_on_close: bool,
     confirm_discard: bool,
     pending: bool,
+    committed_quick_notes_wrap: Option<CommittedQuickNotesWrap>,
     decision: Option<Decision>,
     decision_epoch: Arc<AtomicU64>,
     focus_guard: Option<Subscription>,
@@ -789,6 +830,48 @@ impl Owner {
                             .as_ref()
                             .is_none_or(|reservation| reservation.attempt == receipt.attempt)
                 })
+    }
+
+    pub(super) fn quick_notes_wrap_destination_current(
+        &self,
+        editor: &Entity<NoteEditor>,
+        destination: &QuickNotesWrapDestination,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(owner) = self.editors.get(&destination.receipt.identity) else {
+            return false;
+        };
+        let window_id = window.window_handle().window_id();
+        let active_dialog = window.has_active_dialog(cx);
+        owner.entity_id() == destination.editor
+            && editor.entity_id() == destination.editor
+            && self.window_keys.get(&destination.receipt.identity) == Some(&destination.key)
+            && self.save_attempt_owner_current(&destination.receipt)
+            && editor.read(cx).quick_notes_wrap_destination_current(
+                destination,
+                window_id,
+                active_dialog,
+            )
+    }
+
+    fn committed_quick_notes_wrap_current(
+        &self,
+        editor: &Entity<NoteEditor>,
+        receipt: &SaveAttemptReceipt,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(owner) = self.editors.get(&receipt.identity) else {
+            return false;
+        };
+        let window_id = window.window_handle().window_id();
+        let active_dialog = window.has_active_dialog(cx);
+        owner.entity_id() == receipt.editor
+            && editor.entity_id() == receipt.editor
+            && self.window_keys.get(&receipt.identity) == Some(&receipt.host.key)
+            && self.save_attempt_owner_current(receipt)
+            && editor.read(cx).committed_quick_notes_wrap_current(receipt, window_id, active_dialog)
     }
 
     pub(super) fn floating_views(
@@ -1089,6 +1172,139 @@ impl NoteEditor {
         })
     }
 
+    pub(super) fn quick_notes_wrap_destination(
+        &self,
+        editor: gpui::EntityId,
+    ) -> Option<QuickNotesWrapDestination> {
+        if self.pending
+            || self.committed_quick_notes_wrap.is_some()
+            || self.decision.is_some()
+            || self.transition_pending
+        {
+            return None;
+        }
+        let receipt = self.save_attempt_receipt(editor)?;
+        Some(QuickNotesWrapDestination {
+            editor,
+            key: receipt.host.key,
+            mount: receipt.host.mount,
+            presentation: receipt.host.presentation,
+            window: receipt.host.window,
+            native: receipt.host.native,
+            native_host: receipt.host.native_host,
+            transition: self.transition,
+            presentation_epoch: self.presentation_epoch,
+            receipt,
+        })
+    }
+
+    fn quick_notes_wrap_destination_current(
+        &self,
+        destination: &QuickNotesWrapDestination,
+        window_id: WindowId,
+        active_dialog: bool,
+    ) -> bool {
+        self.open
+            && !self.pending
+            && self.decision.is_none()
+            && !self.transition_pending
+            && !self.admission.is_fenced()
+            && self.transition == destination.transition
+            && self.presentation_epoch == destination.presentation_epoch
+            && self.presentation == destination.presentation
+            && self.floating_mount == destination.mount
+            && self.host.window_id() == destination.window
+            && window_id == destination.window
+            && self.native == Some(destination.native)
+            && native_window_is_valid(destination.native)
+            && !active_dialog
+            && self.save_attempt_receipt(destination.editor).as_ref() == Some(&destination.receipt)
+            && match (destination.presentation, destination.native_host) {
+                (note_editor_host::Presentation::Docked, None) => true,
+                (note_editor_host::Presentation::Popout, Some(receipt)) => {
+                    self.native_host_liveness.as_ref().is_some_and(|(issued, live)| {
+                        *issued == receipt && live.load(Ordering::Acquire)
+                    })
+                }
+                _ => false,
+            }
+    }
+
+    fn committed_quick_notes_wrap_current(
+        &self,
+        receipt: &SaveAttemptReceipt,
+        window_id: WindowId,
+        active_dialog: bool,
+    ) -> bool {
+        let Some(committed) = self.committed_quick_notes_wrap.as_ref() else {
+            return false;
+        };
+        let Some(current) = self.save_attempt_receipt(receipt.editor) else {
+            return false;
+        };
+        self.open
+            && !self.pending
+            && committed.receipt == *receipt
+            && committed_wrap_identity_current(&committed.receipt, &current)
+            && self.decision.is_none()
+            && !self.transition_pending
+            && !self.admission.is_fenced()
+            && self.mount.is_current()
+            && self.host.window_id() == window_id
+            && self.native == Some(current.host.native)
+            && native_window_is_valid(current.host.native)
+            && !active_dialog
+            && match (current.host.presentation, current.host.native_host) {
+                (note_editor_host::Presentation::Docked, None) => true,
+                (note_editor_host::Presentation::Popout, Some(receipt)) => {
+                    self.native_host_liveness.as_ref().is_some_and(|(issued, live)| {
+                        *issued == receipt && live.load(Ordering::Acquire)
+                    })
+                }
+                _ => false,
+            }
+    }
+
+    fn apply_pending_quick_notes_wrap(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let window_id = window.window_handle().window_id();
+        let active_dialog = window.has_active_dialog(cx);
+        let Some(receipt) = self.committed_quick_notes_wrap.as_ref().map(|pending| pending.receipt.clone()) else {
+            return false;
+        };
+        if !self.committed_quick_notes_wrap_current(&receipt, window_id, active_dialog) {
+            return false;
+        }
+        let Some(committed) = self.committed_quick_notes_wrap.take() else {
+            return false;
+        };
+        let replacement = committed.content;
+        self.body.update(cx, |body, cx| {
+            body.set_readonly(false, cx);
+            let end = body.value().len();
+            body.set_selected_range_with_direction(0..end, false, cx);
+            body.replace(replacement.clone(), window, cx);
+        });
+        self.baseline = replacement;
+        self.link_revision.fetch_add(1, Ordering::AcqRel);
+        let projected = image_upload::project_note_preview(
+            self.body.read(cx).value().as_str(),
+            &self.note.slug,
+            self.images_as_links,
+        );
+        self.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
+        self.preview_projection = projected.into();
+        self.preview_ready = preview_projection_current(
+            self.preview.read(cx).rendered_text().source(),
+            &self.preview_projection,
+        );
+        cx.notify();
+        true
+    }
+
     pub(super) fn presentation_epoch(&self) -> u64 { self.presentation_epoch }
 
     pub(super) fn transition_id(&self) -> u64 { self.transition }
@@ -1383,6 +1599,9 @@ impl NoteEditor {
         }
         let content = self.body.read(cx).value().to_string();
         let body = cx.new(|cx| TextareaState::new(target_window, cx).context_menu(false).default_value(content).auto_grow(8, 24));
+        if self.committed_quick_notes_wrap.is_some() {
+            body.update(cx, |body, cx| body.set_readonly(true, cx));
+        }
         let body_receipt = if transfer_state {
             Some(self.body.read(cx).preflight_transfer_to(&body.read(cx)).map_err(transfer_error_feedback)?)
         } else {
@@ -1709,6 +1928,7 @@ impl NoteEditor {
             save_on_close,
             confirm_discard,
             pending: false,
+            committed_quick_notes_wrap: None,
             decision: None,
             decision_epoch: Arc::new(AtomicU64::new(0)),
             focus_guard: None,
@@ -1740,7 +1960,8 @@ impl NoteEditor {
         })
     }
     fn dirty(&self, cx: &App) -> bool {
-        self.body.read(cx).value().as_str() != self.baseline
+        self.committed_quick_notes_wrap.is_none()
+            && self.body.read(cx).value().as_str() != self.baseline
     }
     fn set_decision(&mut self, decision: Option<Decision>) -> u64 {
         let revision = self.decision_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -1755,7 +1976,8 @@ impl NoteEditor {
             self.decision.is_some(),
             self.dirty(cx),
             self.save_on_close,
-            matches!(&self.identity, Identity::NewDraft(_)),
+            matches!(&self.identity, Identity::NewDraft(_))
+                && self.committed_quick_notes_wrap.is_none(),
         )
             || (self.open && self.transition_pending)
     }
@@ -2310,7 +2532,17 @@ impl NoteEditor {
         if !self.current(window, cx) || self.pending {
             return;
         }
-        match close_policy(self.dirty(cx), self.save_on_close, self.confirm_discard, matches!(&self.identity, Identity::NewDraft(_))) {
+        let committed_wrap = self.committed_quick_notes_wrap.is_some();
+        if committed_wrap && !self.apply_pending_quick_notes_wrap(window, cx) {
+            return;
+        }
+        match close_policy(
+            self.dirty(cx),
+            self.save_on_close,
+            self.confirm_discard,
+            matches!(&self.identity, Identity::NewDraft(_))
+                && !committed_wrap,
+        ) {
             ClosePolicy::Close => self.retire(window, cx),
             ClosePolicy::Save => self.save(AfterSave::Close, window, cx),
             ClosePolicy::Decide => {
@@ -2398,10 +2630,17 @@ impl NoteEditor {
     }
     pub(super) fn wrap_links_from_quick_notes(
         &mut self,
+        source: super::quick_notes::BrowseNoteActionSource,
+        destination: QuickNotesWrapDestination,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.pending || self.decision.is_some() || !self.current(window, cx)
+        let window_id = window.window_handle().window_id();
+        let active_dialog = window.has_active_dialog(cx);
+        if self.pending
+            || self.decision.is_some()
+            || !source.source_is_current()
+            || !self.quick_notes_wrap_destination_current(&destination, window_id, active_dialog)
             || self.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
         {
             return false;
@@ -2412,17 +2651,54 @@ impl NoteEditor {
             cx.notify();
             return true;
         }
-        self.body.update(cx, |body, cx| {
-            let end = body.value().len();
-            body.set_selected_range_with_direction(0..end, false, cx);
-            body.replace(report.content, window, cx);
-        });
-        self.save(AfterSave::Stay, window, cx);
+        self.save_from_quick_notes(source, destination, report.content, window, cx);
         true
     }
 
     fn save(&mut self, after: AfterSave, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending || !self.current(window, cx) {
+        self.save_with_origin(after, None, window, cx);
+    }
+
+    fn save_from_quick_notes(
+        &mut self,
+        source: super::quick_notes::BrowseNoteActionSource,
+        destination: QuickNotesWrapDestination,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_with_origin(AfterSave::Stay, Some((source, destination, content)), window, cx);
+    }
+
+    fn save_with_origin(
+        &mut self,
+        after: AfterSave,
+        quick_notes_origin: Option<(
+            super::quick_notes::BrowseNoteActionSource,
+            QuickNotesWrapDestination,
+            String,
+        )>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if quick_notes_origin.is_none() && self.committed_quick_notes_wrap.is_some() {
+            if !self.current(window, cx) || !self.apply_pending_quick_notes_wrap(window, cx) {
+                return;
+            }
+        }
+        let window_id = window.window_handle().window_id();
+        let active_dialog = window.has_active_dialog(cx);
+        let destination_ready = quick_notes_origin.as_ref().is_none_or(|(_, destination, _)| {
+            self.quick_notes_wrap_destination_current(destination, window_id, active_dialog)
+        });
+        let origin_ready = quick_notes_origin.as_ref().is_none_or(|(source, _, _)| {
+            source.source_is_current()
+        });
+        if self.pending
+            || !destination_ready
+            || !origin_ready
+            || (quick_notes_origin.is_none() && !self.current(window, cx))
+        {
             return;
         }
         let floating_workspace::FloatingWindowKey::NoteEditor(reservation_key) = self.floating_key else {
@@ -2458,27 +2734,33 @@ impl NoteEditor {
         let Some(permit) = self.admission.admit() else {
             return;
         };
-        self.focus_content(window, cx);
-        let issuing_focus = if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
-            self.body.focus_handle(cx)
-        } else if self.settings.rich_preview_enabled() {
-            self.preview.read(cx).focus_handle().clone()
-        } else {
-            self.focus.clone()
-        };
+        if quick_notes_origin.is_none() {
+            self.focus_content(window, cx);
+        }
+        let issuing_focus = quick_notes_origin.is_none().then(|| {
+            if matches!(self.mode, NoteViewMode::Edit | NoteViewMode::Split) {
+                self.body.focus_handle(cx)
+            } else if self.settings.rich_preview_enabled() {
+                self.preview.read(cx).focus_handle().clone()
+            } else {
+                self.focus.clone()
+            }
+        });
         self.pending = true;
         self.body.update(cx, |body, cx| body.set_readonly(true, cx));
         let lease = Arc::new(AtomicBool::new(true));
-        let blur = lease.clone();
-        self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
-            blur.store(false, Ordering::Release)
-        }));
-        let active = lease.clone();
-        self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
-            if !window.is_window_active() {
-                active.store(false, Ordering::Release);
-            }
-        }));
+        if quick_notes_origin.is_none() {
+            let blur = lease.clone();
+            self.focus_guard = Some(cx.on_focus_out(&self.focus, window, move |_, _, _, _| {
+                blur.store(false, Ordering::Release)
+            }));
+            let active = lease.clone();
+            self.activation_guard = Some(cx.observe_window_activation(window, move |_, window, _| {
+                if !window.is_window_active() {
+                    active.store(false, Ordering::Release);
+                }
+            }));
+        }
         let completion_lease = lease.clone();
         let original = self.note.clone();
         let is_new = matches!(&self.identity, Identity::NewDraft(_));
@@ -2494,8 +2776,14 @@ impl NoteEditor {
         };
         let reservation_registry = self.save_reservations.clone();
         let worker_reservation_registry = reservation_registry.clone();
-        let content = self.body.read(cx).value().to_string();
+        let content = quick_notes_origin.as_ref().map_or_else(
+            || self.body.read(cx).value().to_string(),
+            |(_, _, content)| content.clone(),
+        );
         let saved_input = content.clone();
+        let quick_notes_source = quick_notes_origin
+            .as_ref()
+            .map(|(source, _, _)| source.clone());
         let receipt = self.mount.clone();
         let worker_receipt = receipt.clone();
         let admission = self.admission.clone();
@@ -2504,17 +2792,32 @@ impl NoteEditor {
         let worker_host_liveness = host_liveness.clone();
         let task = cx.background_executor().spawn(async move {
             let current = || {
+                let destination_visibility_current =
+                    presentation == note_editor_host::Presentation::Popout
+                        || visibility.is_current(
+                            revision,
+                            visibility.visible.load(Ordering::Acquire),
+                        );
+                let destination_live = native_window_is_valid(native)
+                    && destination_visibility_current
+                    && worker_host_liveness.as_ref().is_none_or(|host| host.load(Ordering::Acquire));
+                let direct_target_authority = json_utility::native_host_current(
+                    &visibility,
+                    revision,
+                    Some(native),
+                    presentation == note_editor_host::Presentation::Popout,
+                ) && current_foreground_identity() == Some(native.identity);
+                let source_authority = quick_notes_source
+                    .as_ref()
+                    .map(super::quick_notes::BrowseNoteActionSource::source_is_current);
                 worker_receipt.is_current()
                     && !admission.is_fenced()
                     && lease.load(Ordering::Acquire)
-                    && worker_host_liveness.as_ref().is_none_or(|host| host.load(Ordering::Acquire))
-                    && json_utility::native_host_current(
-                        &visibility,
-                        revision,
-                        Some(native),
-                        presentation == note_editor_host::Presentation::Popout,
+                    && save_worker_authority_current(
+                        destination_live,
+                        direct_target_authority,
+                        source_authority,
                     )
-                    && current_foreground_identity() == Some(native.identity)
             };
             let result = if is_new {
                 note::write_plain_new_note_if_with_reservation(
@@ -2632,11 +2935,10 @@ impl NoteEditor {
                     } else {
                         Some("The note was saved, but its editor identity could not be promoted. Its destination remains reserved while this draft is retained.")
                     };
-                    editor.update(cx, |view, cx| {
-                        view.pending = false;
+                    let quick_notes_wrap = quick_notes_origin.is_some();
+                    let wrap_settled = editor.update(cx, |view, cx| {
                         view.focus_guard = None;
                         view.activation_guard = None;
-                        view.body.update(cx, |body, cx| body.set_readonly(false, cx));
                         view.message = match promotion_error {
                             Some(error) => Some(match save_message {
                                 Some(saved_message) => format!("{saved_message}. {error}"),
@@ -2648,19 +2950,42 @@ impl NoteEditor {
                         if promoted && !same_identity(&view.identity, &new_identity) {
                             view.presentation_epoch = view.presentation_epoch.wrapping_add(1).max(1);
                         }
-                        view.baseline = saved_input;
                         view.note = saved_note;
                         if promoted {
-                            view.identity = new_identity;
+                            view.identity = new_identity.clone();
                         }
-                        view.link_revision.fetch_add(1, Ordering::AcqRel);
-                        let projected = image_upload::project_note_preview(view.body.read(cx).value().as_str(), &view.note.slug, view.images_as_links);
-                        view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
-                        view.preview_projection = projected.into();
-                        view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                        if quick_notes_wrap {
+                            let Some(receipt) = view.save_attempt_receipt(editor_id) else {
+                                return false;
+                            };
+                            if receipt.host != issued_receipt.host
+                                || receipt.attempt != issued_receipt.attempt
+                            {
+                                return false;
+                            }
+                            view.committed_quick_notes_wrap = Some(CommittedQuickNotesWrap {
+                                content: saved_input.clone(),
+                                receipt,
+                            });
+                            view.pending = false;
+                        } else {
+                            view.pending = false;
+                            view.body.update(cx, |body, cx| body.set_readonly(false, cx));
+                            view.baseline = saved_input;
+                            view.link_revision.fetch_add(1, Ordering::AcqRel);
+                            let projected = image_upload::project_note_preview(view.body.read(cx).value().as_str(), &view.note.slug, view.images_as_links);
+                            view.preview.update(cx, |preview, cx| preview.set_text(&projected, cx));
+                            view.preview_projection = projected.into();
+                            view.preview_ready = preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection);
+                        }
                         cx.notify();
+                        true
                     });
-                    if promoted {
+                    if !wrap_settled {
+                        SaveCommitAck::Rejected
+                    } else if quick_notes_origin.is_some() {
+                        SaveCommitAck::WrapReady
+                    } else if promoted {
                         SaveCommitAck::Promoted
                     } else {
                         SaveCommitAck::Settled
@@ -2694,7 +3019,7 @@ impl NoteEditor {
                                 presentation == note_editor_host::Presentation::Popout,
                             )
                             || !view.current(window, cx)
-                            || !issuing_focus.is_focused(window)
+                            || !issuing_focus.as_ref().is_some_and(|focus| focus.is_focused(window))
                         {
                             return;
                         }
@@ -2705,6 +3030,33 @@ impl NoteEditor {
                         cx.notify();
                     });
                 });
+            } else if acknowledgement == SaveCommitAck::WrapReady {
+                let committed_receipt = root
+                    .update(cx, |root, cx| {
+                        root.note_editors
+                            .editor_by_entity_id(editor_id)
+                            .and_then(|editor| {
+                                editor
+                                    .read(cx)
+                                    .committed_quick_notes_wrap
+                                    .as_ref()
+                                    .map(|committed| committed.receipt.clone())
+                            })
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(committed_receipt) = committed_receipt {
+                    let _ = host.update(cx, |_, window, cx| {
+                        let _ = root.update(cx, |root, cx| {
+                            root.settle_quick_notes_wrap(
+                                editor_id,
+                                &committed_receipt,
+                                window,
+                                cx,
+                            )
+                        });
+                    });
+                }
             }
             drop(permit);
         })
@@ -3105,6 +3457,9 @@ impl NoteEditor {
 
 impl Render for NoteEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.committed_quick_notes_wrap.is_some() {
+            let _ = self.apply_pending_quick_notes_wrap(window, cx);
+        }
         let floating_suffix = match self.floating_key {
             floating_workspace::FloatingWindowKey::NoteEditor(id) => id.0,
             floating_workspace::FloatingWindowKey::HashGenerator
@@ -3283,6 +3638,126 @@ impl Render for NoteEditor {
 }
 
 impl RootWindow {
+    pub(super) fn quick_notes_browse_action_source_is_current(
+        &self,
+        source: &super::quick_notes::BrowseNoteActionSource,
+        source_window: Option<&mut Window>,
+        cx: &mut App,
+    ) -> bool {
+        if self.restart_admission.is_fenced()
+            || !Arc::ptr_eq(&source.host_authority, &self.quick_notes_host_authority)
+            || !source.source_is_current()
+        {
+            return false;
+        }
+        let source_window_current = if let Some(window) = source_window {
+            let id_matches = window.window_handle().window_id() == source.host_window.window_id();
+            let active = window.is_window_active();
+            let modal_clear = !window.has_active_dialog(cx);
+            let external_owner = source.popout
+                || self.external_owner_is_current(window.focused(cx).as_ref(), window, cx);
+            id_matches && active && modal_clear && external_owner
+        } else {
+            true
+        };
+        if !source_window_current
+            || !self.quick_notes_view.as_ref().is_some_and(|view| {
+                view.entity_id() == source.view
+                    && view.read(cx).browse_action_source_is_current(source, cx)
+            })
+        {
+            return false;
+        }
+
+        if source.popout {
+            source.host.as_ref().is_some_and(|host| {
+                host.window == source.host_window.window_id()
+                    && self.quick_notes_host_authority.current(host, host.window)
+            })
+        } else {
+            source.host.is_none()
+                && self.root_window.is_some_and(|host| {
+                    host.window_id() == source.host_window.window_id()
+                })
+                && self.native_window == Some(source.source_native)
+                && self.root_visibility.is_current(source.visibility_revision, true)
+        }
+    }
+
+    pub(super) fn wrap_quick_notes_editor_links(
+        &mut self,
+        editor: Entity<NoteEditor>,
+        source: super::quick_notes::BrowseNoteActionSource,
+        destination: QuickNotesWrapDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.quick_notes_browse_action_source_is_current(&source, None, cx)
+            || !native_window_is_valid(destination.native)
+            || !self.note_editors.quick_notes_wrap_destination_current(
+                &editor,
+                &destination,
+                window,
+                cx,
+            )
+        {
+            return false;
+        }
+
+        let hosted = match (destination.presentation, destination.native_host) {
+            (note_editor_host::Presentation::Docked, None) => {
+                self.root_window.is_some_and(|root| {
+                    root.window_id() == destination.window
+                }) && self.native_window == Some(destination.native)
+                    && self.floating_workspace.is_mounted(
+                        floating_workspace::FloatingWindowKey::NoteEditor(destination.key),
+                        destination.mount,
+                    )
+            }
+            (note_editor_host::Presentation::Popout, Some(host)) => self
+                .note_native_hosts
+                .current(destination.key, host, destination.window)
+                .is_some_and(|native_host| {
+                    native_host.native == destination.native
+                        && native_host.window.window_id() == destination.window
+                        && native_host.view.read(cx).editor.as_ref().is_some_and(|current| {
+                            current.entity_id() == destination.editor
+                        })
+                }),
+            _ => false,
+        };
+        if !hosted {
+            return false;
+        }
+
+        editor.update(cx, |editor, cx| {
+            editor.wrap_links_from_quick_notes(source, destination, window, cx)
+        })
+    }
+
+    fn settle_quick_notes_wrap(
+        &mut self,
+        editor_id: gpui::EntityId,
+        receipt: &SaveAttemptReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.note_editors.editor_by_entity_id(editor_id) else {
+            return false;
+        };
+        if !self.note_editors.committed_quick_notes_wrap_current(
+            &editor,
+            receipt,
+            window,
+            cx,
+        ) {
+            return false;
+        }
+        editor.update(cx, |editor, cx| {
+            editor.apply_pending_quick_notes_wrap(window, cx)
+        })
+    }
+
     #[cfg(windows)]
     pub(super) fn editor_for_native_note_window(
         &self,
@@ -5513,6 +5988,74 @@ mod tests {
             true,
             Some(replaced_host),
         ));
+    }
+
+    #[test]
+    fn background_quick_notes_wrap_uses_source_authority_but_keeps_direct_save_guard() {
+        assert!(super::save_worker_authority_current(true, false, Some(true)));
+        assert!(!super::save_worker_authority_current(true, true, Some(false)));
+        assert!(!super::save_worker_authority_current(false, true, Some(true)));
+
+        assert!(super::save_worker_authority_current(true, true, None));
+        assert!(!super::save_worker_authority_current(true, false, None));
+    }
+
+    #[test]
+    fn committed_quick_notes_wrap_survives_exact_editor_host_recovery() {
+        let key = super::floating_workspace::NoteEditorWindowId(17);
+        let mount = super::floating_workspace::MountIdentity {
+            generation: 4,
+            session_epoch: 2,
+        };
+        let issued = super::SaveAttemptReceipt {
+            editor: gpui_kit::EntityId::from(33),
+            identity: Identity::Existing("alpha".into()),
+            host: super::SaveHostReceipt {
+                key,
+                mount,
+                presentation: super::note_editor_host::Presentation::Popout,
+                window: super::WindowId::from(52),
+                native: super::NativeWindow {
+                    identity: super::ForegroundIdentity {
+                        hwnd: 62,
+                        process_id: 72,
+                        thread_id: 82,
+                    },
+                },
+                native_host: Some(super::note_editor_host::HostReceipt {
+                    key,
+                    mount,
+                    transition: 9,
+                    presentation: 10,
+                    window: super::WindowId::from(52),
+                }),
+            },
+            attempt: 11,
+        };
+        let recovered = super::SaveAttemptReceipt {
+            host: super::SaveHostReceipt {
+                presentation: super::note_editor_host::Presentation::Docked,
+                window: super::WindowId::from(53),
+                native: super::NativeWindow {
+                    identity: super::ForegroundIdentity {
+                        hwnd: 63,
+                        process_id: 72,
+                        thread_id: 83,
+                    },
+                },
+                native_host: None,
+                ..issued.host
+            },
+            ..issued.clone()
+        };
+
+        assert!(super::committed_wrap_identity_current(&issued, &recovered));
+        let mut stale_attempt = recovered.clone();
+        stale_attempt.attempt += 1;
+        assert!(!super::committed_wrap_identity_current(&issued, &stale_attempt));
+        let mut stale_mount = recovered;
+        stale_mount.host.mount.session_epoch += 1;
+        assert!(!super::committed_wrap_identity_current(&issued, &stale_mount));
     }
 
     #[test]

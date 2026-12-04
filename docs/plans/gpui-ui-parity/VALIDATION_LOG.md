@@ -2001,3 +2001,7 @@ Focused locked fast-dev launcher Nextest run `b1955d17-bb21-4e33-8a2c-9552586d11
 ### P0.09 Quick Notes Browse aliases and template chooser
 
 Locked fast-dev launcher Nextest run `43cf193b-7c01-49d7-b36f-8aa676e18fcb` passed all 15 selected tests. The new cases cover stock menu order, each feature gate and the template Search outcome's show, restore and focus behavior. The remaining cases cover Quick Notes row, projection and host receipts. Source review checked visibility acceptance, the original foreground window, hotkey supersession and recovery of prior root presentation. Matched Windows interaction replay remains open.
+
+### P0.09 Quick Notes Wrap links in a separate Note Editor
+
+Locked fast-dev launcher Nextest run `43831097-102b-4f71-98c8-b7271e340137` passed all 13 selected tests. The three exact save and host cases passed again on the final source in run `05058ed5-54e1-4b9b-955e-33223cc5aa73`. New cases cover source authority during background Wrap, ordinary Save authority, and a committed Wrap carrying across recovery of the same editor while rejecting a stale save or replacement owner. Source review also checked that failed writes preserve the editor's draft and that a successful write releases save-pending before lost-host recovery. Matched Windows replay remains open.
