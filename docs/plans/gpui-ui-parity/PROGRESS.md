@@ -2,7 +2,7 @@
 
 ## Current resume point
 
-Apply the [Execution Directive](EXECUTION_DIRECTIVE.md) on `feat/gpui-ui-parity`. The Diff file-watch checkpoint at `21e8094a` is settled at Stage 2 using its recorded focused and native evidence. G08 remains open. Start the P0/P1 correction pass with [Quick Notes context menus](gui/quick-notes.md#daily-driver-context-menu-reconciliation), beginning with matched native capture of the browse header and inline edit field. Earlier resume headings are checkpoint history.
+Apply the [Execution Directive](EXECUTION_DIRECTIVE.md) on `feat/gpui-ui-parity`. The Diff file-watch checkpoint at `21e8094a` is settled at Stage 2 using its recorded focused and native evidence. G08 remains open. Continue the P0/P1 correction pass with [Quick Notes context menus](gui/quick-notes.md#daily-driver-context-menu-reconciliation). The draft timestamp and Browse Open/Edit have native replay. The Browse removal review and cancellation have attached and popped-out replay. Remaining Browse work includes keyboard invocation, aliases and templates, Meta and Link to todo, clipboard and association replay, and confirmed removal. Continue with the full Note Editor menus after the Browse pass. Earlier resume headings are checkpoint history.
 
 ## Current direction
 

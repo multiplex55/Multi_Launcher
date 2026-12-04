@@ -1709,3 +1709,7 @@ Locked fast-dev Windows build passed in 39.31s, SHA-256 `A96D30F0EEC382854100E74
 ## P0.09 Quick Notes Browse Remove Note
 
 Locked fast-dev launcher check passed in 21.29s. The Browse header now admits Remove Note through the existing checked preparation, confirmation and removal owner used by Search. Browse binds the review to its note, filter, mount, host and projection generation. Worker validation adds Browse ownership checks alongside canonical note version and effect gates. Confirmation follows the existing destructive-action setting. No removal was executed for this checkpoint. Native review, cancel, source retirement and disposable removal verification remain open.
+
+### Browse removal review and cancellation replay
+
+Locked fast-dev launcher linked in 1m 03s, artifact SHA-256 `426D95F64DD8CDB2C5B4FA4165F57131DC18E4D282B31F34A4AD2C69573A223B`. The disposable profile had confirmation enabled and both Paste Sequence shortcuts unset. In the attached launcher, Browse → Remove Note named Replay note with Cancel focused. Cancel dismissed the dialog and returned focus to the filter. The popped-out Browse showed the same review in its own window, Escape canceled and restored its filter focus, and Dock returned the same row. The synthetic note retained SHA-256 `15FB58CB73FD8EA44738C2D3AA6A37B11E983E2C81C7B76B635289B61201470E`. Confirmation acceptance and stale-review retirement were outside this replay.
