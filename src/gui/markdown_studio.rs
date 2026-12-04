@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use super::markdown_export::{ensure_extension, publish_export};
+use crate::notes_markdown::publication::{ensure_extension, publish_export};
 use super::markdown_preview::{MarkdownAssetImageLoader, MarkdownPreviewCache};
 use super::utility_dialog_size::{UtilityDialogSizeWindowExt, UtilityWindowSizeRecipe};
 use super::utility_host::{
@@ -2660,7 +2660,7 @@ impl LocalAssets {
             destinations = seen.into_iter().collect();
         }
         let strict_root = if strict {
-            match super::markdown_print::PrintAssetRoot::open(base) {
+            match crate::notes_markdown::publication::PrintAssetRoot::open(base) {
                 Ok(root) => Some(root),
                 Err(_) => return Self(Vec::new()),
             }

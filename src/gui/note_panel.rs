@@ -8,7 +8,7 @@ use crate::file_search::actions::{
     ExplorerAction, execute_explorer_action, resolve_explorer_action,
 };
 use crate::gui::LauncherApp;
-use crate::gui::markdown_export::{ensure_extension, export_note_html, parse_note_image_target};
+use crate::notes_markdown::publication::{ensure_extension, export_note_html, parse_note_image_target};
 use crate::gui::markdown_preview::{MermaidCardsCache, draw_mermaid_card_contents};
 use crate::plugins::note::find::{NoteFindMatch, NoteFindState};
 use crate::gui::note_find_preview::{

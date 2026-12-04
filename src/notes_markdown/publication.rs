@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::notes_markdown::{
@@ -13,15 +13,15 @@ use crate::notes_markdown::{
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct ParsedNoteImageTarget {
-    pub(super) rel: String,
-    pub(super) full: PathBuf,
-    pub(super) width: Option<f32>,
+pub(crate) struct ParsedNoteImageTarget {
+    pub(crate) rel: String,
+    pub(crate) full: PathBuf,
+    pub(crate) width: Option<f32>,
 }
 
 /// Shared with the Note preview so `assets/...|width` keeps the same authored
 /// spelling while export applies a stricter root-only file policy.
-pub(super) fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteImageTarget {
+pub(crate) fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteImageTarget {
     let (rel, width) = if let Some((path, width)) = target.split_once('|') {
         (path.trim(), width.trim().parse::<f32>().ok())
     } else {
@@ -39,7 +39,7 @@ pub(super) fn parse_note_image_target(target: &str, assets_root: &Path) -> Parse
     }
 }
 
-pub(crate) fn export_note_html(
+pub fn export_note_html(
     source: &str,
     assets_root: &Path,
 ) -> Result<MarkdownExportArtifact, String> {
@@ -56,7 +56,7 @@ struct OwnedRaster {
 }
 
 #[derive(Default)]
-pub(super) struct NoteRasterAssets {
+pub(crate) struct NoteRasterAssets {
     by_destination: HashMap<String, usize>,
     width_by_destination: HashMap<String, Option<f32>>,
     files: Vec<OwnedRaster>,
@@ -87,7 +87,7 @@ impl NoteRasterAssets {
             || false,
         )
     }
-    pub(super) fn load_for_print(
+    pub(crate) fn load_for_print(
         source: &str,
         assets_root: &Path,
         cancel: impl FnMut() -> bool,
@@ -135,7 +135,7 @@ impl NoteRasterAssets {
             return Self::default();
         }
         let strict_root = if strict {
-            match super::markdown_print::PrintAssetRoot::open(assets_root) {
+            match PrintAssetRoot::open(assets_root) {
                 Ok(root) => Some(root),
                 Err(_) => return Self::default(),
             }
@@ -296,6 +296,19 @@ pub(crate) fn publish_export(
     destination: &Path,
     active_path: Option<&Path>,
 ) -> Result<(), String> {
+    publish_export_if(artifact, destination, active_path, || true)
+}
+
+/// Publish a complete artifact only to a vacant destination while the initiating request is current.
+pub fn publish_export_if(
+    artifact: &MarkdownExportArtifact,
+    destination: &Path,
+    active_path: Option<&Path>,
+    is_current: impl Fn() -> bool,
+) -> Result<(), String> {
+    if !is_current() {
+        return Err("The Markdown export request changed.".into());
+    }
     if let Some(active) = active_path
         && paths_equal(active, destination).map_err(|error| error.to_string())?
     {
@@ -316,7 +329,20 @@ pub(crate) fn publish_export(
             ));
         }
     }
-    crate::common::atomic_file::save_atomic(destination, artifact.bytes())
+    let write = || -> io::Result<()> {
+        let directory = destination.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(artifact.bytes())?;
+        temporary.as_file().sync_all()?;
+        if !is_current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "the export request changed"));
+        }
+        temporary.persist_noclobber(destination).map_err(|error| error.error)?;
+        Ok(())
+    };
+    write()
         .map_err(|error| format!("Could not write export {}: {error}", destination.display()))
 }
 
@@ -379,7 +405,7 @@ pub(crate) fn resolved_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn ensure_extension(mut path: PathBuf, extension: &str) -> PathBuf {
+pub fn ensure_extension(mut path: PathBuf, extension: &str) -> PathBuf {
     if !path
         .extension()
         .and_then(|value| value.to_str())
@@ -388,6 +414,85 @@ pub(crate) fn ensure_extension(mut path: PathBuf, extension: &str) -> PathBuf {
         path.set_extension(extension);
     }
     path
+}
+
+/// Holds the authorized local root and opens assets relative to its handle.
+#[cfg(windows)]
+pub(crate) struct PrintAssetRoot {
+    held: crate::archive::print_publication::Directory,
+}
+#[cfg(windows)]
+impl PrintAssetRoot {
+    pub fn open(root: &std::path::Path) -> std::io::Result<Self> {
+        let root = std::path::absolute(root)?;
+        let held = crate::archive::print_publication::Directory::open(&root, false)?;
+        Ok(Self { held })
+    }
+    pub fn read(
+        &self,
+        relative: &std::path::Path,
+        limit: usize,
+        cancel: &mut impl FnMut() -> bool,
+    ) -> PrintRead {
+        use std::io::Read;
+        let fail = || PrintRead {
+            bytes: Vec::new(),
+            attempted: 0,
+            complete: false,
+        };
+        if cancel() {
+            return fail();
+        }
+        let Ok(mut file) = self.held.read_relative_file(relative) else {
+            return fail();
+        };
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut complete = false;
+        while bytes.len() < limit {
+            if cancel() {
+                break;
+            }
+            let count = (limit - bytes.len()).min(buffer.len());
+            match file.read(&mut buffer[..count]) {
+                Ok(0) => {
+                    complete = true;
+                    break;
+                }
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                Err(_) => break,
+            }
+        }
+        let attempted = bytes.len();
+        PrintRead {
+            bytes,
+            attempted,
+            complete,
+        }
+    }
+}
+#[cfg(not(windows))]
+pub(crate) struct PrintAssetRoot;
+#[cfg(not(windows))]
+impl PrintAssetRoot {
+    pub fn open(_: &std::path::Path) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Local print assets require a native no-follow handle.",
+        ))
+    }
+    pub fn read(&self, _: &std::path::Path, _: usize, _: &mut impl FnMut() -> bool) -> PrintRead {
+        PrintRead {
+            bytes: Vec::new(),
+            attempted: 0,
+            complete: false,
+        }
+    }
+}
+pub(crate) struct PrintRead {
+    pub bytes: Vec<u8>,
+    pub attempted: usize,
+    pub complete: bool,
 }
 
 #[cfg(test)]

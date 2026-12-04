@@ -78,7 +78,6 @@ pub(crate) mod jump_mode;
 mod m7_startup_measurement;
 pub use jump_mode::ui::JumpModeScope;
 mod macro_dialog;
-mod markdown_export;
 mod markdown_print;
 mod markdown_preview;
 mod markdown_outline;

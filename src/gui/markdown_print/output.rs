@@ -894,7 +894,7 @@ pub(in crate::gui) fn choose_pdf_destination(
             .add_filter("PDF (*.pdf)", &["pdf"])
             .set_file_name("document.pdf")
             .save_file()
-            .map(|path| crate::gui::markdown_export::ensure_extension(path, "pdf")))
+            .map(|path| crate::notes_markdown::publication::ensure_extension(path, "pdf")))
     }
     #[cfg(not(windows))]
     {

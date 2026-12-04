@@ -237,7 +237,7 @@ fn run(shared: Arc<Shared>) {
                     let resolver: Box<dyn crate::notes_markdown::LocalRasterResolver> =
                         match &snapshot.base {
                             AssetBase::Note(root) => {
-                                Box::new(super::markdown_export::NoteRasterAssets::load_for_print(
+                                Box::new(crate::notes_markdown::publication::NoteRasterAssets::load_for_print(
                                     &snapshot.source,
                                     root,
                                     &cancelled,
@@ -315,85 +315,6 @@ fn run(shared: Arc<Shared>) {
             }
         }
     }
-}
-
-/// Holds the authorized local root and opens assets relative to its handle.
-#[cfg(windows)]
-pub(super) struct PrintAssetRoot {
-    held: crate::archive::print_publication::Directory,
-}
-#[cfg(windows)]
-impl PrintAssetRoot {
-    pub fn open(root: &std::path::Path) -> std::io::Result<Self> {
-        let root = std::path::absolute(root)?;
-        let held = crate::archive::print_publication::Directory::open(&root, false)?;
-        Ok(Self { held })
-    }
-    pub fn read(
-        &self,
-        relative: &std::path::Path,
-        limit: usize,
-        cancel: &mut impl FnMut() -> bool,
-    ) -> PrintRead {
-        use std::io::Read;
-        let fail = || PrintRead {
-            bytes: Vec::new(),
-            attempted: 0,
-            complete: false,
-        };
-        if cancel() {
-            return fail();
-        }
-        let Ok(mut file) = self.held.read_relative_file(relative) else {
-            return fail();
-        };
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 64 * 1024];
-        let mut complete = false;
-        while bytes.len() < limit {
-            if cancel() {
-                break;
-            }
-            let count = (limit - bytes.len()).min(buffer.len());
-            match file.read(&mut buffer[..count]) {
-                Ok(0) => {
-                    complete = true;
-                    break;
-                }
-                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
-                Err(_) => break,
-            }
-        }
-        let attempted = bytes.len();
-        PrintRead {
-            bytes,
-            attempted,
-            complete,
-        }
-    }
-}
-#[cfg(not(windows))]
-pub(super) struct PrintAssetRoot;
-#[cfg(not(windows))]
-impl PrintAssetRoot {
-    pub fn open(_: &std::path::Path) -> std::io::Result<Self> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Local print assets require a native no-follow handle.",
-        ))
-    }
-    pub fn read(&self, _: &std::path::Path, _: usize, _: &mut impl FnMut() -> bool) -> PrintRead {
-        PrintRead {
-            bytes: Vec::new(),
-            attempted: 0,
-            complete: false,
-        }
-    }
-}
-pub(super) struct PrintRead {
-    pub bytes: Vec<u8>,
-    pub attempted: usize,
-    pub complete: bool,
 }
 
 #[cfg(test)]
@@ -612,7 +533,7 @@ mod tests {
         if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
             return;
         }
-        let held = PrintAssetRoot::open(&root).unwrap();
+        let held = crate::notes_markdown::publication::PrintAssetRoot::open(&root).unwrap();
         let read = held.read(std::path::Path::new("link.png"), 100, &mut || false);
         assert!(!read.complete && read.bytes.is_empty());
     }

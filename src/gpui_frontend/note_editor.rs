@@ -5,6 +5,8 @@ mod find;
 mod insert_link;
 #[path = "note_editor_plain_links.rs"]
 mod plain_links;
+#[path = "note_editor_export.rs"]
+mod note_export;
 #[path = "note_editor_table_form.rs"]
 mod table_form;
 use super::*;
@@ -563,6 +565,7 @@ enum MarkdownInsertion {
     Timestamp,
     InsertLink,
     ConvertPlainLinks,
+    Export(multi_launcher::notes_markdown::MarkdownExportFormat),
     Inline(MarkdownInlineFormat),
     Block(MarkdownBlockSnippet),
     Table(TableEditOperation),
@@ -610,6 +613,7 @@ pub(super) struct NoteEditor {
     save_attempt: u64,
     body: Entity<TextareaState>,
     markdown_menu: Option<MarkdownMenu>,
+    export_in_progress: bool,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
@@ -1614,6 +1618,7 @@ impl NoteEditor {
             baseline,
             mode,
             markdown_menu: None,
+            export_in_progress: false,
             presentation_epoch: 1,
             settings,
             native_initial_size,
@@ -1688,6 +1693,8 @@ impl NoteEditor {
         let selection = input.selected_range();
         let table_context = table_cell_at_byte(&source, selection.start).ok()
             .map(|(table, row, _)| (row > 0, table.alignments().len() > 1));
+        let source_too_large = source.len() > multi_launcher::notes_markdown::MAX_MARKDOWN_SOURCE_BYTES;
+        let export_disabled = source_too_large || self.export_in_progress;
         let has_selection = !selection.is_empty();
         let reversed = input.is_selection_reversed();
         let mount = self.mount.clone();
@@ -1706,11 +1713,15 @@ impl NoteEditor {
             let authoring_items = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let blocks = item.clone();
                 let tables = item.clone();
+                use multi_launcher::notes_markdown::MarkdownExportFormat;
                 menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
                     .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
                     .item(item("Insert Link...", MarkdownInsertion::InsertLink))
                     .item(item("Convert plain links", MarkdownInsertion::ConvertPlainLinks))
                     .separator()
+                    .when(source_too_large, |menu| menu.label("Markdown exports are limited to 1 MiB."))
+                    .item(item("Export Markdown…", MarkdownInsertion::Export(MarkdownExportFormat::Markdown)).disabled(export_disabled))
+                    .item(item("Export HTML…", MarkdownInsertion::Export(MarkdownExportFormat::Html)).disabled(export_disabled))
                     .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
                     .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
                     .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
@@ -1804,6 +1815,10 @@ impl NoteEditor {
                             }
                             return;
                         }
+                        if let MarkdownInsertion::Export(format) = action {
+                            view.start_note_export(format, source, window, cx);
+                            return;
+                        }
                         let failure = body.update(cx, |input, cx| {
                             if input.value() != source || input.selected_range() != selection || input.marked_text_range(window, cx).is_some()
                                 || !source.is_char_boundary(selection.start) || !source.is_char_boundary(selection.end)
@@ -1866,7 +1881,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);

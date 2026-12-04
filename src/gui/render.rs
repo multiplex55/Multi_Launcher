@@ -15629,7 +15629,7 @@ impl LauncherApp {
             return;
         }
         let active_path = self.note_panels[panel_index].export_active_path();
-        match super::markdown_export::publish_export(&artifact, &destination, active_path) {
+        match crate::notes_markdown::publication::publish_export(&artifact, &destination, active_path) {
             Ok(()) => {
                 let warnings = artifact.warnings();
                 let mut warning_parts = Vec::new();
