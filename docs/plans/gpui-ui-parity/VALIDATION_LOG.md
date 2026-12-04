@@ -1854,3 +1854,7 @@ The locked fast-dev build passed in 1m 12s. SHA-256 `A7838395D8673AEAE28F138D766
 ### Note Editor existing-image picker
 
 The locked fast-dev build passed in 1m 21s. SHA-256 `879FCAB8BD528E75FE6843106FDE92B173B0B29DA0B6779F5C2CC8A2B7FC9906`. Matched attached Edit replay showed `apricot.png` and `violet.png` in both frontends. GPUI Shift+F10 opened the source menu, `vlt` filtered to `violet.png`, and clicking the row replaced the source selection with `![violet.png](assets/violet.png)`. One Undo restored the text and selection. The fixture assets and note inventory were unchanged. Upload, Screenshot, Render and Split image display/actions, keyboard result activation, stale asset and popped-out replay remain open.
+
+### Note Editor Upload image
+
+The locked fast-dev build passed in 1m 29s. SHA-256 `AAA8010EEF0A962D5804162ADD25769E60DC61220EFDB419C1CF441A2BDDF3E4`. Windows attached Edit opened the native image filter from Shift+F10 → Insert image → Upload. Cancel restored the source selection. Picking `upload-replay.png` copied the selected bytes to the note assets and replaced the selection with `![upload-replay.png](assets/upload-replay.png)`. The imported hash matched the input and both original assets retained their bytes. One Undo restored the source and selection, retaining the imported file. The source draft was never saved. Collision and stale picker replay, Split and popped-out replay, Screenshot, and rendered image actions remain open.

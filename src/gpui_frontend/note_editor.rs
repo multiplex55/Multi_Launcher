@@ -3,6 +3,8 @@
 mod find;
 #[path = "note_editor_insert_link.rs"]
 mod insert_link;
+#[path = "note_editor_image.rs"]
+mod image_upload;
 #[path = "note_editor_plain_links.rs"]
 mod plain_links;
 #[path = "note_editor_export.rs"]
@@ -579,6 +581,7 @@ enum MarkdownInsertion {
     WrapCallout,
     InsertTag(String),
     InsertImage(String),
+    UploadImage,
     InsertNoteLink(note::LinkMenuResult),
     LinkNewNote,
     LinkTodo(TodoEntry),
@@ -627,6 +630,7 @@ pub(super) struct NoteEditor {
     image_query: Rc<std::cell::RefCell<SharedString>>,
     note_link_query: Rc<std::cell::RefCell<SharedString>>,
     export_in_progress: bool,
+    image_upload_in_progress: bool,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
@@ -1635,6 +1639,7 @@ impl NoteEditor {
             image_query: Default::default(),
             note_link_query: Default::default(),
             export_in_progress: false,
+            image_upload_in_progress: false,
             presentation_epoch: 1,
             settings,
             native_initial_size,
@@ -1878,6 +1883,10 @@ impl NoteEditor {
                             }
                             return;
                         }
+                        if matches!(action, MarkdownInsertion::UploadImage) {
+                            view.start_image_upload(source, selection, reversed, window, cx);
+                            return;
+                        }
                         if let MarkdownInsertion::Export(format) = action {
                             view.start_note_export(format, source, window, cx);
                             return;
@@ -1969,7 +1978,7 @@ impl NoteEditor {
                                         Err(error) => return Some(error.to_string()),
                                     }
                                 }
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::LinkNewNote | MarkdownInsertion::UploadImage | MarkdownInsertion::CustomTable | MarkdownInsertion::ConvertPlainLinks | MarkdownInsertion::Export(_) => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);
