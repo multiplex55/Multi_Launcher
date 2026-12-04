@@ -16,6 +16,7 @@ mod history_search;
 mod missing_search;
 mod history_clear;
 mod note_remove;
+mod unused_note_assets;
 mod multi_manager_auto;
 mod multi_manager_hotkeys;
 mod paste_sequences;
@@ -389,6 +390,7 @@ fn notes_provider_row_is_current(
     capabilities: Option<&HashMap<String, Vec<String>>>,
 ) -> bool {
     quick_notes::current_provider(query, action, enabled, capabilities)
+        || unused_note_assets::current_provider(query, action, enabled, capabilities)
         || providers
             .note_source(&multi_launcher::common::query::split_action_filters(query).0, action)
             .is_some()
@@ -706,7 +708,8 @@ impl LauncherSearchCatalog {
                     || calculator_search::history_index(&provider, raw_query, &action).is_some();
                 let duplicate_result = provider == "duplicate_finder" && duplicate_finder::current_provider(raw_query, &action, None, None);
                 let zip_result = zip_provider_is_current(&provider, raw_query, &action, None, None);
-                let quick_notes_result = provider == "notes" && quick_notes::current_provider(raw_query, &action, None, None);
+                let quick_notes_result = provider == "notes" && (quick_notes::current_provider(raw_query, &action, None, None)
+                    || unused_note_assets::current_provider(raw_query, &action, None, None));
                 let calculation_pad_result = provider == "calculator" && calculation_pad::current_provider(raw_query, &action, None, None);
                 let timer_result = provider == "timer" && matches!(parse_action(&action),
                     Ok(Command::Timer(multi_launcher::commands::TimerCommand::Start { .. } | multi_launcher::commands::TimerCommand::AlarmSet { .. })))
@@ -11855,6 +11858,14 @@ impl RootWindow {
         if matches!(&result.origin, LauncherResultOrigin::Provider(name) if name == "notes") {
             if quick_notes::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref()) {
                 self.open_quick_notes(window, cx);
+            } else if unused_note_assets::current_provider(&query, &result.action, self.enabled_plugins.as_ref(), self.enabled_capabilities.as_ref())
+                && let Some(native) = self.native_window
+            {
+                unused_note_assets::open(
+                    unused_note_assets::Host::new(native, window, self.root_visibility.clone(), self.restart_admission.clone(), None, false),
+                    window,
+                    cx,
+                );
             }
             return;
         }

@@ -203,6 +203,9 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
     fn query_prefixes(&self) -> &[&str] { &["note", "notes"] }
     fn search(&self, query: &str) -> Vec<Action> {
         if let Ok(mut slot) = self.remove_projected.lock() { *slot = None; }
+        if let Some(action) = super::unused_note_assets::action(query) {
+            return vec![action];
+        }
         if query.trim().eq_ignore_ascii_case("note") || query.trim().eq_ignore_ascii_case("notes") {
             vec![multi_launcher::plugins::note::quick_notes_action()]
         } else {

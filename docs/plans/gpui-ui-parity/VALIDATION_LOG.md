@@ -1753,3 +1753,7 @@ The locked single-job fast-dev build passed in 59.94s, SHA-256 `C1A48E0817891398
 ## G12 Quick Notes Unused Assets first GPUI route
 
 Locked fast-dev single-job launcher check passed in 31.32s. Browse opens a modal inventory with named selection, Delete Selected and Close. The GPUI path reports a failed reference scan and rescans before each selected removal. The stock egui scan retains its existing behavior. The focused test uses a temporary Notes directory and checks newly referenced assets, revoked authority and successful removal of a disposable orphan. Native replay, launcher command routing, standalone retained presentation and Dock/Pop Out remain open.
+
+### Unused Assets shared Search route
+
+The single-job locked launcher check passed for the shared GPUI dialog owner and both stock aliases, `note unused` and `notes unused`. The focused library Nextest run was interrupted after the compiler reached about 13.5 GB resident memory and stopped making meaningful CPU progress. It produced no test result. Stock egui artifact `61FABE5D56A57E14D2E4DCF409145FFBAF7C8D5D0B5D55F98FFE0C823EBF6099` opened the disposable fixture from `note unused`, displayed only `orphan.png`, and closed without writing either asset. Its independent window and Pop Out footer remain the host reference. GPUI native replay is pending a linked artifact.

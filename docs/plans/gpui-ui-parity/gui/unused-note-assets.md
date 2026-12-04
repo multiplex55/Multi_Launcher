@@ -11,3 +11,5 @@ G12 owns `unused-note-assets`. `notes unused` and `note unused` emit `note:unuse
 Select `unused_note_assets_tab_reveals_the_current_offscreen_row`, `accepted_delete_uses_names_and_current_inventory`, `pinned_open_preserves_selection_until_explicit_close_and_reopen`, `unused_note_assets_hint_focuses_without_toggling_or_deleting`, `native_notes_buttons_open_independent_auxiliaries` and `retained_notes_auxiliary_open_reuses_drafts_and_rejects_retired_source`. `G12-EGUI-GRAPH-ASSETS` covers actual launcher route, one orphan with the referenced image excluded, and close with identical fixture bytes. Selection semantics, delete, retained host and GPUI remain pending.
 
 The GPUI Browse route has a compile-checked modal inventory and checked deletion. See the [first route checkpoint](../VALIDATION_LOG.md#g12-quick-notes-unused-assets-first-gpui-route) for outstanding host and replay criteria.
+
+The GPUI Search aliases and Browse button now share the inventory and checked removal route. [Search checkpoint](../VALIDATION_LOG.md#unused-assets-shared-search-route)

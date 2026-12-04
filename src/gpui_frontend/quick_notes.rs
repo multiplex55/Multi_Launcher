@@ -137,14 +137,6 @@ struct QuickNotesMenu {
     _dismiss: Subscription,
 }
 
-#[derive(Default)]
-struct UnusedAssets {
-    names: Vec<String>,
-    selected: HashSet<String>,
-    pending: bool,
-    message: Option<String>,
-}
-
 struct Draft {
     original: Option<Note>,
     baseline: String,
@@ -2119,137 +2111,15 @@ impl QuickNotesView {
         if self.draft.is_some() || !self.current(window, cx) {
             return;
         }
-        let assets = cx.new(|_| UnusedAssets { pending: true, ..Default::default() });
-        let result = cx.background_executor().spawn(async { note::checked_unused_assets() });
-        let load_target = assets.downgrade();
-        cx.spawn(async move |_, cx| {
-            let result = result.await;
-            let _ = load_target.update(cx, |view, cx| {
-                view.pending = false;
-                match result {
-                    Ok(names) => view.names = names,
-                    Err(error) => view.message = Some(format!("Could not scan note assets: {error:#}")),
-                }
-                cx.notify();
-            });
-        }).detach();
-        let parent = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, _, app| {
-            let view = assets.read(app);
-            let pending = view.pending;
-            let mut list = div().id("unused-note-assets-list").flex().flex_col()
-                .gap_1().max_h(px(250.0)).overflow_y_scroll();
-            if pending && view.names.is_empty() {
-                list = list.child(Label::new("Scanning note assets…"));
-            } else if view.names.is_empty() && view.message.is_none() {
-                list = list.child(Label::new("No unused assets found"));
-            }
-            for name in &view.names {
-                let target = assets.downgrade();
-                let name = name.clone();
-                let checked = view.selected.contains(&name);
-                list = list.child(
-                    Checkbox::new(SharedString::from(format!("unused-note-asset-{name}")))
-                        .accessibility_label(format!("Select {name}"))
-                        .checked(checked)
-                        .disabled(pending)
-                        .tab_stop(true)
-                        .child(div().flex().items_center().gap_2()
-                            .child(CheckboxIndicator::new().checked(checked))
-                            .child(Label::new(name.clone())))
-                        .on_change(move |state, _, _, app| {
-                            let _ = target.update(app, |view, cx| {
-                                if view.pending || !view.names.contains(&name) {
-                                    return;
-                                }
-                                if state == CheckboxState::Checked {
-                                    view.selected.insert(name.clone());
-                                } else {
-                                    view.selected.remove(&name);
-                                }
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            let delete_target = assets.clone();
-            let delete_parent = parent.clone();
-            let selected = !view.selected.is_empty();
-            dialog.title("Unused Note Assets")
-                .close_button(false)
-                .overlay_closable(false)
-                .keyboard(!pending)
-                .child(div().flex().flex_col().gap_2()
-                    .child(list)
-                    .children(view.message.as_ref().map(|message| Label::new(message.clone())))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("unused-note-assets-delete").label("Delete Selected").danger()
-                            .disabled(pending || !selected)
-                            .on_click(move |_, window, app| {
-                                let _ = delete_parent.update(app, |parent, cx| {
-                                    parent.delete_unused_assets(&delete_target, window, cx);
-                                });
-                            }))
-                        .child(Button::new("unused-note-assets-close").label("Close").disabled(pending)
-                            .on_click(|_, window, cx| window.close_dialog(cx))))
-                )
-        });
-    }
-
-    fn delete_unused_assets(
-        &mut self,
-        target: &Entity<UnusedAssets>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.open || !self.mount.is_current() || self.rehosting
-            || self.host.window_id() != window.window_handle().window_id()
-            || !window.is_window_active() || !window.has_active_dialog(cx)
-            || target.read(cx).pending
-        {
-            return;
-        }
-        let (Some(permit), Some(native)) = (self.admission.admit(), self.native) else { return; };
-        let names = target.update(cx, |view, cx| {
-            view.pending = true;
-            view.message = None;
-            cx.notify();
-            view.names.iter().filter(|name| view.selected.contains(*name)).cloned().collect::<Vec<_>>()
-        });
-        let mount = self.mount.clone();
-        let visibility = self.visibility.clone();
-        let revision = visibility.request_revision.load(Ordering::Acquire);
-        let popout = self.popout;
-        let admission = self.admission.clone();
-        let task = cx.background_executor().spawn(async move {
-            let _permit = permit;
-            let current = || mount.is_current() && !admission.is_fenced()
-                && json_utility::native_host_current(&visibility, revision, Some(native), popout)
-                && current_foreground_identity() == Some(native.identity);
-            names.into_iter().map(|name| {
-                let result = note::remove_unused_asset_if(&name, current);
-                (name, result)
-            }).collect::<Vec<_>>()
-        });
-        let target = target.downgrade();
-        cx.spawn(async move |_, cx| {
-            let results = task.await;
-            let _ = target.update(cx, |view, cx| {
-                view.pending = false;
-                let mut errors = Vec::new();
-                for (name, result) in results {
-                    match result {
-                        Ok(()) => {
-                            view.names.retain(|listed| listed != &name);
-                            view.selected.remove(&name);
-                        }
-                        Err(error) => errors.push(format!("{name}: {error:#}")),
-                    }
-                }
-                view.message = (!errors.is_empty()).then(|| errors.join("\n"));
-                cx.notify();
-            });
-        }).detach();
+        let Some(native) = self.native else { return; };
+        super::unused_note_assets::open(
+            super::unused_note_assets::Host::new(
+                native, window, self.visibility.clone(), self.admission.clone(),
+                Some(self.mount.clone()), self.popout,
+            ),
+            window,
+            cx,
+        );
     }
 
     fn open_browse_menu(
