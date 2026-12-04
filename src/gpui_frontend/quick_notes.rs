@@ -121,6 +121,7 @@ enum BrowseNoteAction {
     OpenExternally,
     CopyLink,
     CopySlug,
+    WrapLinks,
     Remove,
 }
 
@@ -1901,7 +1902,7 @@ impl QuickNotesView {
             }
             BrowseNoteAction::Open => {}
             _ => {
-                self.run_browse_note_effect(note, action, window, cx);
+                self.run_browse_note_effect(note, version, action, window, cx);
                 return;
             }
         }
@@ -1935,6 +1936,7 @@ impl QuickNotesView {
     fn run_browse_note_effect(
         &mut self,
         note: Note,
+        version: u64,
         action: BrowseNoteAction,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1946,10 +1948,18 @@ impl QuickNotesView {
         };
         let text = match action {
             BrowseNoteAction::CopyLink => Some(format!("[[{}]]", note.slug)),
-            BrowseNoteAction::CopySlug => Some(note.slug),
-            BrowseNoteAction::OpenExternally => None,
+            BrowseNoteAction::CopySlug => Some(note.slug.clone()),
+            BrowseNoteAction::OpenExternally | BrowseNoteAction::WrapLinks => None,
             BrowseNoteAction::Open | BrowseNoteAction::Edit | BrowseNoteAction::Remove => return,
         };
+        let wrap_links = matches!(action, BrowseNoteAction::WrapLinks);
+        if wrap_links && root.read(cx).note_editors.owned_removal_slugs(cx).contains(&note.slug) {
+            self.message = Some("Close the Note Editor before wrapping links from Quick Notes.".into());
+            cx.notify();
+            return;
+        }
+        let reservations = root.read(cx).note_editors.save_reservation_registry();
+        let notes_wake = self.notes_wake.clone();
         let clipboard = text.is_some();
         let lease = Arc::new(AtomicBool::new(true));
         let admitted = root.update(cx, |root, cx| {
@@ -2005,24 +2015,50 @@ impl QuickNotesView {
                     &multi_launcher::clipboard_modify::ArboardClipboardBackend,
                     &text,
                     &current,
-                ).map(|_| ());
+                ).map(|()| None);
+            }
+            if wrap_links {
+                let report = multi_launcher::notes_markdown::links::wrap_plain_urls(&note.content);
+                if report.wrapped == 0 {
+                    return Ok(Some("No unwrapped links found.".to_owned()));
+                }
+                let result = note::write_quick_note_if(
+                    QuickNoteDraft::Editor { original: &note, content: &report.content },
+                    || current() && note::note_version() == version
+                        && !super::note_editor::reservation_blocks_note(&reservations, &note.slug, &note.path),
+                ).map_err(|error| error.to_string())?;
+                notes_wake.notify();
+                return match result {
+                    QuickNoteWrite::Published(_) => Ok(Some(format!("Wrapped {} links.", report.wrapped))),
+                    QuickNoteWrite::Committed { cache_error, .. } => Err(format!(
+                        "Links were written, but Notes could not refresh its cache: {cache_error:#}"
+                    )),
+                };
             }
             multi_launcher::actions::exec::checked_local_file(&note.path).map_err(|error| error.to_string())?;
-            multi_launcher::actions::exec::launch_association_if_current(note.path.as_os_str(), current).map_err(|error| error.to_string())
+            multi_launcher::actions::exec::launch_association_if_current(note.path.as_os_str(), current)
+                .map(|()| None).map_err(|error| error.to_string())
         });
         cx.spawn(async move |view, cx| {
             let _permit = permit;
             let _guards = (blur, activation);
             let result = task.await;
             let _ = root.update(cx, |root, _| root.external_launch.finish_auxiliary_effect(&lease));
-            if let Err(error) = result {
-                let _ = view.update(cx, |view, cx| {
-                    if view.projection_generation.load(Ordering::Acquire) == generation {
-                        view.message = Some(format!("Quick Notes action failed: {error}"));
-                        cx.notify();
+            let _ = view.update(cx, |view, cx| {
+                if view.projection_generation.load(Ordering::Acquire) == generation {
+                    match result {
+                        Ok(Some(message)) => {
+                            view.message = Some(message);
+                            if wrap_links {
+                                view.refresh(cx);
+                            }
+                        }
+                        Err(error) => view.message = Some(format!("Quick Notes action failed: {error}")),
+                        Ok(None) => return,
                     }
-                });
-            }
+                    cx.notify();
+                }
+            });
         }).detach();
     }
 
@@ -2045,20 +2081,24 @@ impl QuickNotesView {
         let selected = Rc::new(RefCell::new(None));
         let clicked = selected.clone();
         let menu_focus_context = return_focus.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            [
-                ("Open", BrowseNoteAction::Open),
-                ("Edit", BrowseNoteAction::Edit),
-                ("Open externally", BrowseNoteAction::OpenExternally),
-                ("Copy link", BrowseNoteAction::CopyLink),
-                ("Copy slug", BrowseNoteAction::CopySlug),
-                ("Remove Note", BrowseNoteAction::Remove),
-            ].into_iter().fold(menu.action_context(menu_focus_context), |menu, (label, action)| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let item = move |label, action| {
                 let clicked = clicked.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, _| {
+                PopupMenuItem::new(label).on_click(move |_, _, _| {
                     *clicked.borrow_mut() = Some(action);
-                }))
-            })
+                })
+            };
+            let remove = item("Remove Note", BrowseNoteAction::Remove);
+            menu.action_context(menu_focus_context)
+                .item(item("Open", BrowseNoteAction::Open))
+                .item(item("Edit", BrowseNoteAction::Edit))
+                .item(item("Open externally", BrowseNoteAction::OpenExternally))
+                .item(item("Copy link", BrowseNoteAction::CopyLink))
+                .item(item("Copy slug", BrowseNoteAction::CopySlug))
+                .submenu("Meta", window, cx, move |menu, _, _| {
+                    menu.item(item("Wrap links in note", BrowseNoteAction::WrapLinks))
+                })
+                .item(remove)
         });
         let owner = cx.weak_entity();
         let popup_focus = menu.focus_handle(cx);

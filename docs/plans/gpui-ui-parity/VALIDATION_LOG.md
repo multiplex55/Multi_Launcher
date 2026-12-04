@@ -1717,3 +1717,7 @@ Locked fast-dev launcher linked in 1m 03s, artifact SHA-256 `426D95F64DD8CDB2C5B
 ## P0.09 Quick Notes Browse keyboard menu
 
 Locked fast-dev launcher built in 46.91s, SHA-256 `9D067B92141AE32FF3994E31F1F54FCE8296F9BACF0CF2905F46CE203F16754D`. Attached Windows replay with the disposable note and disabled Paste Sequence shortcuts verified Tab from Filter to the note title, Shift+F10 opening at the header, Escape returning focus to the title, right-click opening the same action list at the pointer, and Edit opening the synthetic note. The preceding focused library Nextest run for checked removal was canceled during compilation after roughly ten minutes without test output. No test pass is claimed. Popped-out Browse keyboard replay and confirmed removal remain open.
+
+## P0.09 Quick Notes Browse Meta submenu
+
+Locked fast-dev launcher check passed in 8.08s and link in 43.98s, SHA-256 `10EFD7D825B5CE74E1112FE99ACD56FA3EB418576228B1204480E397D2740520`. In attached GPUI with the disposable Notes profile, Browse → Meta → Wrap links in note updated the selected closed note and refreshed its preview. File readback confirmed the bare URL became a Markdown link and the existing labeled link stayed unchanged. GPUI currently asks the user to close an already open Note Editor before wrapping from Browse. Egui also transforms and saves the live editor buffer. That path and popped-out replay remain open.
