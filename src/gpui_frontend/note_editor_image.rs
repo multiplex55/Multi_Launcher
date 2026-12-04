@@ -3,9 +3,10 @@ use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
 use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::{
     cell::RefCell,
+    fmt::Write as _,
     fs::File,
     io,
     ops::Range,
@@ -20,6 +21,64 @@ fn image_markup(source: &str, range: Range<usize>) -> Option<(&str, &str)> {
     source.get(range)?.strip_prefix("![")?.strip_suffix(')')?.split_once("](")
 }
 
+struct PreviewImageLink<'a> {
+    span: Range<usize>,
+    label: &'a str,
+}
+
+impl<'a> PreviewImageLink<'a> {
+    fn new(source: &'a str, span: Range<usize>) -> Option<Self> {
+        let (alt, target) = image_markup(source, span.clone())?;
+        let (path, _) = split_note_image_target(target);
+        (!path.is_empty()).then_some(Self { span, label: if alt.is_empty() { path } else { alt } })
+    }
+
+    fn push_to(self, projected: &mut String) {
+        projected.push('[');
+        for ch in self.label.chars() {
+            if ch.is_ascii_punctuation() {
+                projected.push('\\');
+            }
+            projected.push(ch);
+        }
+        let _ = write!(
+            projected, "]({IMAGE_LINK_PREFIX}{}/{})", self.span.start, self.span.end,
+        );
+    }
+}
+
+struct EnclosingPreviewLink<'a> {
+    span: Range<usize>,
+    label_end: usize,
+    images: Vec<PreviewImageLink<'a>>,
+}
+
+impl EnclosingPreviewLink<'_> {
+    fn project(self, source: &str, projected: &mut String, cursor: &mut usize) {
+        let Some(suffix) = source.get(self.label_end..self.span.end) else { return };
+        if self.images.is_empty() || !suffix.starts_with("](") {
+            return;
+        }
+        projected.push_str(&source[*cursor..self.span.start]);
+        let mut label_cursor = self.span.start + 1;
+        for image in self.images {
+            Self::push_link_segment(projected, &source[label_cursor..image.span.start], suffix);
+            label_cursor = image.span.end;
+            image.push_to(projected);
+        }
+        Self::push_link_segment(projected, &source[label_cursor..self.label_end], suffix);
+        *cursor = self.span.end;
+    }
+
+    fn push_link_segment(projected: &mut String, label: &str, suffix: &str) {
+        if !label.is_empty() {
+            projected.push('[');
+            projected.push_str(label);
+            projected.push_str(suffix);
+        }
+    }
+}
+
 pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bool) -> String {
     let source = preview_source(source);
     if !images_as_links {
@@ -27,26 +86,47 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
     }
     let mut projected = String::with_capacity(source.len());
     let mut cursor = 0;
+    let mut enclosing: Option<EnclosingPreviewLink<'_>> = None;
+    let mut image_depth = 0usize;
     for (event, span) in Parser::new(source).into_offset_iter() {
-        if !matches!(event, Event::Start(Tag::Image { .. })) || span.start < cursor {
+        if matches!(event, Event::End(TagEnd::Image)) {
+            image_depth -= 1;
             continue;
         }
-        let Some((alt, target)) = image_markup(source, span.clone()) else { continue };
-        let (path, _) = split_note_image_target(target);
-        if path.is_empty() {
+        if matches!(event, Event::Start(Tag::Image { .. })) {
+            image_depth += 1;
+            if image_depth > 1 { continue; }
+        } else if image_depth > 0 {
             continue;
         }
-        projected.push_str(&source[cursor..span.start]);
-        projected.push('[');
-        for ch in if alt.is_empty() { path } else { alt }.chars() {
-            if ch.is_ascii_punctuation() {
-                projected.push('\\');
+        if matches!(event, Event::End(TagEnd::Link)) {
+            if let Some(link) = enclosing.take() {
+                link.project(source, &mut projected, &mut cursor);
             }
-            projected.push(ch);
+            continue;
         }
-        use std::fmt::Write as _;
-        let _ = write!(projected, "]({IMAGE_LINK_PREFIX}{}/{})", span.start, span.end);
-        cursor = span.end;
+        if matches!(event, Event::Start(Tag::Link { .. })) && enclosing.is_none() && span.start >= cursor {
+            enclosing = Some(EnclosingPreviewLink {
+                label_end: span.start + 1,
+                span,
+                images: Vec::new(),
+            });
+            continue;
+        }
+        let image = matches!(event, Event::Start(Tag::Image { .. }))
+            .then(|| PreviewImageLink::new(source, span.clone())).flatten();
+        if let Some(link) = &mut enclosing {
+            link.label_end = link.label_end.max(span.end);
+            if let Some(image) = image
+                && link.images.last().is_none_or(|previous| previous.span.end <= image.span.start)
+            {
+                link.images.push(image);
+            }
+        } else if let Some(image) = image && image.span.start >= cursor {
+            projected.push_str(&source[cursor..image.span.start]);
+            cursor = image.span.end;
+            image.push_to(&mut projected);
+        }
     }
     projected.push_str(&source[cursor..]);
     project_wiki_links(&projected, slug)
@@ -205,6 +285,24 @@ mod tests {
         assert!(projected.contains("`![Code](assets/skip.png)`"));
         let unchanged = project_note_preview(source, "current", false);
         assert!(unchanged.contains("![Cat *one*](assets/cat.png|320)"));
+    }
+
+    #[test]
+    fn wrapped_images_as_links_keep_surrounding_link_text_and_exact_image_spans() {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let source = "[![Cat](assets/cat.png|320)](https://example.test/cat)\n\n[before ![Dog](assets/dog.png) after](note://other)";
+        let projected = project_note_preview(source, "current", true);
+        let links = Parser::new(&projected).filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(links.len(), 4);
+        assert_eq!(&source[image_preview_link_range(&links[0]).unwrap()], "![Cat](assets/cat.png|320)");
+        assert_eq!(links[1], "note://other");
+        assert_eq!(&source[image_preview_link_range(&links[2]).unwrap()], "![Dog](assets/dog.png)");
+        assert_eq!(links[3], "note://other");
+        assert!(projected.contains("[before ](note://other)"));
+        assert!(projected.contains("[ after](note://other)"));
     }
 }
 

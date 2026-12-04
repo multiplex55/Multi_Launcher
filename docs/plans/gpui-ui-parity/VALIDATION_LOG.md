@@ -1900,3 +1900,7 @@ The locked fast-dev Nextest run `3fd989dc-3fe1-4ad5-8683-b2f9e63598cb` passed al
 ### Notes Settings images-as-links control
 
 The locked fast-dev Nextest run `a61ce6f3-e4e1-4a31-9350-663b8618c632` passed the three selected tests for the checked sparse write, stock Settings Search routing, and linked-image projection. The existing Actions and common Settings filter passed 16 tests. The Notes section uses the shared Settings save owner with a separate save scope. An exact acknowledgement updates open editors and the startup value for new editors, while the retained note inputs keep their drafts and history. Native Settings checkbox, save and discard, and live refresh in attached and popped-out editors remain pending under the [windowing contract](DAILY_DRIVER_WINDOWING.md).
+
+### Note Editor images inside inline links
+
+The locked fast-dev Nextest run `9fafe485-a39e-428f-b6a5-42461f477bf4` passed all five selected Note Editor image tests. The new regression covers a sole image inside an inline link and an inline link with text on either side of its image. The preview keeps the surrounding text destination and sends the image label to the original attachment span without touching the saved source. Reference link wrappers, formatting that spans a nested image, and native paired activation replay stay open.
