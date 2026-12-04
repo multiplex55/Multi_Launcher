@@ -1945,3 +1945,7 @@ The locked fast-dev Nextest run `8301fa13-1976-4ec1-a308-d1add6e7ef97` passed al
 ### GPUI Note Editor printer output
 
 The locked fast-dev launcher check passed in 1m 17s. The GPUI route uses the same owner-bound Windows chooser and print engine as egui. It binds review and explicit submission to the current preview, with Fit and Actual size, device geometry, hard margins, page warnings, and cancellation. The library Nextest build was stopped after the compiler reached roughly 10 GiB of working set and made very little CPU progress. No tests ran in that attempt. Native chooser, review, cancellation, and submission replay remain open.
+
+### Note Editor print lifecycle review
+
+The locked fast-dev launcher Nextest run `bb636234-218d-45c8-89f4-5c6112d9d02f` passed all three focused layout and PDF tests at `5b631a0b9`. That run did not exercise the Windows printer chooser. Independent source review identified risks in modal reentry and preview retirement. The subsequent launcher check passed in 5.97s after moving modal entry outside the app borrow, deferring close, and keeping the preview open when Escape cancels a confirmation. Native lifecycle and modal replay remain pending.

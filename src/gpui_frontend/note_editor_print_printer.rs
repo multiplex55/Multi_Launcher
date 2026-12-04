@@ -37,6 +37,14 @@ struct PendingPrint {
 }
 
 impl Output {
+    pub(super) fn cancel_review(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Review(_)) {
+            return false;
+        }
+        self.phase = Phase::Idle;
+        true
+    }
+
     pub(super) fn idle(&self) -> bool {
         matches!(self.phase, Phase::Idle)
     }
@@ -72,10 +80,10 @@ impl PrintPreview {
         let mode = self.printer.scale;
         self.printer.phase = Phase::Preparing;
         self.printer.status = None;
-        let view = cx.entity().downgrade();
-        window.defer(cx, move |window, cx| {
+        // PrintDlgExW pumps native messages on the HWND's STA. Enter it from a
+        // foreground task before borrowing the app or any entity.
+        cx.spawn(async move |view, cx| {
             let result = if ticket.current()
-                && checked_native_window(window).ok().flatten() == Some(ticket.native)
                 && current_foreground_identity() == Some(ticket.native.identity)
             {
                 choose_printer(
@@ -127,7 +135,8 @@ impl PrintPreview {
                 }
                 cx.notify();
             });
-        });
+        })
+        .detach();
         cx.notify();
     }
 

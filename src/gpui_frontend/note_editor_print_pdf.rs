@@ -28,6 +28,14 @@ struct ReviewedOutput {
 }
 
 impl Output {
+    pub(super) fn cancel_review(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Replace(_)) {
+            return false;
+        }
+        self.phase = Phase::Idle;
+        true
+    }
+
     pub(super) fn idle(&self) -> bool {
         matches!(self.phase, Phase::Idle)
     }

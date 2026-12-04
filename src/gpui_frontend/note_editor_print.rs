@@ -302,10 +302,36 @@ impl PrintPreview {
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_output();
         self.request.fetch_add(1, Ordering::AcqRel);
-        let _ = self
-            .owner
-            .update(cx, |note, cx| note.forget_print_preview(window, cx));
-        window.remove_window();
+        let owner = self.owner.clone();
+        let preview = cx.entity_id();
+        window.defer(cx, move |window, app| {
+            let accepted = owner.update(app, |note, cx| {
+                if note.print_preview.as_ref().is_some_and(|host| {
+                    host.view.entity_id() == preview
+                        && host.window.window_id() == window.window_handle().window_id()
+                }) {
+                    note.take_print_preview(cx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if matches!(accepted, Ok(true) | Err(_)) {
+                window.remove_window();
+            }
+        });
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cancelled = self.pdf.cancel_review();
+        #[cfg(windows)]
+        let cancelled = self.printer.cancel_review() || cancelled;
+        if cancelled {
+            cx.notify();
+        } else {
+            self.close(window, cx);
+        }
     }
 }
 
@@ -441,7 +467,7 @@ impl Render for PrintPreview {
             .flex_col()
             .on_action(
                 cx.listener(|view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    view.close(window, cx)
+                    view.escape(window, cx)
                 }),
             )
             .child(
