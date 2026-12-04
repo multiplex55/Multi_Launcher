@@ -1,12 +1,19 @@
 use super::*;
 use multi_launcher::actions::screenshot;
-use multi_launcher::notes_markdown::publication::parse_note_image_target;
+use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
 use std::{
     fs::File,
     io,
     ops::Range,
     path::{Component, Path, Prefix},
 };
+
+pub(super) fn preview_image_width(target: &str) -> Option<Pixels> {
+    split_note_image_target(target)
+        .1
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .map(px)
+}
 
 pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::ImageSource {
     let parsed = parse_note_image_target(target, assets);
@@ -29,8 +36,8 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 
 #[cfg(test)]
 mod tests {
-    use super::preview_image_source;
-    use gpui_kit::{ImageSource, Resource};
+    use super::{preview_image_source, preview_image_width};
+    use gpui_kit::{ImageSource, Resource, px};
     use std::path::Path;
 
     #[test]
@@ -41,6 +48,13 @@ mod tests {
             source,
             ImageSource::Resource(Resource::Path(path)) if *path == assets.join("sub/fixture.png")
         ));
+        assert_eq!(
+            preview_image_width("assets/sub/fixture.png|320"),
+            Some(px(320.0))
+        );
+        for suffix in ["", "|wide", "|NaN", "|-3", "|0"] {
+            assert_eq!(preview_image_width(&format!("assets/fixture.png{suffix}")), None);
+        }
         for destination in ["https://example.test/image.png", r"\\server\share\image.png"] {
             assert!(matches!(
                 preview_image_source(destination, &assets),

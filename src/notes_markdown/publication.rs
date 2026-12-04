@@ -22,11 +22,7 @@ pub struct ParsedNoteImageTarget {
 /// Shared with the Note preview so `assets/...|width` keeps the same authored
 /// spelling while export applies a stricter root-only file policy.
 pub fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteImageTarget {
-    let (rel, width) = if let Some((path, width)) = target.split_once('|') {
-        (path.trim(), width.trim().parse::<f32>().ok())
-    } else {
-        (target.trim(), None)
-    };
+    let (rel, width) = split_note_image_target(target);
     let full = if let Some(stripped) = rel.strip_prefix("assets/") {
         assets_root.join(stripped)
     } else {
@@ -36,6 +32,15 @@ pub fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteIm
         rel: rel.to_owned(),
         full,
         width,
+    }
+}
+
+/// Reads the authored path and optional width without resolving the file.
+pub fn split_note_image_target(target: &str) -> (&str, Option<f32>) {
+    if let Some((path, width)) = target.split_once('|') {
+        (path.trim(), width.trim().parse().ok())
+    } else {
+        (target.trim(), None)
     }
 }
 

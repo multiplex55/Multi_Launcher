@@ -16,7 +16,7 @@ mod tags;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
-use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
+use gpui_kit::base::text::{MarkdownExtensions, TextView, TextViewState};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
@@ -3141,7 +3141,8 @@ impl Render for NoteEditor {
                         let href = href.to_string();
                         let _ = weak.update(cx, |view, cx| view.open_preview_link(&href, render_revision, render_presentation, &render_slug, &render_path, &render_mount, window, cx));
                     })
-                    .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets));
+                    .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets))
+                    .image_width(|target| image_upload::preview_image_width(target.as_ref()));
                 content = content.child(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))

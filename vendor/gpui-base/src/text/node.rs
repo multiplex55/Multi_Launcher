@@ -2787,6 +2787,7 @@ pub(crate) struct NodeContext {
     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,
+    pub(crate) image_width: Option<Arc<super::text_view::ImageWidthFn>>,
     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     /// Replaces each link before it is drawn; links are kept as written when
     /// `None`.
@@ -2843,6 +2844,14 @@ impl NodeContext {
             Some(resolve) => resolve(&image.url),
             None => image.source(),
         }
+    }
+
+    fn image_width(&self, image: &ImageNode) -> Option<DefiniteLength> {
+        self.image_width
+            .as_ref()
+            .and_then(|resolve| resolve(&image.url))
+            .map(Into::into)
+            .or(image.width)
     }
 
     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
@@ -3104,7 +3113,7 @@ impl Paragraph {
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))
-                        .when_some(image.width, |this, width| this.w(width))
+                        .when_some(node_cx.image_width(image), |this, width| this.w(width))
                         .when_some(image_link, |this, link| {
                             let link_click_handler = link_click_handler.clone();
                             let aux_link = link.clone();
@@ -3337,7 +3346,7 @@ impl Paragraph {
                     source: node_cx.image_source(image),
                     link: image.link.as_ref().and_then(|link| node_cx.link(link, cx)),
                     title: image.title(),
-                    width: image.width,
+                    width: node_cx.image_width(image),
                     height: image.height,
                 });
 

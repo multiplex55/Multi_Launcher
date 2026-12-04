@@ -105,6 +105,7 @@ pub(crate) type TableActionsFn =
     dyn Fn(&TableData, &mut Window, &mut App) -> AnyElement + Send + Sync;
 
 pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
+pub(crate) type ImageWidthFn = dyn Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync;
 
 pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
 
@@ -253,6 +254,7 @@ pub struct TextView {
     link_tooltip: Option<Arc<LinkTooltipFn>>,
     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
+    image_width: Option<Arc<ImageWidthFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
     markdown_extensions: Arc<MarkdownExtensions>,
     motion: Option<TextViewMotion>,
@@ -306,6 +308,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             image_source: None,
+            image_width: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -336,6 +339,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             image_source: None,
+            image_width: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -366,6 +370,7 @@ impl TextView {
             link_tooltip: None,
             task_toggle_handler: None,
             image_source: None,
+            image_width: None,
             reveal_handler: None,
             markdown_extensions: Arc::default(),
             motion: None,
@@ -382,6 +387,16 @@ impl TextView {
         F: Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static,
     {
         self.image_source = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Supplies a preferred width for a document image. The renderer retains
+    /// intrinsic sizing when neither the resolver nor the document sets a width.
+    pub fn image_width<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync + 'static,
+    {
+        self.image_width = Some(Arc::new(resolver));
         self
     }
 
@@ -919,6 +934,7 @@ impl Element for TextView {
             state.link_tooltip = self.link_tooltip.clone();
             state.task_toggle_handler = self.task_toggle_handler.clone();
             state.image_source = self.image_source.clone();
+            state.image_width = self.image_width.clone();
             state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
             if let Some(motion) = &self.motion {
                 state.set_motion(motion.clone());
