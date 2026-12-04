@@ -235,7 +235,7 @@ fn run(shared: Arc<Shared>) {
                             &snapshot.source, root, &snapshot.settings, &snapshot.date, &cancelled,
                         ),
                         AssetBase::Studio(base) => {
-                            let resolver = super::markdown_studio::LocalAssets::load_for_print(
+                            let resolver = crate::markdown_studio::StudioLocalAssets::load_for_print(
                                 base.as_deref(), &snapshot.source, &cancelled,
                             );
                             if cancelled() {

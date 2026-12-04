@@ -8,6 +8,7 @@ pub mod pdf;
 pub mod raster;
 #[cfg(windows)]
 pub mod printer;
+pub(crate) use assets::decode_local_raster;
 pub use assets::PrintRaster;
 pub use publication::{review_pdf_destination, publish_pdf, PdfDestinationReview, PdfPublishError, PdfPublishOutcome, PdfPublishPermit, PdfTargetKind};
 pub use document::{paginate_with_assets, paginate, Drawable, LinkDestination, Page, PaginatedDocument, PrintError, PrintWarning, TextStyle};

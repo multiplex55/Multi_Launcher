@@ -6,7 +6,7 @@ use super::markdown_outline::{
 use crate::diagram::{DiagramSourceCopy, DiagramSourceCopyOrigin};
 use crate::markdown_studio::{
     MarkdownDocument, MarkdownSaveOutcome, MarkdownTransitionDecision, MarkdownTransitionOutcome,
-    PendingMarkdownTransition,
+    PendingMarkdownTransition, StudioLocalAssets,
 };
 use crate::notes_markdown::{
     MarkdownBlockSnippet, MarkdownExportArtifact, MarkdownExportFormat, MarkdownInlineFormat,
@@ -17,12 +17,8 @@ use crate::notes_markdown::{
 };
 use crate::platform::app_data::AppDataRoot;
 use eframe::egui;
-use pulldown_cmark::{Event, Options, Parser, Tag};
-use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::notes_markdown::publication::{ensure_extension, publish_export};
@@ -39,9 +35,6 @@ const STUDIO_VIEWPORT_ID: &str = "markdown_studio_viewport";
 const SOURCE_EDITOR_ID: &str = "markdown-studio-source";
 const STUDIO_DEFAULT_SIZE: egui::Vec2 = egui::vec2(1180.0, 760.0);
 const STUDIO_MINIMUM_SIZE: egui::Vec2 = egui::vec2(460.0, 320.0);
-const MAX_LOCAL_ASSET_COUNT: usize = 128;
-const MAX_LOCAL_ASSET_AGGREGATE_BYTES: usize =
-    crate::notes_markdown::MAX_LOCAL_RASTER_AGGREGATE_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ViewMode {
@@ -2101,7 +2094,7 @@ impl MarkdownStudioDialog {
         }
         self.preview_generation = self.preview_generation.saturating_add(1);
         let generation = self.preview_generation;
-        let local_assets = LocalAssets::new(base_directory.as_deref(), source);
+        let local_assets = StudioLocalAssets::new(base_directory.as_deref(), source);
         self.cache = match MarkdownPreviewCache::new(
             ctx,
             revision,
@@ -2310,7 +2303,7 @@ impl MarkdownStudioDialog {
                         return;
                     }
                 };
-                let assets = LocalAssets::new(self.document.path().and_then(Path::parent), &source);
+                let assets = StudioLocalAssets::new(self.document.path().and_then(Path::parent), &source);
                 export_html(&preview, Some(&assets))
             }
         };
@@ -2612,171 +2605,6 @@ fn char_to_byte(source: &str, index: usize) -> usize {
 
 fn byte_to_char(source: &str, index: usize) -> usize {
     source[..index.min(source.len())].chars().count()
-}
-
-struct OwnedAsset {
-    destination: String,
-    bytes: Vec<u8>,
-    format: crate::notes_markdown::LocalRasterFormat,
-}
-
-pub(super) struct LocalAssets(Vec<OwnedAsset>);
-
-impl LocalAssets {
-    fn new(base: Option<&Path>, source: &str) -> Self {
-        Self::load_cancellable(base, source, false, || false)
-    }
-    pub(super) fn load_for_print(
-        base: Option<&Path>,
-        source: &str,
-        cancel: impl FnMut() -> bool,
-    ) -> Self {
-        Self::load_cancellable(base, source, true, cancel)
-    }
-    fn load_cancellable(
-        base: Option<&Path>,
-        source: &str,
-        strict: bool,
-        mut cancel: impl FnMut() -> bool,
-    ) -> Self {
-        let Some(base) = base else {
-            return Self(Vec::new());
-        };
-        let mut destinations = Vec::new();
-        let mut seen = HashSet::new();
-        for (event, _) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
-            if cancel() {
-                return Self(Vec::new());
-            }
-            if let Event::Start(Tag::Image { dest_url, .. }) = event
-                && seen.len() < MAX_LOCAL_ASSET_COUNT
-                && seen.insert(dest_url.to_string())
-                && strict
-            {
-                destinations.push(dest_url.to_string());
-            }
-        }
-        if !strict {
-            destinations = seen.into_iter().collect();
-        }
-        let strict_root = if strict {
-            match crate::notes_markdown::publication::PrintAssetRoot::open(base) {
-                Ok(root) => Some(root),
-                Err(_) => return Self(Vec::new()),
-            }
-        } else {
-            None
-        };
-        let base = if strict {
-            base.to_owned()
-        } else {
-            let Ok(base) = fs::canonicalize(base) else {
-                return Self(Vec::new());
-            };
-            base
-        };
-        let mut total = 0usize;
-        let mut assets = Vec::new();
-        for destination in destinations {
-            if cancel() {
-                return Self(Vec::new());
-            }
-            if destination.contains(':') || destination.starts_with(['/', '\\']) {
-                continue;
-            }
-            let relative = Path::new(&destination);
-            if relative
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_)))
-            {
-                continue;
-            }
-            let candidate = base.join(relative);
-            let path = if strict {
-                candidate
-            } else {
-                let Ok(path) = fs::canonicalize(candidate) else {
-                    continue;
-                };
-                path
-            };
-            if !path.starts_with(&base) {
-                continue;
-            }
-            if !strict {
-                let Ok(metadata) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if !metadata.file_type().is_file()
-                    || metadata.len() > crate::notes_markdown::MAX_LOCAL_RASTER_BYTES as u64
-                {
-                    continue;
-                }
-            }
-            let remaining = MAX_LOCAL_ASSET_AGGREGATE_BYTES.saturating_sub(total);
-            if remaining == 0 {
-                continue;
-            }
-            let limit = crate::notes_markdown::MAX_LOCAL_RASTER_BYTES.min(remaining) + 1;
-            let (bytes, attempted, complete) = if let Some(root) = &strict_root {
-                let read = root.read(relative, limit, &mut cancel);
-                (read.bytes, read.attempted, read.complete)
-            } else {
-                let Ok(file) = fs::File::open(&path) else {
-                    continue;
-                };
-                let mut bytes = Vec::new();
-                let result = file.take(limit as u64).read_to_end(&mut bytes);
-                let len = bytes.len();
-                (bytes, len, result.is_ok())
-            };
-            if strict {
-                total = total.saturating_add(attempted.min(remaining));
-            }
-            if !complete
-                || bytes.is_empty()
-                || bytes.len() > remaining
-                || bytes.len() > crate::notes_markdown::MAX_LOCAL_RASTER_BYTES
-            {
-                continue;
-            }
-            let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                crate::notes_markdown::LocalRasterFormat::Png
-            } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-                crate::notes_markdown::LocalRasterFormat::Jpeg
-            } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-                crate::notes_markdown::LocalRasterFormat::Gif
-            } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-                crate::notes_markdown::LocalRasterFormat::WebP
-            } else {
-                continue;
-            };
-            if !strict {
-                total = total.saturating_add(bytes.len());
-            }
-            assets.push(OwnedAsset {
-                destination,
-                bytes,
-                format,
-            });
-        }
-        Self(assets)
-    }
-}
-
-impl crate::notes_markdown::LocalRasterResolver for LocalAssets {
-    fn resolve<'a>(
-        &'a self,
-        relative_destination: &str,
-    ) -> Option<crate::notes_markdown::LocalRasterAsset<'a>> {
-        self.0
-            .iter()
-            .find(|asset| asset.destination == relative_destination)
-            .map(|asset| crate::notes_markdown::LocalRasterAsset {
-                format: asset.format,
-                bytes: &asset.bytes,
-            })
-    }
 }
 
 #[cfg(test)]
@@ -3463,8 +3291,8 @@ mod tests {
         let image=image_025::DynamicImage::ImageRgba8(image_025::ImageBuffer::from_pixel(2,2,image_025::Rgba([1,2,3,255])));
         let mut png=std::io::Cursor::new(Vec::new()); image.write_to(&mut png,image_025::ImageFormat::Png).unwrap(); std::fs::write(dir.path().join("good.png"),png.into_inner()).unwrap();
         let source=(0..4).map(|i|format!("![bad](bad{i}.png)\n\n")).collect::<String>()+"![good](good.png)";
-        let legacy=LocalAssets::new(Some(dir.path()),&source); assert!(legacy.resolve("good.png").is_some());
-        let strict=LocalAssets::load_for_print(Some(dir.path()),&source,||false); assert!(strict.resolve("good.png").is_none());
+        let legacy=StudioLocalAssets::new(Some(dir.path()),&source); assert!(legacy.resolve("good.png").is_some());
+        let strict=StudioLocalAssets::load_for_print(Some(dir.path()),&source,||false); assert!(strict.resolve("good.png").is_none());
     }
 
     #[test]
@@ -3481,8 +3309,11 @@ mod tests {
             .save(workspace.path().join("outside.png"))
             .unwrap();
         let source = "![local](local.png) ![outside](../outside.png) ![remote](https://example.invalid/image.png)";
-        let assets = LocalAssets::new(Some(&document_directory), source);
-        assert_eq!(assets.0.len(), 1);
+        let assets = StudioLocalAssets::new(Some(&document_directory), source);
+        use crate::notes_markdown::LocalRasterResolver as _;
+        assert!(assets.resolve("local.png").is_some());
+        assert!(assets.resolve("../outside.png").is_none());
+        assert!(assets.resolve("https://example.invalid/image.png").is_none());
 
         let ctx = egui::Context::default();
         let loader = MarkdownAssetImageLoader::new();

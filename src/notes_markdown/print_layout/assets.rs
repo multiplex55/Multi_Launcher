@@ -22,7 +22,7 @@ pub(super) struct PreparedRaster {
     pub width_hint: Option<f32>,
 }
 #[derive(Clone, Debug)]
-pub(super) enum AssetFailure {
+pub(crate) enum AssetFailure {
     Cancelled,
     Unavailable(&'static str),
     Mermaid(String),
@@ -92,6 +92,82 @@ fn png_without_icc<'a>(
         }
     }
     Ok(filtered.map_or(Cow::Borrowed(bytes), Cow::Owned))
+}
+
+pub(crate) fn decode_local_raster(
+    format: LocalRasterFormat,
+    source: &[u8],
+    charged: &mut usize,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<PrintRaster, AssetFailure> {
+    if !format.signature_matches(source) {
+        return Err(AssetFailure::Unavailable(
+            "Local image signature does not match its format.",
+        ));
+    }
+    let decoded_source = if format == LocalRasterFormat::Png {
+        png_without_icc(source, cancel)?
+    } else {
+        Cow::Borrowed(source)
+    };
+    let format = match format {
+        LocalRasterFormat::Png => image_025::ImageFormat::Png,
+        LocalRasterFormat::Jpeg => image_025::ImageFormat::Jpeg,
+        LocalRasterFormat::Gif => image_025::ImageFormat::Gif,
+        LocalRasterFormat::WebP => image_025::ImageFormat::WebP,
+    };
+    let mut limits = image_025::Limits::default();
+    limits.max_image_width = Some(html::MAX_LOCAL_RASTER_DIMENSION);
+    limits.max_image_height = Some(html::MAX_LOCAL_RASTER_DIMENSION);
+    limits.max_alloc = Some(MAX_ASSET_BYTES.saturating_sub(*charged) as u64);
+    let mut reader =
+        image_025::ImageReader::with_format(Cursor::new(decoded_source.as_ref()), format);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|_| {
+        AssetFailure::Unavailable("Local image metadata could not be decoded within limits.")
+    })?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || u64::from(width) * u64::from(height) > html::MAX_LOCAL_RASTER_PIXELS
+    {
+        return Err(AssetFailure::Unavailable(
+            "Local image dimensions are invalid or exceed limits.",
+        ));
+    }
+    let decoded = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(AssetFailure::Unavailable(
+            "Image dimensions exceed the decoded limit.",
+        ))?;
+    let attempted = decoded
+        .max(usize::try_from(decoder.total_bytes()).map_err(|_| {
+            AssetFailure::Unavailable("Local image decoder output exceeds limits.")
+        })?);
+    if charged.saturating_add(attempted) > MAX_ASSET_BYTES {
+        return Err(AssetFailure::Unavailable(
+            "Aggregate decoded image limit exceeded.",
+        ));
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|_| AssetFailure::Unavailable("Local image decoder output exceeds limits."))?;
+    decoder.set_limits(limits).map_err(|_| {
+        AssetFailure::Unavailable("Local image decoder limits could not be enforced.")
+    })?;
+    *charged += attempted;
+    let image = image_025::DynamicImage::from_decoder(decoder)
+        .map_err(|_| AssetFailure::Unavailable("Local image could not be decoded within limits."))?
+        .into_rgba8();
+    if cancel() {
+        return Err(AssetFailure::Cancelled);
+    }
+    Ok(PrintRaster {
+        width,
+        height,
+        rgba: Arc::from(image.into_raw()),
+    })
 }
 
 pub(super) struct Assets<'a> {
@@ -214,76 +290,9 @@ impl<'a> Assets<'a> {
         source: &[u8],
         cancel: &mut impl FnMut() -> bool,
     ) -> Result<usize, AssetFailure> {
-        if !format.signature_matches(source) {
-            return Err(AssetFailure::Unavailable(
-                "Local image signature does not match its format.",
-            ));
-        }
-        let decoded_source = if format == LocalRasterFormat::Png {
-            png_without_icc(source, cancel)?
-        } else {
-            Cow::Borrowed(source)
-        };
-        let format = match format {
-            LocalRasterFormat::Png => image_025::ImageFormat::Png,
-            LocalRasterFormat::Jpeg => image_025::ImageFormat::Jpeg,
-            LocalRasterFormat::Gif => image_025::ImageFormat::Gif,
-            LocalRasterFormat::WebP => image_025::ImageFormat::WebP,
-        };
-        let mut limits = image_025::Limits::default();
-        limits.max_image_width = Some(html::MAX_LOCAL_RASTER_DIMENSION);
-        limits.max_image_height = Some(html::MAX_LOCAL_RASTER_DIMENSION);
-        limits.max_alloc = Some(MAX_ASSET_BYTES.saturating_sub(self.decoded) as u64);
-        let mut reader =
-            image_025::ImageReader::with_format(Cursor::new(decoded_source.as_ref()), format);
-        reader.limits(limits.clone());
-        let mut decoder = reader.into_decoder().map_err(|_| {
-            AssetFailure::Unavailable("Local image metadata could not be decoded within limits.")
-        })?;
-        let (width, height) = decoder.dimensions();
-        if width == 0
-            || height == 0
-            || u64::from(width) * u64::from(height) > html::MAX_LOCAL_RASTER_PIXELS
-        {
-            return Err(AssetFailure::Unavailable(
-                "Local image dimensions are invalid or exceed limits.",
-            ));
-        }
-        let decoded = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(AssetFailure::Unavailable(
-                "Image dimensions exceed the decoded limit.",
-            ))?;
-        let attempted = decoded.max(usize::try_from(decoder.total_bytes()).map_err(|_| {
-            AssetFailure::Unavailable("Local image decoder output exceeds limits.")
-        })?);
-        if self.decoded.saturating_add(attempted) > MAX_ASSET_BYTES {
-            return Err(AssetFailure::Unavailable(
-                "Aggregate decoded image limit exceeded.",
-            ));
-        }
-        limits
-            .reserve(decoder.total_bytes())
-            .map_err(|_| AssetFailure::Unavailable("Local image decoder output exceeds limits."))?;
-        decoder.set_limits(limits).map_err(|_| {
-            AssetFailure::Unavailable("Local image decoder limits could not be enforced.")
-        })?;
-        self.decoded += attempted;
-        let image = image_025::DynamicImage::from_decoder(decoder)
-            .map_err(|_| {
-                AssetFailure::Unavailable("Local image could not be decoded within limits.")
-            })?
-            .into_rgba8();
-        if cancel() {
-            return Err(AssetFailure::Cancelled);
-        }
+        let raster = decode_local_raster(format, source, &mut self.decoded, cancel)?;
         let index = self.rasters.len();
-        self.rasters.push(PrintRaster {
-            width,
-            height,
-            rgba: Arc::from(image.into_raw()),
-        });
+        self.rasters.push(raster);
         Ok(index)
     }
     pub fn mermaid(

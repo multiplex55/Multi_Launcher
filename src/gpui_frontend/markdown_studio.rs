@@ -6,7 +6,7 @@ use gpui_kit::base::{
 };
 use multi_launcher::markdown_studio::{
     MarkdownDocument, MarkdownDocumentError, MarkdownSaveOutcome, MarkdownTransitionDecision,
-    MarkdownTransitionOutcome,
+    MarkdownTransitionOutcome, StudioLocalAssets,
 };
 
 mod floating;
@@ -52,6 +52,9 @@ pub(super) struct Studio {
     document: Option<MarkdownDocument>,
     source: Entity<TextareaState>,
     preview: Entity<TextViewState>,
+    preview_images: Arc<std::collections::HashMap<String, Arc<gpui_kit::RenderImage>>>,
+    preview_image_revision: Arc<AtomicU64>,
+    preview_image_task: Option<gpui::Task<()>>,
     source_subscription: Subscription,
     mode: ViewMode,
     pub(super) open: bool,
@@ -88,6 +91,9 @@ impl Studio {
             source,
             source_subscription,
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
+            preview_images: Arc::default(),
+            preview_image_revision: Arc::new(AtomicU64::new(0)),
+            preview_image_task: None,
             mode: ViewMode::Split,
             open: true,
             popout: false,
@@ -122,8 +128,7 @@ impl Studio {
         match document.replace_source(source.as_str()) {
             Ok(true) => {
                 self.message = None;
-                self.preview
-                    .update(cx, |preview, cx| preview.set_text(&source, cx));
+                self.refresh_preview(cx);
                 cx.notify();
                 true
             }
@@ -154,9 +159,65 @@ impl Studio {
                 }
             });
         }
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(document) = &self.document else {
+            return;
+        };
+        let Some(source) = document.source() else {
+            return;
+        };
         self.preview
             .update(cx, |preview, cx| preview.set_text(source, cx));
-        cx.notify();
+
+        let revision = self.preview_image_revision.clone();
+        let expected = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.preview_images = Arc::default();
+        self.preview_image_task = None;
+        let Some(base) = document.path().and_then(std::path::Path::parent) else {
+            return;
+        };
+        let base = base.to_owned();
+        let source = source.to_owned();
+        let background = cx.background_executor().clone();
+        self.preview_image_task = Some(cx.spawn(async move |studio, cx| {
+            background
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let images = background
+                .spawn(async move {
+                    let cancelled = || revision.load(Ordering::Acquire) != expected;
+                    StudioLocalAssets::decode_preview(Some(&base), &source, cancelled)
+                        .into_iter()
+                        .take_while(|_| !cancelled())
+                        .filter_map(|(destination, raster)| {
+                            let mut pixels = raster.rgba.to_vec();
+                            for pixel in pixels.chunks_exact_mut(4) {
+                                pixel.swap(0, 2);
+                            }
+                            let pixels = image_025::RgbaImage::from_raw(
+                                raster.width,
+                                raster.height,
+                                pixels,
+                            )?;
+                            let image =
+                                gpui_kit::RenderImage::new(vec![image_025::Frame::new(pixels)]);
+                            Some((destination, Arc::new(image)))
+                        })
+                        .collect()
+                })
+                .await;
+            let _ = studio.update(cx, |studio, cx| {
+                if studio.open && studio.preview_image_revision.load(Ordering::Acquire) == expected
+                {
+                    studio.preview_images = Arc::new(images);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn replace_mount(
@@ -290,6 +351,9 @@ impl Studio {
 
     pub(super) fn shutdown(&mut self) {
         self.mount_owner.retire();
+        self.preview_image_revision.fetch_add(1, Ordering::AcqRel);
+        self.preview_image_task = None;
+        self.preview_images = Arc::default();
         self.open = false;
     }
 
@@ -512,7 +576,10 @@ impl Studio {
                         Ok(FileOutcome::SaveAsRequired) => {
                             studio.file_action(FileAction::ResolveSaveAs, window, cx)
                         }
-                        Ok(FileOutcome::Saved) => studio.message = Some("Saved.".into()),
+                        Ok(FileOutcome::Saved) => {
+                            studio.refresh_preview(cx);
+                            studio.message = Some("Saved.".into());
+                        }
                         Ok(FileOutcome::Cancelled) => {}
                         Err(error) => studio.message = Some(error.to_string()),
                     }
@@ -729,8 +796,19 @@ impl Render for Studio {
                                 .child(
                                     TextView::new(&self.preview)
                                         .selectable(true)
-                                        .image_source(|_| {
-                                            gpui_kit::ImageSource::Custom(Arc::new(|_, _| None))
+                                        .image_source({
+                                            let images = self.preview_images.clone();
+                                            move |destination| {
+                                                images
+                                                    .get(destination.as_str())
+                                                    .cloned()
+                                                    .map(gpui_kit::ImageSource::Render)
+                                                    .unwrap_or_else(|| {
+                                                        gpui_kit::ImageSource::Custom(Arc::new(
+                                                            |_, _| None,
+                                                        ))
+                                                    })
+                                            }
                                         })
                                         .markdown_extensions(
                                             MarkdownExtensions::default().raw_html(false),
@@ -840,6 +918,26 @@ mod tests {
     };
     use multi_launcher::commands::{ActivationSource, Command, DialogCommand, parse_command};
     use multi_launcher::markdown_studio::{MarkdownDocument, MarkdownTransitionDecision};
+
+    #[test]
+    fn markdown_studio_preview_decodes_only_bounded_document_relative_assets() {
+        use multi_launcher::markdown_studio::StudioLocalAssets;
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("document");
+        std::fs::create_dir(&base).unwrap();
+        let pixels = image_025::RgbaImage::from_pixel(2, 1, image_025::Rgba([10, 20, 30, 255]));
+        pixels.save(base.join("figure.png")).unwrap();
+        pixels.save(dir.path().join("outside.png")).unwrap();
+        let source = "![Local](figure.png) ![Escape](../outside.png) ![Remote](https://example.test/external.png)";
+        let images = StudioLocalAssets::decode_preview(Some(&base), source, || false);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].0, "figure.png");
+        assert_eq!((images[0].1.width, images[0].1.height), (2, 1));
+        assert_eq!(&*images[0].1.rgba, pixels.as_raw());
+        assert!(StudioLocalAssets::decode_preview(None, source, || false).is_empty());
+        assert!(StudioLocalAssets::decode_preview(Some(&base), source, || true).is_empty());
+    }
 
     #[test]
     fn markdown_studio_typed_action_uses_the_installed_dialog_route() {
