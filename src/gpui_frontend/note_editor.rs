@@ -9,7 +9,10 @@ use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
 use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState};
-use multi_launcher::notes_markdown::{MarkdownInlineFormat, PreparedMarkdownEdit, prepare_inline_format};
+use multi_launcher::notes_markdown::{
+    MarkdownBlockSnippet, MarkdownInlineFormat, PreparedMarkdownEdit, prepare_block_snippet,
+    prepare_inline_format,
+};
 use multi_launcher::plugins::note::{self, CheckedNewNote, Note, QuickNoteDraft, QuickNoteWrite};
 use multi_launcher::settings::{NoteSettings, NoteViewMode};
 use std::collections::HashMap;
@@ -551,12 +554,14 @@ struct PreparedPresentation {
     recovery_warning: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum MarkdownInsertion {
     Checkbox,
     Timestamp,
     InsertLink,
     ConvertPlainLinks,
+    Inline(MarkdownInlineFormat),
+    Block(MarkdownBlockSnippet),
 }
 
 struct MarkdownMenu {
@@ -1693,26 +1698,41 @@ impl NoteEditor {
         let reversed = input.is_selection_reversed();
         let mount = self.mount.clone();
         let action = Rc::new(std::cell::Cell::new(None));
-        let checkbox = action.clone();
-        let timestamp = action.clone();
-        let link = action.clone();
-        let plain_links = action.clone();
+        let picked = action.clone();
         let return_focus = body.focus_handle(cx);
         let action_context = return_focus.clone();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let item = move |label: &'static str, insertion: MarkdownInsertion| {
+                let picked = picked.clone();
+                PopupMenuItem::new(label).on_click(move |_, _, _| {
+                    picked.set(Some(insertion.clone()));
+                })
+            };
             menu.action_context(action_context)
-                .item(PopupMenuItem::new("Add Checkbox").on_click(move |_, _, _| {
-                    checkbox.set(Some(MarkdownInsertion::Checkbox));
-                }))
-                .item(PopupMenuItem::new("Insert Timestamp").on_click(move |_, _, _| {
-                    timestamp.set(Some(MarkdownInsertion::Timestamp));
-                }))
-                .item(PopupMenuItem::new("Insert Link...").on_click(move |_, _, _| {
-                    link.set(Some(MarkdownInsertion::InsertLink));
-                }))
-                .item(PopupMenuItem::new("Convert plain links").on_click(move |_, _, _| {
-                    plain_links.set(Some(MarkdownInsertion::ConvertPlainLinks));
-                }))
+                .submenu("Markdown", window, cx, move |menu, window, cx| {
+                    let blocks = item.clone();
+                    menu.item(item("Add Checkbox", MarkdownInsertion::Checkbox))
+                        .item(item("Insert Timestamp", MarkdownInsertion::Timestamp))
+                        .item(item("Insert Link...", MarkdownInsertion::InsertLink))
+                        .item(item("Convert plain links", MarkdownInsertion::ConvertPlainLinks))
+                        .separator()
+                        .item(item("Bold Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strong)))
+                        .item(item("Italic Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Emphasis)))
+                        .item(item("Strikethrough Selection", MarkdownInsertion::Inline(MarkdownInlineFormat::Strike)))
+                        .item(item("Inline Code", MarkdownInsertion::Inline(MarkdownInlineFormat::Code)))
+                        .submenu("Block snippet", window, cx, move |menu, _, _| {
+                            let block = |label, snippet| blocks(label, MarkdownInsertion::Block(snippet));
+                            menu.item(block("Heading 1", MarkdownBlockSnippet::Heading { level: 1 }))
+                                .item(block("Heading 2", MarkdownBlockSnippet::Heading { level: 2 }))
+                                .item(block("Heading 3", MarkdownBlockSnippet::Heading { level: 3 }))
+                                .separator()
+                                .item(block("Quote", MarkdownBlockSnippet::Quote))
+                                .item(block("Bullet list", MarkdownBlockSnippet::Bullet))
+                                .item(block("Task item", MarkdownBlockSnippet::Task { checked: false }))
+                                .item(block("Code fence", MarkdownBlockSnippet::CodeFence { language: "text".into() }))
+                                .item(block("Wiki link", MarkdownBlockSnippet::WikiLink))
+                        })
+                })
         });
         let popup_focus = menu.focus_handle(cx);
         let owner = cx.weak_entity();
@@ -1754,11 +1774,11 @@ impl NoteEditor {
                             }
                             return;
                         }
-                        body.update(cx, |input, cx| {
-                            if input.value() != source || input.marked_text_range(window, cx).is_some()
+                        let failure = body.update(cx, |input, cx| {
+                            if input.value() != source || input.selected_range() != selection || input.marked_text_range(window, cx).is_some()
                                 || !source.is_char_boundary(selection.start) || !source.is_char_boundary(selection.end)
                             {
-                                return;
+                                return None;
                             }
                             let (range, text) = match action {
                                 MarkdownInsertion::Checkbox => {
@@ -1769,11 +1789,40 @@ impl NoteEditor {
                                     selection,
                                     chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string(),
                                 ),
-                                MarkdownInsertion::InsertLink | MarkdownInsertion::ConvertPlainLinks => return,
+                                MarkdownInsertion::Inline(format @ (MarkdownInlineFormat::Strong | MarkdownInlineFormat::Emphasis)) => {
+                                    return match inline_selection_edit(&source, selection, format) {
+                                        Ok(Some((edit, inner))) => {
+                                            input.set_selected_range_with_direction(edit.range(), reversed, cx);
+                                            input.replace(edit.replacement().to_owned(), window, cx);
+                                            input.set_selected_range_with_direction(inner, reversed, cx);
+                                            None
+                                        }
+                                        Ok(None) => None,
+                                        Err(error) => Some(error.to_string()),
+                                    };
+                                }
+                                MarkdownInsertion::Inline(format) => {
+                                    match prepare_inline_format(&source, selection, format) {
+                                        Ok(edit) => (edit.range(), edit.replacement().to_owned()),
+                                        Err(error) => return Some(error.to_string()),
+                                    }
+                                }
+                                MarkdownInsertion::Block(snippet) => {
+                                    match prepare_block_snippet(&source, selection, snippet) {
+                                        Ok(edit) => (edit.range(), edit.replacement().to_owned()),
+                                        Err(error) => return Some(error.to_string()),
+                                    }
+                                }
+                                MarkdownInsertion::InsertLink | MarkdownInsertion::ConvertPlainLinks => return None,
                             };
                             input.set_selected_range_with_direction(range, reversed, cx);
                             input.replace(text, window, cx);
+                            None
                         });
+                        if let Some(error) = failure {
+                            view.message = Some(error);
+                            cx.notify();
+                        }
                     });
                 });
             });
