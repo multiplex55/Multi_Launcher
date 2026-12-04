@@ -1786,3 +1786,7 @@ The locked fast-dev build passed in 1m 32s, SHA-256 `3D782B70833F566A55E868D3D49
 ### Note Templates row actions
 
 The locked fast-dev build passed in 1m 13s, SHA-256 `779E9F84BD41EC91D4819DEF268F4675797DE676433FB51854B2C7EFB1A998EC`. Windows replay reopened the saved `p` template after restart. Its row presented Open and Delete. Delete showed a review naming `p`; Cancel returned to the saved list and the file still contained exactly `x`. Open launched `p.md` in the Windows-associated editor. Confirmed deletion, Cancel keyboard focus and independent window hosting remain open.
+
+### Notes Search aliases and explicit templates
+
+The locked fast-dev launcher build passed in 1m 00s, SHA-256 `565FA03F25C0D7141290EE1AC55E724AA428BB8CA7E82B52EC2DBB97BE249B47`. On Windows, `note aliases shared` projected two labels for the same note. Clicking either opened Alpha with its original body. `note new Sprint Brief --template weekly` opened an unsaved draft with the expanded title and template body. Closing the draft created no note file. The provider regression assertions were updated for the two aliases, explicit template parsing, and the disabled setting. Nextest was not run for this checkpoint. Template list and template management Search commands remain open.

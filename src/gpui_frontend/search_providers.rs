@@ -192,7 +192,7 @@ impl NoteSnapshots {
 pub(super) struct QuickNotesBare {
     owner: Arc<std::sync::Mutex<Option<Arc<multi_launcher::plugins::note::NotePlugin>>>>,
     snapshots: Arc<NoteSnapshots>,
-    projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, (Action, Arc<multi_launcher::plugins::note::Note>)>)>>,
+    projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, Vec<(Action, Arc<multi_launcher::plugins::note::Note>)>>)>>,
     remove_projected: std::sync::Mutex<Option<(String, u64, std::collections::HashMap<String, (Action, Arc<multi_launcher::plugins::note::Note>)>)>>,
     new_projected: std::sync::Mutex<Option<(String, u64, Vec<Action>)>>,
 }
@@ -213,12 +213,12 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
             let today = query.trim().eq_ignore_ascii_case("note today")
                 || query.trim().eq_ignore_ascii_case("notes today");
             if matches!(command.as_str(), "new" | "add" | "create") || today {
-                if query.to_ascii_lowercase().contains("--template") { return Vec::new(); }
+                let requests_template = query.to_ascii_lowercase().contains("--template");
                 return self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(Vec::new, |plugin| {
                     let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
                     let rows: Vec<Action> = plugin.search(query).into_iter().filter(|action|
                         action.action.starts_with("note:new:")
-                        && matches!(multi_launcher::commands::parse_action(action), Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::New { template, .. })) if today || (template.is_none() && action.args.is_none()))
+                        && matches!(multi_launcher::commands::parse_action(action), Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::New { template, .. })) if today || (requests_template && template.is_some()) || (!requests_template && template.is_none() && action.args.is_none()))
                     ).collect();
                     if multi_launcher::plugins::note::note_version() != snapshot.version { return Vec::new(); }
                     if let Ok(mut slot) = self.new_projected.lock() { *slot = Some((query.to_owned(), snapshot.version, rows.clone())); }
@@ -256,19 +256,20 @@ impl multi_launcher::plugin::Plugin for QuickNotesBare {
                     admitted
                 });
             }
-            if !matches!(command.as_str(), "list" | "open" | "search") { return Vec::new(); }
+            if !matches!(command.as_str(), "list" | "open" | "search" | "alias" | "aliases") { return Vec::new(); }
             self.owner.lock().ok().and_then(|owner| owner.clone()).map_or_else(Vec::new, |plugin| {
                 let Some(snapshot) = self.snapshots.current() else { return Vec::new(); };
                 let version = snapshot.version;
-                let rows: Vec<Action> = plugin.search(query).into_iter().filter(|action| matches!(multi_launcher::commands::parse_action(action), Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::Open { .. })))).collect();
+                let mut projected: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
+                let rows: Vec<Action> = plugin.search(query).into_iter().filter(|action| {
+                    let Ok(multi_launcher::commands::Command::Note(
+                        multi_launcher::commands::NoteCommand::Open { slug },
+                    )) = multi_launcher::commands::parse_action(action) else { return false; };
+                    let Some(note) = snapshot.by_slug.get(&slug) else { return false; };
+                    projected.entry(action.action.clone()).or_default().push((action.clone(), note.clone()));
+                    true
+                }).collect();
                 if multi_launcher::plugins::note::note_version() != version { return Vec::new(); }
-                let mut projected = std::collections::HashMap::new();
-                for action in &rows {
-                    if let Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::Open { slug })) = multi_launcher::commands::parse_action(action)
-                        && let Some(note) = snapshot.by_slug.get(&slug) {
-                        projected.insert(action.action.clone(), (action.clone(), note.clone()));
-                    }
-                }
                 if let Ok(mut slot) = self.projected.lock() { *slot = Some((query.to_owned(), version, projected)); }
                 rows
             })
@@ -722,8 +723,8 @@ impl InstalledLauncherProviders {
         let projection = self.quick_notes.projected.lock().ok()?;
         let (query, version, rows) = projection.as_ref()?;
         if query != effective || *version != multi_launcher::plugins::note::note_version() { return None; }
-        let (expected, note) = rows.get(&action.action)?;
-        (expected == action).then(|| (*version, note.clone()))
+        let (_, note) = rows.get(&action.action)?.iter().find(|(expected, _)| expected == action)?;
+        Some((*version, note.clone()))
     }
     pub(super) fn note_remove_source(&self, effective: &str, action: &Action) -> Option<(u64, Arc<multi_launcher::plugins::note::Note>)> {
         self.quick_notes.note_remove_source(effective, action)
@@ -1105,7 +1106,7 @@ mod tests {
         let old = std::env::var_os("ML_NOTES_DIR");
         let old_templates = std::env::var_os("ML_NOTE_TEMPLATES_DIR");
         unsafe { std::env::set_var("ML_NOTES_DIR", dir.path()); std::env::set_var("ML_NOTE_TEMPLATES_DIR", dir.path().join("templates")); }
-        std::fs::write(dir.path().join("alpha.md"), "# Alpha\n\nunique body needle").unwrap();
+        std::fs::write(dir.path().join("alpha.md"), "# Alpha\nAliases: shared one, shared two\n\nunique body needle").unwrap();
         std::fs::create_dir(dir.path().join("templates")).unwrap();
         std::fs::write(dir.path().join("templates/today.md"), "# Today\n\n{{date}}").unwrap();
         std::fs::write(dir.path().join("templates/default.md"), "# Default").unwrap();
@@ -1147,7 +1148,10 @@ mod tests {
             assert_eq!(*version, multi_launcher::plugins::note::note_version());
             assert_eq!(projected_rows, &rows);
         }
-        assert!(provider.search("note new alpha --template weekly").is_empty());
+        let explicit = provider.search("note new alpha --template today");
+        assert_eq!(explicit.len(), 1);
+        assert!(matches!(multi_launcher::commands::parse_action(&explicit[0]),
+            Ok(multi_launcher::commands::Command::Note(multi_launcher::commands::NoteCommand::New { template: Some(ref name), .. })) if name == "today"));
         assert!(provider.search("note new alpha --template").is_empty());
         for query in ["note today", "notes today"] {
             let rows = provider.search(query);
@@ -1173,10 +1177,17 @@ mod tests {
         disabled.apply_settings(&serde_json::to_value(settings).unwrap());
         *provider.owner.lock().unwrap() = Some(std::sync::Arc::new(disabled));
         assert!(provider.search("note today")[0].args.is_none());
+        assert!(provider.search("note new alpha --template today").is_empty());
+        let aliases = provider.search("note aliases shared");
+        assert_eq!(aliases.len(), 2);
+        assert!(aliases.iter().all(|row| row.action == "note:open:alpha"));
         let stored = provider.projected.lock().unwrap();
         let (_, version, projection) = stored.as_ref().unwrap();
         assert_eq!(*version, multi_launcher::plugins::note::note_version());
-        assert_eq!(projection.get("note:open:alpha").unwrap().1.path, dir.path().join("alpha.md"));
+        let bound = projection.get("note:open:alpha").unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(aliases.iter().all(|alias| bound.iter().any(|(row, note)|
+            row == alias && note.path == dir.path().join("alpha.md"))));
         drop(stored);
         let stale_remove = provider.search("note rm Alpha").remove(0);
         let (stale_remove_version, _) = provider

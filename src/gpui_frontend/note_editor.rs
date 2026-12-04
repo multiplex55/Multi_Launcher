@@ -4486,9 +4486,8 @@ impl RootWindow {
     pub(super) fn open_checked_new_note(&mut self, version: u64, generation: u64, index: usize, query: String, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(Command::Note(multi_launcher::commands::NoteCommand::New { slug, template })) = parse_action(&action) else { return; };
         let effective = multi_launcher::common::query::split_action_filters(&query).0;
-        let today = effective.trim().eq_ignore_ascii_case("note today")
-            || effective.trim().eq_ignore_ascii_case("notes today");
-        if !action.action.starts_with("note:new:") || (!today && (template.is_some() || action.args.is_some()))
+        if !action.action.starts_with("note:new:")
+            || (template.is_some() && !self.search_catalog.note_settings.templates_enabled)
             || self.enabled_plugins.as_ref().is_some_and(|enabled| !enabled.contains("notes"))
             || !multi_launcher::settings::provider_search_capability_enabled(self.enabled_capabilities.as_ref(), "notes")
             || self.search_catalog.providers.note_new_source(&effective, &action) != Some(version)
