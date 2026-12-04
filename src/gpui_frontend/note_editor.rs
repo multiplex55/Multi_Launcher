@@ -9,6 +9,8 @@ mod plain_links;
 mod note_export;
 #[path = "note_editor_table_form.rs"]
 mod table_form;
+#[path = "note_editor_tags.rs"]
+mod tags;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
@@ -572,6 +574,7 @@ enum MarkdownInsertion {
     CustomTable,
     InsertCallout(&'static str),
     WrapCallout,
+    InsertTag(String),
 }
 
 #[derive(Clone, Copy)]
@@ -613,6 +616,7 @@ pub(super) struct NoteEditor {
     save_attempt: u64,
     body: Entity<TextareaState>,
     markdown_menu: Option<MarkdownMenu>,
+    tag_query: Rc<std::cell::RefCell<SharedString>>,
     export_in_progress: bool,
     find: find::FindOwner,
     preview: Entity<TextViewState>,
@@ -1618,6 +1622,7 @@ impl NoteEditor {
             baseline,
             mode,
             markdown_menu: None,
+            tag_query: Default::default(),
             export_in_progress: false,
             presentation_epoch: 1,
             settings,
@@ -1700,9 +1705,12 @@ impl NoteEditor {
         let mount = self.mount.clone();
         let action = Rc::new(std::cell::Cell::new(None));
         let picked = action.clone();
+        let tag_action = action.clone();
+        let tag_query = self.tag_query.clone();
         let presentation_epoch = self.presentation_epoch;
         let return_focus = body.focus_handle(cx);
         let action_context = return_focus.clone();
+        let tag_return_focus = return_focus.clone();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let item = move |label: &'static str, insertion: MarkdownInsertion| {
                 let picked = picked.clone();
@@ -1763,7 +1771,15 @@ impl NoteEditor {
             };
             let menu = menu.action_context(action_context);
             match origin {
-                MarkdownMenuOrigin::Source => menu.submenu("Markdown", window, cx, authoring_items),
+                MarkdownMenuOrigin::Source => {
+                    let root_menu = cx.weak_entity();
+                    menu.submenu("Markdown", window, cx, authoring_items)
+                        .separator()
+                        .submenu("Insert tag", window, cx, move |menu, window, cx| {
+                            tags::add_tag_picker(menu, root_menu.clone(), tag_action.clone(),
+                                tag_return_focus.clone(), tag_query.clone(), window, cx)
+                        })
+                }
                 MarkdownMenuOrigin::Toolbar => {
                     let height = (window.viewport_size().height - px(70.)).max(px(40.));
                     authoring_items(menu.max_h(height).scrollable(true), window, cx)
@@ -1847,6 +1863,7 @@ impl NoteEditor {
                                     input.set_selected_range_with_direction(selected, false, cx);
                                     return None;
                                 }
+                                MarkdownInsertion::InsertTag(tag) => (selection, tag),
                                 MarkdownInsertion::Timestamp => (
                                     selection,
                                     chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string(),
