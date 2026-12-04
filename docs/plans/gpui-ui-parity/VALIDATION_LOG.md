@@ -1908,3 +1908,7 @@ The locked fast-dev Nextest run `9fafe485-a39e-428f-b6a5-42461f477bf4` passed al
 ### Note Editor images inside reference links
 
 The locked fast-dev Nextest run `288b3e6f-59d7-4f14-bc42-55028e57c6a3` passed six focused image tests. The added case verifies that a reference link split around a rendered image keeps its destination and title on both sides, and that the image link resolves the exact original attachment span. Collapsed and shortcut references use their original parsed identifier when the label is split. Native activation replay and formatting that spans a nested image remain open.
+
+### Note Editor formatting across wrapped images
+
+The locked fast-dev Nextest run `c936ebfe-4af9-4fe4-ac80-cbad689a5326` passed seven focused image tests. The new regression reparses a projected note and checks bold, nested emphasis, and strikethrough on link text across split points, plus a formatted image-only label without stray delimiters. The preview keeps independent viewer links and leaves the Markdown source intact. Native Windows rendering and activation remain pending.

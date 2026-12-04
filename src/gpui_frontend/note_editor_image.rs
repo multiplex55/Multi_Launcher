@@ -3,7 +3,7 @@ use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
 use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
-use pulldown_cmark::{CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -53,6 +53,26 @@ struct EnclosingPreviewLink<'a> {
     label_end: usize,
     images: Vec<PreviewImageLink<'a>>,
     implicit_reference: Option<CowStr<'a>>,
+    formats: Vec<LinkLabelFormat<'a>>,
+}
+
+struct LinkLabelFormat<'a> {
+    span: Range<usize>,
+    marker: &'a str,
+}
+
+impl<'a> LinkLabelFormat<'a> {
+    fn new(event: &Event<'_>, source: &'a str, span: Range<usize>) -> Option<Self> {
+        let text = source.get(span.clone())?;
+        let width = match event {
+            Event::Start(Tag::Emphasis) => 1,
+            Event::Start(Tag::Strong) => 2,
+            Event::Start(Tag::Strikethrough) => if text.starts_with("~~") { 2 } else { 1 },
+            _ => return None,
+        };
+        let marker = text.get(..width)?;
+        Some(Self { span, marker })
+    }
 }
 
 impl EnclosingPreviewLink<'_> {
@@ -73,20 +93,50 @@ impl EnclosingPreviewLink<'_> {
         projected.push_str(&source[*cursor..self.span.start]);
         let mut label_cursor = self.span.start + 1;
         for image in self.images {
-            Self::push_link_segment(projected, &source[label_cursor..image.span.start], &suffix);
+            Self::push_link_segment(projected, source, label_cursor..image.span.start, &suffix, &self.formats);
             label_cursor = image.span.end;
             image.push_to(projected);
         }
-        Self::push_link_segment(projected, &source[label_cursor..self.label_end], &suffix);
+        Self::push_link_segment(projected, source, label_cursor..self.label_end, &suffix, &self.formats);
         *cursor = self.span.end;
     }
 
-    fn push_link_segment(projected: &mut String, label: &str, suffix: &str) {
-        if !label.is_empty() {
+    fn push_link_segment(
+        projected: &mut String, source: &str, mut segment: Range<usize>, suffix: &str,
+        formats: &[LinkLabelFormat<'_>],
+    ) {
+        // Drop delimiters when this segment has no text inside their span.
+        for format in formats.iter().rev() {
+            if format.span.start <= segment.end && segment.end <= format.span.start + format.marker.len() {
+                segment.end = format.span.start.max(segment.start);
+            }
+            if format.span.end.saturating_sub(format.marker.len()) <= segment.start && segment.start <= format.span.end {
+                segment.start = format.span.end.min(segment.end);
+            }
+        }
+        let label = &source[segment.clone()];
+        if label.is_empty() { return; }
+        let prefix = formats.iter().filter(|format| format.span.start < segment.start && segment.start < format.span.end);
+        let postfix = formats.iter().rev().filter(|format| format.span.start < segment.end && segment.end < format.span.end);
+        if prefix.clone().next().is_none() && postfix.clone().next().is_none() {
             projected.push('[');
             projected.push_str(label);
             projected.push_str(suffix);
+            return;
         }
+        let trimmed_start = label.trim_start();
+        let trimmed = trimmed_start.trim_end();
+        if trimmed.is_empty() {
+            projected.push_str(label);
+            return;
+        }
+        projected.push_str(&label[..label.len() - trimmed_start.len()]);
+        projected.push('[');
+        for format in prefix { projected.push_str(format.marker); }
+        projected.push_str(trimmed);
+        for format in postfix { projected.push_str(format.marker); }
+        projected.push_str(suffix);
+        projected.push_str(&trimmed_start[trimmed.len()..]);
     }
 }
 
@@ -99,7 +149,7 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
     let mut cursor = 0;
     let mut enclosing: Option<EnclosingPreviewLink<'_>> = None;
     let mut image_depth = 0usize;
-    for (event, span) in Parser::new(source).into_offset_iter() {
+    for (event, span) in Parser::new_ext(source, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
         if matches!(event, Event::End(TagEnd::Image)) {
             image_depth -= 1;
             continue;
@@ -123,6 +173,7 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
                 label_end: span.start + 1,
                 span,
                 images: Vec::new(),
+                formats: Vec::new(),
                 implicit_reference: matches!(link_type, LinkType::Collapsed | LinkType::Shortcut)
                     .then(|| id.clone()),
             });
@@ -132,6 +183,9 @@ pub(super) fn project_note_preview(source: &str, slug: &str, images_as_links: bo
             .then(|| PreviewImageLink::new(source, span.clone())).flatten();
         if let Some(link) = &mut enclosing {
             link.label_end = link.label_end.max(span.end);
+            if let Some(format) = LinkLabelFormat::new(&event, source, span) {
+                link.formats.push(format);
+            }
             if let Some(image) = image
                 && link.images.last().is_none_or(|previous| previous.span.end <= image.span.start)
             {
@@ -333,6 +387,44 @@ mod tests {
         assert_eq!(links[0], ("note://other".into(), "Title".into()));
         assert_eq!(&source[image_preview_link_range(&links[1].0).unwrap()], "![Dog](assets/dog.png)");
         assert_eq!(links[2], links[0]);
+    }
+
+    #[test]
+    fn link_text_retains_nested_formatting_across_an_image() {
+        use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+        let source = "[**bold _soft ![Cat](assets/cat.png) soft_ bold**](note://other)\n\n[~~left ![Dog](assets/dog.png) right~~](note://other)\n\n[**![Bird](assets/bird.png)**](note://other)";
+        let projected = project_note_preview(source, "current", true);
+        let mut marks = (false, false, false);
+        let mut text = Vec::new();
+        let mut attachment_count = 0;
+        for event in Parser::new_ext(&projected, Options::ENABLE_STRIKETHROUGH) {
+            match event {
+                Event::Start(Tag::Strong) => marks.0 = true,
+                Event::End(TagEnd::Strong) => marks.0 = false,
+                Event::Start(Tag::Emphasis) => marks.1 = true,
+                Event::End(TagEnd::Emphasis) => marks.1 = false,
+                Event::Start(Tag::Strikethrough) => marks.2 = true,
+                Event::End(TagEnd::Strikethrough) => marks.2 = false,
+                Event::Start(Tag::Link { dest_url, .. }) if image_preview_link_range(&dest_url).is_some() => {
+                    attachment_count += 1;
+                }
+                Event::Text(value) if !value.trim().is_empty() => {
+                    text.push((value.trim().to_owned(), marks));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(attachment_count, 3);
+        for (word, style) in [
+            ("bold", (true, false, false)),
+            ("soft", (true, true, false)),
+            ("left", (false, false, true)),
+            ("right", (false, false, true)),
+        ] {
+            assert!(text.contains(&(word.to_owned(), style)), "{word}: {projected}");
+        }
+        assert_eq!(text.iter().filter(|(word, _)| word == "soft").count(), 2);
+        assert!(text.iter().all(|(word, _)| !word.contains('*')));
     }
 }
 
