@@ -1049,20 +1049,27 @@ pub fn image_files() -> Vec<String> {
 /// compares the referenced files to the contents of [`assets_dir`]. Only files
 /// directly inside the assets directory are considered.
 pub fn unused_assets() -> Vec<String> {
+    unreferenced_asset_names(load_notes().unwrap_or_default())
+}
+
+/// Compute the unused inventory only after reading the note references successfully.
+pub fn checked_unused_assets() -> anyhow::Result<Vec<String>> {
+    Ok(unreferenced_asset_names(load_notes()?))
+}
+
+fn unreferenced_asset_names(notes: Vec<Note>) -> Vec<String> {
     let mut referenced = HashSet::new();
-    if let Ok(notes) = load_notes() {
-        for note in notes {
-            for cap in IMAGE_RE.captures_iter(&note.content) {
-                let target = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-                // Remove optional width specifier like `path|300`
-                let (path, _) = target.split_once('|').unwrap_or((target, ""));
-                if let Some(stripped) = path.strip_prefix("assets/")
-                    && let Some(name) = std::path::Path::new(stripped)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                {
-                    referenced.insert(name.to_string());
-                }
+    for note in notes {
+        for cap in IMAGE_RE.captures_iter(&note.content) {
+            let target = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            // Remove optional width specifier like `path|300`
+            let (path, _) = target.split_once('|').unwrap_or((target, ""));
+            if let Some(stripped) = path.strip_prefix("assets/")
+                && let Some(name) = std::path::Path::new(stripped)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+            {
+                referenced.insert(name.to_string());
             }
         }
     }
@@ -1070,6 +1077,21 @@ pub fn unused_assets() -> Vec<String> {
         .into_iter()
         .filter(|f| !referenced.contains(f))
         .collect()
+}
+
+/// Revalidate the current reference inventory before deleting a selected asset.
+pub fn remove_unused_asset_if(name: &str, current: impl Fn() -> bool) -> anyhow::Result<()> {
+    let _mutation = NOTE_MUTATION_LOCK.lock()
+        .map_err(|_| anyhow::anyhow!("note mutation lock poisoned"))?;
+    anyhow::ensure!(current(), "Unused Assets selection was superseded");
+    anyhow::ensure!(checked_unused_assets()?.iter().any(|asset| asset == name),
+        "The asset is now referenced, missing, or no longer supported");
+    let path = assets_dir().join(name);
+    anyhow::ensure!(std::fs::symlink_metadata(&path)?.file_type().is_file(),
+        "The selected asset is no longer a regular file");
+    anyhow::ensure!(current(), "Unused Assets selection was superseded");
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 pub fn load_notes() -> anyhow::Result<Vec<Note>> {
@@ -6960,6 +6982,27 @@ Body",
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].slug, "beta");
         assert_eq!(note_cache_snapshot()[0].slug, "beta");
+    }
+
+    #[test]
+    fn unused_asset_removal_rechecks_references_and_authority() {
+        let _lock = NOTES_ENV_LOCK.lock().expect("notes env lock poisoned");
+        let directory = tempfile::tempdir().unwrap();
+        let _env = NotesDirEnvGuard::set(directory.path());
+        let asset = assets_dir().join("selected.png");
+        std::fs::write(&asset, b"synthetic image bytes").unwrap();
+        assert_eq!(checked_unused_assets().unwrap(), vec!["selected.png"]);
+        std::fs::write(
+            directory.path().join("reference.md"),
+            "# Reference\n\n![Selected](assets/selected.png|300)\n",
+        ).unwrap();
+        assert!(remove_unused_asset_if("selected.png", || true).is_err());
+        assert!(asset.is_file());
+        std::fs::write(directory.path().join("reference.md"), "# Reference\n").unwrap();
+        assert!(remove_unused_asset_if("selected.png", || false).is_err());
+        assert!(asset.is_file());
+        remove_unused_asset_if("selected.png", || true).unwrap();
+        assert!(!asset.exists());
     }
 
     #[cfg(windows)]

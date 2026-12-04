@@ -1749,3 +1749,7 @@ Matched the egui title-over-metadata header and independent preview. Replaced th
 ## P0.09 Quick Notes Browse toolbar structure
 
 The locked single-job fast-dev build passed in 59.94s, SHA-256 `C1A48E08178913980F19DE303B13E917C8FE7E63FCD4A2D5C0F89793A887B599`. Attached Windows replay showed Add Note, Close and Pop Out grouped before a full-width Search field, with a separate title close affordance. Toolbar Close and title × both dismissed Browse and restored Launcher Search focus. The Unused Assets and Templates child routes, exact wrapping with those controls present and native-window toolbar replay remain open.
+
+## G12 Quick Notes Unused Assets first GPUI route
+
+Locked fast-dev single-job launcher check passed in 31.32s. Browse opens a modal inventory with named selection, Delete Selected and Close. The GPUI path reports a failed reference scan and rescans before each selected removal. The stock egui scan retains its existing behavior. The focused test uses a temporary Notes directory and checks newly referenced assets, revoked authority and successful removal of a disposable orphan. Native replay, launcher command routing, standalone retained presentation and Dock/Pop Out remain open.
