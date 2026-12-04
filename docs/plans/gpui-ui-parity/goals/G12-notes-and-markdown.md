@@ -1,6 +1,6 @@
 # G12 — Notes, Markdown Studio, graph, export, and printing
 
-**Status:** Pending. **Owner:** G12 implementer with note/document/persistence owners. No migration edits or tests have been executed. Use the established migration branch.
+**Status:** In implementation. **Owner:** G12 implementer with note/document/persistence owners. The [Note Editor](../gui/note-editor.md) and [Notes Settings](../gui/plugin-settings-note.md) packets record current GPUI routes, focused evidence and remaining acceptance work. Use the established migration branch.
 
 ## Objective and dependencies
 

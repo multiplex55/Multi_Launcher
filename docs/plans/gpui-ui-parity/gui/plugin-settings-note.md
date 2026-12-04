@@ -8,4 +8,4 @@ G12 owns `plugin-settings-note` in the common Settings host. Feature effects sta
 
 Select `settings_search_cross_owner_inline_notes_focus_and_query_cancellation_preserve_editor_state`, `settings_search_delivery_preserves_malformed_notes_value` and `note_plugin_settings_survive_round_trip`. Do not launch an external editor in passive checks.
 
-Native and GPUI remain pending.
+The dedicated GPUI Notes section now supports checked saves for Display images as links, Enable rich Markdown, Enable split view, Enable task lists, Enable interactive checkboxes, Enable collapsible sections and Remember collapsed sections. Saved values update retained editors on acknowledgement. The remaining stock preferences and paired Windows Settings replay are pending. [Latest focused evidence](../VALIDATION_LOG.md#p009-live-notes-task-and-fold-preferences)
