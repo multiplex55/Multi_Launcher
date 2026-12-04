@@ -1,11 +1,59 @@
 use super::*;
 use multi_launcher::actions::screenshot;
+use multi_launcher::notes_markdown::publication::parse_note_image_target;
+use std::{
+    fs::File,
+    io,
+    ops::Range,
+    path::{Component, Path, Prefix},
+};
+
+pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::ImageSource {
+    let parsed = parse_note_image_target(target, assets);
+    let authored_path = Path::new(&parsed.rel);
+    // Markdown destinations must enter GPUI as paths, never as URI resources.
+    // Exclude Windows device and network paths from implicit document loads.
+    let local = !parsed.rel.is_empty()
+        && !parsed.rel.chars().any(char::is_control)
+        && authored_path.components().all(|component| match component {
+            Component::Prefix(prefix) => matches!(prefix.kind(), Prefix::Disk(_)),
+            Component::Normal(part) => !part.to_string_lossy().contains(':'),
+            _ => true,
+        });
+    if local {
+        parsed.full.into()
+    } else {
+        gpui_kit::ImageSource::Custom(Arc::new(|_, _| None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_image_source;
+    use gpui_kit::{ImageSource, Resource};
+    use std::path::Path;
+
+    #[test]
+    fn note_preview_images_use_local_resources_even_with_width_suffixes() {
+        let assets = Path::new("test-notes").join("assets");
+        let source = preview_image_source("assets/sub/fixture.png|320", &assets);
+        assert!(matches!(
+            source,
+            ImageSource::Resource(Resource::Path(path)) if *path == assets.join("sub/fixture.png")
+        ));
+        for destination in ["https://example.test/image.png", r"\\server\share\image.png"] {
+            assert!(matches!(
+                preview_image_source(destination, &assets),
+                ImageSource::Custom(_)
+            ));
+        }
+    }
+}
 
 pub(super) enum ImageOrigin {
     Upload,
     Screenshot,
 }
-use std::{fs::File, io, ops::Range, path::Path};
 
 struct StagedImage {
     file: tempfile::NamedTempFile,

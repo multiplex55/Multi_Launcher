@@ -3127,6 +3127,7 @@ impl Render for NoteEditor {
                 let render_slug = self.note.slug.clone();
                 let render_path = self.note.path.clone();
                 let render_mount = self.mount.clone();
+                let assets = note::notes_dir().join("assets");
                 let text = TextView::new(&self.preview)
                     .selectable(true)
                     .markdown_extensions(MarkdownExtensions::default().raw_html(false))
@@ -3140,7 +3141,7 @@ impl Render for NoteEditor {
                         let href = href.to_string();
                         let _ = weak.update(cx, |view, cx| view.open_preview_link(&href, render_revision, render_presentation, &render_slug, &render_path, &render_mount, window, cx));
                     })
-                    .image_source(|_| gpui_kit::ImageSource::Custom(Arc::new(|_, _| None)));
+                    .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets));
                 content = content.child(
                     div()
                         .id(SharedString::from(format!("note-render-scroll-{floating_suffix}")))

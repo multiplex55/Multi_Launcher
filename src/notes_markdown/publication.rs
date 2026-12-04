@@ -13,15 +13,15 @@ use crate::notes_markdown::{
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ParsedNoteImageTarget {
-    pub(crate) rel: String,
-    pub(crate) full: PathBuf,
-    pub(crate) width: Option<f32>,
+pub struct ParsedNoteImageTarget {
+    pub rel: String,
+    pub full: PathBuf,
+    pub width: Option<f32>,
 }
 
 /// Shared with the Note preview so `assets/...|width` keeps the same authored
 /// spelling while export applies a stricter root-only file policy.
-pub(crate) fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteImageTarget {
+pub fn parse_note_image_target(target: &str, assets_root: &Path) -> ParsedNoteImageTarget {
     let (rel, width) = if let Some((path, width)) = target.split_once('|') {
         (path.trim(), width.trim().parse::<f32>().ok())
     } else {
