@@ -2107,6 +2107,25 @@ impl QuickNotesView {
         }).detach();
     }
 
+    fn open_templates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.note_settings.templates_enabled || self.draft.is_some() || !self.current(window, cx) {
+            return;
+        }
+        let Some(native) = self.native else { return; };
+        note_templates::open(
+            note_templates::Origin {
+                native,
+                visibility: self.visibility.clone(),
+                mount: self.mount.clone(),
+                admission: self.admission.clone(),
+                popout: self.popout,
+            },
+            self.filter.focus_handle(cx),
+            window,
+            cx,
+        );
+    }
+
     fn open_unused_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft.is_some() || !self.current(window, cx) {
             return;
@@ -2808,6 +2827,11 @@ impl Render for QuickNotesView {
                                 .disabled(!controls_enabled)
                                 .on_click(cx.listener(|view, _, window, cx| view.open_unused_assets(window, cx))),
                         )
+                        .children(self.note_settings.templates_enabled.then(|| {
+                            Button::new("quick-notes-templates").label("Templates").small()
+                                .disabled(!controls_enabled)
+                                .on_click(cx.listener(|view, _, window, cx| view.open_templates(window, cx)))
+                        }))
                         .child(
                             Button::new("quick-notes-close")
                                 .label("Close")

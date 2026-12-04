@@ -17,6 +17,7 @@ mod missing_search;
 mod history_clear;
 mod note_remove;
 mod unused_note_assets;
+mod note_templates;
 mod multi_manager_auto;
 mod multi_manager_hotkeys;
 mod paste_sequences;
