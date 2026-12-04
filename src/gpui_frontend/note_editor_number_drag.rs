@@ -1,4 +1,8 @@
-use super::{Pixels, Point};
+use super::{
+    App, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Styled, Window, canvas,
+};
+use gpui_kit::HitboxBehavior;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
@@ -55,13 +59,16 @@ impl NumberDrag {
     pub(super) fn update(
         &mut self,
         position: Point<Pixels>,
+        pointer_inside: bool,
         slow: bool,
         scale: f32,
     ) -> Option<f64> {
         let dx = position.x - self.last.x;
         let dy = position.y - self.last.y;
         self.last = position;
-        self.dragged |= self.outside_click(position) || self.pressed_at.elapsed() > CLICK_DURATION;
+        self.dragged |= !pointer_inside
+            || self.outside_click(position)
+            || self.pressed_at.elapsed() > CLICK_DURATION;
         if !self.dragged || dx == dy {
             return None;
         }
@@ -96,8 +103,9 @@ impl NumberDrag {
     }
 
     /// Release only distinguishes click-to-edit from a completed gesture.
-    pub(super) fn is_click(&self, position: Point<Pixels>) -> bool {
-        !self.dragged
+    pub(super) fn is_click(&self, position: Point<Pixels>, pointer_inside: bool) -> bool {
+        pointer_inside
+            && !self.dragged
             && !self.outside_click(position)
             && self.pressed_at.elapsed() <= CLICK_DURATION
     }
@@ -108,19 +116,79 @@ impl NumberDrag {
     }
 }
 
+/// A transparent pointer layer laid out over exactly one numeric control.
+pub(super) fn number_drag_area(
+    press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    motion: impl Fn(&MouseMoveEvent, bool, &mut Window, &mut App) + 'static,
+    release: impl Fn(&MouseUpEvent, bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, app| {
+                if phase == DispatchPhase::Capture
+                    && event.button == MouseButton::Left
+                    && hitbox.is_hovered_at(event.position, window)
+                {
+                    press(event, window, app);
+                }
+            });
+            // After capture, containment tracks the pressed control even if another
+            // hitbox is above it. It uses the latest clipped bounds from paint.
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
+                if phase == DispatchPhase::Capture {
+                    motion(event, bounds.contains(&event.position), window, app);
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    release(event, bounds.contains(&event.position), window, app);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CLICK_DURATION, NumberDrag, Precision};
-    use gpui_kit::{point, px};
+    use gpui_kit::{Bounds, point, px, size};
     use std::time::{Duration, Instant};
 
     #[test]
     fn numeric_drag_held_click_expires_and_short_motion_can_drag() {
         let origin = point(px(0.), px(0.));
         let mut pressed = NumberDrag::new(origin, 10., 1., Precision::Whole, 1. ..=256.);
-        assert!(pressed.is_click(origin));
+        assert!(pressed.is_click(origin, true));
         pressed.pressed_at = Instant::now() - CLICK_DURATION - Duration::from_millis(10);
-        assert!(!pressed.is_click(origin));
-        assert_eq!(pressed.update(point(px(3.), px(0.)), false, 2.), Some(13.));
+        assert!(!pressed.is_click(origin, true));
+        assert_eq!(
+            pressed.update(point(px(3.), px(0.)), true, false, 2.),
+            Some(13.)
+        );
+    }
+
+    #[test]
+    fn numeric_drag_starts_early_only_after_leaving_the_pressed_control() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(15.)));
+        let origin = point(px(8.), px(7.));
+        let mut drag = NumberDrag::new(origin, 10., 1., Precision::Whole, 1. ..=256.);
+        let inside = point(px(9.), px(7.));
+        let outside = point(px(11.), px(7.));
+        assert_eq!(
+            drag.update(inside, bounds.contains(&inside), false, 2.),
+            None
+        );
+        assert!(drag.is_click(inside, bounds.contains(&inside)));
+        assert!(!drag.is_click(outside, bounds.contains(&outside)));
+        assert_eq!(drag.sampled_values(), (10., 10.));
+        assert_eq!(
+            drag.update(outside, bounds.contains(&outside), false, 2.),
+            Some(12.)
+        );
+        assert!(!drag.is_click(inside, bounds.contains(&inside)));
     }
 }

@@ -1,4 +1,4 @@
-use super::number_drag::{NumberDrag, Precision};
+use super::number_drag::{NumberDrag, Precision, number_drag_area};
 use super::*;
 use multi_launcher::notes_markdown::{
     MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION, prepare_insert_table_with_rows,
@@ -171,7 +171,7 @@ struct TableForm {
     field_focus_subscriptions: Vec<Subscription>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DimensionField {
     Columns,
     Rows,
@@ -601,24 +601,63 @@ impl TableForm {
             DimensionField::Columns => "note-table-columns",
             DimensionField::Rows => "note-table-rows",
         };
+        let input = self.dimension_input(field);
+        let input_id = input.entity_id();
+        let press_owner = cx.weak_entity();
+        let motion_owner = press_owner.clone();
+        let release_owner = press_owner.clone();
         div()
             .id(id)
+            .relative()
             .cursor_col_resize()
-            .capture_any_mouse_down(
-                cx.listener(move |form, event: &MouseDownEvent, window, cx| {
-                    if event.button == MouseButton::Left
-                        && form.start_dimension_drag(field, event.position, window, cx)
+            .child(Input::new(input).aria_label(label).w(px(100.)))
+            .child(number_drag_area(
+                move |event, window, app| {
+                    if press_owner
+                        .update(app, |form, cx| {
+                            form.dimension_input(field).entity_id() == input_id
+                                && form.start_dimension_drag(field, event.position, window, cx)
+                        })
+                        .unwrap_or(false)
                     {
                         window.prevent_default();
-                        cx.stop_propagation();
+                        app.stop_propagation();
                     }
-                }),
-            )
-            .child(
-                Input::new(self.dimension_input(field))
-                    .aria_label(label)
-                    .w(px(100.)),
-            )
+                },
+                move |event, inside, window, app| {
+                    if let Some(owner) = motion_owner.upgrade()
+                        && owner
+                            .read(app)
+                            .dimension_drag_is_current_field(field, input_id)
+                    {
+                        owner.update(app, |form, cx| {
+                            form.move_dimension_drag(event, inside, window, cx)
+                        });
+                    }
+                },
+                move |event, inside, window, app| {
+                    if let Some(owner) = release_owner.upgrade()
+                        && owner
+                            .read(app)
+                            .dimension_drag_is_current_field(field, input_id)
+                    {
+                        owner.update(app, |form, cx| {
+                            form.release_dimension_drag(event, inside, window, cx)
+                        });
+                    }
+                },
+            ))
+    }
+
+    fn dimension_drag_is_current_field(
+        &self,
+        field: DimensionField,
+        input_id: gpui::EntityId,
+    ) -> bool {
+        self.dimension_drag
+            .as_ref()
+            .is_some_and(|drag| drag.field == field)
+            && self.dimension_input(field).entity_id() == input_id
     }
 
     fn start_dimension_drag(
@@ -671,6 +710,7 @@ impl TableForm {
     fn move_dimension_drag(
         &mut self,
         event: &MouseMoveEvent,
+        pointer_inside: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -689,9 +729,9 @@ impl TableForm {
                 shift: true,
                 ..Modifiers::default()
             };
-        if let Some(value) = drag
-            .motion
-            .update(event.position, slow, window.scale_factor())
+        if let Some(value) =
+            drag.motion
+                .update(event.position, pointer_inside, slow, window.scale_factor())
         {
             self.write_dimension(drag.field, value as usize, window, cx);
         }
@@ -701,6 +741,7 @@ impl TableForm {
     fn release_dimension_drag(
         &mut self,
         event: &MouseUpEvent,
+        pointer_inside: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -710,43 +751,12 @@ impl TableForm {
         if self.current(window, cx) != Some(drag.host) || self.submitting || self.rehosting {
             return;
         }
-        if drag.motion.is_click(event.position) {
+        if drag.motion.is_click(event.position, pointer_inside) {
             self.dimension_input(drag.field).update(cx, |input, cx| {
                 input.focus(window, cx);
                 input.select_all(window, cx);
             });
         }
-    }
-
-    fn dimension_pointer_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let form = cx.weak_entity();
-        canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                let move_owner = form.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
-                    if phase == DispatchPhase::Capture
-                        && let Some(owner) = move_owner.upgrade()
-                        && owner.read(app).dimension_drag.is_some()
-                    {
-                        owner.update(app, |form, cx| form.move_dimension_drag(event, window, cx));
-                    }
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
-                    if phase == DispatchPhase::Capture
-                        && event.button == MouseButton::Left
-                        && let Some(owner) = form.upgrade()
-                        && owner.read(app).dimension_drag.is_some()
-                    {
-                        owner.update(app, |form, cx| {
-                            form.release_dimension_drag(event, window, cx)
-                        });
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size(px(0.))
     }
 
     fn track_field_focus(
@@ -1634,7 +1644,6 @@ impl Render for TableForm {
             .min_h(px(0.))
             .p_2()
             .gap_2()
-            .child(self.dimension_pointer_capture(cx))
             .child(
                 div()
                     .flex()
@@ -2136,18 +2145,30 @@ mod tests {
     fn custom_table_dimension_drag_uses_integral_stock_motion_and_bounds() {
         let origin = point(px(0.), px(0.));
         let mut columns = table_dimension_drag(origin, 10);
-        assert_eq!(columns.update(point(px(4.), px(0.)), false, 1.), None);
-        assert!(columns.is_click(point(px(4.), px(0.))));
-        assert_eq!(columns.update(point(px(8.), px(0.)), false, 1.), Some(11.));
-        assert!(!columns.is_click(point(px(8.), px(0.))));
-        assert_eq!(columns.update(point(px(8.), px(-8.)), false, 2.), Some(13.));
-        assert_eq!(columns.update(point(px(48.), px(-8.)), true, 2.), Some(14.));
+        assert_eq!(columns.update(point(px(4.), px(0.)), true, false, 1.), None);
+        assert!(columns.is_click(point(px(4.), px(0.)), true));
+        assert_eq!(
+            columns.update(point(px(8.), px(0.)), true, false, 1.),
+            Some(11.)
+        );
+        assert!(!columns.is_click(point(px(8.), px(0.)), true));
+        assert_eq!(
+            columns.update(point(px(8.), px(-8.)), true, false, 2.),
+            Some(13.)
+        );
+        assert_eq!(
+            columns.update(point(px(48.), px(-8.)), true, true, 2.),
+            Some(14.)
+        );
 
         let mut rows = table_dimension_drag(origin, 2);
-        assert_eq!(rows.update(point(px(-80.), px(0.)), false, 1.), Some(1.));
+        assert_eq!(
+            rows.update(point(px(-80.), px(0.)), true, false, 1.),
+            Some(1.)
+        );
         let mut columns = table_dimension_drag(origin, MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION - 1);
         assert_eq!(
-            columns.update(point(px(80.), px(0.)), false, 1.),
+            columns.update(point(px(80.), px(0.)), true, false, 1.),
             Some(MAX_MARKDOWN_CUSTOM_TABLE_DIMENSION as f64)
         );
     }

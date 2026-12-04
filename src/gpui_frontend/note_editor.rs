@@ -647,6 +647,7 @@ struct MarkdownMenu {
     preview_image: bool,
     _dismiss: Subscription,
     _input: Option<(Subscription, Subscription)>,
+    _drag_activation: Option<Subscription>,
 }
 
 pub(super) struct NoteEditor {
@@ -2297,7 +2298,7 @@ impl NoteEditor {
                 });
             });
         });
-        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss, _input: None });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss, _input: None, _drag_activation: None });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true

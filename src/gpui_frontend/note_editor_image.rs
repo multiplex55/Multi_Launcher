@@ -238,12 +238,12 @@ impl ImageWidthDrag {
         ))
     }
 
-    fn update(&mut self, position: Point<Pixels>, slow: bool, scale_factor: f32) -> Option<f32> {
-        self.0.update(position, slow, scale_factor).map(|width| width as f32)
+    fn update(&mut self, position: Point<Pixels>, pointer_inside: bool, slow: bool, scale_factor: f32) -> Option<f32> {
+        self.0.update(position, pointer_inside, slow, scale_factor).map(|width| width as f32)
     }
 
-    fn is_click(&self, position: Point<Pixels>) -> bool {
-        self.0.is_click(position)
+    fn is_click(&self, position: Point<Pixels>, pointer_inside: bool) -> bool {
+        self.0.is_click(position, pointer_inside)
     }
 }
 
@@ -377,37 +377,37 @@ mod tests {
     #[test]
     fn image_width_drag_matches_stock_threshold_direction_shift_and_range() {
         let mut click = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
-        assert_eq!(click.update(point(px(14.0), px(10.0)), false, 1.0), None);
-        assert!(click.is_click(point(px(14.0), px(10.0))));
-        assert_eq!(click.update(point(px(15.0), px(10.0)), false, 1.0), None);
-        assert_eq!(click.update(point(px(16.0), px(10.0)), false, 1.0), None);
-        assert!(click.is_click(point(px(16.0), px(10.0))));
-        assert_eq!(click.update(point(px(17.0), px(10.0)), false, 1.0), None);
-        assert!(!click.is_click(point(px(16.0), px(10.0))));
-        assert_eq!(click.update(point(px(19.0), px(10.0)), false, 1.0), Some(103.0));
+        assert_eq!(click.update(point(px(14.0), px(10.0)), true, false, 1.0), None);
+        assert!(click.is_click(point(px(14.0), px(10.0)), true));
+        assert_eq!(click.update(point(px(15.0), px(10.0)), true, false, 1.0), None);
+        assert_eq!(click.update(point(px(16.0), px(10.0)), true, false, 1.0), None);
+        assert!(click.is_click(point(px(16.0), px(10.0)), true));
+        assert_eq!(click.update(point(px(17.0), px(10.0)), true, false, 1.0), None);
+        assert!(!click.is_click(point(px(16.0), px(10.0)), true));
+        assert_eq!(click.update(point(px(19.0), px(10.0)), true, false, 1.0), Some(103.0));
 
         let mut release = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
-        assert_eq!(release.update(point(px(4.0), px(0.0)), false, 1.0), None);
-        assert!(!release.is_click(point(px(7.0), px(0.0))));
+        assert_eq!(release.update(point(px(4.0), px(0.0)), true, false, 1.0), None);
+        assert!(!release.is_click(point(px(7.0), px(0.0)), true));
 
         assert_eq!(release.0.sampled_values(), (100.0, 100.0));
 
         let mut diagonal = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
-        assert_eq!(diagonal.update(point(px(7.0), px(0.0)), false, 1.0), Some(107.0));
-        assert_eq!(diagonal.update(point(px(13.0), px(6.0)), false, 1.0), None);
+        assert_eq!(diagonal.update(point(px(7.0), px(0.0)), true, false, 1.0), Some(107.0));
+        assert_eq!(diagonal.update(point(px(13.0), px(6.0)), true, false, 1.0), None);
         assert_eq!(diagonal.0.sampled_values(), (107.0, 107.0));
 
         let mut upward = ImageWidthDrag::new(point(px(10.0), px(10.0)), 100.0);
-        assert_eq!(upward.update(point(px(10.0), px(3.0)), false, 1.0), Some(107.0));
+        assert_eq!(upward.update(point(px(10.0), px(3.0)), true, false, 1.0), Some(107.0));
 
         let mut slow = ImageWidthDrag::new(point(px(0.0), px(0.0)), 100.0);
-        assert_eq!(slow.update(point(px(10.0), px(0.0)), true, 1.0), Some(101.0));
+        assert_eq!(slow.update(point(px(10.0), px(0.0)), true, true, 1.0), Some(101.0));
 
         let mut bounded = ImageWidthDrag::new(point(px(0.0), px(0.0)), 4094.0);
-        assert_eq!(bounded.update(point(px(10.0), px(0.0)), false, 1.0), Some(4096.0));
-        assert_eq!(bounded.update(point(px(20.0), px(0.0)), false, 1.0), None);
-        assert_eq!(bounded.update(point(px(5.0), px(0.0)), false, 1.0), None);
-        assert_eq!(bounded.update(point(px(0.0), px(0.0)), false, 1.0), Some(4094.0));
+        assert_eq!(bounded.update(point(px(10.0), px(0.0)), true, false, 1.0), Some(4096.0));
+        assert_eq!(bounded.update(point(px(20.0), px(0.0)), true, false, 1.0), None);
+        assert_eq!(bounded.update(point(px(5.0), px(0.0)), true, false, 1.0), None);
+        assert_eq!(bounded.update(point(px(0.0), px(0.0)), true, false, 1.0), Some(4094.0));
     }
 
     #[test]
@@ -847,6 +847,12 @@ impl NoteEditor {
                 }
             });
         let drag = Rc::new(RefCell::new(None::<ImageWidthDrag>));
+        let activation_drag = drag.clone();
+        let drag_activation = cx.observe_window_activation(window, move |_, window, _| {
+            if !window.is_window_active() {
+                activation_drag.borrow_mut().take();
+            }
+        });
         let popup_owner = owner.clone();
         let popup_mount = mount.clone();
         let popup_menu_id = menu_id.clone();
@@ -874,87 +880,9 @@ impl NoteEditor {
                     let release_mount = popup_mount.clone();
                     let release_menu_id = popup_menu_id.clone();
                     let release_presentation = presentation;
-                    let pointer_capture = canvas(
-                        |_, _, _| (),
-                        move |_, _, window, _| {
-                            let move_drag = move_drag.clone();
-                            let move_apply = move_apply.clone();
-                            let move_input = move_input.clone();
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, app| {
-                                if phase != DispatchPhase::Capture {
-                                    return;
-                                }
-                                if event.pressed_button != Some(MouseButton::Left) {
-                                    move_drag.borrow_mut().take();
-                                    return;
-                                }
-                                let width = move_drag.borrow_mut().as_mut().and_then(|drag| {
-                                    drag.update(
-                                        event.position,
-                                        event.modifiers.shift,
-                                        window.scale_factor(),
-                                    )
-                                });
-                                let Some(width) = width else { return };
-                                if move_apply(Some(width), window, app) {
-                                    move_input.update(app, |input, cx| {
-                                        input.set_value(format!("{width:.0}"), window, cx);
-                                    });
-                                }
-                            });
-
-                            let release_drag = release_drag.clone();
-                            let release_input = release_input.clone();
-                            let release_owner = release_owner.clone();
-                            let release_mount = release_mount.clone();
-                            let release_menu_id = release_menu_id.clone();
-                            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
-                                if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
-                                    return;
-                                }
-                                let clicked = {
-                                    let mut drag = release_drag.borrow_mut();
-                                    let clicked = drag.as_ref().is_some_and(|drag| drag.is_click(event.position));
-                                    drag.take();
-                                    clicked
-                                };
-                                if clicked {
-                                    let expected_menu = release_menu_id.get();
-                                    let _ = release_owner.update(app, |view, cx| {
-                                        if !view.preview_image_menu_available()
-                                            || !release_mount.matches(&view.mount)
-                                            || view.presentation_epoch != release_presentation
-                                            || !view.markdown_menu.as_ref().is_some_and(|menu| {
-                                                menu.preview_image
-                                                    && Some(menu.menu.entity_id()) == expected_menu
-                                            })
-                                            || !view.current(window, cx)
-                                        {
-                                            return;
-                                        }
-                                        release_input.update(cx, |input, cx| {
-                                            input.focus(window, cx);
-                                            input.select_all(window, cx);
-                                        });
-                                    });
-                                }
-                            });
-                        },
-                    )
-                    .absolute()
-                    .size(px(0.0));
-
-                    let width = NumberInput::new(&popup_input)
-                        .accessibility_label("Image width")
-                        .stepper(false)
-                        .w(px(94.0));
-                    div()
-                        .relative()
-                        .cursor_col_resize()
-                        .capture_any_mouse_down(move |event, window, app| {
-                            if event.button != MouseButton::Left
-                                || start_input.read(app).focus_handle(app).is_focused(window)
-                            {
+                    let pointer_capture = super::number_drag::number_drag_area(
+                        move |event, window, app| {
+                            if start_input.read(app).focus_handle(app).is_focused(window) {
                                 return;
                             }
                             let expected_menu = start_menu_id.get();
@@ -963,17 +891,13 @@ impl NoteEditor {
                                     || !start_mount.matches(&view.mount)
                                     || view.presentation_epoch != start_presentation
                                     || !view.markdown_menu.as_ref().is_some_and(|menu| {
-                                        menu.preview_image
-                                            && Some(menu.menu.entity_id()) == expected_menu
+                                        menu.preview_image && Some(menu.menu.entity_id()) == expected_menu
                                     })
                                     || !view.current(window, cx)
                                 {
                                     return false;
                                 }
-                                let width = start_target
-                                    .borrow()
-                                    .width
-                                    .unwrap_or(initial_width);
+                                let width = start_target.borrow().width.unwrap_or(initial_width);
                                 *start_drag.borrow_mut() = Some(ImageWidthDrag::new(event.position, width));
                                 true
                             }).unwrap_or(false);
@@ -981,7 +905,54 @@ impl NoteEditor {
                                 window.prevent_default();
                                 app.stop_propagation();
                             }
-                        })
+                        },
+                        move |event, inside, window, app| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                move_drag.borrow_mut().take();
+                                return;
+                            }
+                            let width = move_drag.borrow_mut().as_mut().and_then(|drag| {
+                                drag.update(event.position, inside, event.modifiers.shift, window.scale_factor())
+                            });
+                            let Some(width) = width else { return };
+                            if move_apply(Some(width), window, app) {
+                                move_input.update(app, |input, cx| {
+                                    input.set_value(format!("{width:.0}"), window, cx);
+                                });
+                            }
+                        },
+                        move |event, inside, window, app| {
+                            let clicked = release_drag.borrow_mut().take()
+                                .is_some_and(|drag| drag.is_click(event.position, inside));
+                            if clicked {
+                                let expected_menu = release_menu_id.get();
+                                let _ = release_owner.update(app, |view, cx| {
+                                    if !view.preview_image_menu_available()
+                                        || !release_mount.matches(&view.mount)
+                                        || view.presentation_epoch != release_presentation
+                                        || !view.markdown_menu.as_ref().is_some_and(|menu| {
+                                            menu.preview_image
+                                                && Some(menu.menu.entity_id()) == expected_menu
+                                        })
+                                        || !view.current(window, cx)
+                                    {
+                                        return;
+                                    }
+                                    release_input.update(cx, |input, cx| {
+                                        input.focus(window, cx);
+                                        input.select_all(window, cx);
+                                    });
+                                });
+                            }
+                        },
+                    );
+                    let width = NumberInput::new(&popup_input)
+                        .accessibility_label("Image width")
+                        .stepper(false)
+                        .w(px(94.0));
+                    div()
+                        .relative()
+                        .cursor_col_resize()
                         .child(width)
                         .child(pointer_capture)
                 }).disabled(true))
@@ -1003,6 +974,7 @@ impl NoteEditor {
         self.markdown_menu = Some(MarkdownMenu {
             position, menu: popup.clone(), mount, preview_image: true, _dismiss: dismiss,
             _input: Some((input_subscription, step_subscription)),
+            _drag_activation: Some(drag_activation),
         });
         popup.focus_handle(cx).focus(window, cx);
         cx.notify();
