@@ -1,5 +1,6 @@
 //! Unused Note Assets inventory shared by Launcher Search and Quick Notes.
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 use multi_launcher::plugins::note;
 
 pub(super) fn action(query: &str) -> Option<Action> {
@@ -127,96 +128,120 @@ pub(super) fn open<T: 'static>(
         focus.focus(window, cx);
     }
     window.open_dialog(cx, move |dialog, _, app| {
-        let view = assets.read(app);
-        let pending = view.pending;
-        let mut list = div()
-            .id("unused-note-assets-list")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .max_h(px(250.0))
-            .overflow_y_scroll();
-        if pending && view.names.is_empty() {
-            list = list.child(Label::new("Scanning note assets…"));
-        } else if view.names.is_empty() && view.message.is_none() {
-            list = list.child(Label::new("No unused assets found"));
-        }
-        for name in &view.names {
-            let target = assets.downgrade();
-            let name = name.clone();
-            let checked = view.selected.contains(&name);
-            list = list.child(
-                Checkbox::new(SharedString::from(format!("unused-note-asset-{name}")))
-                    .accessibility_label(format!("Select {name}"))
-                    .checked(checked)
-                    .disabled(pending)
-                    .tab_stop(true)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(CheckboxIndicator::new().checked(checked))
-                            .child(Label::new(name.clone())),
-                    )
-                    .on_change(move |state, _, _, app| {
-                        let _ = target.update(app, |view, cx| {
-                            if view.pending || !view.names.contains(&name) {
-                                return;
-                            }
-                            if state == CheckboxState::Checked {
-                                view.selected.insert(name.clone());
-                            } else {
-                                view.selected.remove(&name);
-                            }
-                            cx.notify();
-                        });
-                    }),
-            );
-        }
-        let delete_target = assets.clone();
-        let host = host.clone();
-        let selected = !view.selected.is_empty();
+        let pending = assets.read(app).pending;
         dialog
             .title("Unused Note Assets")
             .close_button(false)
             .overlay_closable(false)
             .keyboard(!pending)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(list)
-                    .children(
-                        view.message
-                            .as_ref()
-                            .map(|message| Label::new(message.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("unused-note-assets-delete")
-                                    .label("Delete Selected")
-                                    .danger()
-                                    .disabled(pending || !selected)
-                                    .on_click(move |_, window, app| {
-                                        let _ = delete_target.update(app, |view, cx| {
-                                            view.delete_selected(&host, window, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("unused-note-assets-close")
-                                    .label("Close")
-                                    .disabled(pending)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            ),
-                    ),
-            )
+            .child(render_inventory(&assets, &host, app))
     });
+}
+
+fn render_inventory(assets: &Entity<UnusedAssets>, host: &Host, app: &App) -> impl IntoElement {
+    let view = assets.read(app);
+    let theme = app.theme();
+    let ring = theme.ring;
+    let pending = view.pending;
+    let mut list = div()
+        .id("unused-note-assets-list")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .max_h(px(250.0))
+        .overflow_y_scroll();
+    if pending && view.names.is_empty() {
+        list = list.child(Label::new("Scanning note assets…"));
+    } else if view.names.is_empty() && view.message.is_none() {
+        list = list.child(Label::new("No unused assets found"));
+    }
+    for name in &view.names {
+        let target = assets.downgrade();
+        let name = name.clone();
+        let checked = view.selected.contains(&name);
+        list = list.child(
+            Checkbox::new(SharedString::from(format!("unused-note-asset-{name}")))
+                .accessibility_label(format!("Select {name}"))
+                .checked(checked)
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .focus_visible(move |style| style.border_color(ring))
+                .disabled(pending)
+                .tab_stop(true)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            CheckboxIndicator::new()
+                                .checked(checked)
+                                .size(px(16.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(theme.input)
+                                .when(checked, |indicator| {
+                                    indicator.bg(theme.accent).text_color(theme.accent_foreground)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .child(Label::new(name.clone())),
+                )
+                .on_change(move |state, _, _, app| {
+                    let _ = target.update(app, |view, cx| {
+                        if view.pending || !view.names.contains(&name) {
+                            return;
+                        }
+                        if state == CheckboxState::Checked {
+                            view.selected.insert(name.clone());
+                        } else {
+                            view.selected.remove(&name);
+                        }
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    let delete_target = assets.clone();
+    let host = host.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(list)
+        .children(
+            view.message
+                .as_ref()
+                .map(|message| Label::new(message.clone())),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("unused-note-assets-delete")
+                        .label("Delete Selected")
+                        .danger()
+                        .disabled(pending || view.selected.is_empty())
+                        .on_click(move |_, window, app| {
+                            let _ = delete_target.update(app, |view, cx| {
+                                view.delete_selected(&host, window, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("unused-note-assets-close")
+                        .label("Close")
+                        .disabled(pending)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+        )
 }
 
 impl UnusedAssets {
