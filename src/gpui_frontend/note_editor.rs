@@ -600,6 +600,7 @@ struct MarkdownMenu {
     mount: utility_mount::MountReceipt,
     preview_image: bool,
     _dismiss: Subscription,
+    _input: Option<Subscription>,
 }
 
 pub(super) struct NoteEditor {
@@ -2002,7 +2003,7 @@ impl NoteEditor {
                 });
             });
         });
-        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss });
+        self.markdown_menu = Some(MarkdownMenu { position, menu: menu.clone(), mount, preview_image: false, _dismiss: dismiss, _input: None });
         menu.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -3147,13 +3148,13 @@ impl Render for NoteEditor {
                     })
                     .image_source(move |target| image_upload::preview_image_source(target.as_ref(), &assets))
                     .image_width(|target| image_upload::preview_image_width(target.as_ref()))
-                    .on_image_context(move |span, event, window, cx| {
+                    .on_image_context(move |span, width, event, window, cx| {
                         if !render_ready { return; }
                         let _ = image_owner.update(cx, |view, cx| {
                             if image_mount.matches(&view.mount)
                                 && view.presentation_epoch == render_presentation
                                 && view.link_revision.load(Ordering::Acquire) == render_revision
-                                && view.open_preview_image_menu(span, event.position, window, cx)
+                                && view.open_preview_image_menu(span, width, event.position, window, cx)
                             {
                                 window.prevent_default();
                                 cx.stop_propagation();

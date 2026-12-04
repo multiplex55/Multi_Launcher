@@ -3109,17 +3109,11 @@ impl Paragraph {
                 }
                 let link_click_handler = node_cx.link_click_handler.clone();
                 let image_link = image.link.as_ref().and_then(|link| node_cx.link(link, cx));
-                child_nodes.push(
-                    img(node_cx.image_source(image))
+                let element = img(node_cx.image_source(image))
                         .id(ix)
                         .object_fit(ObjectFit::Contain)
                         .max_w(relative(1.))
                         .when_some(node_cx.image_width(image), |this, width| this.w(width))
-                        .when_some(image.span.zip(node_cx.image_context.clone()), |this, (span, handler)| {
-                            this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                                handler(span.start..span.end, event, window, cx);
-                            })
-                        })
                         .when_some(image_link, |this, link| {
                             let link_click_handler = link_click_handler.clone();
                             let aux_link = link.clone();
@@ -3147,9 +3141,25 @@ impl Paragraph {
                                         cx,
                                     );
                                 })
+                        });
+                let element = if let Some((span, handler)) = image.span.zip(node_cx.image_context.clone()) {
+                    let width = std::rc::Rc::new(std::cell::Cell::new(gpui::px(0.0)));
+                    let measured = width.clone();
+                    div().max_w(relative(1.))
+                        .on_children_prepainted(move |bounds, _, _| {
+                            if let Some(bounds) = bounds.first() {
+                                measured.set(bounds.size.width);
+                            }
                         })
-                        .into_any_element(),
-                );
+                        .id(ix)
+                        .child(element.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
+                            handler(span.start..span.end, width.get(), event, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    element.into_any_element()
+                };
+                child_nodes.push(element);
 
                 consumed += text.len();
                 text.clear();

@@ -1,13 +1,18 @@
 use super::*;
+use gpui_kit::component::input::NumberInput;
 use multi_launcher::actions::screenshot;
 use multi_launcher::notes_markdown::links::{project_wiki_links, unchanged_wiki_projection_range};
 use multi_launcher::notes_markdown::publication::{parse_note_image_target, split_note_image_target};
 use std::{
+    cell::RefCell,
     fs::File,
     io,
     ops::Range,
     path::{Component, Path, Prefix},
 };
+
+const MIN_IMAGE_WIDTH: f32 = 20.0;
+const MAX_IMAGE_WIDTH: f32 = 4096.0;
 
 pub(super) fn preview_image_width(target: &str) -> Option<Pixels> {
     split_note_image_target(target)
@@ -16,19 +21,33 @@ pub(super) fn preview_image_width(target: &str) -> Option<Pixels> {
         .map(px)
 }
 
-fn prepare_image_size_reset(
-    source: &str,
-    slug: &str,
-    projected_range: Range<usize>,
-) -> Option<PreparedMarkdownEdit> {
-    let range = unchanged_wiki_projection_range(preview_source(source), slug, projected_range)?;
-    let image = source.get(range.clone())?.strip_prefix("![")?.strip_suffix(')')?;
-    let (alt, target) = image.split_once("](")?;
-    let (path, _) = split_note_image_target(target);
-    if path.is_empty() || !target.contains('|') {
-        return None;
+struct ImageSizeTarget {
+    source: SharedString,
+    range: Range<usize>,
+    prefix: String,
+    width: Option<f32>,
+}
+
+impl ImageSizeTarget {
+    fn at_projection(source: SharedString, slug: &str, projected: Range<usize>) -> Option<Self> {
+        let range = unchanged_wiki_projection_range(preview_source(&source), slug, projected)?;
+        let image = source.get(range.clone())?.strip_prefix("![")?.strip_suffix(')')?;
+        let (alt, target) = image.split_once("](")?;
+        let (path, width) = split_note_image_target(target);
+        if path.is_empty() {
+            return None;
+        }
+        let prefix = format!("![{alt}]({path}");
+        Some(Self { source, range, prefix, width })
     }
-    PreparedMarkdownEdit::prepare(source, range, format!("![{alt}]({path})")).ok()
+
+    fn edit(&self, width: Option<f32>) -> Option<PreparedMarkdownEdit> {
+        let replacement = match width {
+            Some(width) => format!("{}|{width:.0})", self.prefix),
+            None => format!("{})", self.prefix),
+        };
+        PreparedMarkdownEdit::prepare(&self.source, self.range.clone(), replacement).ok()
+    }
 }
 
 pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::ImageSource {
@@ -52,7 +71,7 @@ pub(super) fn preview_image_source(target: &str, assets: &Path) -> gpui_kit::Ima
 
 #[cfg(test)]
 mod tests {
-    use super::{prepare_image_size_reset, preview_image_source, preview_image_width};
+    use super::{ImageSizeTarget, preview_image_source, preview_image_width};
     use gpui_kit::{ImageSource, Resource, px};
     use multi_launcher::notes_markdown::links::project_wiki_links;
     use std::path::Path;
@@ -86,14 +105,17 @@ mod tests {
         let source = format!("é {image}\r\n[[Another note]] {image}");
         let projection = project_wiki_links(&source, "current");
         let start = projection.rfind(image).unwrap();
-        let edit = prepare_image_size_reset(&source, "current", start..start + image.len()).unwrap();
+        let target = ImageSizeTarget::at_projection(source.clone().into(), "current", start..start + image.len()).unwrap();
+        let edit = target.edit(None).unwrap();
         assert_eq!(
             edit.apply(&source).unwrap().source,
             format!("é {image}\r\n[[Another note]] ![猫](assets/sample.png)")
         );
         assert!(edit.apply(&format!("{source}\nchanged")).is_err());
         let link_start = projection.find("[Another").unwrap();
-        assert!(prepare_image_size_reset(&source, "current", link_start..start + image.len()).is_none());
+        assert!(ImageSizeTarget::at_projection(source.clone().into(), "current", link_start..start + image.len()).is_none());
+        assert_eq!(target.edit(Some(400.0)).unwrap().apply(&source).unwrap().source,
+            format!("é {image}\r\n[[Another note]] ![猫](assets/sample.png|400)"));
     }
 }
 
@@ -201,6 +223,7 @@ impl NoteEditor {
     pub(super) fn open_preview_image_menu(
         &mut self,
         span: Range<usize>,
+        rendered_width: Pixels,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -214,36 +237,69 @@ impl NoteEditor {
         if project_wiki_links(preview_source(&source), &self.note.slug) != self.preview_projection.as_ref() {
             return false;
         }
-        let edit = prepare_image_size_reset(&source, &self.note.slug, span);
+        let Some(target) = ImageSizeTarget::at_projection(source, &self.note.slug, span) else {
+            return false;
+        };
+        let initial_width = target.width.filter(|width| width.is_finite() && *width > 0.0)
+            .unwrap_or_else(|| f32::from(rendered_width));
+        let width_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format!("{:.0}", initial_width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH)))
+                .min(f64::from(MIN_IMAGE_WIDTH))
+                .max(f64::from(MAX_IMAGE_WIDTH))
+                .step(1.0)
+        });
+        let target = RefCell::new(target);
         let owner = cx.weak_entity();
         let mount = self.mount.clone();
         let action_mount = mount.clone();
-        let revision = self.link_revision.load(Ordering::Acquire);
         let presentation = self.presentation_epoch;
+        let apply = Rc::new(move |width, window: &mut Window, app: &mut App| {
+            let _ = owner.update(app, |view, cx| {
+                if !view.preview_image_menu_available()
+                    || !action_mount.matches(&view.mount)
+                    || view.presentation_epoch != presentation
+                    || view.markdown_menu.as_ref().is_none_or(|menu| !menu.preview_image)
+                    || !view.current(window, cx)
+                {
+                    return;
+                }
+                let mut target = target.borrow_mut();
+                let Some(edit) = target.edit(width) else { return };
+                view.body.update(cx, |input, cx| {
+                    if input.value().as_str() != edit.expected_source()
+                        || input.marked_text_range(window, cx).is_some()
+                        || edit.expected_source()[edit.range()] == *edit.replacement()
+                    {
+                        return;
+                    }
+                    input.set_selected_range_with_direction(edit.range(), false, cx);
+                    input.replace(edit.replacement().to_owned(), window, cx);
+                    target.source = input.value();
+                    target.range.end = target.range.start + edit.replacement().len();
+                    target.width = width;
+                });
+            });
+        });
+        let width_apply = apply.clone();
+        let input_subscription = window.subscribe(&width_input, cx,
+            move |input, event: &InputEvent, window, app| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let value = input.read(app).value();
+                    if let Ok(width) = value.trim().parse::<f32>()
+                        && (MIN_IMAGE_WIDTH..=MAX_IMAGE_WIDTH).contains(&width)
+                    {
+                        width_apply(Some(width.round()), window, app);
+                    }
+                }
+            });
         let focus = self.preview.read(cx).focus_handle().clone();
         let popup = PopupMenu::build(window, cx, move |menu, _, _| {
-            let enabled = edit.is_some();
-            menu.action_context(focus).item(PopupMenuItem::new("Reset size").disabled(!enabled)
-                .on_click(move |_, window, cx| {
-                    let Some(edit) = &edit else { return };
-                    let _ = owner.update(cx, |view, cx| {
-                        if !view.preview_image_menu_available()
-                            || !action_mount.matches(&view.mount)
-                            || view.link_revision.load(Ordering::Acquire) != revision
-                            || view.presentation_epoch != presentation
-                            || !view.current(window, cx)
-                        {
-                            return;
-                        }
-                        view.body.update(cx, |input, cx| {
-                            if input.value().as_str() == edit.expected_source()
-                                && input.marked_text_range(window, cx).is_none()
-                            {
-                                input.set_selected_range_with_direction(edit.range(), false, cx);
-                                input.replace(edit.replacement().to_owned(), window, cx);
-                            }
-                        });
-                    });
+            menu.action_context(focus)
+                .item(PopupMenuItem::element(move |_, _| NumberInput::new(&width_input)
+                    .accessibility_label("Image width").w(px(94.0))).disabled(true))
+                .item(PopupMenuItem::new("Reset size").on_click(move |_, window, cx| {
+                    apply(None, window, cx);
                 }))
         });
         let owner = cx.weak_entity();
@@ -257,6 +313,7 @@ impl NoteEditor {
         });
         self.markdown_menu = Some(MarkdownMenu {
             position, menu: popup.clone(), mount, preview_image: true, _dismiss: dismiss,
+            _input: Some(input_subscription),
         });
         popup.focus_handle(cx).focus(window, cx);
         cx.notify();

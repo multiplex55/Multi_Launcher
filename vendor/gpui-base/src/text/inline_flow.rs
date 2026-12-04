@@ -349,7 +349,7 @@ impl InlineFlow {
             .h(size.height)
             .when_some(context, |this, (span, handler)| {
                 this.on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-                    handler(span.start..span.end, event, window, cx);
+                    handler(span.start..span.end, size.width, event, window, cx);
                 })
             })
             .when_some(link.clone(), |this, link| {

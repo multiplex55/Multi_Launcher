@@ -107,7 +107,8 @@ pub(crate) type TableActionsFn =
 pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync;
 pub(crate) type ImageWidthFn = dyn Fn(&gpui::SharedUri) -> Option<gpui::Pixels> + Send + Sync;
 pub(crate) type ImageContextFn =
-    dyn Fn(std::ops::Range<usize>, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
+    dyn Fn(std::ops::Range<usize>, gpui::Pixels, &gpui::MouseDownEvent, &mut Window, &mut App)
+        + Send + Sync;
 
 pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
 
@@ -406,10 +407,10 @@ impl TextView {
         self
     }
 
-    /// Handle a context click on an image with its byte range in the Markdown.
+    /// Handle a context click with the image's Markdown byte range and rendered width.
     pub fn on_image_context<F>(mut self, handler: F) -> Self
     where
-        F: Fn(std::ops::Range<usize>, &gpui::MouseDownEvent, &mut Window, &mut App)
+        F: Fn(std::ops::Range<usize>, gpui::Pixels, &gpui::MouseDownEvent, &mut Window, &mut App)
             + Send + Sync + 'static,
     {
         self.image_context = Some(Arc::new(handler));
