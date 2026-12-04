@@ -1202,7 +1202,9 @@ impl HostedUtility for DiagramStudio {
                 }
             }
         }
-        root.remember_host_presentation(Self::KEY, mode, cx);
+        if root.diagram_studio.as_ref().is_none_or(|view| view.read(cx).opening_origin.is_none()) {
+            root.remember_host_presentation(Self::KEY, mode, cx);
+        }
     }
     fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
         root.diagram_studio.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
@@ -1226,12 +1228,39 @@ impl HostedUtility for DiagramStudio {
     fn open(&self) -> bool { self.open }
     fn rehosting(&self) -> bool { self.rehosting }
     fn popout(&self) -> bool { self.popout }
+    fn popout_activation_source(&self, root: &RootWindow) -> Option<(AnyWindowHandle, bool)> {
+        if let Some(origin) = &self.opening_origin {
+            Some((origin.host, true))
+        } else {
+            Some((root.root_window?, false))
+        }
+    }
+    fn transfer_source_current(&self, _: &RootWindow, window: &Window, cx: &App, modal: bool) -> bool {
+        self.opening_origin.as_ref().is_none_or(|origin| {
+            !modal && origin.authorizes_open(window) && origin.current(cx)
+        })
+    }
+    fn transfer_requires_activation(&self) -> bool { self.opening_origin.is_some() }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.opening_origin.as_ref().is_none_or(|origin| {
+            origin.current(cx) && self.popout && self.native.is_some_and(|native| {
+                current_foreground_identity() == Some(native.identity)
+                    && Self::popup(root).is_some_and(|popup| popup.native == Some(native))
+            })
+        })
+    }
     fn fenced(&self) -> bool { self.admission.is_fenced() }
     fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
     fn mounted(&self, id: WindowId, popout: bool) -> bool { DiagramStudio::mounted(self, id, popout) }
     fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_mount(host, native, window, cx); }
     fn set_popout(&mut self, value: bool) { self.popout = value; }
-    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_rehosting(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.rehosting = value;
+        if !value && let Some(origin) = self.opening_origin.take() && !self.popout {
+            self.shutdown(cx);
+            origin.report("Could not open Diagram Studio beside the original Mermaid block.".into(), cx);
+        }
+    }
     fn set_error(&mut self, value: Option<String>) { self.message = value; }
     fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
     fn after_dock(&mut self, _: &mut Window, _: &mut Context<Self>) {}

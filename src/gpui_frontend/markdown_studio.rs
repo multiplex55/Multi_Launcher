@@ -15,6 +15,7 @@ use multi_launcher::markdown_studio::{
 
 mod authoring;
 mod export;
+pub(super) mod fence;
 mod floating;
 mod outline;
 pub(super) use floating::{
@@ -87,6 +88,7 @@ pub(super) struct Studio {
     source: Entity<TextareaState>,
     preview: Entity<TextViewState>,
     preview_images: Arc<std::collections::HashMap<String, Arc<gpui_kit::RenderImage>>>,
+    preview_fences: Option<Arc<multi_launcher::notes_markdown::MarkdownPreview>>,
     preview_image_revision: Arc<AtomicU64>,
     preview_image_task: Option<gpui::Task<()>>,
     print_preview: Option<PreviewHost>,
@@ -145,6 +147,7 @@ impl Studio {
             outline_scroll: ScrollHandle::new(),
             preview: cx.new(|cx| TextViewState::markdown("", cx)),
             preview_images: Arc::default(),
+            preview_fences: None,
             preview_image_revision: Arc::new(AtomicU64::new(0)),
             preview_image_task: None,
             print_preview: None,
@@ -826,21 +829,19 @@ impl Studio {
         let revision = self.preview_image_revision.clone();
         let expected = revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         self.preview_images = Arc::default();
+        self.preview_fences = None;
         self.preview_image_task = None;
-        let Some(base) = document.path().and_then(std::path::Path::parent) else {
-            return;
-        };
-        let base = base.to_owned();
+        let base = document.path().and_then(std::path::Path::parent).map(std::path::Path::to_owned);
         let source = source.to_owned();
         let background = cx.background_executor().clone();
         self.preview_image_task = Some(cx.spawn(async move |studio, cx| {
             background
                 .timer(std::time::Duration::from_millis(100))
                 .await;
-            let images = background
+            let (images, fences) = background
                 .spawn(async move {
                     let cancelled = || revision.load(Ordering::Acquire) != expected;
-                    StudioLocalAssets::decode_preview(Some(&base), &source, cancelled)
+                    let images = StudioLocalAssets::decode_preview(base.as_deref(), &source, cancelled)
                         .into_iter()
                         .take_while(|_| !cancelled())
                         .filter_map(|(destination, raster)| {
@@ -857,13 +858,22 @@ impl Studio {
                                 gpui_kit::RenderImage::new(vec![image_025::Frame::new(pixels)]);
                             Some((destination, Arc::new(image)))
                         })
-                        .collect()
+                        .collect();
+                    let fences = if cancelled() {
+                        None
+                    } else {
+                        multi_launcher::notes_markdown::MarkdownPreview::analyze(&source)
+                            .ok()
+                            .map(Arc::new)
+                    };
+                    (images, fences)
                 })
                 .await;
             let _ = studio.update(cx, |studio, cx| {
                 if studio.open && studio.preview_image_revision.load(Ordering::Acquire) == expected
                 {
                     studio.preview_images = Arc::new(images);
+                    studio.preview_fences = fences;
                     cx.notify();
                 }
             });
@@ -1040,6 +1050,7 @@ impl Studio {
         self.preview_image_revision.fetch_add(1, Ordering::AcqRel);
         self.preview_image_task = None;
         self.preview_images = Arc::default();
+        self.preview_fences = None;
         self.open = false;
     }
 
@@ -1708,6 +1719,16 @@ impl Render for Studio {
                         .track_focus(&self.preview_focus)
                         .tab_index(0)
                         .child(Label::new("Preview"))
+                        .children(self.preview_fences.iter().flat_map(|preview| {
+                            preview.mermaid_fences().iter().enumerate().map(|(index, _)| {
+                                let preview = preview.clone();
+                                Button::new(("studio-open-diagram", index))
+                                    .label(format!("Open Diagram {}", index + 1))
+                                    .on_click(cx.listener(move |studio, _, window, cx| {
+                                        studio.open_diagram_fence(preview.clone(), index, window, cx);
+                                    }))
+                            })
+                        }))
                         .child(
                             div()
                                 .id("studio-preview-scroll")

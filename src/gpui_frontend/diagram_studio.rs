@@ -1,5 +1,6 @@
 //! Retained GPUI presentation of the shared Diagram Studio Mermaid document.
 use super::*;
+use super::markdown_studio::fence::{Links, Origin};
 use gpui_kit::base::Selectable as _;
 use multi_launcher::diagram::{
     DiagramAuthoringKind, DiagramDocumentController, DiagramDocumentError, RasterSize,
@@ -8,6 +9,7 @@ use multi_launcher::diagram::{
 use preview::{Preview, PreviewKey, Request};
 
 mod floating;
+mod markdown_link;
 mod preview;
 pub(super) use floating::{
     DEFAULT_SIZE, KEY as FLOATING_KEY, MAX_SIZE, MIN_SIZE, render_current_frame,
@@ -41,6 +43,8 @@ pub(super) struct DiagramStudio {
     mount_owner: utility_mount::MountOwner,
     pub(super) mount: utility_mount::MountReceipt,
     document: Option<DiagramDocumentController>,
+    links: Links,
+    pub(super) opening_origin: Option<Origin>,
     identity: RenderDocumentIdentity,
     source: Entity<TextareaState>,
     source_subscription: Subscription,
@@ -58,6 +62,82 @@ pub(super) struct DiagramStudio {
 }
 
 impl DiagramStudio {
+    fn request_markdown_copy(
+        &mut self,
+        origin: Origin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.mounted(window.window_handle().window_id(), self.popout)
+            || self.busy() || self.pending() || self.admission.is_fenced()
+            || checked_native_window(window).ok().flatten() != self.native
+            || window.has_active_dialog(cx)
+            || self.source.read(cx).has_active_composition()
+            || !self.sync_source(cx)
+        {
+            return Err("Diagram Studio is busy. Finish its current operation first.".into());
+        }
+        let copy = origin.copy().map_err(|error| error.to_string())?;
+        let document = self.document.as_mut().ok_or("Diagram Studio is busy.")?;
+        let outcome = document.request_source_copy(copy).map_err(|error| error.to_string())?;
+        self.links.track(origin, document);
+        self.message = None;
+        if outcome == TransitionOutcome::Applied {
+            self.install_document(true, window, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn return_markdown_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.input_owner_current(window, cx) || self.busy() || self.pending()
+            || self.source.read(cx).has_active_composition() || !self.sync_source(cx)
+        {
+            return;
+        }
+        let Some((origin, document)) = self.links.active().cloned().zip(self.document.as_ref()) else { return };
+        let Some(session) = document.session() else { return };
+        if document.source_copy_origin() != Some(&origin.token) { return; }
+        let draft = session.draft().to_owned();
+        let revision = session.revision();
+        let mount = self.mount.clone();
+        let owner = cx.weak_entity();
+        window.defer(cx, move |window, app| {
+            let current = owner.update(app, |view, cx| {
+                view.mount.matches(&mount) && view.input_owner_current(window, cx)
+                    && !view.busy() && !view.pending()
+                    && view.links.active().is_some_and(|active| active.token == origin.token)
+                    && view.document.as_ref().and_then(DiagramDocumentController::session)
+                        .is_some_and(|session| session.revision() == revision && session.draft() == draft)
+                    && !view.source.read(cx).has_active_composition()
+                    && view.source.read(cx).value().as_str() == draft
+            }).unwrap_or(false);
+            if !current { return; }
+            let apply = |target: &mut Window, app: &mut App| {
+                origin.studio.update(app, |studio, cx| {
+                    studio.apply_diagram_return(&origin, &draft, target, cx)
+                }).unwrap_or_else(|_| Err("The original Markdown Studio is no longer open.".into()))
+            };
+            let outcome = if window.window_handle() == origin.host {
+                apply(window, app)
+            } else {
+                origin.host.update(app, |_, target, app| apply(target, app))
+                    .unwrap_or_else(|_| Err("The original Markdown Studio host is unavailable.".into()))
+            };
+            let _ = owner.update(app, |studio, cx| {
+                studio.message = match outcome {
+                    Ok(true) => {
+                        studio.links.consume(&origin.token);
+                        Some("Diagram source applied to Markdown Studio.".into())
+                    }
+                    Ok(false) => Some("The Mermaid source is already up to date.".into()),
+                    Err(error) => Some(error),
+                };
+                cx.notify();
+            });
+        });
+    }
+
     fn new(
         root: WeakEntity<RootWindow>,
         admission: Arc<RestartAdmission>,
@@ -81,6 +161,8 @@ impl DiagramStudio {
             mount_owner,
             mount,
             document: Some(document),
+            links: Links::default(),
+            opening_origin: None,
             identity: RenderDocumentIdentity::fresh(),
             source,
             source_subscription,
@@ -361,6 +443,8 @@ impl DiagramStudio {
     pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.mount_owner.retire();
         self.preview.clear(true);
+        self.links = Links::default();
+        self.opening_origin = None;
         self.open = false;
         cx.notify();
     }
@@ -393,6 +477,9 @@ impl DiagramStudio {
     }
 
     fn install_document(&mut self, replaced: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(document) = self.document.as_ref() {
+            self.links.reconcile(document);
+        }
         if replaced {
             self.identity = RenderDocumentIdentity::fresh();
             self.preview.clear(true);
@@ -569,6 +656,7 @@ impl DiagramStudio {
                         return;
                     }
                     let empty = !document.has_active_document();
+                    studio.links.reconcile(&document);
                     studio.document = Some(document);
                     match outcome {
                         Ok(TransitionOutcome::Applied) if empty => studio.finish_close(window, cx),
@@ -698,6 +786,16 @@ impl Render for DiagramStudio {
             .flex_wrap()
             .gap_1()
             .child(file)
+            .when(self.links.active().is_some(), |row| {
+                row.child(
+                    Button::new("diagram-use-in-markdown")
+                        .label("Use source in Markdown")
+                        .disabled(locked)
+                        .on_click(cx.listener(|studio, _, window, cx| {
+                            studio.return_markdown_source(window, cx);
+                        })),
+                )
+            })
             .children(modes.map(|(id, label, mode)| {
                 Button::new(id)
                     .label(label)
