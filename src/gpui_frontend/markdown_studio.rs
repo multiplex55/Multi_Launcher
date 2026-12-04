@@ -1,4 +1,8 @@
 //! GPUI presentation of the shared Markdown Studio document.
+use super::note_editor::note_print::{
+    PreviewHost, PreviewParent, PrintAssets, PrintDraft, PrintParent, PrintParentContext,
+    PrintParentRead,
+};
 use super::*;
 use gpui_kit::base::{
     Selectable,
@@ -55,6 +59,8 @@ pub(super) struct Studio {
     preview_images: Arc<std::collections::HashMap<String, Arc<gpui_kit::RenderImage>>>,
     preview_image_revision: Arc<AtomicU64>,
     preview_image_task: Option<gpui::Task<()>>,
+    print_preview: Option<PreviewHost>,
+    print_revision: Arc<AtomicU64>,
     source_subscription: Subscription,
     mode: ViewMode,
     pub(super) open: bool,
@@ -94,6 +100,8 @@ impl Studio {
             preview_images: Arc::default(),
             preview_image_revision: Arc::new(AtomicU64::new(0)),
             preview_image_task: None,
+            print_preview: None,
+            print_revision: Arc::new(AtomicU64::new(0)),
             mode: ViewMode::Split,
             open: true,
             popout: false,
@@ -129,11 +137,13 @@ impl Studio {
             Ok(true) => {
                 self.message = None;
                 self.refresh_preview(cx);
+                self.refresh_print_draft(cx);
                 cx.notify();
                 true
             }
             Ok(false) => true,
             Err(error) => {
+                self.invalidate_print_parent(cx);
                 self.message = Some(error.to_string());
                 cx.notify();
                 false
@@ -160,6 +170,7 @@ impl Studio {
             });
         }
         self.refresh_preview(cx);
+        self.refresh_print_draft(cx);
         cx.notify();
     }
 
@@ -220,6 +231,35 @@ impl Studio {
         }));
     }
 
+    fn refresh_print_draft(&mut self, cx: &mut Context<Self>) {
+        self.print_revision.fetch_add(1, Ordering::AcqRel);
+        if let Some(host) = self.print_host()
+            && let Some(draft) = self.print_draft(cx)
+        {
+            host.view
+                .update(cx, |preview, cx| preview.replace_draft(draft, cx));
+        }
+    }
+
+    fn invalidate_print_parent(&self, cx: &mut Context<Self>) {
+        self.print_revision.fetch_add(1, Ordering::AcqRel);
+        if let Some(host) = self.print_host() {
+            host.view.update(cx, |preview, cx| {
+                preview.invalidate_output();
+                cx.notify();
+            });
+        }
+    }
+
+    fn open_print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_owner_current(window, cx)
+            && !self.busy()
+            && !self.pending()
+            && self.sync_source(cx)
+        {
+            self.open_shared_print_preview(window, cx);
+        }
+    }
     pub(super) fn replace_mount(
         &mut self,
         host: AnyWindowHandle,
@@ -241,6 +281,7 @@ impl Studio {
         self.host = host;
         self.native = native;
         self.mount = self.mount_owner.attach();
+        self.invalidate_print_parent(cx);
     }
 
     pub(super) fn mounted(&self, id: WindowId, popout: bool) -> bool {
@@ -321,6 +362,7 @@ impl Studio {
             return;
         }
         self.rehosting = true;
+        self.invalidate_print_parent(cx);
         let mount = self.mount.clone();
         let root = self.root.clone();
         cx.spawn(async move |_, cx| {
@@ -349,7 +391,8 @@ impl Studio {
                 }))
     }
 
-    pub(super) fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self, cx: &mut Context<Self>) {
+        self.close_print_preview(cx);
         self.mount_owner.retire();
         self.preview_image_revision.fetch_add(1, Ordering::AcqRel);
         self.preview_image_task = None;
@@ -374,7 +417,10 @@ impl Studio {
             return false;
         };
         match document.request_close() {
-            Ok(MarkdownTransitionOutcome::Applied) => true,
+            Ok(MarkdownTransitionOutcome::Applied) => {
+                self.close_print_preview(cx);
+                true
+            }
             Ok(_) => {
                 cx.notify();
                 false
@@ -389,7 +435,7 @@ impl Studio {
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let restore_focus = self.owns_focus(window, cx);
-        self.shutdown();
+        self.shutdown(cx);
         let root = self.root.clone();
         if self.popout {
             window.defer(cx, move |window, app| {
@@ -458,7 +504,10 @@ impl Studio {
             return;
         };
         match document.request_new() {
-            Ok(MarkdownTransitionOutcome::Applied) => self.install_source(false, window, cx),
+            Ok(MarkdownTransitionOutcome::Applied) => {
+                self.close_print_preview(cx);
+                self.install_source(false, window, cx);
+            }
             Ok(_) => cx.notify(),
             Err(error) => {
                 self.message = Some(error.to_string());
@@ -506,6 +555,7 @@ impl Studio {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        self.invalidate_print_parent(cx);
         let Some(mut document) = self.document.take() else {
             return;
         };
@@ -563,6 +613,7 @@ impl Studio {
                     studio.document = Some(document);
                     match result {
                         Ok(FileOutcome::Changed) => {
+                            studio.close_print_preview(cx);
                             if studio
                                 .document
                                 .as_ref()
@@ -578,6 +629,7 @@ impl Studio {
                         }
                         Ok(FileOutcome::Saved) => {
                             studio.refresh_preview(cx);
+                            studio.refresh_print_draft(cx);
                             studio.message = Some("Saved.".into());
                         }
                         Ok(FileOutcome::Cancelled) => {}
@@ -592,6 +644,54 @@ impl Studio {
     }
 }
 
+impl PrintParentRead for Studio {
+    fn print_host(&self) -> Option<&PreviewHost> {
+        self.print_preview.as_ref()
+    }
+
+    fn print_context(&self) -> PrintParentContext<'_> {
+        PrintParentContext {
+            root: &self.root,
+            mount: &self.mount,
+            revision: &self.print_revision,
+            admission: &self.admission,
+            popout: self.popout,
+            ready: self.open && !self.busy() && !self.pending(),
+        }
+    }
+
+    fn print_draft(&self, app: &App) -> Option<PrintDraft> {
+        let document = self.document.as_ref()?;
+        let source = self.source.read(app).value();
+        if document.source()? != source.as_str() {
+            return None;
+        }
+        let path = document.path().map(std::path::Path::to_owned);
+        let base = path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_owned);
+        Some(PrintDraft {
+            source,
+            path,
+            assets: PrintAssets::Studio(base),
+        })
+    }
+}
+
+impl PreviewParent for Studio {
+    fn weak_print_parent(view: WeakEntity<Self>) -> PrintParent {
+        PrintParent::Studio(view)
+    }
+
+    fn print_slot(&mut self) -> &mut Option<PreviewHost> {
+        &mut self.print_preview
+    }
+
+    fn set_print_error(&mut self, message: String) {
+        self.message = Some(message);
+    }
+}
 fn run_file_action(
     document: &mut MarkdownDocument,
     action: FileAction,
@@ -687,6 +787,12 @@ impl Render for Studio {
                             studio.file_action(action, window, cx)
                         }))
                 }),
+            )
+            .child(
+                Button::new("studio-print")
+                    .label("Export / Print")
+                    .disabled(locked)
+                    .on_click(cx.listener(|studio, _, window, cx| studio.open_print(window, cx))),
             )
             .child(
                 Button::new("studio-close")
@@ -1069,7 +1175,7 @@ impl RootWindow {
 
     pub(super) fn shutdown_markdown_studio(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.markdown_studio.take() {
-            view.update(cx, |studio, _| studio.shutdown());
+            view.update(cx, |studio, cx| studio.shutdown(cx));
         }
         self.floating_workspace.unmount(FLOATING_KEY);
     }

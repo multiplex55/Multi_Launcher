@@ -18,38 +18,28 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
-fn watch_close(owner: WeakEntity<NoteEditor>, window: &mut Window, app: &mut App) {
+fn watch_close(owner: PrintParent, window: &mut Window, app: &mut App) {
     window.on_window_should_close(app, move |window, app| {
-        let _ = owner.update(app, |note, cx| {
-            if note
-                .print_preview
-                .as_ref()
-                .and_then(PreviewHost::native_window)
-                .is_some_and(|host| host.window_id() == window.window_handle().window_id())
-            {
-                note.take_print_preview(cx);
-                cx.notify();
-            }
-        });
+        owner.watch_native_close(window, app);
         true
     });
 }
 
-impl NoteEditor {
-    pub(in crate::gpui_frontend) fn attached_print_mount(&self) -> Option<MountIdentity> {
-        self.print_preview.as_ref()?.attached_mount()
-    }
+pub(in crate::gpui_frontend) trait PreviewParent:
+    PrintParentRead + Sized + 'static
+{
+    fn weak_print_parent(view: WeakEntity<Self>) -> PrintParent;
+    fn print_slot(&mut self) -> &mut Option<PreviewHost>;
+    fn set_print_error(&mut self, message: String);
 
-    pub(in crate::gpui_frontend) fn open_print_preview(
-        &mut self,
-        source: SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.current(window, cx) || self.body.read(cx).value() != source {
+    fn open_shared_print_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.print_context().current() {
             return;
         }
-        if let Some(host) = &self.print_preview {
+        let Some(draft) = self.print_draft(cx) else {
+            return;
+        };
+        if let Some(host) = self.print_host() {
             if let Some(native) = host.native_window() {
                 if native
                     .update(cx, |_, window, _| window.activate_window())
@@ -72,9 +62,9 @@ impl NoteEditor {
             }
             self.take_print_preview(cx);
         }
-        let owner = cx.weak_entity();
-        if self.presentation == note_editor_host::Presentation::Docked {
-            let view = cx.new(|cx| PrintPreview::new(owner, source, window, cx));
+        let owner = Self::weak_print_parent(cx.weak_entity());
+        if !self.print_context().popout {
+            let view = cx.new(|cx| PrintPreview::new(owner, draft, window, cx));
             let host = PreviewHost {
                 presentation: Presentation::Attached(window.window_handle()),
                 generation: 1,
@@ -83,19 +73,19 @@ impl NoteEditor {
             };
             let key = host.key();
             let mount = host.attached_mount();
-            self.print_preview = Some(host);
+            *self.print_slot() = Some(host);
             self.mount_print_preview(key, mount, cx);
         } else {
             match gpui_kit::open_window(window_options(cx), cx, move |window, app| {
                 watch_close(owner.clone(), window, app);
                 app.new(|cx| {
-                    let mut view = PrintPreview::new(owner, source, window, cx);
+                    let mut view = PrintPreview::new(owner, draft, window, cx);
                     view.popout = true;
                     view
                 })
             }) {
                 Ok((window, view)) => {
-                    self.print_preview = Some(PreviewHost {
+                    *self.print_slot() = Some(PreviewHost {
                         presentation: Presentation::Native(window),
                         generation: 1,
                         dock: None,
@@ -103,7 +93,7 @@ impl NoteEditor {
                     })
                 }
                 Err(error) => {
-                    self.message = Some(format!("Could not open Export / Print: {error}"))
+                    self.set_print_error(format!("Could not open Export / Print: {error}"))
                 }
             }
         }
@@ -119,13 +109,13 @@ impl NoteEditor {
         let (FloatingWindowKey::NotePrint(id), Some(mount)) = (key, mount) else {
             return;
         };
-        let root = self.root.clone();
+        let root = self.print_context().root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| {
                 if root
-                    .note_editors
-                    .print_preview_owner(id, cx)
-                    .is_some_and(|note| note.read(cx).attached_print_mount() == Some(mount))
+                    .print_host_by_id(id, cx)
+                    .and_then(PreviewHost::attached_mount)
+                    == Some(mount)
                 {
                     root.floating_workspace.mount(key, mount);
                     root.floating_workspace.raise(key);
@@ -135,7 +125,7 @@ impl NoteEditor {
         });
     }
 
-    pub(super) fn rehost_print_preview(
+    fn rehost_print_preview(
         &mut self,
         id: gpui::EntityId,
         generation: u64,
@@ -143,13 +133,10 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = &self.print_preview else {
+        let Some(host) = self.print_host() else {
             return;
         };
-        if !self.open
-            || !self.mount.is_current()
-            || self.transition_pending
-            || self.admission.is_fenced()
+        if !self.print_context().current()
             || !host.accepts(id, generation, window.window_handle().window_id())
             || !window.is_window_active()
             || window.has_active_dialog(cx)
@@ -166,6 +153,7 @@ impl NoteEditor {
         let view = host.view.clone();
         let key = host.key();
         let preferred = self
+            .print_context()
             .root
             .upgrade()
             .map(|root| {
@@ -179,7 +167,7 @@ impl NoteEditor {
             size(px(preferred.width), px(preferred.height)),
             cx,
         ));
-        let owner = cx.weak_entity();
+        let owner = Self::weak_print_parent(cx.weak_entity());
         let candidate = view.clone();
         match gpui_kit::open_window(options, cx, move |destination, app| {
             watch_close(owner, destination, app);
@@ -201,7 +189,7 @@ impl NoteEditor {
                     let _ = target.update(cx, |_, window, _| window.remove_window());
                     return;
                 }
-                self.print_preview = Some(PreviewHost {
+                *self.print_slot() = Some(PreviewHost {
                     presentation: Presentation::Native(target),
                     generation: next,
                     dock: None,
@@ -218,17 +206,17 @@ impl NoteEditor {
     }
 
     fn request_print_destination(&mut self, source: NativeWindow, cx: &mut Context<Self>) {
-        let Some(permit) = self.admission.admit() else {
+        let Some(permit) = self.print_context().admission.admit() else {
             return;
         };
-        let Some(root) = self.root.upgrade() else {
+        let Some(root) = self.print_context().root.upgrade() else {
             return;
         };
         let root = root.read(cx);
         let Some(target) = root.root_window else {
             return;
         };
-        let Some(host) = &mut self.print_preview else {
+        let Some(host) = self.print_slot().as_mut() else {
             return;
         };
         let popup = host.native_window();
@@ -270,7 +258,7 @@ impl NoteEditor {
             cx.notify();
         });
         let generation = host.generation;
-        let root = self.root.clone();
+        let root = self.print_context().root.clone();
         cx.spawn(async move |note, cx| {
             let _permit = permit;
             ack.wait().await;
@@ -317,7 +305,7 @@ impl NoteEditor {
         revision: u64,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = &mut self.print_preview else {
+        let Some(host) = self.print_slot().as_mut() else {
             return;
         };
         if host.generation != generation
@@ -351,7 +339,9 @@ impl NoteEditor {
         revision: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(host) = &mut self.print_preview else {
+        let parent_current = self.print_context().current();
+        let root = self.print_context().root.clone();
+        let Some(host) = self.print_slot().as_mut() else {
             return false;
         };
         let Some(target) = host.dock.as_ref().map(|dock| dock.target) else {
@@ -365,7 +355,7 @@ impl NoteEditor {
         }
         host.dock.take();
         let view = host.view.clone();
-        let native = self.root.upgrade().and_then(|root| {
+        let native = root.upgrade().and_then(|root| {
             let root = root.read(cx);
             let native = root.native_window?;
             (root.root_window == Some(target)
@@ -376,10 +366,7 @@ impl NoteEditor {
             .then_some(native)
         });
         let next = generation.wrapping_add(1).max(1);
-        let docked = self.open
-            && self.mount.is_current()
-            && !self.transition_pending
-            && !self.admission.is_fenced()
+        let docked = parent_current
             && native_window_is_valid(source)
             && native.is_some_and(|native| {
                 target
@@ -423,7 +410,7 @@ impl NoteEditor {
         preserve_geometry: bool,
         cx: &mut Context<Self>,
     ) {
-        let root = self.root.clone();
+        let root = self.print_context().root.clone();
         cx.defer(move |app| {
             let _ = root.update(app, |root, cx| {
                 if preserve_geometry {
@@ -436,17 +423,14 @@ impl NoteEditor {
         });
     }
 
-    pub(in crate::gpui_frontend) fn close_print_preview(&mut self, cx: &mut Context<Self>) {
+    fn close_print_preview(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.take_print_preview(cx) {
             let _ = host.update(cx, |_, window, _| window.remove_window());
         }
     }
 
-    pub(in crate::gpui_frontend) fn take_print_preview(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyWindowHandle> {
-        let host = self.print_preview.take()?;
+    fn take_print_preview(&mut self, cx: &mut Context<Self>) -> Option<AnyWindowHandle> {
+        let host = self.print_slot().take()?;
         host.view.update(cx, |preview, _| {
             preview.request.fetch_add(1, Ordering::AcqRel);
             preview.invalidate_output();
@@ -457,6 +441,47 @@ impl NoteEditor {
 }
 
 impl RootWindow {
+    pub(in crate::gpui_frontend) fn print_host_by_id<'a>(
+        &self,
+        id: gpui::EntityId,
+        cx: &'a App,
+    ) -> Option<&'a PreviewHost> {
+        self.markdown_studio
+            .as_ref()
+            .and_then(|studio| studio.read(cx).print_host())
+            .filter(|host| host.view.entity_id() == id)
+            .or_else(|| {
+                self.note_editors
+                    .print_preview_owner(id, cx)?
+                    .read(cx)
+                    .print_host()
+            })
+    }
+
+    fn print_parent_by_id(&self, id: gpui::EntityId, cx: &App) -> Option<PrintParent> {
+        if let Some(studio) = &self.markdown_studio
+            && studio
+                .read(cx)
+                .print_host()
+                .is_some_and(|host| host.view.entity_id() == id)
+        {
+            return Some(PrintParent::Studio(studio.downgrade()));
+        }
+        Some(PrintParent::Note(
+            self.note_editors.print_preview_owner(id, cx)?.downgrade(),
+        ))
+    }
+
+    pub(in crate::gpui_frontend) fn studio_print_window(
+        &self,
+        cx: &App,
+    ) -> Option<AnyWindowHandle> {
+        self.markdown_studio
+            .as_ref()?
+            .read(cx)
+            .print_host()?
+            .native_window()
+    }
     pub(in crate::gpui_frontend) fn note_print_dock_destination(
         &self,
         receipt: &utility_mount::MountReceipt,
@@ -469,8 +494,18 @@ impl RootWindow {
         {
             return None;
         }
-        self.note_editors
-            .print_dock_destination(receipt, window, cx)
+        self.markdown_studio
+            .as_ref()
+            .and_then(|studio| {
+                let studio = studio.read(cx);
+                let host = studio.print_host()?;
+                (studio.print_context().current() && host.dock_matches(receipt, window))
+                    .then(|| host.view.clone())
+            })
+            .or_else(|| {
+                self.note_editors
+                    .print_dock_destination(receipt, window, cx)
+            })
     }
 
     pub(in crate::gpui_frontend) fn focus_note_print_dock_destination(
@@ -495,18 +530,12 @@ impl RootWindow {
         window: &Window,
         cx: &App,
     ) -> bool {
-        self.note_editors
-            .print_preview_owner(id, cx)
-            .is_some_and(|note| {
-                note.read(cx).print_preview.as_ref().is_some_and(|host| {
-                    let view = host.view.read(cx);
-                    host.attached_mount().is_some()
-                        && (view.focus.contains_focused(window, cx)
-                            || view.resize_focus.is_focused(window))
-                })
-            })
+        self.print_host_by_id(id, cx).is_some_and(|host| {
+            let view = host.view.read(cx);
+            host.attached_mount().is_some()
+                && (view.focus.contains_focused(window, cx) || view.resize_focus.is_focused(window))
+        })
     }
-
     pub(in crate::gpui_frontend) fn focus_note_print(
         &mut self,
         id: gpui::EntityId,
@@ -514,8 +543,7 @@ impl RootWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(note) = self.note_editors.print_preview_owner(id, cx)
-            && let Some(host) = &note.read(cx).print_preview
+        if let Some(host) = self.print_host_by_id(id, cx)
             && host.attached_mount().is_some()
         {
             let view = host.view.read(cx);
@@ -536,14 +564,9 @@ impl RootWindow {
         window: &Window,
         cx: &App,
     ) -> bool {
-        self.note_editors
-            .print_preview_owner(id, cx)
-            .is_some_and(|note| {
-                note.read(cx).print_preview.as_ref().is_some_and(|host| {
-                    host.attached_mount().is_some()
-                        && host.view.read(cx).resize_focus.is_focused(window)
-                })
-            })
+        self.print_host_by_id(id, cx).is_some_and(|host| {
+            host.attached_mount().is_some() && host.view.read(cx).resize_focus.is_focused(window)
+        })
     }
     pub(in crate::gpui_frontend) fn render_note_print(
         &mut self,
@@ -553,8 +576,7 @@ impl RootWindow {
         metrics: multi_launcher::gui::theme::ThemeMetrics,
         palette: multi_launcher::gui::theme::SemanticPalette,
     ) -> Option<AnyElement> {
-        let note = self.note_editors.print_preview_owner(id, cx)?;
-        let host = note.read(cx).print_preview.as_ref()?;
+        let host = self.print_host_by_id(id, cx)?;
         let mount = host.attached_mount()?;
         let key = host.key();
         let view = host.view.clone();
@@ -607,10 +629,13 @@ impl RootWindow {
                     .accessibility_label("Close Export / Print")
                     .tab_stop(false)
                     .on_click(cx.listener(move |root, _, _, cx| {
-                        if let Some(note) = root.note_editors.print_preview_owner(id, cx)
-                            && note.read(cx).attached_print_mount() == Some(mount)
+                        if root
+                            .print_host_by_id(id, cx)
+                            .and_then(PreviewHost::attached_mount)
+                            == Some(mount)
+                            && let Some(parent) = root.print_parent_by_id(id, cx)
                         {
-                            note.update(cx, |note, cx| note.close_print_preview(cx));
+                            parent.close_registered_preview(cx);
                             root.floating_workspace.retire(key);
                             cx.notify();
                         }

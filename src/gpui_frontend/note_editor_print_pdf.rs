@@ -103,8 +103,8 @@ impl PrintPreview {
             return;
         };
         let name = ticket
-            .source_path
-            .file_stem()
+            .active_path()
+            .and_then(std::path::Path::file_stem)
             .and_then(|stem| stem.to_str())
             .unwrap_or("document");
         let picker = rfd::FileDialog::new()

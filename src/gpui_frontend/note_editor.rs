@@ -18,6 +18,7 @@ mod tags;
 use super::*;
 use gpui_kit::base::Selectable;
 use gpui_kit::EntityInputHandler;
+use note_print::PreviewParent;
 use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, TextView, TextViewState};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};

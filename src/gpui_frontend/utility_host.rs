@@ -1151,7 +1151,7 @@ impl HostedUtility for Studio {
         }
     }
     fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
-        if let Some(view) = root.markdown_studio.clone() { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = root.markdown_studio.clone() { view.update(cx, |view, cx| view.shutdown(cx)); }
         root.floating_workspace.unmount(STUDIO_FLOATING_KEY);
     }
     fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
@@ -1172,7 +1172,7 @@ impl HostedUtility for Studio {
         if window.is_window_active() && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_host(window, cx); }
     }
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
-    fn shutdown(&mut self, _: &mut Context<Self>) { Studio::shutdown(self); }
+    fn shutdown(&mut self, cx: &mut Context<Self>) { Studio::shutdown(self, cx); }
     fn close_blocked(&self, _: &App) -> bool { self.busy() || self.pending() }
     fn allow_native_close(&mut self, _: WindowId, cx: &mut Context<Self>) -> bool { self.request_close(cx) }
     fn pinned(_: &RootWindow) -> bool { false }

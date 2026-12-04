@@ -1,10 +1,12 @@
-//! Retained preview of the current Note Editor draft on the shared print scene.
+//! Shared retained Export / Print preview for Note Editor and Markdown Studio.
 
 use super::*;
 #[path = "note_editor_print_controls.rs"]
 mod controls;
 #[path = "note_editor_print_host.rs"]
 mod host;
+#[path = "note_editor_print_parent.rs"]
+mod parent;
 #[path = "note_editor_print_pdf.rs"]
 mod pdf_output;
 #[cfg(windows)]
@@ -13,9 +15,13 @@ mod printer_output;
 use controls::LayoutControls;
 use gpui_kit::component::input::NumberInput;
 use gpui_kit::{RenderImage, img};
+pub(in crate::gpui_frontend) use host::PreviewParent;
 use multi_launcher::notes_markdown::{
     print_layout::{Orientation, PaginatedDocument, Paper, PrintSettings, raster::raster_page},
     publication::prepare_note_print_layout,
+};
+pub(in crate::gpui_frontend) use parent::{
+    PrintAssets, PrintDraft, PrintParent, PrintParentContext, PrintParentRead,
 };
 
 use floating_workspace::{FloatingWindowKey, MountIdentity, PointerKind};
@@ -105,11 +111,11 @@ impl PreviewHost {
 
 struct OutputTicket {
     scene: Arc<PaginatedDocument>,
-    source_path: PathBuf,
+    source_path: Option<PathBuf>,
     revision: Arc<AtomicU64>,
     expected: u64,
-    note_revision: Arc<AtomicU64>,
-    expected_note: u64,
+    parent_revision: Arc<AtomicU64>,
+    expected_parent: u64,
     mount: utility_mount::MountReceipt,
     native: NativeWindow,
     admission: Arc<RestartAdmission>,
@@ -118,17 +124,41 @@ struct OutputTicket {
 impl OutputTicket {
     fn current(&self) -> bool {
         self.revision.load(Ordering::Acquire) == self.expected
-            && self.note_revision.load(Ordering::Acquire) == self.expected_note
+            && self.parent_revision.load(Ordering::Acquire) == self.expected_parent
             && self.mount.is_current()
             && !self.admission.is_fenced()
             && native_window_is_valid(self.native)
     }
 
     fn active_path(&self) -> Option<&std::path::Path> {
-        (!self.source_path.as_os_str().is_empty()).then_some(self.source_path.as_path())
+        self.source_path.as_deref()
     }
 }
 
+fn prepare_print_draft(
+    source: &str,
+    assets: &PrintAssets,
+    settings: &PrintSettings,
+    date: &str,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<PaginatedDocument, String> {
+    use multi_launcher::notes_markdown::print_layout::paginate_with_assets;
+
+    match assets {
+        PrintAssets::Note(base) => {
+            prepare_note_print_layout(source, base, settings, date, cancelled)
+        }
+        PrintAssets::Studio(base) => {
+            let assets = multi_launcher::markdown_studio::StudioLocalAssets::load_for_print(
+                base.as_deref(),
+                source,
+                &mut cancelled,
+            );
+            paginate_with_assets(source, settings, date, Some(&assets), cancelled)
+        }
+    }
+    .map_err(|error| error.to_string())
+}
 struct VisiblePage {
     scene: Arc<PaginatedDocument>,
     page: usize,
@@ -138,9 +168,9 @@ struct VisiblePage {
 }
 
 pub(in crate::gpui_frontend) struct PrintPreview {
-    owner: WeakEntity<NoteEditor>,
+    owner: PrintParent,
     source: Arc<str>,
-    assets: PathBuf,
+    assets: PrintAssets,
     date: String,
     layout: LayoutControls,
     settings: Option<PrintSettings>,
@@ -189,35 +219,34 @@ impl PrintPreview {
         if current_foreground_identity() != Some(native.identity) {
             return None;
         }
-        let owner = self.owner.upgrade()?;
-        let note = owner.read(cx);
-        let host = note.print_preview.as_ref()?;
-        if !note.open
-            || note.pending
-            || note.transition_pending
-            || !note.mount.is_current()
-            || note.admission.is_fenced()
-            || !host.accepts(
-                cx.entity_id(),
-                self.host_generation,
-                window.window_handle().window_id(),
-            )
-            || note.body.read(cx).value().as_str() != self.source.as_ref()
-        {
-            return None;
-        }
-        if let Some(mount) = host.attached_mount() {
-            let root = note.root.upgrade()?;
-            let root = root.read(cx);
-            if root.root_window != Some(host.presentation.window())
-                || root.floating_workspace.mounted_identity(host.key()) != Some(mount)
-                || root.floating_workspace.focused_window() != Some(host.key())
-                || !self.focus.contains_focused(window, cx)
-            {
-                return None;
-            }
-        }
-        Some(native)
+        self.owner
+            .read(cx, |owner| {
+                let parent = owner.print_context();
+                let host = owner.print_host()?;
+                if !parent.current()
+                    || !host.accepts(
+                        cx.entity_id(),
+                        self.host_generation,
+                        window.window_handle().window_id(),
+                    )
+                    || owner.print_draft(cx)?.source.as_str() != self.source.as_ref()
+                {
+                    return None;
+                }
+                if let Some(mount) = host.attached_mount() {
+                    let root = parent.root.upgrade()?;
+                    let root = root.read(cx);
+                    if root.root_window != Some(host.presentation.window())
+                        || root.floating_workspace.mounted_identity(host.key()) != Some(mount)
+                        || root.floating_workspace.focused_window() != Some(host.key())
+                        || !self.focus.contains_focused(window, cx)
+                    {
+                        return None;
+                    }
+                }
+                Some(native)
+            })
+            .flatten()
     }
 
     fn output_ticket(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<OutputTicket> {
@@ -225,21 +254,25 @@ impl PrintPreview {
             return None;
         }
         let native = self.accepted_output_window(window, cx)?;
-        let owner = self.owner.upgrade()?;
-        let note = owner.read(cx);
-        Some(OutputTicket {
-            scene: self.page.as_ref()?.scene.clone(),
-            source_path: note.note.path.clone(),
-            revision: self.output_revision.clone(),
-            expected: self.output_revision.load(Ordering::Acquire),
-            note_revision: note.link_revision.clone(),
-            expected_note: note.link_revision.load(Ordering::Acquire),
-            mount: note.mount.clone(),
-            native,
-            admission: note.admission.clone(),
-        })
+        self.owner
+            .read(cx, |owner| {
+                let parent = owner.print_context();
+                let draft = owner.print_draft(cx)?;
+                (draft.assets == self.assets).then_some(())?;
+                Some(OutputTicket {
+                    scene: self.page.as_ref()?.scene.clone(),
+                    source_path: draft.path,
+                    revision: self.output_revision.clone(),
+                    expected: self.output_revision.load(Ordering::Acquire),
+                    parent_revision: parent.revision.clone(),
+                    expected_parent: parent.revision.load(Ordering::Acquire),
+                    mount: parent.mount.clone(),
+                    native,
+                    admission: parent.admission.clone(),
+                })
+            })
+            .flatten()
     }
-
     fn output_idle(&self) -> bool {
         #[cfg(windows)]
         if !self.printer.idle() {
@@ -248,7 +281,7 @@ impl PrintPreview {
         self.pdf.idle()
     }
 
-    pub(super) fn invalidate_output(&mut self) {
+    pub(in crate::gpui_frontend) fn invalidate_output(&mut self) {
         self.output_revision.fetch_add(1, Ordering::AcqRel);
         self.pdf.invalidate();
         #[cfg(windows)]
@@ -256,8 +289,8 @@ impl PrintPreview {
     }
 
     fn new(
-        owner: WeakEntity<NoteEditor>,
-        source: SharedString,
+        owner: PrintParent,
+        draft: PrintDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -265,8 +298,8 @@ impl PrintPreview {
         let (zoom, zoom_subscription) = Self::make_zoom("100".into(), window, cx);
         let mut view = Self {
             owner,
-            source: Arc::from(source.as_str()),
-            assets: note::notes_dir().join("assets"),
+            source: Arc::from(draft.source.as_str()),
+            assets: draft.assets,
             date: chrono::Local::now().format("%Y-%m-%d").to_string(),
             layout,
             settings: None,
@@ -354,6 +387,20 @@ impl PrintPreview {
         }
     }
 
+    pub(in crate::gpui_frontend) fn replace_draft(
+        &mut self,
+        draft: PrintDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if self.source.as_ref() != draft.source.as_str() || self.assets != draft.assets {
+            self.source = Arc::from(draft.source.as_str());
+            self.assets = draft.assets;
+            self.prepare(cx);
+        } else {
+            self.invalidate_output();
+            cx.notify();
+        }
+    }
     fn prepare(&mut self, cx: &mut Context<Self>) {
         self.invalidate_output();
         self.page = None;
@@ -399,10 +446,9 @@ impl PrintPreview {
             let cancelled = || request.load(Ordering::Acquire) != expected;
             let scene = match scene {
                 Some(scene) => scene,
-                None => Arc::new(
-                    prepare_note_print_layout(&source, &assets, &settings, &date, cancelled)
-                        .map_err(|error| error.to_string())?,
-                ),
+                None => Arc::new(prepare_print_draft(
+                    &source, &assets, &settings, &date, cancelled,
+                )?),
             };
             let raster =
                 raster_page(&scene, page, 1.0, cancelled).map_err(|error| error.to_string())?;
@@ -459,17 +505,7 @@ impl PrintPreview {
         let preview = cx.entity_id();
         let generation = self.host_generation;
         window.defer(cx, move |window, app| {
-            let _ = owner.update(app, |note, cx| {
-                if note.print_preview.as_ref().is_some_and(|host| {
-                    host.accepts(preview, generation, window.window_handle().window_id())
-                }) {
-                    let native = note.take_print_preview(cx);
-                    if native.is_some() {
-                        window.remove_window();
-                    }
-                    cx.notify();
-                }
-            });
+            owner.close_preview(preview, generation, window, app);
         });
     }
 
@@ -489,9 +525,7 @@ impl PrintPreview {
         let preview = cx.entity_id();
         let generation = self.host_generation;
         window.defer(cx, move |window, app| {
-            let _ = owner.update(app, |note, cx| {
-                note.rehost_print_preview(preview, generation, source, window, cx);
-            });
+            owner.rehost_preview(preview, generation, source, window, app);
         });
     }
 
@@ -707,6 +741,54 @@ mod tests {
         print_layout::{Drawable, PrintSettings, raster::raster_page},
         publication::prepare_note_print_layout,
     };
+
+    #[test]
+    fn studio_print_uses_current_source_and_resolves_only_from_its_document_base() {
+        use super::{PrintAssets, prepare_print_draft};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let base = workspace.path().join("document");
+        std::fs::create_dir(&base).unwrap();
+        let pixels = image_025::RgbaImage::from_pixel(2, 1, image_025::Rgba([10, 20, 30, 255]));
+        pixels.save(base.join("figure.png")).unwrap();
+        pixels.save(workspace.path().join("outside.png")).unwrap();
+        let source = "# Current Studio draft\n\n![Inside](figure.png) ![Outside](../outside.png)";
+        let settings = PrintSettings::default();
+        let unsaved =
+            prepare_print_draft(source, &PrintAssets::Studio(None), &settings, "", || false)
+                .expect("an unsaved Studio document remains printable");
+        assert!(unsaved.pages.iter().flat_map(|page| &page.drawables).any(|item| {
+            matches!(item, Drawable::Text { text, .. } if text.contains("Current Studio draft"))
+        }));
+        assert!(
+            !unsaved
+                .pages
+                .iter()
+                .flat_map(|page| &page.drawables)
+                .any(|item| { matches!(item, Drawable::Image { .. }) })
+        );
+
+        #[cfg(windows)]
+        {
+            let saved = prepare_print_draft(
+                source,
+                &PrintAssets::Studio(Some(base)),
+                &settings,
+                "",
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                saved
+                    .pages
+                    .iter()
+                    .flat_map(|page| &page.drawables)
+                    .filter(|item| matches!(item, Drawable::Image { .. }))
+                    .count(),
+                1,
+            );
+        }
+    }
 
     #[test]
     fn note_print_preview_layout_uses_live_source_and_note_assets() {

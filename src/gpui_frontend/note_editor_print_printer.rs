@@ -166,8 +166,10 @@ impl PrintPreview {
         } = *job;
         let launcher = self
             .owner
-            .upgrade()
-            .and_then(|note| note.read(cx).root.upgrade()?.read(cx).root_window);
+            .read(cx, |parent| {
+                parent.print_context().root.upgrade()?.read(cx).root_window
+            })
+            .flatten();
         let cancel = Arc::new(AtomicBool::new(false));
         self.printer.phase = Phase::Submitting(cancel.clone());
         self.focus.focus(window, cx);
@@ -192,12 +194,14 @@ impl PrintPreview {
                 Err(error) => error.to_string(),
             };
             let shown = view.update(cx, |preview, cx| {
-                let registered = preview.owner.upgrade().is_some_and(|note| {
-                    note.read(cx)
-                        .print_preview
-                        .as_ref()
-                        .is_some_and(|host| host.view.entity_id() == cx.entity_id())
-                });
+                let registered = preview
+                    .owner
+                    .read(cx, |parent| {
+                        parent
+                            .print_host()
+                            .is_some_and(|host| host.view.entity_id() == cx.entity_id())
+                    })
+                    .unwrap_or(false);
                 if !registered {
                     return false;
                 }

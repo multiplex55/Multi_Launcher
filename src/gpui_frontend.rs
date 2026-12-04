@@ -5950,7 +5950,7 @@ impl RootWindow {
                 floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
                     self.note_image_viewer_session(id).is_some_and(|session| session.attached_mount() == Some(mount)),
                 floating_workspace::FloatingWindowKey::NotePrint(id) =>
-                    self.note_editors.print_preview_owner(id, cx).is_some_and(|note| note.read(cx).attached_print_mount() == Some(mount)),
+                    self.print_host_by_id(id, cx).and_then(note_editor::note_print::PreviewHost::attached_mount) == Some(mount),
                 floating_workspace::FloatingWindowKey::MultiManager => self
                     .multi_manager_view
                     .as_ref()
@@ -8748,7 +8748,7 @@ impl RootWindow {
                 return Err("The Note Image Viewer has no checked native handle.".to_owned());
             }
         }
-        for host in self.note_editors.print_preview_windows(cx) {
+        for host in self.note_editors.print_preview_windows(cx).into_iter().chain(self.studio_print_window(cx)) {
             let native = host.update(cx, |_, window, _| checked_native_window(window))
                 .map_err(|error| format!("Could not inspect Export / Print: {error}"))??;
             child_windows.push(host);
@@ -14852,6 +14852,7 @@ impl RootWindow {
             || !self.note_print_retiring.is_empty()
             || self.note_image_viewers.values().any(|session| session.native.is_some())
             || !self.note_editors.print_preview_windows(cx).is_empty()
+            || self.studio_print_window(cx).is_some()
             || !self.duplicate_finder_retiring.is_empty()
             || self.zip_extractor_has_native_windows()
             || self.folder_size_popup.is_some()
@@ -15002,7 +15003,12 @@ impl RootWindow {
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
         self.drain_note_image_geometry(cx);
-        for window in self.note_editors.take_print_preview_windows(cx) {
+        let mut print_windows = self.note_editors.take_print_preview_windows(cx);
+        if let Some(studio) = self.markdown_studio.clone() {
+            use note_editor::note_print::PreviewParent as _;
+            print_windows.extend(studio.update(cx, |view, cx| view.take_print_preview(cx)));
+        }
+        for window in print_windows {
             let native_window = window.update(cx, |_, window, _| checked_native_window(window).ok().flatten()).ok().flatten();
             retiring_search.push(RetiringHashWindow { window, native_window });
         }
