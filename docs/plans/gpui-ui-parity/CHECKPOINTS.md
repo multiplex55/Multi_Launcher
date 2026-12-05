@@ -3692,3 +3692,7 @@ Note Editor and Quick Notes use shared client-coordinate placement, with a paint
 ### G12 Note Render heading and link presentation
 
 Matched Windows captures verified the smaller heading gaps, fully visible fold controls, unadorned bare www text, exact native checkbox-to-source mutation, and continued preview Todo activation. Stock still has tighter fold rhythm, a different checkbox surface, and distinct attached Todo placement. Carry the same fixture forward for those differences and the literal heading, task and callout requirements. [Paired replay](evidence/visual/note-editor/README.md#render-typography-folds-and-task-replay) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### G12 and G23 exact attached Todo placement
+
+The exact Todo reached from the wide Split Note opens below its source at the stock position. Its dirty draft survived native Pop Out and Dock, and the restored frame kept its position. The captured stock zero-, one-, and two-alias Notes establish the range for the next attached Details sizing correction. [Windows evidence](evidence/visual/note-editor/README.md#attached-todo-below-the-source-note) · [Windowing](DAILY_DRIVER_WINDOWING.md)

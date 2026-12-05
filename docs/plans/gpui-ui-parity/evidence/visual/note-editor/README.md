@@ -177,3 +177,19 @@ The preview checkbox changed the exact source marker to `[x]` in both frontends.
 | Checked task and authored marker in Split | [Capture](egui/preview-egui-task-checked-split.jpg) | [Capture](gpui/preview-gpui-task-checked-split.jpg) |
 
 [Stock preview Todo placement](egui/preview-egui-todo-open.jpg)
+
+### Attached Todo below the source Note
+
+The locked `750573E85E23B0BC99FEF1943AFEF46F30D2A060B6F1A5806D62528E03E85267` GPUI replay reused the stock Split capture and its identical fixture. Both had a wide Note at (17, 47) and the exact 360 × 260 Todo frame at (17, 621). The Todo used the stock selected title fill and rules around the fixed filter and footer. A pointer drag changed the priority from 1 to 15. Native Pop Out and Dock retained the draft and Dock returned it to the same position below the Note. Scrolling reached the lower editor controls while the footer stayed in place. Cancel restored Priority 1 and the launcher exited 0. All documents and the Todo store matched their seed hashes.
+
+- [Stock exact attached Todo](egui/preview-egui-todo-open.jpg)
+- [GPUI exact attached Todo](gpui/todo-placement-gpui-attached.jpg)
+
+### Stock initial content sizing
+
+A separate fresh stock fixture used the locked `E225100B…` candidate. With the same configured 420 × 320 default and Details visible, Parity Mention with zero aliases opened at approximately 420 × 374 and Parity Peer with one alias at about 708 × 420. The two-alias Parity Anchor, newly opened with Details hidden, used 420 × 320. Showing Details then expanded that same open editor to around 1244 × 558, while a fresh open with Details already visible measured 1427 × 558 in the earlier captures. Hiding Details on the one-alias editor kept its expanded rectangle. The stock profile retired with all fixture data hashes intact. These are content- and lifecycle-dependent sizes.
+
+- [No aliases](egui/size-reference-egui-zero-aliases.jpg)
+- [One alias](egui/size-reference-egui-one-alias.jpg)
+- [Two aliases with Details hidden at first open](egui/size-reference-egui-two-aliases-details-hidden.jpg)
+- [Two aliases after Show Details](egui/size-reference-egui-live-details-open.jpg)

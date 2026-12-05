@@ -179,12 +179,10 @@ fn build_frame(
     palette: multi_launcher::gui::theme::SemanticPalette,
 ) -> Option<AnyElement> {
     let view = root.todo_view.clone()?;
-    let available = root
-        .root_body_viewport
-        .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
     let workspace = &mut root.floating_workspace;
-    let fitted = workspace.fitted_rect(FLOATING_KEY, DEFAULT_SIZE, available)?;
+    let fitted = workspace.fit_client_window(FLOATING_KEY, DEFAULT_SIZE, None)?;
     let movement = workspace.reserve_capture(FLOATING_KEY, mount, PointerKind::Move)?;
+    let active = workspace.focused_window() == Some(FLOATING_KEY);
     let title_drag = div()
         .id("todo-view-title-drag")
         .flex()
@@ -199,7 +197,13 @@ fn build_frame(
         .flex_shrink_0()
         .h(px(42.0))
         .items_center()
-        .px_2()
+        .px(px(metrics.panel_padding))
+        .bg(appearance::to_hsla(if active {
+            palette.control_active_fill
+        } else {
+            palette.panel_surface
+        }))
+        .child(div().w(px(28.0)).flex_shrink_0())
         .child(floating_workspace::pointer_region(
             title_drag, movement, fitted, cx,
         ))
@@ -207,6 +211,9 @@ fn build_frame(
             Button::new("todo-view-title-close")
                 .label("×")
                 .accessibility_label("Close View Todos")
+                .small()
+                .ghost()
+                .w(px(28.0))
                 .tab_stop(false)
                 .on_click(cx.listener(move |root, _, window, cx| {
                     if !root.floating_workspace_host_is_current()
@@ -234,7 +241,7 @@ fn build_frame(
         floating_workspace::floating_frame(
             "todo-view-floating-frame".into(),
             "View Todos",
-            fitted,
+            fitted.relative_to(root.root_scroll.bounds().origin),
             appearance::to_hsla(palette.panel_surface),
             appearance::to_hsla(palette.control_border),
             metrics.corner_radius,

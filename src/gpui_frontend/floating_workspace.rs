@@ -190,8 +190,13 @@ impl FloatingWorkspace {
         self.client_viewport = Some(viewport);
     }
 
-    pub fn uses_client_coordinates(key: FloatingWindowKey) -> bool {
-        matches!(key, FloatingWindowKey::NoteEditor(_) | FloatingWindowKey::QuickNotes(_))
+    fn uses_client_coordinates(key: FloatingWindowKey) -> bool {
+        matches!(
+            key,
+            FloatingWindowKey::NoteEditor(_)
+                | FloatingWindowKey::QuickNotes(_)
+                | FloatingWindowKey::TodoView
+        )
     }
 
     pub fn client_viewport_for(&self, key: FloatingWindowKey) -> Option<AppliedWindowSize> {
@@ -899,6 +904,24 @@ mod tests {
         let paint = docked.relative_to(origin);
         assert_eq!(paint.fitted.y, -24.0);
         assert_eq!(paint.requested, docked.requested);
+    }
+
+    #[test]
+    fn todo_client_placement_uses_the_column_below_a_wide_note() {
+        let mut workspace = FloatingWorkspace::default();
+        workspace.set_client_viewport(AppliedWindowSize { width: 1516.0, height: 937.0 });
+        let note = FloatingWindowKey::NoteEditor(NoteEditorWindowId(1));
+        let todo = FloatingWindowKey::TodoView;
+        let note_size = PreferredWindowSize { width: 1427.0, height: 558.0 };
+        let todo_size = PreferredWindowSize { width: 360.0, height: 260.0 };
+        workspace.mount(note, mount(1));
+        workspace.fit_client_window(note, note_size, None).unwrap();
+        workspace.mount(todo, mount(2));
+        let opened = workspace.fit_client_window(todo, todo_size, None).unwrap();
+        assert_eq!((opened.fitted.x, opened.fitted.y), (16.0, 590.0));
+        workspace.unmount(todo);
+        workspace.mount(todo, mount(3));
+        assert_eq!(workspace.fit_client_window(todo, todo_size, None), Some(opened));
     }
 
     #[test]

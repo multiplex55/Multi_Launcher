@@ -2227,3 +2227,7 @@ Locked fast-dev Windows Nextest run `a668adb4-557f-4c54-83f7-3bf9bea6c406` passe
 ### Notes Render typography and explicit links
 
 The locked fast-dev launcher build completed in 4m 12s. Explicit egui and GPUI from `E225100B…` ran on matched Windows fixture profiles and captured the same Render and Split states. Checked nested collapse and expand in GPUI, the exact task source marker in both frontends, GPUI Undo and stock pointer reset, and exact preview Todo activation in both. Both exited 0 and fixture data hashes matched. The standalone Kit `--locked --offline --features test-support --lib -j 1` test `disabling_gfm_autolink_literals_keeps_authored_links` passed 1/1. [Paired images and measured differences](evidence/visual/note-editor/README.md#render-typography-folds-and-task-replay)
+
+### Attached Todo placement and stock Note size reference
+
+The locked fast-dev executable `750573E8…` opened View Todos at (17, 621) below the wide Split Note, matching the saved stock frame. A real pointer drag, Pop Out and Dock, independent scroll, and Cancel preserved the exact task draft until Cancel restored Priority 1. The launcher exited 0 and fixture hashes matched. Locked fast-dev Nextest run `e0594a07-66ff-4046-bb84-6576dd70497b` passed 9/9 selected client-placement and Todo View cases. The separate stock zero-, one-, and two-alias sizing preflight recorded content-dependent expansion and exited 0. [Todo replay and stock sizing](evidence/visual/note-editor/README.md#attached-todo-below-the-source-note)

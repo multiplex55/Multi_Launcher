@@ -1063,10 +1063,14 @@ impl Render for TodoView {
         let escape = self.mount.clone();
         let blocked = self.host_close_blocked();
         let target_popout = !self.popout;
+        let rule_color = appearance::to_hsla(appearance::current(cx).palette.control_border);
         let footer = div()
             .flex()
             .flex_shrink_0()
             .gap_1()
+            .border_t_1()
+            .border_color(rule_color)
+            .pt_1()
             .child(
                 Button::new("todo-close")
                     .label("Close")
@@ -1135,7 +1139,13 @@ impl Render for TodoView {
                         .readonly(blocked),
                 ),
             )
-            .child(Label::new("Tasks"));
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(rule_color)
+                    .pt_1()
+                    .child(Label::new("Tasks")),
+            );
         if let Some(status) = &self.feedback {
             panel = panel.child(Label::new(status.clone()));
         }
