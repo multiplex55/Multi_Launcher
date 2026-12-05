@@ -48,8 +48,6 @@ pub(super) struct PreviewSourceMap {
 #[derive(Clone)]
 pub(super) struct PreviewCallout {
     pub(super) quote: Range<usize>,
-    pub(super) kind: SharedString,
-    pub(super) title: SharedString,
     pub(super) source: Range<usize>,
     pub(super) kind_source: Option<Range<usize>>,
     pub(super) title_source: Range<usize>,
@@ -575,6 +573,7 @@ fn project_note_preview_with_callouts(
     };
     let mut cursor = 0;
     let mut cards = Vec::new();
+    let mut title_copies = Vec::new();
     for card in canonical {
         if card.byte_range.end == capped.len() && capped.len() < source.len() { continue; }
         let authored = &source[card.byte_range.clone()];
@@ -594,8 +593,21 @@ fn project_note_preview_with_callouts(
         let header_output = projected.text.len();
         pad_task_boundary(&mut projected.text, newline);
         let quote_start = projected.text.len();
-        projected.text.push('>');
-        if authored.contains('\n') { projected.text.push_str(newline); }
+        projected.text.push_str("> ");
+        projected.text.push_str(&card.kind.to_ascii_uppercase());
+        if !card.title_byte_range.is_empty() {
+            projected.text.push(' ');
+            emit_literal_label(
+                source, card.title_byte_range.clone(), &mut projected.text, &mut title_copies,
+            );
+        }
+        if authored.contains('\n') {
+            projected.text.push_str(newline);
+            if header.end < whole.end {
+                projected.text.push('>');
+                projected.text.push_str(newline);
+            }
+        }
         projected.record_rewrite(header.clone(), header_output);
         projected.copy(header.end..whole.end);
         let quote_end = projected.text.len();
@@ -612,8 +624,6 @@ fn project_note_preview_with_callouts(
         }
         cards.push(PreviewCallout {
             quote: quote_start..quote_span_end,
-            kind: card.kind.to_ascii_uppercase().into(),
-            title: card.title.into(),
             source: card.byte_range,
             kind_source: card.kind_byte_range,
             title_source: card.title_byte_range,
@@ -622,11 +632,7 @@ fn project_note_preview_with_callouts(
     }
     if cards.is_empty() { return (text, map); }
     projected.copy(cursor..text.len());
-    let earlier = std::mem::take(&mut map.copied);
-    let mut first = 0;
-    for (copied, output) in projected.copied {
-        rebase_copied_range(&earlier, &mut first, copied, output, &mut map.copied);
-    }
+    rebase_with_literal_labels(&mut map, projected.copied, title_copies);
     map.callouts = cards.into();
     map.callout_rewrites = projected.rewrites;
     (projected.text, map)
@@ -1215,20 +1221,16 @@ mod tests {
         let (preview, map) = project_rich_note_preview(source, "current", true, true, true);
         assert_eq!(map.callouts.len(), 2);
         let card = &map.callouts[0];
-        assert_eq!(card.kind.as_ref(), "NOTE");
-        assert_eq!(card.title.as_ref(), "**題**");
-        assert!(preview[card.quote.clone()].starts_with(">\r\n> [頁]"));
+        assert!(preview[card.quote.clone()].starts_with("> NOTE \\*\\*題\\*\\*\r\n>\r\n> [頁]"));
         assert!(preview[card.quote.clone()].ends_with("[ref][id]"));
-        assert!(preview.starts_with("before\r\n\r\n>\r\n"));
+        assert!(preview.starts_with("before\r\n\r\n> NOTE"));
         assert!(preview.contains("[ref][id]\r\n\r\nafter"));
         assert!(preview.contains("[id]: https://example.test"));
-        assert_eq!(&preview[map.callouts[1].quote.clone()], ">");
-        for visible in ["頁", "絵", "after"] {
+        assert_eq!(&preview[map.callouts[1].quote.clone()], "> TIP Last");
+        for visible in ["頁", "絵", "after", "題"] {
             let start = source.find(visible).unwrap();
             assert_eq!(&preview[map.project(start..start + visible.len()).unwrap()], visible);
         }
-        let title = source.find('題').unwrap();
-        assert!(map.project(title..title + '題'.len_utf8()).is_none());
         let disabled = project_rich_note_preview(source, "current", true, true, false);
         assert!(disabled.1.callouts.is_empty());
         assert!(disabled.0.contains("[!CUSTOM] **題**"));
@@ -1247,9 +1249,8 @@ mod tests {
         let quote = "> ```\n> [!TIP] example\n> body\n> ```\n";
         let source = format!("{quote}\n> [!NOTE] Actual");
         let (preview, map) = project_rich_note_preview(&source, "current", false, false, true);
-        assert_eq!(preview, format!("{quote}\n>"));
+        assert_eq!(preview, format!("{quote}\n> NOTE Actual"));
         assert_eq!(map.callouts.len(), 1);
-        assert_eq!(map.callouts[0].title.as_ref(), "Actual");
     }
 
     #[test]

@@ -23,3 +23,7 @@ link underlines to match the stock Note presentation. Explicit Markdown links,
 angle-bracket autolinks, text selection and link activation remain available.
 The parser option participates in configuration identity. Both Kit defaults
 are preserved for other callers.
+
+Source-backed quote cards allow the Note callout header to keep the document
+selection and copy behavior. The existing decorative quote-card API remains
+available for callers with independent labels.

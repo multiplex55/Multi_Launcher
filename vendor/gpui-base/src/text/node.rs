@@ -3573,17 +3573,34 @@ fn rule_space(body_font_size: Pixels) -> Pixels {
 #[inline(never)]
 fn render_quote_card(
     children: &[BlockNode],
-    card: crate::text::QuoteCard,
+    card: crate::text::QuoteCardContent,
     options: NodeRenderOptions,
     node_cx: &NodeContext,
     overlay: Option<&SourceBlockOverlay>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let header = h_flex().flex_wrap().gap(px(4.)).items_start()
-        .child(div().font_weight(FontWeight::BOLD).child(card.kind))
-        .when(!card.title.is_empty(), |header| header.child(div().min_w_0().child(card.title)));
-    let mut body = v_flex().w_full().gap(px(2.)).child(header);
+    use crate::text::QuoteCardContent;
+    let mut body = v_flex().w_full();
+    let (fill, stroke, children) = match card {
+        QuoteCardContent::Label(card) => {
+            let header = h_flex().flex_wrap().gap(px(4.)).items_start()
+                .child(div().font_weight(FontWeight::BOLD).child(card.kind))
+                .when(!card.title.is_empty(), |header| header.child(div().min_w_0().child(card.title)));
+            body = body.gap(px(2.)).child(header);
+            (card.fill, card.stroke, children)
+        }
+        QuoteCardContent::Source(card) => {
+            if let Some((header, remaining)) = children.split_first() {
+                body = body.gap(px(8.)).child(header.render_block(NodeRenderOptions {
+                    is_first: true, prev: PrevBlock::Other, ..options.is_last(true)
+                }, node_cx, window, cx));
+                (card.fill, card.stroke, remaining)
+            } else {
+                (card.fill, card.stroke, children)
+            }
+        }
+    };
     if children.iter().any(|child| !child.draws_nothing()) {
         body = body.child(div().w_full().children(children.iter().enumerate().map(|(index, child)| {
             let (is_first, prev) = flow_position(children, index);
@@ -3592,8 +3609,8 @@ fn render_quote_card(
             }, node_cx, window, cx)
         })));
     }
-    decorate_block(body.p(px(8.)).rounded(px(6.)).bg(card.fill).border_1()
-        .border_color(card.stroke).into_any_element(), overlay)
+    decorate_block(body.p(px(8.)).rounded(px(6.)).bg(fill).border_1()
+        .border_color(stroke).into_any_element(), overlay)
 }
 
 /// The gap below a block: a paragraph gap, unless nothing follows it.
@@ -4677,7 +4694,7 @@ impl BlockNode {
         node_cx: &NodeContext,
         overlay: Option<&SourceBlockOverlay>,
         heading: HeadingDecoration<'_>,
-        quote_card: Option<crate::text::QuoteCard>,
+        quote_card: Option<crate::text::QuoteCardContent>,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {

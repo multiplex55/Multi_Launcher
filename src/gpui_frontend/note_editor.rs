@@ -34,7 +34,7 @@ use gpui_kit::base::Selectable;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::EntityInputHandler;
 use note_print::PreviewParent;
-use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, QuoteCard, TextView, TextViewState, TextViewStyle};
+use gpui_kit::base::text::{ImageInteraction, MarkdownExtensions, SourceQuoteCard, TextView, TextViewState, TextViewStyle};
 use multi_launcher::plugins::todo::{TODO_FILE, TodoEntry, load_todos_or_last_good};
 use multi_launcher::notes_markdown::tables::{TableEditOperation, prepare_table_edit, table_cell_at_byte};
 use multi_launcher::notes_markdown::{
@@ -47,8 +47,8 @@ use std::collections::HashMap;
 
 pub(super) const WAIT: &str = "Save or discard the Note Editor draft before closing.";
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 460.0,
-    height: 360.0,
+    width: 200.0,
+    height: 150.0,
 };
 pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     width: 8192.0,
@@ -2337,12 +2337,10 @@ impl NoteEditor {
         let palette = super::appearance::current(cx).palette;
         let fill = super::appearance::to_hsla(palette.panel_surface);
         let stroke = super::appearance::to_hsla(palette.control_border);
-        text.quote_cards(move |quote| {
+        text.source_quote_cards(move |quote| {
             let index = cards.binary_search_by_key(&quote.start, |card| card.quote.start).ok()?;
             let card = &cards[index];
-            (card.quote == quote).then(|| QuoteCard {
-                kind: card.kind.clone(), title: card.title.clone(), fill, stroke,
-            })
+            (card.quote == quote).then_some(SourceQuoteCard { fill, stroke })
         })
     }
 

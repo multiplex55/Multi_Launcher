@@ -3704,3 +3704,7 @@ Foldable headings display the stock literal title through the retained source pr
 ### G12 Literal task labels and checked preview links
 
 The shared Note task-label parser now supplies the stock renderer, stock Find, and the GPUI source projection. Paired Windows evidence covers literal text, exact Todo and wiki activation, and alias Find in Split. GPUI uses the shared checked web association route for explicitly rendered HTTP and HTTPS links. Browser activation, callout header selection, and intrinsic attached sizing remain open. [Paired task replay](evidence/visual/note-editor/README.md#literal-task-labels-and-checked-destinations) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Selectable Note callout titles
+
+The Note projection gives the visible callout title a source range and Kit renders it as selectable text. The attached editor now supports the stock nominal resize minimum. The paired Windows candidate verified pointer selection, Find and compact GPUI resize. The exact GPUI browser request passed and stock browser activation remains open. Toolbar wrapping and intrinsic attached sizing still require reconciliation. [Captures](evidence/visual/note-editor/README.md#selectable-callout-titles-and-compact-attached-resize) · [Validation](VALIDATION_LOG.md#p009-selectable-note-callout-titles) · [Windowing](DAILY_DRIVER_WINDOWING.md)

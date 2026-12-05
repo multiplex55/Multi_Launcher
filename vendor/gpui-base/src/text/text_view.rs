@@ -177,7 +177,19 @@ pub struct QuoteCard {
     pub stroke: gpui::Hsla,
 }
 
-pub(crate) type QuoteCardFn = dyn Fn(Range<usize>) -> Option<QuoteCard> + Send + Sync;
+/// A card whose header is the first authored paragraph in its quote.
+#[derive(Clone)]
+pub struct SourceQuoteCard {
+    pub fill: gpui::Hsla,
+    pub stroke: gpui::Hsla,
+}
+
+pub(crate) enum QuoteCardContent {
+    Label(QuoteCard),
+    Source(SourceQuoteCard),
+}
+
+pub(crate) type QuoteCardFn = dyn Fn(Range<usize>) -> Option<QuoteCardContent> + Send + Sync;
 
 /// Optional geometry for one parsed task checkbox and its label row.
 #[derive(Clone, Copy)]
@@ -711,7 +723,16 @@ impl TextView {
     pub fn quote_cards(
         mut self, cards: impl Fn(Range<usize>) -> Option<QuoteCard> + Send + Sync + 'static,
     ) -> Self {
-        self.quote_cards = Some(Arc::new(cards));
+        self.quote_cards = Some(Arc::new(move |range| cards(range).map(QuoteCardContent::Label)));
+        self
+    }
+
+    /// Decorate a root quote without replacing its first paragraph with a
+    /// UI label. The header remains part of the document's selection and copy.
+    pub fn source_quote_cards(
+        mut self, cards: impl Fn(Range<usize>) -> Option<SourceQuoteCard> + Send + Sync + 'static,
+    ) -> Self {
+        self.quote_cards = Some(Arc::new(move |range| cards(range).map(QuoteCardContent::Source)));
         self
     }
 
@@ -3086,6 +3107,54 @@ mod tests {
         assert!(!events[2].checked());
         assert_eq!(events[2].marker_range(), nested..nested + 3);
         assert_eq!(container_clicks.load(Ordering::Relaxed), 1);
+    }
+
+    #[gpui::test]
+    fn source_quote_card_header_is_selectable_document_text(cx: &mut TestAppContext) {
+        use super::SourceQuoteCard;
+
+        struct QuoteRoot(Entity<TextViewState>);
+        impl Render for QuoteRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).child(
+                    TextView::new(&self.0).selectable(true).source_quote_cards(|_| {
+                        Some(SourceQuoteCard {
+                            fill: gpui::transparent_black(),
+                            stroke: gpui::transparent_black(),
+                        })
+                    }),
+                )
+            }
+        }
+
+        cx.update(crate::init);
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            QuoteRoot(cx.new(|cx| TextViewState::markdown("> NOTE Fixture title\n>\n> Body", cx)))
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let position = root.read_with(cx, |root, cx| {
+            root.0.read(cx).selection_adapter.text_bounds()[0].center()
+        });
+        cx.simulate_event(MouseDownEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 3,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            root.read_with(cx, |root, cx| root.0.read(cx).selected_text()).trim(),
+            "NOTE Fixture title",
+        );
     }
 
     #[gpui::test]

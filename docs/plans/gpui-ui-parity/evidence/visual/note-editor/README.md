@@ -217,3 +217,15 @@ GPUI task controls still use closer horizontal spacing and a different checkbox 
 | Alias Find in Split | [Capture](egui/literal-task-egui-find.jpg) | [Capture](gpui/literal-task-gpui-find.jpg) |
 
 [Exact GPUI task destination](gpui/literal-task-gpui-todo.jpg)
+
+### Selectable callout titles and compact attached resize
+
+Both frontends ran the locked `40185676006FBBBB174E1B9D35E348E8594B3717B0741CFBDAE8A6910D03593D` Windows candidate with the same dark fixture and a 920 × 420 attached frame at (17, 47). Pointer drag selected the literal `**Café title**` in both. Ctrl+F found `Café title` at 1/1 and outlined the whole callout. GPUI resized to 920 × 320 and scrolled the lower card into view.
+
+The GPUI callout Web click opened the fixture in Chrome and the listener recorded the exact request. Two egui clicks across the reference and matched candidates yielded no request or browser window. The stock behavior remains open. GPUI still wraps Show Outline to a second toolbar row at 920 pixels, where egui keeps one row.
+
+| State | egui | GPUI |
+| --- | --- | --- |
+| Pointer selection of the literal title | [Capture](egui/callout-egui-title-selected.jpg) | [Capture](gpui/callout-gpui-title-selected.jpg) |
+| Find 1/1 and callout outline | [Capture](egui/callout-egui-find.jpg) | [Capture](gpui/callout-gpui-find.jpg) |
+| 920 × 320 frame after resize and scroll | | [Capture](gpui/callout-gpui-compact-resize.jpg) |
