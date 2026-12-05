@@ -231,7 +231,7 @@ impl MultiManagerDialog {
             id: id.into(),
             ..Default::default()
         });
-        let label = workspace_header_label(&workspace);
+        let label = workspace.display_label();
         let tone = workspace_header_tone(&workspace);
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
@@ -727,25 +727,6 @@ fn workspace_display_label(app: &LauncherApp, id: &str) -> String {
             }
         })
         .unwrap_or_else(|| id.into())
-}
-
-fn workspace_header_label(workspace: &MmWorkspace) -> String {
-    let mut label = if workspace.name.trim().is_empty() {
-        workspace.id.clone()
-    } else {
-        workspace.name.clone()
-    };
-
-    if let Some(sequence) = workspace
-        .hotkey
-        .as_ref()
-        .and_then(|hotkey| hotkey.sequence())
-    {
-        label.push_str(" - ");
-        label.push_str(&sequence);
-    }
-
-    label
 }
 
 fn workspace_header_tone(workspace: &MmWorkspace) -> StatusTone {
@@ -1456,7 +1437,7 @@ mod tests {
         };
 
         assert_eq!(
-            workspace_header_label(&workspace),
+            workspace.display_label(),
             "Workspace Name - Ctrl+Alt+F9"
         );
     }
@@ -1485,7 +1466,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(workspace_header_label(&workspace), "Workspace Name");
+        assert_eq!(workspace.display_label(), "Workspace Name");
     }
 
     #[test]
@@ -1496,7 +1477,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(workspace_header_label(&workspace), "workspace-id");
+        assert_eq!(workspace.display_label(), "workspace-id");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Retained, inactive MultiManager workspace authoring.
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 mod capture_queue;
 mod desktops;
 mod hotkey_edit;
@@ -2704,7 +2705,15 @@ impl MultiManagerView {
         let expected_row = draft.expected_row.clone(); let expected = draft.expected.clone();
         let mut fields = div().flex().flex_wrap().gap_2();
         for (i, label) in ["Alias", "Home X", "Home Y", "Home width", "Home height", "Target X", "Target Y", "Target width", "Target height"].into_iter().enumerate() {
-            fields = fields.child(div().flex().flex_col().w(px(if i == 0 { 200.0 } else { 100.0 })).child(Label::new(label)).child(Input::new(&draft.inputs[i]).aria_label(label)));
+            fields = fields.child(
+                div()
+                    .id(("mm-member-field", i))
+                    .flex()
+                    .flex_col()
+                    .w(px(if i == 0 { 200.0 } else { 100.0 }))
+                    .child(Label::new(label))
+                    .child(Input::new(&draft.inputs[i]).aria_label(label)),
+            );
         }
         panel = panel.child(Label::new(format!("Edit window {}", member + 1))).child(fields)
             .child(div().flex().gap_2()
@@ -2745,7 +2754,7 @@ impl MultiManagerView {
         panel = panel.child(
             toolbar
                 .child(self.render_expand_button(cx))
-                .children(self.workspace_save_status())
+                .children(self.workspace_save_status(cx))
                 .child(self.last_hotkey_status(cx)),
         );
         if self.capture_slot.is_some() {
@@ -2788,15 +2797,19 @@ impl MultiManagerView {
     fn last_hotkey_status(&self, cx: &App) -> Label {
         let name = self.root.upgrade()
             .and_then(|root| root.read(cx).multi_manager_hotkeys.last_workspace());
-        Label::new(format!("Last hotkey: {}", name.as_deref().unwrap_or("none")))
+        Label::new(format!("● last hotkey: {}", name.as_deref().unwrap_or("none")))
     }
 
-    fn workspace_save_status(&self) -> Option<Div> {
+    fn workspace_save_status(&self, cx: &App) -> Option<Div> {
         if self.pending || !self.workspace_ready || self.snapshot.is_none() {
             return None;
         }
-        let text = if self.dirty() { "Unsaved changes" } else { "Saved" };
-        Some(div().self_center().child(Label::new(text)))
+        let (text, color) = if self.dirty() {
+            ("● dirty", cx.theme().warning)
+        } else {
+            ("● saved", cx.theme().success)
+        };
+        Some(div().self_center().text_size(px(14.0)).text_color(color).child(text))
     }
 
     #[inline(never)]
@@ -3170,24 +3183,38 @@ impl MultiManagerView {
             let expanded = self.all_expanded != self.expansion_overrides.contains(&index);
             let expected = row.clone();
             let disclosure_mount = mount.clone();
-            let summary = format!(
-                "{}{} · {} windows",
-                row.name,
-                if row.disabled { " (disabled)" } else { "" },
-                row.windows.len()
-            );
+            let label = row.display_label();
+            let theme = cx.theme();
+            let color = if row.disabled {
+                theme.warning
+            } else if row.valid && row.hotkey.as_ref().is_some_and(|hotkey| hotkey.is_valid()) {
+                theme.success
+            } else {
+                theme.danger
+            };
+            let focus_ring = theme.ring;
             let mut card = div()
                 .id(SharedString::from(format!("mm-card-{index}")))
                 .flex()
                 .flex_col()
                 .gap_1()
-                .p_2()
                 .child(
-                    Button::new("workspace-disclosure")
-                        .label(format!("{} {summary}", if expanded { "▾" } else { "▸" }))
-                        .accessibility_label(format!("{} {summary}", if expanded { "Collapse" } else { "Expand" }))
-                        .small()
+                    gpui_kit::base::Button::new("workspace-disclosure")
+                        .flex()
+                        .self_start()
+                        .items_center()
+                        .gap_1()
+                        .px_1()
+                        .min_h(px(20.0))
+                        .text_size(px(14.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .focus_visible(move |style| style.border_color(focus_ring))
+                        .accessibility_label(format!("{} {label}", if expanded { "Collapse" } else { "Expand" }))
                         .disabled(self.pending)
+                        .child(if expanded { "▾" } else { "▸" })
+                        .child(div().size(px(7.0)).rounded_full().bg(color))
+                        .child(div().text_color(color).child(label))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if disclosure_mount.is_current() && disclosure_mount.matches(&view.mount) {
                                 view.row_action(RowAction::Expand, index, &expected, issued_revision, window, cx);
@@ -3209,6 +3236,7 @@ impl MultiManagerView {
                 )));
             }
             if expanded {
+                card = card.child(Label::new("Workspace").text_size(px(16.0)));
                 let authoring = [
                     ("Rename", RowAction::Rename),
                     (if row.disabled { "Enable" } else { "Disable" }, RowAction::Toggle),

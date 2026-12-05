@@ -325,6 +325,21 @@ impl Default for MmWorkspace {
     }
 }
 
+impl MmWorkspace {
+    pub fn display_label(&self) -> String {
+        let mut label = if self.name.trim().is_empty() {
+            self.id.clone()
+        } else {
+            self.name.clone()
+        };
+        if let Some(sequence) = self.hotkey.as_ref().and_then(MmHotkey::sequence) {
+            label.push_str(" - ");
+            label.push_str(&sequence);
+        }
+        label
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum PendingCaptureAction {
