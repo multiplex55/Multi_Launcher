@@ -1,5 +1,6 @@
 use super::*;
 use crate::gpui_restart::EffectPermit;
+use gpui_kit::component::notification::{Notification, NotificationDelivery};
 use multi_launcher::settings::{ScopedSetting, ScopedSettingChange, ScopedSettingValue};
 use std::collections::VecDeque;
 
@@ -7,6 +8,8 @@ pub(super) struct Details {
     visible: bool,
     more_limit: usize,
     expanded: bool,
+    links_expanded: bool,
+    links: Option<Vec<DetailLink>>,
     revision: u64,
     visibility_revision: u64,
     tags: Option<Vec<String>>,
@@ -18,14 +21,17 @@ impl Details {
             visible,
             more_limit,
             expanded: false,
+            links_expanded: false,
+            links: None,
             revision: 0,
             visibility_revision: 0,
             tags: None,
         }
     }
 
-    pub(super) fn invalidate_tags(&mut self) {
+    pub(super) fn invalidate_source(&mut self) {
         self.tags = None;
+        self.links = None;
     }
 
     fn load_tags(&mut self, source: &str) {
@@ -34,9 +40,13 @@ impl Details {
     }
 
     fn tag_visibility(&self, count: usize) -> (usize, Option<&'static str>) {
+        self.item_visibility(count, self.expanded)
+    }
+
+    fn item_visibility(&self, count: usize, expanded: bool) -> (usize, Option<&'static str>) {
         if count <= self.more_limit {
             (count, None)
-        } else if self.expanded {
+        } else if expanded {
             (count, Some("collapse"))
         } else {
             (self.more_limit, Some("... (more)"))
@@ -44,8 +54,50 @@ impl Details {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DetailLink {
+    Wiki(String),
+    Web { label: String, url: String },
+}
+
+fn extract_detail_links(source: &str) -> Vec<DetailLink> {
+    note::extract_editor_wiki_links(source)
+        .into_iter()
+        .map(DetailLink::Wiki)
+        .chain(
+            note::extract_editor_web_links(source)
+                .into_iter()
+                .map(|(label, url)| DetailLink::Web { label, url }),
+        )
+        .collect()
+}
+
+impl DetailLink {
+    fn is_visible(&self, slug: &str) -> bool {
+        match self {
+            Self::Wiki(raw) => multi_launcher::common::slug::slugify(raw) != slug,
+            Self::Web { .. } => true,
+        }
+    }
+}
+
+fn wiki_query(raw: &str) -> &str {
+    raw.split('|').next().unwrap_or(raw).trim()
+}
+
+fn dispatch_detail_https(
+    target: &str,
+    launch: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        url::Url::parse(target).is_ok_and(|url| url.scheme() == "https"),
+        "Invalid HTTPS note link"
+    );
+    launch(target)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct DetailsReceipt {
+pub(super) struct DetailsReceipt {
     revision: u64,
     source: u64,
     presentation: u64,
@@ -173,6 +225,9 @@ impl NoteEditor {
                     return;
                 };
                 view.details.visible = !view.details.visible;
+                if !view.details.visible {
+                    view.link_revision.fetch_add(1, Ordering::AcqRel);
+                }
                 view.details.revision = view.details.revision.wrapping_add(1);
                 view.details.visibility_revision = view.details.visibility_revision.wrapping_add(1);
                 let visible = view.details.visible;
@@ -268,6 +323,221 @@ impl NoteEditor {
         Some(strip.into_any_element())
     }
 
+    #[inline(never)]
+    pub(super) fn render_details_links(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.details.visible {
+            return None;
+        }
+        self.details
+            .links
+            .get_or_insert_with(|| extract_detail_links(&self.preview_source));
+        let links = self
+            .details
+            .links
+            .as_ref()?
+            .iter()
+            .filter(|link| link.is_visible(&self.note.slug));
+        let count = links.clone().count();
+        if count == 0 {
+            return None;
+        }
+
+        let receipt = self.details_receipt();
+        let disabled = self.pending || self.transition_pending || self.decision.is_some();
+        let (limit, more_label) = self
+            .details
+            .item_visibility(count, self.details.links_expanded);
+        let mut strip = div()
+            .id("note-details-links")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(Label::new("Links:"));
+        for (index, link) in links.take(limit).enumerate() {
+            let palette = appearance::current(cx).palette;
+            let (label, foreground) = match link {
+                DetailLink::Wiki(raw) => {
+                    let (suffix, foreground) = match note::resolve_note_query(wiki_query(raw)) {
+                        note::NoteTarget::Resolved(_) => ("", None),
+                        note::NoteTarget::Broken => (" (missing)", Some(palette.error)),
+                        note::NoteTarget::Ambiguous(_) => (" (ambiguous)", Some(palette.warning)),
+                    };
+                    (format!("[[{raw}]]{suffix}"), foreground)
+                }
+                DetailLink::Web { label, .. } => (label.clone(), None),
+            };
+            let link = link.clone();
+            let mount = self.mount.clone();
+            let button = Button::new(SharedString::from(format!("note-details-link-{index}")));
+            let button = match foreground {
+                Some(color) => button
+                    .accessibility_label(label.clone())
+                    .child(div().text_color(appearance::to_hsla(color)).child(label)),
+                None => button.label(label),
+            };
+            strip = strip.child(
+                button
+                    .small()
+                    .link()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.details_link_source_current(receipt, &mount, window, cx)
+                            && link.is_visible(&view.note.slug)
+                            && !view
+                                .body
+                                .update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
+                        {
+                            view.open_details_link(&link, receipt, &mount, window, cx);
+                        }
+                    })),
+            );
+        }
+        if let Some(label) = more_label {
+            let mount = self.mount.clone();
+            strip = strip.child(
+                Button::new("note-details-links-more")
+                    .label(label)
+                    .small()
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if view.details_link_source_current(receipt, &mount, window, cx) {
+                            view.details.links_expanded = !view.details.links_expanded;
+                            view.details.revision = view.details.revision.wrapping_add(1);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        Some(strip.into_any_element())
+    }
+
+    pub(super) fn details_link_source_current(
+        &self,
+        receipt: DetailsReceipt,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.details.visible
+            && !self.transition_pending
+            && self.details_action_current(receipt, mount, window, cx)
+            && self.body.read(cx).value() == self.preview_source
+    }
+
+    fn open_details_link(
+        &mut self,
+        link: &DetailLink,
+        receipt: DetailsReceipt,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match link {
+            DetailLink::Wiki(raw) => {
+                let slug = self.note.slug.clone();
+                let path = self.note.path.clone();
+                self.open_checked_note_link(
+                    NoteLinkTarget::DetailsQuery(wiki_query(raw).to_owned()),
+                    Some(receipt),
+                    self.presentation_epoch,
+                    &slug,
+                    &path,
+                    mount,
+                    window,
+                    cx,
+                );
+            }
+            DetailLink::Web { url, .. } => {
+                let Some(native) = self.native else {
+                    return;
+                };
+                let Some(focus) = window.focused(cx) else {
+                    return;
+                };
+                let Some(permit) = self.admission.admit() else {
+                    return;
+                };
+                let lease = Arc::new(AtomicBool::new(true));
+                let revoked = lease.clone();
+                let guard = cx.on_blur(&focus, window, move |_, _, _| {
+                    revoked.store(false, Ordering::Release);
+                });
+                let revision = self
+                    .link_revision
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                cx.notify();
+                let epoch = self.link_revision.clone();
+                let visibility = self.visibility.clone();
+                let admission = self.admission.clone();
+                let host_revision = visibility.request_revision.load(Ordering::Acquire);
+                let floating = self.presentation == note_editor_host::Presentation::Popout;
+                let worker_mount = mount.clone();
+                let url = url.clone();
+                let task = cx.background_executor().spawn(async move {
+                    dispatch_detail_https(&url, |target| {
+                        multi_launcher::actions::exec::launch_association_if_current(target, || {
+                            lease.load(Ordering::Acquire)
+                                && epoch.load(Ordering::Acquire) == revision
+                                && !admission.is_fenced()
+                                && worker_mount.is_current()
+                                && current_foreground_identity() == Some(native.identity)
+                                && json_utility::native_host_current(
+                                    &visibility,
+                                    host_revision,
+                                    Some(native),
+                                    floating,
+                                )
+                        })
+                    })
+                });
+                let host = self.host;
+                let mount = mount.clone();
+                cx.spawn(async move |editor, cx| {
+                    let result = task.await;
+                    let _permit = permit;
+                    let _guard = guard;
+                    if let Err(error) = result {
+                        let _ = host.update(cx, |_, window, cx| {
+                            let _ = editor.update(cx, |view, cx| {
+                                if view.details_link_source_current(receipt, &mount, window, cx)
+                                    && focus.is_focused(window)
+                                    && view.link_revision.load(Ordering::Acquire) == revision
+                                {
+                                    view.message =
+                                        Some(format!("Failed to open note link: {error}"));
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(super) fn report_broken_details_link(
+        &mut self,
+        notice: String,
+        inline: bool,
+        toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if toast {
+            window.push_notification(
+                Notification::error(notice.clone()).delivery(NotificationDelivery::InApp),
+                cx,
+            );
+        }
+        if inline {
+            self.message = Some(notice);
+            cx.notify();
+        }
+    }
+
     fn tag_lookup_current(
         &self,
         receipt: DetailsReceipt,
@@ -288,7 +558,10 @@ impl NoteEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Details, WriteQueue, note_tag_query, tag_search_destination_current};
+    use super::{
+        DetailLink, Details, WriteQueue, dispatch_detail_https, extract_detail_links,
+        note_tag_query, tag_search_destination_current, wiki_query,
+    };
     use crate::gpui_restart::{HashWork, RestartAdmission, RestartBlocker};
     use gpui_kit::WindowId;
     use multi_launcher::settings::{
@@ -309,7 +582,7 @@ mod tests {
         assert_eq!(details.tag_visibility(3), (2, Some("... (more)")));
         details.expanded = true;
         assert_eq!(details.tag_visibility(3), (3, Some("collapse")));
-        details.invalidate_tags();
+        details.invalidate_source();
         details.load_tags("#New");
         assert_eq!(details.tags.as_deref().unwrap(), ["new"]);
         assert_eq!(details.tag_visibility(1), (1, None));
@@ -317,6 +590,71 @@ mod tests {
             Details::new(false, 0).tag_visibility(1),
             (0, Some("... (more)"))
         );
+    }
+
+    #[test]
+    fn note_details_links_keep_stock_order_raw_labels_and_independent_threshold() {
+        let links = extract_detail_links(
+            "[[beta|suffix]] [[alpha]] [[alpha]] [[alpha|label]] [[beta|suffix]] \
+             [a](https://example.com/one) [a](https://example.com/one) \
+             [b](http://example.com/ignored) www.example.net [x](javascript:unsafe)",
+        );
+        let visible = links
+            .iter()
+            .filter(|link| link.is_visible("alpha"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                &DetailLink::Wiki("alpha|label".into()),
+                &DetailLink::Wiki("beta|suffix".into()),
+                &DetailLink::Web {
+                    label: "a".into(),
+                    url: "https://example.com/one".into()
+                },
+                &DetailLink::Web {
+                    label: "www.example.net".into(),
+                    url: "https://www.example.net".into()
+                },
+            ]
+        );
+        assert_eq!(wiki_query(" beta | suffix | other"), "beta");
+        let mut details = Details::new(true, 1);
+        details.expanded = true;
+        assert_eq!(details.tag_visibility(2), (2, Some("collapse")));
+        assert_eq!(
+            details.item_visibility(visible.len(), details.links_expanded),
+            (1, Some("... (more)"))
+        );
+        details.links_expanded = true;
+        details.invalidate_source();
+        assert_eq!(
+            details.item_visibility(visible.len(), details.links_expanded),
+            (4, Some("collapse"))
+        );
+    }
+
+    #[test]
+    fn note_details_https_dispatch_rejects_non_https_before_shell() {
+        let mut launched = Vec::new();
+        let valid = "https://example.net/a?tag=na%C3%AFve&mode=read";
+        dispatch_detail_https(valid, |target| {
+            launched.push(target.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        for target in [
+            "https://",
+            "http://example.net",
+            "file:///document.md",
+            "javascript:alert(1)",
+            "www.example.net",
+        ] {
+            assert!(
+                dispatch_detail_https(target, |_| panic!("rejected target reached shell")).is_err()
+            );
+        }
+        assert_eq!(launched, [valid]);
     }
 
     #[test]

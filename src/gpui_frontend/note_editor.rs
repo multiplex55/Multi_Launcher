@@ -92,6 +92,50 @@ enum Identity {
     NewDraft(String),
 }
 
+enum NoteLinkTarget {
+    ExactSlug(String),
+    DetailsQuery(String),
+}
+
+enum NoteLinkDestination {
+    ExactSlug(String),
+    OpenOrPrepare { slug: String, notice: String },
+}
+
+fn resolve_details_note_link(query: &str, resolved: note::NoteTarget) -> anyhow::Result<NoteLinkDestination> {
+    match resolved {
+        note::NoteTarget::Resolved(slug) => Ok(NoteLinkDestination::ExactSlug(slug)),
+        note::NoteTarget::Ambiguous(slugs) => anyhow::bail!(
+            "Ambiguous link [[{query}]]; use [[slug:<slug>]] or [[path:<file.md>]]. Candidates: {}",
+            slugs.join(", ")
+        ),
+        note::NoteTarget::Broken => Ok(NoteLinkDestination::OpenOrPrepare {
+            slug: multi_launcher::common::slug::slugify(query),
+            notice: format!("Broken note link: [[{query}]]"),
+        }),
+    }
+}
+
+impl NoteLinkTarget {
+    fn resolve(self, current: impl Fn() -> bool) -> anyhow::Result<(Destination, Option<String>)> {
+        anyhow::ensure!(current(), "Note link is no longer current.");
+        let target = match self {
+            Self::ExactSlug(slug) => NoteLinkDestination::ExactSlug(slug),
+            Self::DetailsQuery(query) => resolve_details_note_link(&query, note::resolve_note_query(&query))?,
+        };
+        match target {
+            NoteLinkDestination::ExactSlug(slug) => note::read_note_exact_if(&slug, None, current)?
+                .map(|note| (Destination::existing(note), None))
+                .ok_or_else(|| anyhow::anyhow!("That note link is missing or changed. Refresh and try again.")),
+            NoteLinkDestination::OpenOrPrepare { slug, notice } => {
+                let prepared = note::prepare_new_note(&slug, None, chrono::Local::now());
+                let result = note::resolve_prepared_new_note_if(&prepared, current)?;
+                Ok((Destination::resolved(&prepared, result), Some(notice)))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Destination {
     note: Note,
@@ -2141,7 +2185,7 @@ impl NoteEditor {
     fn update_projected_preview(&mut self, cx: &mut Context<Self>) {
         self.clear_find_preview(cx);
         let source = self.body.read(cx).value();
-        if source != self.preview_source { self.details.invalidate_tags(); }
+        if source != self.preview_source { self.details.invalidate_source(); }
         self.sections.update_projection((source != self.preview_source).then_some(source.as_str()));
         self.preview_source = source;
         let (projected, map) = image_upload::project_rich_note_preview(
@@ -2694,6 +2738,12 @@ impl NoteEditor {
         let Ok(url) = url::Url::parse(href) else { return; };
         let Some(slug) = multi_launcher::notes_markdown::links::note_url_slug(&url).filter(|slug| !slug.is_empty()).map(str::to_owned) else { return; };
         if slug == self.note.slug { return; }
+        self.open_checked_note_link(NoteLinkTarget::ExactSlug(slug), None, presentation, source_slug, source_path, mount, window, cx);
+    }
+
+    #[inline(never)]
+    fn open_checked_note_link(&mut self, target: NoteLinkTarget, details_receipt: Option<details::DetailsReceipt>, presentation: u64, source_slug: &str, source_path: &std::path::Path, mount: &utility_mount::MountReceipt, window: &mut Window, cx: &mut Context<Self>) {
+        let details_origin = details_receipt.is_some();
         let Some(native) = self.native else { return; };
         let source_presentation = self.presentation;
         let inherited_source = if source_presentation == note_editor_host::Presentation::Popout {
@@ -2740,8 +2790,8 @@ impl NoteEditor {
                 );
             if !current() { return None; }
             let version = note::note_version();
-            let loaded = note::read_note_exact_if(&slug, None, || current() && note::note_version() == version).ok()??;
-            (current() && note::note_version() == version).then_some((version, loaded))
+            let destination = target.resolve(|| current() && note::note_version() == version);
+            (current() && note::note_version() == version).then_some((version, destination))
         });
         let host = self.host;
         let source_window = host.window_id();
@@ -2763,18 +2813,44 @@ impl NoteEditor {
                         || view.pending || view.decision.is_some()
                         || (source_presentation == note_editor_host::Presentation::Docked
                             && view.visibility.request_revision.load(Ordering::Acquire) != host_revision) { return false; }
-                    preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection)
+                    let source_current = match details_receipt {
+                        Some(details) => view.details_link_source_current(details, &receipt, window, cx),
+                        None => preview_projection_current(view.preview.read(cx).rendered_text().source(), &view.preview_projection),
+                    };
+                    source_current
                         && !view.body.update(cx, |body, cx| body.marked_text_range(window, cx).is_some())
                 }).unwrap_or(false);
                 if !source_is_current { return; }
-                let Some((version, note)) = result.filter(|(version, _)| note::note_version() == *version) else {
+                let Some((version, destination)) = result.filter(|(version, _)| note::note_version() == *version) else {
                     let _ = weak.update(cx, |view, cx| {
                         view.message = Some("That note link is missing, ambiguous, or changed. Refresh and try again.".into());
                         cx.notify();
                     });
                     return;
                 };
+                let (destination, notice) = match destination {
+                    Ok(settled) => settled,
+                    Err(error) => {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.message = Some(if details_origin {
+                                error.to_string()
+                            } else {
+                                "That note link is missing, ambiguous, or changed. Refresh and try again.".into()
+                            });
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
                 let Some(root_entity) = root.upgrade() else { return; };
+                if let Some(notice) = notice {
+                    let preferences = &root_entity.read(cx).external_launch_preferences;
+                    let toast = preferences.enable_toasts && preferences.show_error_toasts;
+                    let inline = preferences.show_inline_errors;
+                    let _ = weak.update(cx, |view, cx| {
+                        view.report_broken_details_link(notice, inline, toast, window, cx);
+                    });
+                }
                 if source_presentation == note_editor_host::Presentation::Docked {
                     let _ = root_entity.update(cx, |root, cx| {
                         if note::note_version() == version
@@ -2783,7 +2859,7 @@ impl NoteEditor {
                             && json_utility::native_host_current(&root.root_visibility, host_revision, Some(native), false)
                             && root.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
                         {
-                            root.mount_note_destination(Destination::existing(note), native, window, cx, None, None, None);
+                            root.mount_note_destination(destination, native, window, cx, None, None, None);
                         }
                     });
                 } else if let Some(inherited_source) = inherited_source {
@@ -2807,7 +2883,7 @@ impl NoteEditor {
                             && !root.restart_admission.is_fenced()
                         {
                             root.mount_note_destination(
-                                Destination::existing(note),
+                                destination,
                                 root_native,
                                 root_window,
                                 cx,
@@ -3937,6 +4013,7 @@ impl Render for NoteEditor {
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
         panel = panel.children(self.render_details_tags(cx));
+        panel = panel.children(self.render_details_links(cx));
         let mut content = div()
             .flex()
             .flex_1()
@@ -6250,6 +6327,30 @@ mod tests {
         fresh_note_child_uses_popout,
         rekey_window_identity,
     };
+
+    #[test]
+    fn note_details_wiki_routes_exact_slugs_missing_drafts_and_ambiguity() {
+        use super::{NoteLinkDestination, note, resolve_details_note_link};
+        use note::NoteTarget;
+
+        let exact = resolve_details_note_link("An alias", NoteTarget::Resolved("exact-slug".into()));
+        assert!(matches!(exact, Ok(NoteLinkDestination::ExactSlug(slug)) if slug == "exact-slug"));
+
+        let missing = resolve_details_note_link("New Note", NoteTarget::Broken);
+        let Ok(NoteLinkDestination::OpenOrPrepare { slug, notice }) = missing else {
+            panic!("missing wiki link did not produce a draft intent");
+        };
+        assert_eq!(slug, "new-note");
+        assert_eq!(notice, "Broken note link: [[New Note]]");
+        let prepared = note::prepare_new_note(&slug, None, chrono::Local::now());
+        let draft = Destination::resolved(&prepared, note::CheckedNewNote::Draft(prepared.draft().clone()));
+        assert_eq!(draft.identity, Identity::NewDraft("new-note".into()));
+        assert!(draft.note.path.as_os_str().is_empty());
+        assert_eq!(draft.note.content, "# new note\n\n");
+
+        let ambiguous = resolve_details_note_link("Duplicate", NoteTarget::Ambiguous(vec!["one".into(), "two".into()]));
+        assert!(matches!(ambiguous, Err(error) if error.to_string().ends_with("Candidates: one, two")));
+    }
 
     #[test]
     fn note_view_settings_normalize_current_and_default_modes_without_restoring_a_mode() {

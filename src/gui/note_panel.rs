@@ -1,3 +1,5 @@
+pub use crate::plugins::note::extract_editor_web_links as extract_links;
+use crate::plugins::note::extract_editor_wiki_links as extract_wiki_links;
 use super::markdown_outline::{
     OutlineAction, OutlineMoves, OutlineStamp, move_buttons, outline_row, owns_outline_input, sibling_requests,
 };
@@ -11336,49 +11338,6 @@ fn insert_tag_menu(
     inserted
 }
 
-pub fn extract_links(content: &str) -> Vec<(String, String)> {
-    static MARKDOWN_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
-    static LINK_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://\S+|www\.\S+)").unwrap());
-
-    let mut links: Vec<(String, String)> = Vec::new();
-
-    for cap in MARKDOWN_RE.captures_iter(content) {
-        let label = cap[1].to_string();
-        let raw = cap[2].to_string();
-        let url = if raw.starts_with("www.") {
-            format!("https://{raw}")
-        } else {
-            raw.clone()
-        };
-        if Url::parse(&url)
-            .ok()
-            .filter(|u| u.scheme() == "https")
-            .is_some()
-        {
-            links.push((label, url));
-        }
-    }
-
-    let stripped = MARKDOWN_RE.replace_all(content, "");
-    links.extend(LINK_RE.find_iter(&stripped).filter_map(|m| {
-        let raw = m.as_str();
-        let url = if raw.starts_with("www.") {
-            format!("https://{raw}")
-        } else {
-            raw.to_string()
-        };
-        Url::parse(&url)
-            .ok()
-            .filter(|u| u.scheme() == "https")
-            .map(|_| (raw.to_string(), url))
-    }));
-
-    links.sort();
-    links.dedup();
-    links
-}
-
 fn extract_snippet_around(content: &str, needle: &str) -> String {
     const WINDOW: usize = 44;
     #[cfg(test)]
@@ -11675,17 +11634,6 @@ fn backlink_rows_for_note(
         }
     }
     prepared
-}
-
-fn extract_wiki_links(content: &str) -> Vec<String> {
-    static WIKI_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[\[([^\]]+)\]\]").unwrap());
-    let mut links: Vec<String> = WIKI_RE
-        .captures_iter(content)
-        .map(|c| c[1].to_string())
-        .collect();
-    links.sort();
-    links.dedup();
-    links
 }
 
 #[cfg(test)]

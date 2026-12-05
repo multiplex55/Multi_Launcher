@@ -3656,3 +3656,7 @@ Notes Settings exposes the stock Legacy note options combo. The checked typed wr
 ### P0.09 Note Details and live Tags
 
 The stock Details toggle retains local editor visibility and saves the default for future editors through an ordered checked write. Each accepted write holds restart admission through settlement. The Tags strip uses the shared stock editor parser against the current draft. It uses the saved expansion threshold and sends the stock tag query to Search without revealing a hidden launcher. Continue with the Links strip. Alias editing, Backlinks and paired Windows replay remain open. [Evidence](VALIDATION_LOG.md#p009-note-details-and-live-tags) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Note Details Links
+
+The Links strip uses the shared stock extraction, wiki-first order and independent expansion. Current checked wiki links open existing notes in the inherited host, report ambiguous candidates, or report the broken target and open a missing note as an unsaved draft. HTTPS uses the checked association path. Continue with checked alias editing and Backlinks, then consolidate paired Windows evidence before leaving Notes. [Evidence](VALIDATION_LOG.md#p009-note-details-links) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)

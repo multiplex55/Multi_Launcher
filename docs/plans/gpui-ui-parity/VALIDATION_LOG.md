@@ -2147,3 +2147,7 @@ Paired disposable Rust tests deliberately failed after checking the 4 MiB test-w
 ### P0.09 Note Details and live Tags
 
 Locked fast-dev launcher Nextest run `44cd76d0-8a49-46f7-a4d0-c377240720cc` passed all eight selected tests. The five Details cases cover canonical tag extraction from the current draft, expansion threshold, sparse checked saves, exact FIFO settlement, admitted queue drain and Search routing for the current root. Adjacent Outline, external launch and Notes Settings Search cases passed. Independent review identified a restart drain race that the final permit and queue test covers. Paired Windows rendering, host retention, and live tag focus without launcher reveal remain open. [Checkpoint](CHECKPOINTS.md#p009-note-details-and-live-tags)
+
+### P0.09 Note Details Links
+
+Locked fast-dev launcher Nextest run `9ecbe4f6-ff83-45af-aaaf-0256697c8e46` passed all nine selected tests. The Links cases cover stock extraction, label and ordering, independent threshold, exact and ambiguous wiki resolution, missing unsaved draft and notice, and checked HTTPS dispatch to a fake association. The current Preview link receipt and Details state cases passed. Independent review identified missing stock warning/error presentation and broken-link notice; the final snapshot includes both. Native Links interaction and the grouped Notes comparison remain open. [Checkpoint](CHECKPOINTS.md#p009-note-details-links)
