@@ -29,6 +29,10 @@ impl Details {
         }
     }
 
+    pub(super) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub(super) fn invalidate_source(&mut self) {
         self.tags = None;
         self.links = None;
@@ -181,7 +185,7 @@ fn tag_search_destination_current(
 }
 
 impl NoteEditor {
-    fn details_receipt(&self) -> DetailsReceipt {
+    pub(super) fn details_receipt(&self) -> DetailsReceipt {
         DetailsReceipt {
             revision: self.details.revision,
             source: self.find.model.content_revision(),
@@ -227,6 +231,9 @@ impl NoteEditor {
                 view.details.visible = !view.details.visible;
                 if !view.details.visible {
                     view.link_revision.fetch_add(1, Ordering::AcqRel);
+                    if view.aliases.focused_input(window, cx).is_some() {
+                        view.focus_content(window, cx);
+                    }
                 }
                 view.details.revision = view.details.revision.wrapping_add(1);
                 view.details.visibility_revision = view.details.visibility_revision.wrapping_add(1);

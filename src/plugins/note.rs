@@ -1245,7 +1245,7 @@ pub fn note_version() -> u64 {
 /// cache lock is held. `None` means there is no conflicting slug after
 /// excluding the current draft; `Some` preserves the cache's note order and
 /// duplicate source entries.
-pub(crate) fn note_alias_conflict_display_labels(
+pub fn note_alias_conflict_display_labels(
     alias: &str,
     excluded_slug: &str,
 ) -> anyhow::Result<(u64, Option<Vec<String>>)> {

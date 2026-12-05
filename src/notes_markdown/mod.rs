@@ -1,3 +1,4 @@
+pub mod alias_metadata;
 pub mod authoring;
 pub mod callouts;
 pub mod headings;

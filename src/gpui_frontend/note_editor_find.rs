@@ -384,6 +384,7 @@ impl NoteEditor {
             || self.find.query.focus_handle(cx).is_focused(window)
             || self.find.replacement.focus_handle(cx).is_focused(window)
             || self.outline.focused_input(window, cx).is_some()
+            || self.aliases.focused_input(window, cx).is_some()
         { return false; }
         let undo = match (event.keystroke.key.as_str(), modifiers.shift) {
             ("z", false) => true,

@@ -37,3 +37,14 @@ Search opened the exact synthetic note. Split widened the attached editor and ex
 - [Stock native Split with Outline](egui/outline-native-split.jpg)
 
 These captures establish the stock reference and restore a usable screenshot and pointer path. The consolidated current-candidate GPUI comparison remains open.
+
+## Stock Details with Aliases and Backlinks
+
+The December 4, 2026 egui candidate `6ACED752…` used a dark fixed-position launcher, an observed 1518 × 969 outer capture, and three synthetic notes. Parity Anchor began with two aliases, four hash tags, a missing wiki link, a resolved wiki link, two HTTPS labels, and the reference `@todo:parity-todo`. The profile set the More threshold to three and enabled Aliases and Backlinks. Both Paste Sequence shortcuts were disabled. The initial editor reached about 1427 × 559 within the launcher after stock Details expanded its content. DPI was not measured independently in this preflight.
+
+From the [Browse menu](../quick-notes/README.md#stock-browse-menu-with-details-fixture), Manage aliases opened the retained editor over the launcher. Stock displayed Tags, horizontal grouped alias controls, Add alias, Links, then Backlinks. Linked Todos showed the synthetic Todo. Related Notes showed Parity Peer with the wiki-link reason and snippet. Mentions showed the referenced Todo for this fixture. The two captured tabs precede fixture mutation.
+
+- [Stock Details and Linked Todos](egui/details-fixture-linked-todos.jpg)
+- [Stock Details and Related Notes](egui/details-fixture-related-notes.jpg)
+
+In Edit, typing a synthetic body marker and adding the Unicode alias Élan Added saved both to the exact Parity Anchor file. Quick Notes reflected the new alias. The other two note hashes matched seed bytes. The owned process retired and the untouched fixture seed is available for the grouped dual-frontend replay. This preflight is stock-only evidence.

@@ -7,6 +7,8 @@ mod sections;
 mod outline;
 #[path = "note_editor_details.rs"]
 mod details;
+#[path = "note_editor_aliases.rs"]
+mod aliases;
 #[path = "note_editor_tasks.rs"]
 mod tasks;
 #[path = "note_editor_insert_link.rs"]
@@ -708,6 +710,7 @@ pub(super) enum EditorFocus {
     FindControl(usize),
     OutlineInput(usize),
     OutlinePane,
+    AliasInput(usize),
     Preview,
     Resize,
     Pane,
@@ -733,6 +736,7 @@ struct PreparedPresentation {
     body_subscription: Subscription,
     find: find::PreparedInputs,
     outline: outline::PreparedInputs,
+    aliases: aliases::PreparedAliases,
     focus: FocusHandle,
     resize_focus: FocusHandle,
     recovery_warning: Option<String>,
@@ -815,6 +819,7 @@ pub(super) struct NoteEditor {
     find: find::FindOwner,
     sections: sections::Sections,
     details: details::Details,
+    aliases: aliases::Aliases,
     outline: outline::Outline,
     preview: Entity<TextViewState>,
     preview_scroll: ScrollHandle,
@@ -1457,6 +1462,7 @@ impl NoteEditor {
         else if let Some(index) = self.find.controls.iter().position(|focus| focus.is_focused(window)) { Some(EditorFocus::FindControl(index)) }
         else if let Some(index) = self.outline.focused_input(window, cx) { Some(EditorFocus::OutlineInput(index)) }
         else if self.outline.owns_focus(window, cx) { Some(EditorFocus::OutlinePane) }
+        else if let Some(index) = self.aliases.focused_input(window, cx) { Some(EditorFocus::AliasInput(index)) }
         else if self.preview.read(cx).focus_handle().is_focused(window) { Some(EditorFocus::Preview) }
         else if self.resize_focus.is_focused(window) { Some(EditorFocus::Resize) }
         else if self.focus.is_focused(window) { Some(EditorFocus::Pane) }
@@ -1471,6 +1477,7 @@ impl NoteEditor {
             EditorFocus::FindControl(index) => self.find.controls.get(index).cloned(),
             EditorFocus::OutlineInput(index) => self.outline.input_focus(index, cx),
             EditorFocus::OutlinePane => Some(self.outline.pane_focus()),
+            EditorFocus::AliasInput(index) => self.aliases.input_focus(index, cx),
             EditorFocus::Preview => Some(self.preview.read(cx).focus_handle().clone()),
             EditorFocus::Resize => Some(self.resize_focus.clone()),
             EditorFocus::Pane => Some(self.focus.clone()),
@@ -1503,6 +1510,7 @@ impl NoteEditor {
             EditorFocus::FindControl(index) => prepared.find.controls.get(index)?.clone(),
             EditorFocus::OutlineInput(index) => prepared.outline.input_focus(index, cx)?,
             EditorFocus::OutlinePane => self.outline.pane_focus(),
+            EditorFocus::AliasInput(index) => prepared.aliases.input_focus(index, cx)?,
             EditorFocus::Preview => self.preview.read(cx).focus_handle().clone(),
             EditorFocus::Resize => prepared.resize_focus.clone(),
             EditorFocus::Pane => prepared.focus.clone(),
@@ -1595,7 +1603,7 @@ impl NoteEditor {
             return Err("This Note Editor cannot change hosts while it is busy.".to_owned());
         }
         if self.presentation == target { return Err("This Note Editor already uses that presentation.".to_owned()); }
-        if self.find_composing(window, cx) {
+        if self.find_composing(window, cx) || self.aliases.composing(window, cx) {
             return Err("Finish the active text composition before changing the Note Editor window.".to_owned());
         }
         let receipt = self.issue_transition(target, window)?;
@@ -1613,7 +1621,7 @@ impl NoteEditor {
         {
             return Err("The linked Note Editor is not ready for a separate native window.".to_owned());
         }
-        if self.host.window_id() != window.window_handle().window_id() || self.find_composing(window, cx) {
+        if self.host.window_id() != window.window_handle().window_id() || self.find_composing(window, cx) || self.aliases.composing(window, cx) {
             return Err("Finish the active text composition before opening this linked note.".to_owned());
         }
         let receipt = self.issue_transition(note_editor_host::Presentation::Popout, window)?;
@@ -1780,6 +1788,7 @@ impl NoteEditor {
         let body_subscription = Self::subscribe_body_changes(&body, target_window, cx);
         let find = self.find.prepare_inputs(target_window, cx, transfer_state)?;
         let outline = self.outline.prepare_inputs(target_window, cx, transfer_state)?;
+        let aliases = self.aliases.prepare(target_window, cx, transfer_state)?;
         self.pending_presentation = Some(PreparedPresentation {
             target_window: receipt.destination_window,
             target_host: target_window.window_handle(),
@@ -1788,6 +1797,7 @@ impl NoteEditor {
             body_subscription,
             find,
             outline,
+            aliases,
             focus: cx.focus_handle(),
             resize_focus: cx.focus_handle(),
             recovery_warning,
@@ -1866,11 +1876,13 @@ impl NoteEditor {
             body_subscription,
             mut find,
             mut outline,
+            mut aliases,
             focus,
             resize_focus,
             recovery_warning,
         } = prepared;
         let outline_transfers = self.outline.validate_inputs(&mut outline, cx)?;
+        let alias_transfers = self.aliases.validate(&mut aliases, cx)?;
         match (body_receipt, find.transfer_receipts.take()) {
             (Some(body_receipt), Some((query_receipt, replacement_receipt))) => {
                 let body_transfer = self.body.read(cx).validate_transfer_to(&body.read(cx), body_receipt).map_err(transfer_error_feedback)?;
@@ -1897,6 +1909,7 @@ impl NoteEditor {
             _ => return Err("The prepared Note Editor contains incomplete native editor transfer receipts.".to_owned()),
         }
         self.outline.install_inputs(outline, outline_transfers, cx)?;
+        self.aliases.install(aliases, alias_transfers, cx)?;
 
         self.body = body;
         self._subscription = body_subscription;
@@ -2105,6 +2118,7 @@ impl NoteEditor {
             find,
             sections,
             details: details::Details::new(show_details, more_limit),
+            aliases: aliases::Aliases::new(&note.aliases, window, cx),
             outline,
             preview,
             preview_scroll: ScrollHandle::new(),
@@ -3027,7 +3041,7 @@ impl NoteEditor {
     }
 
     fn save(&mut self, after: AfterSave, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_with_origin(after, None, window, cx);
+        self.save_with_origin(after, None, None, window, cx);
     }
 
     fn save_from_quick_notes(
@@ -3038,7 +3052,7 @@ impl NoteEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.save_with_origin(AfterSave::Stay, Some((source, destination, content)), window, cx);
+        self.save_with_origin(AfterSave::Stay, Some((source, destination, content)), None, window, cx);
     }
 
     fn save_with_origin(
@@ -3049,9 +3063,16 @@ impl NoteEditor {
             QuickNotesWrapDestination,
             String,
         )>,
+        alias_edit: Option<aliases::AliasEdit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if alias_edit.as_ref().is_some_and(|edit| {
+            !self.aliases_visible() || !edit.matches_source(&self.body.read(cx).value())
+                || self.committed_quick_notes_wrap.is_some()
+        }) {
+            return;
+        }
         if quick_notes_origin.is_none() && self.committed_quick_notes_wrap.is_some() {
             if !self.current(window, cx) || !self.apply_pending_quick_notes_wrap(window, cx) {
                 return;
@@ -3105,6 +3126,9 @@ impl NoteEditor {
         let Some(permit) = self.admission.admit() else {
             return;
         };
+        if let Some(edit) = &alias_edit {
+            self.apply_admitted_alias_edit(edit, window, cx);
+        }
         if quick_notes_origin.is_none() {
             self.focus_content(window, cx);
         }
@@ -3152,6 +3176,7 @@ impl NoteEditor {
             |(_, _, content)| content.clone(),
         );
         let saved_input = content.clone();
+        let alias_input_reset = alias_edit.and_then(|edit| edit.input_reset);
         let quick_notes_source = quick_notes_origin
             .as_ref()
             .map(|(source, _, _)| source.clone());
@@ -3369,6 +3394,14 @@ impl NoteEditor {
             if let SaveCommitAck::Promoted(external) = acknowledgement {
                 let _ = host.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |view, cx| {
+                        if let Some(reset) = alias_input_reset
+                            && receipt.is_current() && receipt.matches(&view.mount)
+                            && view.save_attempt == save_attempt
+                            && view.host.window_id() == window.window_handle().window_id()
+                            && reset.input.read(cx).value() == reset.original
+                        {
+                            reset.input.update(cx, |input, cx| input.set_value(reset.replacement, window, cx));
+                        }
                         if let Some(external) = external {
                             if receipt.is_current() && receipt.matches(&view.mount) {
                                 view.launch_saved_external(external, window, cx);
@@ -4013,6 +4046,7 @@ impl Render for NoteEditor {
             );
         panel = self.render_header(panel, floating_suffix, window, cx);
         panel = panel.children(self.render_details_tags(cx));
+        panel = panel.children(self.render_details_aliases(window, cx));
         panel = panel.children(self.render_details_links(cx));
         let mut content = div()
             .flex()

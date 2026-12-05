@@ -3660,3 +3660,7 @@ The stock Details toggle retains local editor visibility and saves the default f
 ### P0.09 Note Details Links
 
 The Links strip uses the shared stock extraction, wiki-first order and independent expansion. Current checked wiki links open existing notes in the inherited host, report ambiguous candidates, or report the broken target and open a missing note as an unsaved draft. HTTPS uses the checked association path. Continue with checked alias editing and Backlinks, then consolidate paired Windows evidence before leaving Notes. [Evidence](VALIDATION_LOG.md#p009-note-details-links) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+### P0.09 Checked Note Details Aliases
+
+The retained Alias fields appear between Tags and Links. The stock Alias metadata transformations are shared. Add, Rename and Remove use checked full-draft Save and retain the draft and field input on conflict or failure. Alias inputs participate in checked rehosting and keep their own keyboard history. The stock Manage aliases route, Unicode Add and full dirty draft save have Windows reference. Current GPUI paired interaction remains open. Continue with Backlinks and its Note and Todo opens. [Evidence](VALIDATION_LOG.md#p009-checked-note-details-aliases) · [Continuation](PROGRESS.md#current-resume-point) · [Windowing](DAILY_DRIVER_WINDOWING.md)

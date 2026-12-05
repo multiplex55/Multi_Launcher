@@ -2155,3 +2155,7 @@ Locked fast-dev launcher Nextest run `9ecbe4f6-ff83-45af-aaaf-0256697c8e46` pass
 ### Notes Windows controller recovery
 
 The bounded recovery separated returned-window lookup from capture and requested screenshots alone. With the visible disposable egui candidate and fixed in-bounds location, screenshot capture and screenshot-relative pointer input both worked. The observed Split, source right-click menu, Escape, Pop Out and Dock are recorded in the [stock Note Editor evidence](evidence/visual/note-editor/README.md#stock-outline-capture-with-working-windows-input). Current paired Notes reconciliation remains required before advancing from G12 Notes.
+
+### P0.09 Checked Note Details Aliases
+
+Locked fast-dev launcher Nextest run `c9513f46-5e2c-438b-8fef-72643202b620` passed all 12 selected cases under the corrected Windows runner. The Alias cases cover the full live draft, Unicode, duplicate aliases, empty Rename and stale admission. Adjacent exact Save, Quick Notes conditional menu and Details cases passed. Independent review found an input history focus gap; the final snapshot excludes Alias field focus from Preview body Undo and Redo. Actual egui verified Manage aliases and wrote both a Unicode alias and the unsaved body marker to the expected disposable file. Current GPUI native replay remains open. [Stock capture and mutation](evidence/visual/note-editor/README.md#stock-details-with-aliases-and-backlinks)

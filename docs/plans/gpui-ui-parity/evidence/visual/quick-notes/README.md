@@ -16,3 +16,7 @@ The grouped browse candidate built over `1eaedb3b2` used SHA-256 `2F86ED522A409E
 Windows GPUI executable SHA-256 `38C09DB23A042CB35CF72B156FF4FDB82422162A05019C9905400ABF526E11A8` opened a two-line unsaved Quick Notes draft. Pop Out moved it to a native Quick Notes window. Dock returned both lines to the attached frame and retired the native window. A subsequent keystroke reached the docked draft without clicking its text area. Cancel returned to Browse and the synthetic note directory still contained only the original fixture. Exact caret and edit history were outside this replay.
 
 - [Dirty Quick Notes draft in the native window](gpui/dirty-draft-popout.jpg)
+
+## Stock Browse menu with Details fixture
+
+The December 4, 2026 stock candidate `6ACED752…` used the dark, fixed-position Details comparison profile and the synthetic Cedar Alias row for `parity-anchor`. The launcher capture measured 1518 × 969 including its outer frame. Both Paste Sequence shortcuts were disabled. From Search `note` → **edit notes**, right-click on the Cedar Alias heading exposed the complete row menu, including Manage aliases, Create note from template, Meta, and the synthetic Todo row. Manage aliases opened the exact Parity Anchor editor while Quick Notes remained visible. [Stock row menu](egui/details-fixture-row-menu.jpg) · [Stock editor Details](../note-editor/README.md#stock-details-with-aliases-and-backlinks)
