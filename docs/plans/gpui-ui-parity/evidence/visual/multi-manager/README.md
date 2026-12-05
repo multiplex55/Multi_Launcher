@@ -241,3 +241,9 @@ Paired 1516 × 937 Windows captures used matching dark settings and synthetic wo
 
 Egui indents the path and wraps it into two lines. The GPUI candidate wraps it into three lines and displays Home and Target geometry in taller rows. The duplicate HWND warning, metadata spacing, geometry density and remaining member actions stay open under G24.
 The corrected Windows Nextest runner passed all 15 selected MultiManager cases in run 2e3a91ae-e07b-4aa0-947c-004b2bbfba2f.
+
+## Compact member geometry
+
+The [GPUI compact card](gpui/dec05-member-density.jpg) reuses the [stock comparison capture](egui/dec05-member-diagnostics.jpg). Alias, Home and Target each fit on one line at the default expanded width. The geometry controls show the stock coordinate prefixes when inactive. Expanded Process now has an indented label and path. The path still wraps onto three lines, and card inset and action grouping still differ.
+
+The locked Windows candidate SHA-256 was `7D89C114353897152875C393CDD8A17E28EE1371955485FC9FA6F3974C460A9B`. Native replay caught a duplicate accessibility ID in the first candidate. The corrected candidate expanded the workspace, opened Process, dragged Home width from 420 to 440, and saved only that value. Binding bytes matched the fixture seed after exit. The corrected Nextest run passed all 18 selected MultiManager cases. The duplicate HWND warning uses effective member handles across workspaces; the unbound synthetic fixture exercised its absent state. Verification with two rows sharing a live HWND remains open.

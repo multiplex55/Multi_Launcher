@@ -2913,11 +2913,12 @@ impl MultiManagerView {
         member: usize,
         fields: std::ops::Range<usize>,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         const LABELS: [&str; 9] = [
             "Alias", "Home X", "Home Y", "Home width", "Home height",
             "Target X", "Target Y", "Target width", "Target height",
         ];
+        const PREFIXES: [&str; 9] = ["", "x ", "y ", "w ", "h ", "x ", "y ", "w ", "h "];
         let entry = &row.windows[member];
         let values = [entry.alias.clone()].into_iter()
             .chain(member_edit::displayed(entry.home_rect))
@@ -2925,7 +2926,14 @@ impl MultiManagerView {
         let draft = self.member_edit.as_ref().filter(|draft| draft.row == index && draft.member == member);
         let receipt = self.mount.clone();
         let revision = self.revision;
-        let mut area = div().flex().flex_wrap().gap_1();
+        let caption = match fields.start {
+            0 => "Alias",
+            1 => "Home",
+            _ => "Target",
+        };
+        let mut area = div().id(("mm-member-field-row", fields.start))
+            .flex().flex_wrap().items_center().gap_1()
+            .child(Label::new(caption).text_size(px(13.0)).w(px(42.0)));
         for (field, (label, value)) in LABELS.into_iter().zip(values).enumerate().skip(fields.start).take(fields.len()) {
             let control = if let Some(draft) = draft {
                 Input::new(&draft.inputs[field]).small().aria_label(label).into_any_element()
@@ -2933,7 +2941,7 @@ impl MultiManagerView {
                 let row = row.clone();
                 let receipt = receipt.clone();
                 Button::new(("mm-member-field-activate", field))
-                    .label(if value.is_empty() { " ".to_owned() } else { value })
+                    .label(if value.is_empty() { " ".to_owned() } else { format!("{}{value}", PREFIXES[field]) })
                     .accessibility_label(format!("Edit {label} for window {}", member + 1))
                     .small()
                     .w_full()
@@ -2948,10 +2956,13 @@ impl MultiManagerView {
             };
             let drag = (field != 0 && (draft.is_some() || !self.editing()))
                 .then(|| self.member_number_drag(index, row.clone(), member, field, cx));
-            area = area.child(div().id(("mm-member-field", field))
-                .flex().flex_col().w(px(if field == 0 { 280.0 } else { 76.0 }))
-                .child(Label::new(label))
-                .child(div().relative().child(control).children(drag)));
+            let control = div().id(("mm-member-field", field)).relative()
+                .child(control).children(drag);
+            area = area.child(if field == 0 {
+                control.flex_1().min_w(px(100.0))
+            } else {
+                control.w(px(60.0))
+            });
         }
         area
     }
@@ -3393,6 +3404,16 @@ impl MultiManagerView {
     fn render_cards(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let issued_revision = self.revision;
         let mount = self.mount.clone();
+        let mut hwnd_counts = std::collections::HashMap::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            for (member, entry) in row.windows.iter().enumerate() {
+                let hwnd = self.member_native(index, row, member)
+                    .map_or(entry.hwnd, |native| native.hwnd);
+                if hwnd != 0 {
+                    *hwnd_counts.entry(hwnd).or_insert(0usize) += 1;
+                }
+            }
+        }
         let mut cards = div()
             .id("mm-workspaces")
             .flex()
@@ -3513,6 +3534,8 @@ impl MultiManagerView {
                         .child(self.render_member_fields(index, &shared_row, window_index, 0..1, cx))
                         .child(Label::new(format!("HWND: {hwnd}")))
                         .child(member_binding_badge(status, cx))
+                        .children(hwnd_counts.get(&hwnd).is_some_and(|count| *count > 1)
+                            .then(|| Label::new("⚠ duplicate HWND").text_color(cx.theme().warning)))
                         .child(Label::new("Window metadata").text_size(px(16.0)))
                         .child(Label::new(format!("Title: {title}")))
                         .children(captured_title)
@@ -3966,7 +3989,12 @@ impl RenderOnce for MemberProcessDisclosure {
                     state.update(cx, |expanded, _| *expanded = !*expanded);
                     window.refresh();
                 }))
-            .children(expanded.then(|| Label::new(self.path)))
+            .children(expanded.then(|| {
+                div().ml_2().pl_2().border_l_1().border_color(cx.theme().border)
+                    .flex().flex_col().gap_1()
+                    .child(Label::new("Process").text_size(px(13.0)))
+                    .child(Label::new(self.path).text_size(px(13.0)))
+            }))
     }
 }
 
