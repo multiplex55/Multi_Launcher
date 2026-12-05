@@ -2261,3 +2261,7 @@ The corrected Windows runner passed 13/13 in run `e79ea7b9-ed74-4868-9cf3-f3d3b8
 ## P0.09 Attached Note width for literal headings
 
 The corrected Windows runner passed 5/5 in run `1601b16d-ca7d-4773-9e35-dc071f430548`, covering workspace size and placement, literal heading mapping and fold behavior. The locked first and corrected fit candidates built. The [native replay](evidence/visual/note-editor/README.md#attached-width-from-literal-fold-headings) verified automatic Render and Split widths, single-line headings, and fold and expand. The corrected process exited 0 and the four Markdown fixtures and Todo JSON matched the stock copy.
+
+## P0.09 Note source uses the stock face
+
+The locked fast-dev application build passed. Native Windows Split and Unicode Find re-used the [literal heading reference](evidence/visual/note-editor/README.md#note-source-typeface). Find revealed the source and preview highlights. The launcher exited 0 and all Notes and Todo files matched the stock fixture.

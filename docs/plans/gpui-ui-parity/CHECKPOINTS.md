@@ -3724,3 +3724,7 @@ Automatic attached sizing now takes alias row width and measured Details layout 
 ## P0.09 Attached Note width for literal headings
 
 Visible foldable headings now contribute a measured content width for attached Render and Split. Explicit resize still takes precedence. Native replay verified closely matched frame widths without dragging and exact folding without frame shrink. [Paired heading evidence](evidence/visual/note-editor/README.md#attached-width-from-literal-fold-headings) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Note source uses the stock face
+
+GPUI registers the existing bundled Hack face for Note source and retains the theme monospace fallback if registration fails. Paired captures verify the matching face and expose remaining punctuation wrapping and vertical placement differences. [Windows evidence](evidence/visual/note-editor/README.md#note-source-typeface) · [Windowing](DAILY_DRIVER_WINDOWING.md)

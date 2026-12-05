@@ -19319,6 +19319,7 @@ pub(crate) fn run_foundation_window(
     }
     application().with_assets(assets::Assets).run(move |cx| {
         init(cx);
+        note_editor::register_source_font(cx);
         let initial_appearance = appearance::system_appearance(cx.window_appearance());
         appearance::apply_saved_theme(
             &appearance_settings_for_run,

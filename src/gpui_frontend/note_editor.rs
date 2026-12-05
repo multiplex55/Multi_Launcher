@@ -55,6 +55,20 @@ pub(super) const FLOATING_MAX_SIZE: PreferredWindowSize = PreferredWindowSize {
     height: 8192.0,
 };
 
+const NOTE_SOURCE_FONT: &str = "Hack";
+
+struct NoteSourceFontRegistered;
+impl gpui::Global for NoteSourceFontRegistered {}
+
+pub(super) fn register_source_font(cx: &mut App) {
+    use std::borrow::Cow;
+
+    match cx.text_system().add_fonts(vec![Cow::Borrowed(epaint_default_fonts::HACK_REGULAR)]) {
+        Ok(()) => cx.set_global(NoteSourceFontRegistered),
+        Err(error) => tracing::warn!(%error, "could not register the Note source font"),
+    }
+}
+
 fn toolbar_button(id: impl Into<gpui_kit::ElementId>) -> Button {
     Button::new(id).h(px(28.0)).px(px(7.0)).flex_shrink_0()
 }
@@ -2844,10 +2858,15 @@ impl NoteEditor {
     #[inline(never)]
     fn markdown_source(&self, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.note_font_size(cx);
+        let family = if cx.has_global::<NoteSourceFontRegistered>() {
+            NOTE_SOURCE_FONT.into()
+        } else {
+            cx.theme().mono_font_family.clone()
+        };
         div().id("note-editor-markdown-source").flex_1().min_w(px(0.0)).min_h(px(0.0)).overflow_hidden()
             .child(Textarea::new(&self.body).xsmall().h(relative(1.0)).min_h(px(0.0))
                 .bg(cx.theme().background)
-                .font_family(cx.theme().mono_font_family.clone()).text_size(font_size)
+                .font_family(family).text_size(font_size)
                 .line_height(font_size * 1.45)
                 .readonly(self.pending || self.transition_pending).aria_label("Note Markdown"))
             .on_mouse_down(MouseButton::Right, cx.listener(|view, event: &MouseDownEvent, window, cx| {

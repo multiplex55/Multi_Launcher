@@ -267,3 +267,9 @@ Both aliased GPUI rows now fit once expanded. The live GPUI width fits the compl
 The locked GPUI candidate `012D4087A7345ABE968538CB035B25D1F5E183E16663E0BD549A129DBCEF71DA` reused the [stock literal heading fixture and reference](#literal-foldable-headings-and-find). With Details hidden, the Note opened at approximately 622 × 320 in Render and expanded to about 1246 × 320 after clicking Split. The corresponding stock widths were approximately 621 and 1243 pixels. Both literal headings fit on single lines. Clicking the first heading fold removed the matching body and kept the frame. Clicking again restored the fixture view. The actual Split source wraps the long source line differently from egui, and the preview still differs in font and block spacing.
 
 [GPUI Render](gpui/heading-fit-gpui-render.jpg) · [Stock Split](egui/literal-heading-egui-split.jpg) · [GPUI Split](gpui/heading-fit-gpui-split.jpg)
+
+### Note source typeface
+
+The locked GPUI candidate `36FC7F815E8B3152DF9AC036145D4FBAD81DE02687827DB9E87575180DA65070` uses the same bundled Hack font as the stock Note source. The same fixture and roughly 1246 × 320 GPUI Split frame reproduced the stock glyph shape and horizontal advance for the first source line. Wrapping still differs around punctuation. Stock moves the entire Todo token to the second line and GPUI breaks after its final hyphen. The GPUI source also starts lower. Native Ctrl+F found the exact Unicode `Café needle` at 1/1 with source and preview highlights.
+
+[Stock Split reference](egui/literal-heading-egui-split.jpg) · [GPUI Split](gpui/source-hack-gpui-split.jpg) · [GPUI Unicode Find](gpui/source-hack-gpui-find.jpg)
