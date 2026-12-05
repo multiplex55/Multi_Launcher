@@ -253,3 +253,9 @@ The locked Windows candidate SHA-256 was `7D89C114353897152875C393CDD8A17E28EE13
 The [egui reference](egui/dec05-member-actions.jpg) and [GPUI replay](gpui/dec05-member-actions.jpg) use the same 1516 × 937 dark Windows fixture. Both have two capture controls, a row with Move Home, Move Target and Recapture, and a row with Swap Home/Target, reorder arrows and Delete. GPUI retains a smaller button height, a different card inset and checked unavailable states for unbound members. Delete confirmation still replaces the GPUI card while egui displays it inline.
 
 The first candidate saved a direct Home and Target swap on member 1, and Escape dismissed Delete. Only the two rectangles exchanged values and binding bytes matched the seed after exit. The corrected runner passed all 18 focused cases in run d81b9f02-d7a0-4b55-9d8e-ebfc2165f035 on that behavior candidate. The final row grouping was built and replayed on Windows with candidate SHA-256 `F9ADC6C66FFBEBC0CB5E3BA7060062FB9F6D73964A518CCA3B5ECBB28DBC16BE`.
+
+## Inline member delete confirmation
+
+The [egui Windows reference](egui/dec05-inline-delete.jpg) shows the warning, Delete and Cancel immediately after the selected member's action rows, with neighboring cards still rendered. GPUI now places the same controls in the selected member and uses its existing review receipt and keyboard cancellation path.
+
+The locked Windows candidate SHA-256 was `BA51BA89FF08F459A46F193A85DCC0D74ABDCDE54F3DDE2DA0DCFF3B2E015C9A`. All 18 selected MultiManager Nextest cases passed. The controller repeatedly reported that the foreground window lacked a process ID, including after restarting the isolated candidate. Windows GPUI screenshots and replay of Cancel, Escape and confirmed deletion remain open. Both disposable GPUI files matched their seeds.

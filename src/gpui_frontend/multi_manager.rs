@@ -2554,8 +2554,10 @@ impl Render for MultiManagerView {
         if self.pending {
             panel = panel.child(Label::new("Working…"));
         }
-        if let Some(review) = self.review.clone() {
-            return self.render_review(panel, review, cx);
+        if let Some(review) = &self.review
+            && !matches!(review, Review::DeleteMember { .. })
+        {
+            return self.render_review(panel, review.clone(), cx);
         }
         if let Some(rename) = self.rename.clone() {
             return self.render_rename(panel, rename, cx);
@@ -2570,53 +2572,51 @@ impl Render for MultiManagerView {
 impl MultiManagerView {
     #[inline(never)]
     fn render_review(&self, mut panel: Stateful<Div>, review: Review, cx: &mut Context<Self>) -> Stateful<Div> {
-        let review_epoch = self.review_epoch;
-        let label = match &review {
-            Review::Delete { expected, .. } => format!("Delete workspace ‘{}’?", expected.name),
-            Review::DeleteMember { expected, member, .. } => {
-                format!("Delete window ‘{}’ from ‘{}’?", expected.windows[*member].display_label(), expected.name)
-            }
-            Review::Reload => "Discard the draft and reload?".into(),
-            Review::Close => "Discard the draft and close?".into(),
+        let (label, confirm_label) = match &review {
+            Review::Delete { expected, .. } => (format!("Delete workspace ‘{}’?", expected.name), "Delete"),
+            Review::Reload => ("Discard the draft and reload?".into(), "Discard"),
+            Review::Close => ("Discard the draft and close?".into(), "Discard"),
+            Review::DeleteMember { .. } => return panel,
         };
-        let confirm_label = if matches!(&review, Review::Delete { .. } | Review::DeleteMember { .. }) {
-            "Delete"
-        } else {
-            "Discard"
-        };
+        let (cancel, confirm) = self.review_buttons(review, confirm_label, cx);
         panel = panel.child(Label::new(label)).child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("mm-review-cancel")
-                        .label("Cancel")
-                        .track_focus(&self.review_cancel)
-                        .disabled(self.pending)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.review_epoch == review_epoch
-                                && view.review.is_some()
-                                && view.current(window, cx)
-                                && !view.pending
-                            {
-                                view.review = None;
-                                view.review_epoch = view.review_epoch.wrapping_add(1);
-                                view.settle_wait(cx);
-                                view.focus.focus(window, cx);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("mm-review-confirm")
-                        .label(confirm_label)
-                        .disabled(self.pending)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.confirm_review(&review, review_epoch, window, cx);
-                        })),
-                ),
+            div().flex().gap_2().child(cancel).child(confirm),
         );
         panel
+    }
+
+    fn review_buttons(
+        &self,
+        review: Review,
+        confirm_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> (Button, Button) {
+        let review_epoch = self.review_epoch;
+        (
+            Button::new("mm-review-cancel")
+                .label("Cancel")
+                .track_focus(&self.review_cancel)
+                .disabled(self.pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.review_epoch == review_epoch
+                        && view.review.is_some()
+                        && view.current(window, cx)
+                        && !view.pending
+                    {
+                        view.review = None;
+                        view.review_epoch = view.review_epoch.wrapping_add(1);
+                        view.settle_wait(cx);
+                        view.focus.focus(window, cx);
+                        cx.notify();
+                    }
+                })),
+            Button::new("mm-review-confirm")
+                .label(confirm_label)
+                .disabled(self.pending)
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.confirm_review(&review, review_epoch, window, cx);
+                })),
+        )
     }
 
     fn confirm_review(
@@ -3594,7 +3594,20 @@ impl MultiManagerView {
                         .child(self.render_swap_member(index, shared_row.clone(), window_index, cx));
                     let authoring = self.append_member_order(authoring, index, shared_row.clone(), window_index, cx)
                         .child(self.render_delete_member(index, shared_row.clone(), window_index, cx));
-                    card = card.child(member.child(capture).child(placement).child(authoring));
+                    let confirmation = self.review.as_ref().and_then(|review| {
+                        let Review::DeleteMember { index: reviewed_index, member, .. } = review else {
+                            return None;
+                        };
+                        if *reviewed_index != index || *member != window_index {
+                            return None;
+                        }
+                        let (cancel, confirm) = self.review_buttons(review.clone(), "Delete", cx);
+                        Some(div().flex().flex_wrap().items_center().gap_1()
+                            .child(Label::new("Confirm delete window?").text_color(cx.theme().warning))
+                            .child(confirm.small().danger())
+                            .child(cancel.small()))
+                    });
+                    card = card.child(member.child(capture).child(placement).child(authoring).children(confirmation));
                 }
                 if let Some(bindings) = self.binding_source.as_ref().and_then(|source| source.summary()) {
                     for binding in bindings.iter().filter(|binding| {
