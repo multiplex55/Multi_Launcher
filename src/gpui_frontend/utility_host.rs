@@ -132,6 +132,7 @@ pub(super) trait HostedUtility: Render + Sized + 'static {
     const TITLE: &'static str;
     const INITIAL: (f32, f32);
     const MINIMUM: (f32, f32);
+    const RESIZABLE: bool = true;
     fn workspace(root: &RootWindow) -> Option<Entity<Self>>;
     fn popup(root: &RootWindow) -> Option<&UtilityPopup>;
     fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup>;
@@ -1339,6 +1340,111 @@ impl HostedUtility for super::file_lock::FileLockView {
     fn pinned(_: &RootWindow) -> bool { false }
 }
 
+impl HostedUtility for super::todo_view::TodoView {
+    const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::TodoView;
+    const PANEL: Option<Panel> = Some(Panel::TodoViewDialog);
+    const KEY: &'static str = "todo-view";
+    const TITLE: &'static str = "View Todos";
+    const INITIAL: (f32, f32) = (360.0, 260.0);
+    const MINIMUM: (f32, f32) = (360.0, 260.0);
+    const RESIZABLE: bool = false;
+
+    fn workspace(root: &RootWindow) -> Option<Entity<Self>> { root.todo_view.clone() }
+    fn popup(root: &RootWindow) -> Option<&UtilityPopup> { root.todo_popup.as_ref() }
+    fn popup_mut(root: &mut RootWindow) -> &mut Option<UtilityPopup> { &mut root.todo_popup }
+    fn retiring(root: &mut RootWindow) -> &mut Vec<RetiringHashWindow> { &mut root.todo_retiring }
+    fn drain(root: &mut RootWindow, cx: &mut Context<RootWindow>, detach: bool) { root.drain_host_geometry::<Self>(cx, detach); }
+    fn reattach(root: &mut RootWindow, cx: &mut Context<RootWindow>) { root.reattach_host_geometry::<Self>(cx); }
+    fn size_error(root: &mut RootWindow, value: Option<String>, cx: &mut Context<RootWindow>) { if let Some(view) = root.todo_view.clone() { view.update(cx, |view, cx| { view.geometry_error = value; cx.notify(); }); } }
+    fn remember(root: &mut RootWindow, mode: RememberedPresentation, cx: &mut Context<RootWindow>) {
+        match mode {
+            RememberedPresentation::Popout => root.floating_workspace.unmount(todo_view::FLOATING_KEY),
+            RememberedPresentation::Docked => {
+                if root.sync_todo_workspace_mount(cx).is_some() {
+                    root.floating_workspace.raise(todo_view::FLOATING_KEY);
+                }
+            }
+        }
+        root.remember_host_presentation(Self::KEY, mode, cx);
+    }
+    fn stage_dock(root: &mut RootWindow, destination: &utility_mount::MountReceipt, cx: &mut Context<RootWindow>) -> bool {
+        root.todo_view.as_ref().is_some_and(|view| view.read(cx).mount.matches(destination))
+            && root.sync_todo_workspace_mount(cx).is_some()
+    }
+    fn rollback_staged_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        root.floating_workspace.unmount(todo_view::FLOATING_KEY);
+        cx.notify();
+    }
+    fn recover_to_dock(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if root.sync_todo_workspace_mount(cx).is_some() {
+            cx.notify();
+        }
+    }
+    fn retire(root: &mut RootWindow, cx: &mut Context<RootWindow>) {
+        if let Some(view) = root.todo_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        root.floating_workspace.unmount(todo_view::FLOATING_KEY);
+        panel_stack::retire(&mut root.panel_stack, Panel::TodoViewDialog);
+    }
+    fn observe(_: &mut RootWindow, _: WindowId, _: &mut Context<RootWindow>) {}
+    fn root(&self) -> WeakEntity<RootWindow> { self.root.clone() }
+    fn open(&self) -> bool { self.open }
+    fn rehosting(&self) -> bool { self.rehosting }
+    fn transfer_source_current(&self, root: &RootWindow, window: &Window, _: &App, modal: bool) -> bool {
+        self.transfer_source_current(root, window, modal)
+    }
+    fn transfer_commit_current(&self, root: &RootWindow, cx: &App) -> bool {
+        self.native.is_some_and(|native| {
+            self.mounted(self.host.window_id(), self.popout) && self.rehosting && !self.busy
+                && !self.admission.is_fenced()
+                && current_foreground_identity() == Some(native.identity)
+                && Self::workspace(root).is_some_and(|view| view.read(cx).mount.matches(&self.mount))
+                && Self::popup(root).is_some_and(|popup| popup.window.window_id() == self.host.window_id() && popup.native == Some(native))
+        })
+    }
+    fn transfer_requires_activation(&self) -> bool { true }
+    fn begin_editor_transfer(&mut self, source: &utility_mount::MountReceipt, _: bool, _: &mut Context<Self>) -> Result<Option<u64>, String> {
+        self.begin_transfer(source)
+    }
+    fn prepare_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.prepare_transfer(ticket, source, destination, window, cx)
+    }
+    fn commit_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, destination: &utility_mount::MountReceipt, _: bool, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        self.commit_transfer(ticket, source, destination, window, cx)
+    }
+    fn restore_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, window: &mut Window, _: &mut Context<Self>) -> Result<(), String> {
+        self.restore_transfer(ticket, source, restored, window)
+    }
+    fn recover_lost_source_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt, restored: &utility_mount::MountReceipt, source_host_lost: bool, _: Option<NativeWindow>, _: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) -> Result<bool, String> {
+        if !source_host_lost { return Ok(false); }
+        self.prepare_transfer(ticket, source, restored, window, cx)?;
+        self.commit_transfer(ticket, source, restored, window, cx)?;
+        Ok(true)
+    }
+    fn cancel_editor_transfer(&mut self, ticket: Option<u64>, source: &utility_mount::MountReceipt) { self.cancel_transfer(ticket, source); }
+    fn close_observer_current(root: &RootWindow, id: WindowId, native: Option<NativeWindow>, cx: &App) -> bool {
+        Self::workspace(root).is_some_and(|view| {
+            view.read(cx).mounted(id, true) && Self::popup(root).is_some_and(|popup| popup.window.window_id() == id && popup.native == native)
+        })
+    }
+    fn close_blocked(&self, _: &App) -> bool { self.host_close_blocked() }
+    fn popout(&self) -> bool { self.popout }
+    fn fenced(&self) -> bool { self.admission.is_fenced() }
+    fn receipt(&self) -> utility_mount::MountReceipt { self.mount.clone() }
+    fn mounted(&self, id: WindowId, popout: bool) -> bool { self.mounted(id, popout) }
+    fn replace(&mut self, host: AnyWindowHandle, native: Option<NativeWindow>, window: &mut Window, cx: &mut Context<Self>) { self.replace_host(host, native, window, cx); }
+    fn set_popout(&mut self, value: bool) { self.popout = value; }
+    fn set_rehosting(&mut self, value: bool, _: &mut Context<Self>) { self.rehosting = value; }
+    fn set_error(&mut self, value: Option<String>) { self.feedback = value; }
+    fn set_geometry_error(&mut self, value: Option<String>) { self.geometry_error = value; }
+    fn after_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_filter_after_dock(window, cx); }
+    fn after_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && self.native.is_some_and(|native| current_foreground_identity() == Some(native.identity)) { self.focus_host(window, cx); }
+    }
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.focus_host(window, cx); }
+    fn shutdown(&mut self, _: &mut Context<Self>) { self.shutdown(); }
+    fn pinned(_: &RootWindow) -> bool { false }
+}
+
 impl HostedUtility for super::duplicate_finder::DuplicateFinderView {
     const KIND: utility_mount::UtilityKind = utility_mount::UtilityKind::DuplicateFinder;
     const PANEL: Option<Panel> = Some(Panel::DuplicateFinderDialog);
@@ -2218,7 +2324,7 @@ impl HostedUtility for super::plugin_editor::PluginEditorView {
 }
 
 fn requires_checked_native_host(kind: utility_mount::UtilityKind) -> bool {
-    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
+    super::is_zip_extractor_kind(kind) || matches!(kind, utility_mount::UtilityKind::UnusedNoteAssets | utility_mount::UtilityKind::TodoView | utility_mount::UtilityKind::DuplicateFinder | utility_mount::UtilityKind::Regex | utility_mount::UtilityKind::MarkdownStudio | utility_mount::UtilityKind::DiagramStudio | utility_mount::UtilityKind::MkMacro | utility_mount::UtilityKind::MkMacroCatalog | utility_mount::UtilityKind::MkMacroActionEditor | utility_mount::UtilityKind::PasteSequences | utility_mount::UtilityKind::MouseGestures | utility_mount::UtilityKind::MouseGestureSettings | utility_mount::UtilityKind::PluginEditor | utility_mount::UtilityKind::DashboardEditor)
 }
 
 struct UtilityShell<T: HostedUtility> {
@@ -2541,6 +2647,7 @@ fn retiring_utilities(
         utility_mount::UtilityKind::MarkdownStudio => &mut root.markdown_studio_retiring,
         utility_mount::UtilityKind::DiagramStudio => &mut root.diagram_studio_retiring,
         utility_mount::UtilityKind::FileLock => &mut root.file_lock_retiring,
+        utility_mount::UtilityKind::TodoView => &mut root.todo_retiring,
         utility_mount::UtilityKind::DuplicateFinder => &mut root.duplicate_finder_retiring,
         #[cfg(windows)]
         utility_mount::UtilityKind::ZipExtractor => &mut root.zip_extractor_retiring,
@@ -2868,6 +2975,11 @@ impl RootWindow {
         self.reattach_host_geometry::<unused_note_assets::UnusedAssets>(cx);
     }
 
+    pub(super) fn drain_todo_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<todo_view::TodoView>(cx, detach); }
+    pub(super) fn start_todo_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cold_origin: Option<ColdUtilityOrigin>, cx: &mut Context<Self>) {
+        self.start_hosted_rehost::<todo_view::TodoView>(popout, gesture, source, None, cold_origin, cx);
+    }
+    pub(super) fn reveal_todo_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) { self.reveal_hosted_popup::<todo_view::TodoView>(window, cx); }
     pub(super) fn drain_file_lock_geometry(&mut self, cx: &mut Context<Self>, detach: bool) { self.drain_host_geometry::<super::file_lock::FileLockView>(cx, detach); }
     pub(super) fn start_file_lock_rehost(&mut self, popout: bool, gesture: Option<hash_dock::Gesture>, source: utility_mount::MountReceipt, cx: &mut Context<Self>) { self.start_hosted_rehost::<super::file_lock::FileLockView>(popout, gesture, source, None, None, cx); }
     pub(super) fn start_file_lock_cold_rehost(&mut self, source: utility_mount::MountReceipt, origin: ColdUtilityOrigin, cx: &mut Context<Self>) {
@@ -3664,6 +3776,7 @@ impl RootWindow {
                             title: Some(T::TITLE.into()),
                             ..Default::default()
                         }),
+                        is_resizable: T::RESIZABLE,
                         show: false,
                         focus: false,
                         ..Default::default()

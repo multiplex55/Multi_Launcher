@@ -12,3 +12,5 @@ Select `accepted_todo_edit_targets_identity_after_store_reorder`, `replaced_todo
 ## GPUI View Todos
 
 The retained `todo view` opens the canonical watched Todo list with stock text and tag filters, Priority and Name ordering, and exact checked completion. Ordinary current checked Todo results also toggle from Omni under its own category gate. Paired Windows replay, Edit, links and other handoffs remain open. [Omni Todo checkpoint](../CHECKPOINTS.md#p006-checked-omni-todo-and-view-todos)
+
+The normal Search route now mounts the same retained Todo View as a fixed-size attached utility that can Pop Out and Dock. It retains filter editing, sort, task scroll and checked completion. Exact inline entry editing and Note-origin admission are next under the G12 dependency. The compact host, Sort Escape and native focus round trip still require paired replay. [Todo host checkpoint](../CHECKPOINTS.md#p009-g23-retained-todo-view-host)

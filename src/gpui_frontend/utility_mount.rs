@@ -27,6 +27,7 @@ pub(super) enum UtilityKind {
     FileSearch,
     FolderSize,
     FileLock,
+    TodoView,
     UnusedNoteAssets,
     NoteImageViewer,
     NotePrint,

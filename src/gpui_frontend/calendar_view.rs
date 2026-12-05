@@ -175,12 +175,7 @@ impl CalendarView {
     fn reveal(&self, cx: &mut Context<Self>) {
         let id = self.host.window_id();
         let _ = self.root.update(cx, |root, cx| {
-            let index = root.todo_scroll_item(id, cx)
-                + usize::from(
-                    root.todo_view
-                        .as_ref()
-                        .is_some_and(|view| view.read(cx).open),
-                );
+            let index = root.todo_scroll_item(id, cx);
             root.root_scroll.scroll_to_top_of_item(index);
         });
     }
@@ -920,12 +915,7 @@ impl RootWindow {
         focus.focus(window, cx);
         view.update(cx, |view, cx| view.arm_open(receipt, window, cx));
         let id = window.window_handle().window_id();
-        let index = self.todo_scroll_item(id, cx)
-            + usize::from(
-                self.todo_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).open),
-            );
+        let index = self.todo_scroll_item(id, cx);
         self.root_scroll.scroll_to_top_of_item(index);
         let weak = view.downgrade();
         window.defer(cx, move |window, app| {

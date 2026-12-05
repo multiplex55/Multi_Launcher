@@ -2831,6 +2831,8 @@ struct RootWindow {
     timer_popup: Option<utility_mount::UtilityPopup>,
     timer_retiring: Vec<RetiringHashWindow>,
     todo_view: Option<Entity<todo_view::TodoView>>,
+    todo_popup: Option<utility_mount::UtilityPopup>,
+    todo_retiring: Vec<RetiringHashWindow>,
     todo_owner: Arc<Mutex<Option<Result<Arc<multi_launcher::plugins::todo::CheckedTodoOwner>, String>>>>,
     todo_wake: Arc<HashWakeSignal>,
     calendar_view: Option<Entity<calendar_view::CalendarView>>,
@@ -3815,6 +3817,7 @@ fn intercept_root_pane_escape(
     let plugin_editor = context_stack_has_primary(&event.context_stack, "PluginEditorPane");
     let folder_size = context_stack_has_primary(&event.context_stack, "FolderSizePane");
     let file_lock = context_stack_has_primary(&event.context_stack, "FileLockPane");
+    let todo_view = context_stack_has_primary(&event.context_stack, "TodoViewPane");
     let duplicate_finder = context_stack_has_primary(&event.context_stack, "DuplicateFinderPane");
     let diff = context_stack_has_primary(&event.context_stack, "DiffPane");
     let zip_extractor = context_stack_has_primary(&event.context_stack, "ZipExtractorPane");
@@ -3829,7 +3832,7 @@ fn intercept_root_pane_escape(
     if event.keystroke.key != "escape"
         || receipt.virtual_key != 0x1b
         || receipt.modifiers.modified()
-        || (!plugin_editor && !folder_size && !file_lock && !duplicate_finder && !diff && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
+        || (!plugin_editor && !folder_size && !file_lock && !todo_view && !duplicate_finder && !diff && !zip_extractor && !quick_notes && !note_editor && !calculation_pad && !multi_manager && !multi_manager_paths && !paste_sequences && !context_stack_has_primary(&event.context_stack, "FileSearchPane"))
     {
         return false;
     }
@@ -3845,6 +3848,12 @@ fn intercept_root_pane_escape(
             view.mounted(window.window_handle().window_id(), true)
                 && view.handle_escape(window, cx, receipt.held)
         }));
+    }
+    if todo_view {
+        let view = state.todo_view.clone();
+        let handled = view.is_some_and(|view| view.update(cx, |view, cx| view.handle_escape(window, cx, receipt.held)));
+        if handled && !receipt.held { root.update(cx, |root, _| root.pane_escape_latched = true); }
+        return handled;
     }
     if file_lock && state.file_lock_popup.as_ref().is_some_and(|popup| {
         popup.window.window_id() == window.window_handle().window_id()
@@ -4034,6 +4043,7 @@ fn root_tab_traversed_to_search(
         && !context_stack_has_primary(context_stack, "FileSearchPane")
         && !context_stack_has_primary(context_stack, "FolderSizePane")
         && !context_stack_has_primary(context_stack, "FileLockPane")
+        && !context_stack_has_primary(context_stack, "TodoViewPane")
         && !context_stack_has_primary(context_stack, "DuplicateFinderPane")
         && !context_stack_has_primary(context_stack, "DiffPane")
         && !context_stack_has_primary(context_stack, "ZipExtractorPane")
@@ -4207,6 +4217,7 @@ enum RootCloseBlocker {
     MarkdownStudio,
     DiagramStudio,
     FileLock,
+    TodoView,
     DuplicateFinder,
     #[cfg(windows)]
     ZipExtractor,
@@ -6030,6 +6041,8 @@ impl RootWindow {
                     .diagram_studio.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 file_lock::FLOATING_KEY => self
                     .file_lock_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
+                todo_view::FLOATING_KEY => self
+                    .todo_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 duplicate_finder::FLOATING_KEY => self
                     .duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).floating_mount_is_current(mount)),
                 #[cfg(windows)]
@@ -6397,6 +6410,11 @@ impl RootWindow {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
                     }
                 }
+                todo_view::FLOATING_KEY => {
+                    if let Some(view) = &self.todo_view {
+                        view.update(cx, |view, cx| view.focus_floating(window, cx));
+                    }
+                }
                 duplicate_finder::FLOATING_KEY => {
                     if let Some(view) = &self.duplicate_finder_view {
                         view.update(cx, |view, cx| view.focus_floating(window, cx));
@@ -6497,6 +6515,7 @@ impl RootWindow {
                 | markdown_studio::FLOATING_KEY
                 | diagram_studio::FLOATING_KEY
                 | file_lock::FLOATING_KEY
+                | todo_view::FLOATING_KEY
                 | duplicate_finder::FLOATING_KEY
                 | mkmacro::FLOATING_KEY
                 | legacy_macros::KEY
@@ -6638,6 +6657,11 @@ impl RootWindow {
             }
             file_lock::FLOATING_KEY => {
                 if let Some(view) = &self.file_lock_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            todo_view::FLOATING_KEY => {
+                if let Some(view) = &self.todo_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -6969,6 +6993,11 @@ impl RootWindow {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
                 }
             }
+            todo_view::FLOATING_KEY => {
+                if let Some(view) = &self.todo_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
             duplicate_finder::FLOATING_KEY => {
                 if let Some(view) = &self.duplicate_finder_view {
                     view.update(cx, |view, cx| view.focus_floating_pointer(payload.capture.kind, window, cx));
@@ -7104,6 +7133,7 @@ impl RootWindow {
         cx: &App,
     ) -> Option<(PreferredWindowSize, PreferredWindowSize, PreferredWindowSize)> {
         match key {
+            todo_view::FLOATING_KEY => None,
             floating_workspace::FloatingWindowKey::QuickNotes(_) => Some((
                 quick_notes::FLOATING_MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
@@ -7356,6 +7386,7 @@ impl RootWindow {
             return false;
         }
         let resize_focused = match key {
+            todo_view::FLOATING_KEY => false,
             floating_workspace::FloatingWindowKey::NotePrint(id) => self.note_print_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteForm(id) => self.note_form_resize_focused(id, window, cx),
             floating_workspace::FloatingWindowKey::NoteImageViewer(id) =>
@@ -7648,6 +7679,7 @@ impl RootWindow {
             | markdown_studio::FLOATING_KEY
             | diagram_studio::FLOATING_KEY
             | file_lock::FLOATING_KEY
+            | todo_view::FLOATING_KEY
             | duplicate_finder::FLOATING_KEY
             | mkmacro::FLOATING_KEY
             | legacy_macros::KEY
@@ -7800,6 +7832,11 @@ impl RootWindow {
             }
             Some(file_lock::FLOATING_KEY) => {
                 if let Some(view) = &self.file_lock_view {
+                    view.update(cx, |view, cx| view.focus_floating(window, cx));
+                }
+            }
+            Some(todo_view::FLOATING_KEY) => {
+                if let Some(view) = &self.todo_view {
                     view.update(cx, |view, cx| view.focus_floating(window, cx));
                 }
             }
@@ -8549,6 +8586,7 @@ impl RootWindow {
             return Err("Finish the Mouse Gesture Settings operation before restarting.".into());
         }
         if self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(folder_size::WAIT.into()); }
+        if self.todo_view.as_ref().is_some_and(|view| view.read(cx).busy) { return Err(todo_view::WAIT.into()); }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(file_lock::WAIT.into()); }
         if self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).busy()) { return Err(duplicate_finder::WAIT.into()); }
         #[cfg(windows)]
@@ -8671,6 +8709,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, false);
         self.drain_folder_size_geometry(cx, false);
         self.drain_file_lock_geometry(cx, false);
+        self.drain_todo_geometry(cx, false);
         self.drain_duplicate_finder_geometry(cx, false);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, false);
@@ -8961,6 +9000,14 @@ impl RootWindow {
             None
         };
 
+        if self.todo_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("View Todos is changing presentation.".into()); }
+        self.todo_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
+        if !self.todo_retiring.is_empty() { return Err("A previous View Todos window has not retired.".into()); }
+        if let Some(popup) = &self.todo_popup {
+            child_windows.push(popup.window);
+            if let Some(native) = popup.native { native_windows.push(native); }
+            else if cfg!(windows) { return Err("The View Todos window has no checked native handle.".to_owned()); }
+        }
         if self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).rehosting) { return Err("File Lock is changing presentation.".to_owned()); }
         self.file_lock_retiring.retain(|window| window.native_window.is_none_or(native_window_is_valid));
         if !self.file_lock_retiring.is_empty() { return Err("A previous File Lock window has not retired.".to_owned()); }
@@ -9470,6 +9517,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        self.drain_todo_geometry(cx, true);
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, true);
@@ -9478,6 +9526,7 @@ impl RootWindow {
         if let Some(view) = self.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
         if let Some(view) = self.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = self.todo_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = self.duplicate_finder_view.clone() { view.update(cx, |view, _| view.shutdown()); }
         #[cfg(windows)]
         if let Some(view) = self.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -9917,6 +9966,7 @@ impl RootWindow {
             || self.file_search.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
+            || self.todo_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.duplicate_finder_view.as_ref().is_some_and(|view| view.read(cx).owns_focus(window, cx))
             || self.zip_extractor_owns_focus(window, cx)
             || self.downloads_triage_owns_focus(window, cx)
@@ -14929,6 +14979,7 @@ impl RootWindow {
             Some(RootCloseBlocker::MarkdownStudio) => { self.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::DiagramStudio) => { self.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); }
             Some(RootCloseBlocker::FileLock) => { self.restart_status = Some(file_lock::WAIT.to_owned()); }
+            Some(RootCloseBlocker::TodoView) => { self.restart_status = Some(todo_view::WAIT.to_owned()); }
             Some(RootCloseBlocker::DuplicateFinder) => { self.restart_status = Some(duplicate_finder::WAIT.to_owned()); }
             #[cfg(windows)]
             Some(RootCloseBlocker::ZipExtractor) => { self.restart_status = Some(zip_extractor::WAIT.to_owned()); }
@@ -15019,9 +15070,11 @@ impl RootWindow {
             || !self.markdown_studio_retiring.is_empty()
             || !self.diagram_studio_retiring.is_empty()
             || self.file_lock_popup.is_some()
+            || self.todo_popup.is_some()
             || self.unused_assets_popup.is_some()
             || self.duplicate_finder_popup.is_some()
             || !self.file_lock_retiring.is_empty()
+            || !self.todo_retiring.is_empty()
             || !self.unused_assets_retiring.is_empty()
             || !self.note_image_viewer_retiring.is_empty()
             || !self.note_print_retiring.is_empty()
@@ -15099,6 +15152,7 @@ impl RootWindow {
         self.drain_mkmacro_child_geometry(cx, true);
         self.drain_folder_size_geometry(cx, true);
         self.drain_file_lock_geometry(cx, true);
+        self.drain_todo_geometry(cx, true);
         self.drain_duplicate_finder_geometry(cx, true);
         #[cfg(windows)]
         self.drain_zip_extractor_geometry(cx, true);
@@ -15176,6 +15230,7 @@ impl RootWindow {
         if let Some(popup) = self.folder_size_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.folder_size_view { view.update(cx, |view, _| view.shutdown()); }
         retiring_search.extend(std::mem::take(&mut self.file_lock_retiring));
+        retiring_search.extend(std::mem::take(&mut self.todo_retiring));
         retiring_search.extend(std::mem::take(&mut self.unused_assets_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_image_viewer_retiring));
         retiring_search.extend(std::mem::take(&mut self.note_print_retiring));
@@ -15204,11 +15259,13 @@ impl RootWindow {
         self.shutdown_markdown_studio(cx);
         self.shutdown_diagram_studio(cx);
         if let Some(popup) = self.file_lock_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
+        if let Some(popup) = self.todo_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.unused_assets_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(popup) = self.duplicate_finder_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         #[cfg(windows)]
         if let Some(popup) = self.zip_extractor_popup.take() { retiring_search.push(RetiringHashWindow { window: popup.window, native_window: popup.native }); }
         if let Some(view) = &self.file_lock_view { view.update(cx, |view, _| view.shutdown()); }
+        if let Some(view) = &self.todo_view { view.update(cx, |view, _| view.shutdown()); }
         if let Some(view) = &self.duplicate_finder_view { view.update(cx, |view, _| view.shutdown()); }
         #[cfg(windows)]
         if let Some(view) = &self.zip_extractor_view { view.update(cx, |view, _| view.shutdown()); }
@@ -15309,6 +15366,9 @@ impl RootWindow {
         if self.markdown_studio_blocks_close(cx) { return Some(RootCloseBlocker::MarkdownStudio); }
         if self.diagram_studio_blocks_close(cx) { return Some(RootCloseBlocker::DiagramStudio); }
         if self.file_lock_retiring.iter().any(|window| window.native_window.is_none()) || self.file_lock_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FileLock); }
+        if self.todo_retiring.iter().any(|window| window.native_window.is_none())
+            || self.todo_view.as_ref().is_some_and(|view| view.read(cx).host_close_blocked())
+        { return Some(RootCloseBlocker::TodoView); }
         if self.folder_size_retiring.iter().any(|window| window.native_window.is_none())
             || self.folder_size_view.as_ref().is_some_and(|view| view.read(cx).busy() || view.read(cx).rehosting) { return Some(RootCloseBlocker::FolderSize); }
         if self.paste_playback.busy() || self.paste_sequences.as_ref().is_some_and(|view| view.read(cx).rehosting || view.read(cx).busy()) { return Some(RootCloseBlocker::PasteSequences); }
@@ -16103,6 +16163,7 @@ impl Render for RootWindow {
         let mut floating_markdown_studio = markdown_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_diagram_studio = diagram_studio::render_current_frame(self, cx, metrics, palette);
         let mut floating_file_lock = file_lock::render_current_frame(self, cx, metrics, palette);
+        let mut floating_todo = todo_view::render_current_frame(self, cx, metrics, palette);
         let mut floating_duplicate_finder = duplicate_finder::render_current_frame(self, cx, metrics, palette);
         #[cfg(windows)]
         let mut floating_zip_extractor = zip_extractor::render_current_frame(self, cx, metrics, palette);
@@ -16544,9 +16605,6 @@ impl Render for RootWindow {
         if let Some(view) = self.snippet_fill.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
-        if let Some(view) = self.todo_view.as_ref().filter(|view| view.read(cx).open) {
-            root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
-        }
         if let Some(view) = self.calendar_view.as_ref().filter(|view| view.read(cx).open) {
             root_scroll = root_scroll.child(div().flex_shrink_0().w_full().child(view.clone()));
         }
@@ -16578,6 +16636,7 @@ impl Render for RootWindow {
             || floating_markdown_studio.is_some()
             || floating_diagram_studio.is_some()
             || floating_file_lock.is_some()
+            || floating_todo.is_some()
             || floating_duplicate_finder.is_some()
             || zip_has_frame
             || floating_mkmacro_frame.is_some()
@@ -16796,6 +16855,8 @@ impl Render for RootWindow {
             } else if key == diagram_studio::FLOATING_KEY && let Some(frame) = floating_diagram_studio.take() {
                 workspace = workspace.child(frame);
             } else if key == file_lock::FLOATING_KEY && let Some(frame) = floating_file_lock.take() {
+                workspace = workspace.child(frame);
+            } else if key == todo_view::FLOATING_KEY && let Some(frame) = floating_todo.take() {
                 workspace = workspace.child(frame);
             } else if key == duplicate_finder::FLOATING_KEY && let Some(frame) = floating_duplicate_finder.take() {
                 workspace = workspace.child(frame);
@@ -18329,6 +18390,10 @@ impl RootWindow {
             utility_mount::UtilityKind::UnusedNoteAssets => self.unused_note_assets.as_ref().is_some_and(|view| {
                 view.read(cx).destination_current(window, receipt)
             }),
+            utility_mount::UtilityKind::TodoView => self.todo_view.as_ref().is_some_and(|view| {
+                let view = view.read(cx);
+                view.mounted(window, false) && receipt.matches(&view.mount) && receipt.is_current()
+            }),
             utility_mount::UtilityKind::FileLock => self.file_lock_view.as_ref().is_some_and(|view| {
                 let view = view.read(cx);
                 view.is_mounted_in(window, false) && receipt.matches(&view.mount) && receipt.is_current()
@@ -19282,6 +19347,7 @@ pub(crate) fn run_foundation_window(
                     root.drain_mkmacro_child_geometry(cx, true);
                     root.drain_folder_size_geometry(cx, true);
                     root.drain_file_lock_geometry(cx, true);
+                    root.drain_todo_geometry(cx, true);
                     root.drain_duplicate_finder_geometry(cx, true);
                     #[cfg(windows)]
                     root.drain_zip_extractor_geometry(cx, true);
@@ -19292,6 +19358,7 @@ pub(crate) fn run_foundation_window(
                     if let Some(view) = root.mkmacro.clone() { view.update(cx, |view, _| view.retire()); }
                     if let Some(view) = root.folder_size_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.file_lock_view.clone() { view.update(cx, |view, _| view.shutdown()); }
+                    if let Some(view) = root.todo_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     if let Some(view) = root.duplicate_finder_view.clone() { view.update(cx, |view, _| view.shutdown()); }
                     #[cfg(windows)]
                     if let Some(view) = root.zip_extractor_view.clone() { view.update(cx, |view, _| view.shutdown()); }
@@ -19644,6 +19711,8 @@ pub(crate) fn run_foundation_window(
                 timer_popup: None,
                 timer_retiring: Vec::new(),
                 todo_view: None,
+                todo_popup: None,
+                todo_retiring: Vec::new(),
                 todo_owner: todo_slot_for_root.clone(),
                 todo_wake: todo_wake_for_root.clone(),
                 calendar_view: None,
@@ -20259,6 +20328,7 @@ pub(crate) fn run_foundation_window(
                     Some(RootCloseBlocker::MarkdownStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(markdown_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DiagramStudio) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(diagram_studio::CLOSE_REQUIRED.into()); cx.notify(); }); false }
                     Some(RootCloseBlocker::FileLock) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(file_lock::WAIT.to_owned()); cx.notify(); }); false }
+                    Some(RootCloseBlocker::TodoView) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(todo_view::WAIT.to_owned()); cx.notify(); }); false }
                     Some(RootCloseBlocker::DuplicateFinder) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(duplicate_finder::WAIT.to_owned()); cx.notify(); }); false }
                     #[cfg(windows)]
                     Some(RootCloseBlocker::ZipExtractor) => { let _ = root_for_window_close.update(app, |root, cx| { root.restart_status = Some(zip_extractor::WAIT.to_owned()); cx.notify(); }); false }
@@ -20420,6 +20490,7 @@ pub(crate) fn run_foundation_window(
                         root.drain_mkmacro_child_geometry(cx, false);
                         root.drain_folder_size_geometry(cx, false);
                         root.drain_file_lock_geometry(cx, false);
+                        root.drain_todo_geometry(cx, false);
                         root.drain_duplicate_finder_geometry(cx, false);
                         #[cfg(windows)]
                         root.drain_zip_extractor_geometry(cx, false);
@@ -21139,6 +21210,8 @@ pub(crate) fn run_foundation_window(
                                 let note_form_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteForm).map(|(receipt, _)| receipt);
                                 let note_print_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NotePrint).map(|(receipt, _)| receipt);
                                 let note_image_dock = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::NoteImageViewer).map(|(receipt, _)| receipt);
+                                let todo_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).and_then(|_| root.todo_view.as_ref()).cloned();
+                                let todo_receipt = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::TodoView).map(|(receipt, _)| receipt.clone());
                                 let file_lock_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::FileLock).and_then(|_| root.file_lock_view.as_ref()).cloned();
                                 let unused_assets_view = utility.filter(|(_, kind)| *kind == utility_mount::UtilityKind::UnusedNoteAssets).and_then(|_| root.unused_note_assets.as_ref()).cloned();
                                 let zip_extractor_requested = utility.is_some_and(|(_, kind)| is_zip_extractor_kind(*kind));
@@ -21199,7 +21272,7 @@ pub(crate) fn run_foundation_window(
                                 let plugin_editor_view = plugin_editor_receipt.as_ref().and_then(|_| root.plugin_editor.as_ref()).cloned();
                                 let settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::Settings);
                                 let paste_settings_requested = utility.is_some_and(|(_, kind)| *kind == utility_mount::UtilityKind::PastePlaybackSettings);
-                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
+                                search_focus_selected = dashboard_view.is_none() && snippets_view.is_none() && quick_notes_view.is_none() && timer_view.is_none() && gesture_view.is_none() && gesture_settings_view.is_none() && plugin_editor_view.is_none() && file_lock_view.is_none() && todo_view.is_none() && duplicate_finder_view.is_none() && !zip_extractor_requested && folder_size_view.is_none() && file_search_view.is_none() && mkmacro_receipt.is_none() && mkmacro_child.is_none() && paste_sequences_view.is_none() && hash_view.is_none() && json_view.is_none() && xml_view.is_none() && regex_view.is_none() && clipboard_view.is_none() && clipboard_modify_view.is_none() && !settings_requested && !paste_settings_requested && !note_requested;
                                 if let Some(receipt) = studio_dock {
                                     search_focus_selected = false;
                                     utility_focus_delivered = root.focus_markdown_studio_dock(receipt, window, cx);
@@ -21350,6 +21423,13 @@ pub(crate) fn run_foundation_window(
                                     }
                                 } else if let Some(view) = unused_assets_view {
                                     utility_focus_delivered = unused_note_assets::focus_dock_destination(root, &view, window, cx);
+                                } else if let (Some(view), Some(receipt)) = (todo_view, todo_receipt) {
+                                    if root.utility_destination_current(utility_mount::UtilityKind::TodoView, &receipt, window.window_handle().window_id(), cx) {
+                                        root.raise_todo_workspace(window, cx);
+                                        utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.owns_focus(window, cx) })
+                                            && root.floating_workspace.focused_window() == Some(todo_view::FLOATING_KEY)
+                                            && root.utility_destination_current(utility_mount::UtilityKind::TodoView, &receipt, window.window_handle().window_id(), cx);
+                                    }
                                 } else if let Some(view) = file_lock_view {
                                     root.raise_file_lock_workspace(window, cx);
                                     utility_focus_delivered = view.update(cx, |tool, cx| { tool.focus_host(window, cx); tool.choose_focus.is_focused(window) });

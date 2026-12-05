@@ -1,21 +1,43 @@
 //! Retained profile-backed Todo view.
 use super::*;
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use multi_launcher::plugin::Plugin;
 use multi_launcher::plugins::todo::{CheckedTodoOwner, TodoSortMode, sorted_todo_indices};
 
-#[cfg(windows)]
-fn current_visible_revision(
-    visibility: &RootVisibility,
-    revision: u64,
-    native: NativeWindow,
-) -> bool {
-    visibility.is_current_visible_revision(revision, native)
+#[path = "todo_view_floating.rs"]
+mod floating;
+
+pub(super) use floating::{FLOATING_KEY, render_current_frame};
+
+pub(super) const WAIT: &str = "Wait for the current Todo operation to finish.";
+
+pub(super) struct FilterTransfer {
+    ticket: u64,
+    source: utility_mount::MountReceipt,
+    source_window: WindowId,
+    source_native: Option<NativeWindow>,
+    visibility_revision: u64,
+    prepared: Option<(
+        utility_mount::MountReceipt,
+        Entity<InputState>,
+        InputTransferReceipt,
+    )>,
 }
-#[cfg(not(windows))]
-fn current_visible_revision(visibility: &RootVisibility, revision: u64, _: NativeWindow) -> bool {
-    visibility.active.load(Ordering::Acquire)
-        && visibility.visible.load(Ordering::Acquire)
-        && visibility.request_revision.load(Ordering::Acquire) == revision
+
+fn filter_transfer_error(error: TextareaTransferError) -> String {
+    match error {
+        TextareaTransferError::CompositionActive => {
+            "Finish the active Todo filter composition before changing windows."
+        }
+        TextareaTransferError::NonPlainTextContent => {
+            "The Todo filter cannot transfer its editor state."
+        }
+        TextareaTransferError::TextMismatch | TextareaTransferError::StaleReceipt => {
+            "The Todo filter changed before the host transfer finished."
+        }
+    }
+    .to_owned()
 }
 
 pub(super) fn current_provider(
@@ -38,17 +60,28 @@ pub(super) fn current_provider(
 
 pub(super) struct TodoView {
     pub open: bool,
-    root: WeakEntity<RootWindow>,
-    host: AnyWindowHandle,
+    pub(super) root: WeakEntity<RootWindow>,
+    pub(super) host: AnyWindowHandle,
+    pub(super) native: Option<NativeWindow>,
+    visibility: RootVisibility,
+    pub(super) admission: Arc<RestartAdmission>,
+    pub(super) popout: bool,
+    pub(super) rehosting: bool,
     owner: Arc<Mutex<Option<Result<Arc<CheckedTodoOwner>, String>>>>,
     mount_owner: utility_mount::MountOwner,
-    mount: utility_mount::MountReceipt,
+    pub(super) mount: utility_mount::MountReceipt,
     focus: FocusHandle,
     filter: Entity<InputState>,
     _filter_subscription: Subscription,
     sort: TodoSortMode,
-    busy: bool,
-    feedback: Option<String>,
+    sort_input: Entity<SelectState<Vec<String>>>,
+    _sort_subscription: Subscription,
+    rows_scroll: ScrollHandle,
+    pub(super) busy: bool,
+    pub(super) feedback: Option<String>,
+    pub(super) geometry_error: Option<String>,
+    transfer_epoch: u64,
+    transfer: Option<FilterTransfer>,
     focus_guard: Option<Subscription>,
     activation_guard: Option<Subscription>,
 }
@@ -57,21 +90,27 @@ impl TodoView {
     fn new(
         root: WeakEntity<RootWindow>,
         owner: Arc<Mutex<Option<Result<Arc<CheckedTodoOwner>, String>>>>,
+        native: Option<NativeWindow>,
+        visibility: RootVisibility,
+        admission: Arc<RestartAdmission>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mount_owner = utility_mount::MountOwner::default();
         let mount = mount_owner.attach();
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter todos or #tag"));
-        let subscription = cx.subscribe(&filter, |_: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let subscription = Self::subscribe_filter(&filter, cx);
+        let (sort_input, sort_subscription) =
+            Self::make_sort(TodoSortMode::Priority, &mount, window, cx);
         Self {
             open: true,
             root,
             host: window.window_handle(),
+            native,
+            visibility,
+            admission,
+            popout: false,
+            rehosting: false,
             owner,
             mount_owner,
             mount,
@@ -79,53 +118,426 @@ impl TodoView {
             filter,
             _filter_subscription: subscription,
             sort: TodoSortMode::Priority,
+            sort_input,
+            _sort_subscription: sort_subscription,
+            rows_scroll: ScrollHandle::new(),
             busy: false,
             feedback: None,
+            geometry_error: None,
+            transfer_epoch: 0,
+            transfer: None,
             focus_guard: None,
             activation_guard: None,
         }
     }
-    fn current(&self, window: &Window, cx: &App) -> bool {
+    fn subscribe_filter(filter: &Entity<InputState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(filter, |_: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+    }
+
+    fn make_sort(
+        mode: TodoSortMode,
+        mount: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<SelectState<Vec<String>>>, Subscription) {
+        let index = match mode {
+            TodoSortMode::Priority => 0,
+            TodoSortMode::Name => 1,
+        };
+        let input = cx.new(|cx| {
+            SelectState::new(
+                vec!["Priority".to_owned(), "Name".to_owned()],
+                Some(IndexPath::new(index)),
+                window,
+                cx,
+            )
+        });
+        let mount = mount.clone();
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |view: &mut Self, source, event: &SelectEvent<Vec<String>>, window, cx| {
+                if !mount.matches(&view.mount)
+                    || &view.sort_input != source
+                    || view.host_close_blocked()
+                    || !view.mounted(window.window_handle().window_id(), view.popout)
+                    || !window.is_window_active()
+                    || window.has_active_dialog(cx)
+                {
+                    return;
+                }
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                view.sort = match value.as_str() {
+                    "Priority" => TodoSortMode::Priority,
+                    "Name" => TodoSortMode::Name,
+                    _ => return,
+                };
+                cx.notify();
+            },
+        );
+        (input, subscription)
+    }
+
+    pub(super) fn mounted(&self, window: WindowId, popout: bool) -> bool {
         self.open
             && self.mount.is_current()
-            && self.host.window_id() == window.window_handle().window_id()
-            && self.root.upgrade().is_some_and(|root| {
-                let root = root.read(cx);
-                !root.restart_admission.is_fenced()
-                    && root.action_sheet.is_none()
-                    && root.native_window.is_some_and(|native| {
-                        current_visible_revision(
-                            &root.root_visibility,
-                            root.root_visibility
-                                .request_revision
-                                .load(Ordering::Acquire),
-                            native,
-                        ) && current_foreground_identity() == Some(native.identity)
+            && self.host.window_id() == window
+            && self.popout == popout
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &App) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && self.focus.contains_focused(window, cx)
+    }
+
+    pub(super) fn focus_host(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mounted(window.window_handle().window_id(), self.popout) {
+            if self.rehosting && self.transfer.is_some() {
+                self.focus.focus(window, cx);
+            } else {
+                self.filter.focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn replace_host(
+        &mut self,
+        host: AnyWindowHandle,
+        native: Option<NativeWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mount = self.mount_owner.attach();
+        self.host = host;
+        self.native = native;
+        self.focus = cx.focus_handle();
+        (self.sort_input, self._sort_subscription) =
+            Self::make_sort(self.sort, &self.mount, window, cx);
+    }
+
+    fn reopen(&mut self, native: NativeWindow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.window_id() != window.window_handle().window_id() {
+            let value = self.filter.read(cx).value();
+            let next = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(value)
+                    .placeholder("Filter todos or #tag")
+            });
+            let transferred = self
+                .filter
+                .read(cx)
+                .preflight_transfer_to(&next.read(cx))
+                .and_then(|receipt| {
+                    self.filter
+                        .read(cx)
+                        .validate_transfer_to(&next.read(cx), receipt)
+                })
+                .and_then(|receipt| {
+                    self.filter.update(cx, |source, cx| {
+                        next.update(cx, |target, cx| {
+                            target.apply_prevalidated_transfer_from(source, receipt, cx)
+                        })
+                    })
+                });
+            self.feedback = transferred.err().map(|error| {
+                format!(
+                    "The Todo filter was restored, but its text history could not transfer. {}",
+                    filter_transfer_error(error)
+                )
+            });
+            self._filter_subscription = Self::subscribe_filter(&next, cx);
+            self.filter = next;
+        } else {
+            self.feedback = None;
+        }
+        self.replace_host(window.window_handle(), Some(native), window, cx);
+        self.popout = false;
+        self.open = true;
+    }
+
+    pub(super) fn host_close_blocked(&self) -> bool {
+        self.busy || self.rehosting
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.mount_owner.retire();
+        self.open = false;
+        self.rehosting = false;
+        self.transfer = None;
+        self.focus_guard = None;
+        self.activation_guard = None;
+    }
+
+    pub(super) fn transfer_source_current(
+        &self,
+        root: &RootWindow,
+        window: &Window,
+        modal: bool,
+    ) -> bool {
+        !modal
+            && root.action_sheet.is_none()
+            && self.open
+            && self.rehosting
+            && !self.busy
+            && !self.admission.is_fenced()
+            && self.transfer.as_ref().is_some_and(|transfer| {
+                transfer.source_window == window.window_handle().window_id()
+                    && root
+                        .root_window
+                        .is_some_and(|host| host.window_id() == transfer.source_window)
+                    && transfer.prepared.as_ref().is_some_and(|(mount, _, _)| {
+                        mount.is_current() && mount.matches(&self.mount) && self.popout
+                    })
+                    && window.is_window_active()
+                    && transfer.source_native.is_some_and(|native| {
+                        root.native_window == Some(native)
+                            && current_foreground_identity() == Some(native.identity)
+                            && json_utility::native_host_current(
+                                &self.visibility,
+                                transfer.visibility_revision,
+                                Some(native),
+                                false,
+                            )
                     })
             })
     }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.current(window, cx) || window.has_active_dialog(cx) {
+
+    fn current(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.mounted(window.window_handle().window_id(), self.popout)
+            && !self.rehosting
+            && !self.admission.is_fenced()
+            && window.is_window_active()
+            && !window.has_active_dialog(cx)
+            && self.native.is_some_and(|native| {
+                current_foreground_identity() == Some(native.identity)
+                    && json_utility::native_host_current(
+                        &self.visibility,
+                        self.visibility.request_revision.load(Ordering::Acquire),
+                        Some(native),
+                        self.popout,
+                    )
+            })
+            && self.root.upgrade().is_some_and(|root| {
+                let root = root.read(cx);
+                root.action_sheet.is_none()
+                    && (self.popout
+                        || root.external_owner_is_current(window.focused(cx).as_ref(), window, cx))
+            })
+    }
+
+    pub(super) fn handle_escape(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        held: bool,
+    ) -> bool {
+        // The Sort select moves focus to Kit's List while its popup is open.
+        if context_stack_has_primary(&window.context_stack(), "List")
+            || !self.owns_focus(window, cx)
+            || !self.current(window, cx)
+        {
+            return false;
+        }
+        if !held {
+            self.close(window, cx);
+        }
+        true
+    }
+
+    pub(super) fn focus_filter_after_dock(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.popout && self.focus.is_focused(window) && self.current(window, cx) {
+            self.filter.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx) || self.host_close_blocked() {
             return;
         }
-        let focused = self.focus.is_focused(window) || self.focus.contains_focused(window, cx);
-        self.open = false;
-        self.mount_owner.retire();
-        self.focus_guard = None;
-        self.activation_guard = None;
+        let native_host = self.popout;
+        let focused = self.owns_focus(window, cx);
+        self.shutdown();
         let _ = self.root.update(cx, |root, cx| {
-            if focused
-                && window.is_window_active()
-                && root
-                    .native_window
-                    .is_some_and(|native| current_foreground_identity() == Some(native.identity))
-            {
+            root.floating_workspace.unmount(FLOATING_KEY);
+            panel_stack::retire(&mut root.panel_stack, Panel::TodoViewDialog);
+            if native_host {
+                root.drain_todo_geometry(cx, true);
+            } else if focused && window.is_window_active() {
                 root.query.focus_handle(cx).focus(window, cx);
             }
             cx.notify();
         });
+        if native_host {
+            window.remove_window();
+        }
         cx.notify();
     }
+
+    fn request_rehost(&mut self, target: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.current(window, cx)
+            || !self.owns_focus(window, cx)
+            || self.host_close_blocked()
+            || self.popout == target
+            || self.filter.update(cx, |input, cx| {
+                input.marked_text_range(window, cx).is_some()
+            })
+        {
+            return;
+        }
+        let Some(native) = self.native else {
+            return;
+        };
+        let gesture = hash_dock::Gesture {
+            source: native,
+            foreground_authorized: true,
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+        };
+        self.rehosting = true;
+        let source = self.mount.clone();
+        let root = self.root.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = root.update(cx, |root, cx| {
+                root.start_todo_rehost(target, Some(gesture), source, None, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn begin_transfer(
+        &mut self,
+        source: &utility_mount::MountReceipt,
+    ) -> Result<Option<u64>, String> {
+        if !self.mount.matches(source)
+            || !source.is_current()
+            || self.busy
+            || self.transfer.is_some()
+        {
+            return Err(WAIT.into());
+        }
+        self.transfer_epoch = self.transfer_epoch.wrapping_add(1).max(1);
+        let ticket = self.transfer_epoch;
+        self.transfer = Some(FilterTransfer {
+            ticket,
+            source: source.clone(),
+            source_window: self.host.window_id(),
+            source_native: self.native,
+            visibility_revision: self.visibility.request_revision.load(Ordering::Acquire),
+            prepared: None,
+        });
+        Ok(Some(ticket))
+    }
+
+    pub(super) fn prepare_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.mount.matches(destination)
+            || !self.mounted(window.window_handle().window_id(), self.popout)
+        {
+            return Err("The Todo View destination changed before filter transfer.".into());
+        }
+        let transfer = self
+            .transfer
+            .as_mut()
+            .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
+            .ok_or_else(|| "The Todo View host changed before filter transfer.".to_owned())?;
+        let value = self.filter.read(cx).value();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(value)
+                .placeholder("Filter todos or #tag")
+        });
+        let preflight = self
+            .filter
+            .read(cx)
+            .preflight_transfer_to(&input.read(cx))
+            .map_err(filter_transfer_error)?;
+        transfer.prepared = Some((destination.clone(), input, preflight));
+        Ok(())
+    }
+
+    pub(super) fn commit_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        destination: &utility_mount::MountReceipt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (issued, next, preflight) = self
+            .transfer
+            .as_mut()
+            .filter(|transfer| Some(transfer.ticket) == ticket && transfer.source.matches(source))
+            .and_then(|transfer| transfer.prepared.take())
+            .ok_or_else(|| "The Todo View filter transfer was superseded.".to_owned())?;
+        if !issued.matches(destination)
+            || !self.mount.matches(destination)
+            || !self.mounted(window.window_handle().window_id(), self.popout)
+        {
+            return Err("The Todo View destination changed before filter transfer.".into());
+        }
+        let validated = self
+            .filter
+            .read(cx)
+            .validate_transfer_to(&next.read(cx), preflight)
+            .map_err(filter_transfer_error)?;
+        self.filter
+            .update(cx, |old, cx| {
+                next.update(cx, |new, cx| {
+                    new.apply_prevalidated_transfer_from(old, validated, cx)
+                })
+            })
+            .map_err(filter_transfer_error)?;
+        self._filter_subscription = Self::subscribe_filter(&next, cx);
+        self.filter = next;
+        self.transfer = None;
+        Ok(())
+    }
+
+    pub(super) fn restore_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+        restored: &utility_mount::MountReceipt,
+        window: &mut Window,
+    ) -> Result<(), String> {
+        if !self.mount.matches(restored)
+            || !restored.is_current()
+            || !self.transfer.as_ref().is_some_and(|transfer| {
+                Some(transfer.ticket) == ticket
+                    && transfer.source.matches(source)
+                    && transfer.source_window == window.window_handle().window_id()
+            })
+        {
+            return Err("The original Todo View filter host changed.".into());
+        }
+        self.transfer = None;
+        Ok(())
+    }
+
+    pub(super) fn cancel_transfer(
+        &mut self,
+        ticket: Option<u64>,
+        source: &utility_mount::MountReceipt,
+    ) {
+        if self.transfer.as_ref().is_some_and(|transfer| {
+            Some(transfer.ticket) == ticket && transfer.source.matches(source)
+        }) {
+            self.transfer = None;
+        }
+    }
+
     fn toggle(
         &mut self,
         snapshot: Arc<multi_launcher::plugins::todo::CheckedTodoSnapshot>,
@@ -144,19 +556,16 @@ impl TodoView {
             cx.notify();
             return;
         };
-        let Some(root) = self.root.upgrade() else {
+        let Some(native) = self.native else {
             return;
         };
-        let root = root.read(cx);
-        let Some(native) = root.native_window else {
+        let Some(permit) = self.admission.admit() else {
             return;
         };
-        let Some(permit) = root.restart_admission.admit() else {
-            return;
-        };
-        let admission = root.restart_admission.clone();
-        let visibility = root.root_visibility.clone();
+        let admission = self.admission.clone();
+        let visibility = self.visibility.clone();
         let revision = visibility.request_revision.load(Ordering::Acquire);
+        let popout = self.popout;
         self.focus.focus(window, cx);
         let lease = Arc::new(AtomicBool::new(true));
         let blur = lease.clone();
@@ -174,31 +583,34 @@ impl TodoView {
         let mount = self.mount.clone();
         let worker_mount = mount.clone();
         let task = cx.background_executor().spawn(async move {
-            let _permit = permit;
-            owner.toggle(&receipt, || {
+            let outcome = owner.toggle(&receipt, || {
                 lease.load(Ordering::Acquire)
                     && worker_mount.is_current()
                     && !admission.is_fenced()
-                    && current_visible_revision(&visibility, revision, native)
+                    && json_utility::native_host_current(
+                        &visibility,
+                        revision,
+                        Some(native),
+                        popout,
+                    )
                     && current_foreground_identity() == Some(native.identity)
-            })
+            });
+            (permit, outcome)
         });
-        let host = self.host;
+        let host = self.host.window_id();
         cx.spawn(async move |weak, cx| {
-            let outcome = task.await;
-            if let Some(view) = weak.upgrade() {
-                let _ = update_kit_window_content(host, &view, cx, |view, _, cx| {
+            let (_permit, outcome) = task.await;
+            let _ = weak.update(cx, |view, cx| {
+                if view.mounted(host, popout) && mount.matches(&view.mount) {
                     view.busy = false;
                     view.focus_guard = None;
                     view.activation_guard = None;
-                    if mount.is_current() && mount.matches(&view.mount) {
-                        if let Err(error) = outcome {
-                            view.feedback = Some(error.to_string());
-                        }
-                        cx.notify();
+                    if let Err(error) = outcome {
+                        view.feedback = Some(error.to_string());
                     }
-                });
-            }
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -209,65 +621,116 @@ impl Render for TodoView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.owner.lock().ok().and_then(|slot| slot.clone());
         let close = self.mount.clone();
-        let sort = self.mount.clone();
+        let rehost = self.mount.clone();
         let escape = self.mount.clone();
-        let mut panel = div()
-            .id("todo-view")
-            .track_focus(&self.focus)
+        let blocked = self.host_close_blocked();
+        let target_popout = !self.popout;
+        let footer = div()
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .capture_action(cx.listener(
-                move |view, _: &gpui_kit::base::input::Escape, window, cx| {
-                    if escape.is_current()
-                        && escape.matches(&view.mount)
-                        && view.current(window, cx)
-                        && !window.has_active_dialog(cx)
-                        && (view.focus.is_focused(window)
-                            || view.focus.contains_focused(window, cx))
-                    {
-                        view.close(window, cx);
-                        cx.stop_propagation();
-                    }
-                },
-            ))
-            .child(Label::new("Todos"))
-            .child(Input::new(&self.filter).aria_label("Filter todos"))
-            .child(
-                Button::new("todo-sort")
-                    .label(match self.sort {
-                        TodoSortMode::Priority => "Sort: Priority",
-                        TodoSortMode::Name => "Sort: Name",
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if sort.is_current()
-                            && sort.matches(&view.mount)
-                            && view.current(window, cx)
-                        {
-                            view.sort = match view.sort {
-                                TodoSortMode::Priority => TodoSortMode::Name,
-                                TodoSortMode::Name => TodoSortMode::Priority,
-                            };
-                            cx.notify();
-                        }
-                    })),
-            )
+            .gap_1()
             .child(
                 Button::new("todo-close")
                     .label("Close")
+                    .small()
+                    .disabled(blocked)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if close.is_current() && close.matches(&view.mount) {
                             view.close(window, cx);
                         }
                     })),
+            )
+            .child(
+                Button::new("todo-rehost")
+                    .label(if target_popout { "Pop Out" } else { "Dock" })
+                    .small()
+                    .disabled(blocked)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if rehost.is_current() && rehost.matches(&view.mount) {
+                            view.request_rehost(target_popout, window, cx);
+                        }
+                    })),
             );
+        let mut panel = div()
+            .id("todo-view")
+            .key_context("TodoViewPane")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .size_full()
+            .min_h(px(0.))
+            .p_2()
+            .capture_action(cx.listener(
+                move |view, _: &gpui_kit::base::input::Escape, window, cx| {
+                    if escape.is_current()
+                        && escape.matches(&view.mount)
+                        && view.handle_escape(window, cx, false)
+                    {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Select::new(&self.sort_input)
+                            .small()
+                            .w(px(100.))
+                            .accessibility_label("Sort")
+                            .disabled(blocked),
+                    )
+                    .child(Label::new("Sort"))
+                    .child(Label::new("Filter")),
+            )
+            .child(
+                div().flex().items_center().children(
+                    if let Some((_, input, _)) = self
+                        .transfer
+                        .as_ref()
+                        .and_then(|transfer| transfer.prepared.as_ref())
+                    {
+                        Some(
+                            Input::new(input)
+                                .small()
+                                .w(px(180.))
+                                .aria_label("Filter todos")
+                                .readonly(true),
+                        )
+                    } else if self
+                        .transfer
+                        .as_ref()
+                        .is_none_or(|transfer| transfer.source_window == self.host.window_id())
+                    {
+                        Some(
+                            Input::new(&self.filter)
+                                .small()
+                                .w(px(180.))
+                                .aria_label("Filter todos")
+                                .readonly(blocked),
+                        )
+                    } else {
+                        None
+                    },
+                ),
+            )
+            .child(Label::new("Tasks"));
+        if let Some(status) = &self.feedback {
+            panel = panel.child(Label::new(status.clone()));
+        }
+        if let Some(status) = &self.geometry_error {
+            panel = panel.child(Label::new(status.clone()));
+        }
         let owner = match state {
             Some(Ok(owner)) => owner,
             Some(Err(error)) => {
-                return panel.child(Label::new(format!("Could not load Todos: {error}")));
+                return panel
+                    .child(Label::new(format!("Could not load Todos: {error}")))
+                    .child(footer);
             }
-            None => return panel.child(Label::new("Loading Todos…")),
+            None => return panel.child(Label::new("Loading Todos…")).child(footer),
         };
         let snapshot = owner.snapshot();
         let indices =
@@ -275,16 +738,16 @@ impl Render for TodoView {
         if let Some(status) = &snapshot.status {
             panel = panel.child(Label::new(status.clone()));
         }
-        if let Some(status) = &self.feedback {
-            panel = panel.child(Label::new(status.clone()));
-        }
         let mut rows = div()
             .id("todo-rows")
             .flex()
             .flex_col()
             .gap_1()
-            .max_h(px(360.))
-            .overflow_y_scroll();
+            .flex_1()
+            .min_h(px(0.))
+            .max_h(px(170.))
+            .overflow_y_scroll()
+            .track_scroll(&self.rows_scroll);
         for index in indices {
             let entry = &snapshot.entries[index];
             let action = Action {
@@ -293,7 +756,7 @@ impl Render for TodoView {
                 action: format!("todo:done:{index}"),
                 args: None,
             };
-            let allowed = !self.busy && owner.receipt(&snapshot, &action).is_some();
+            let allowed = !blocked && owner.receipt(&snapshot, &action).is_some();
             let row_snapshot = snapshot.clone();
             let mount = self.mount.clone();
             let weak = cx.entity().downgrade();
@@ -334,7 +797,7 @@ impl Render for TodoView {
                     ))),
             );
         }
-        panel.child(rows)
+        panel.child(rows).child(footer)
     }
 }
 
@@ -396,25 +859,83 @@ impl RootWindow {
         .detach();
     }
     pub(super) fn open_todo_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.restart_admission.is_fenced() || window.has_active_dialog(cx) {
+        if self.restart_admission.is_fenced()
+            || window.has_active_dialog(cx)
+            || !window.is_window_active()
+            || !self.external_owner_is_current(window.focused(cx).as_ref(), window, cx)
+        {
             return;
         }
-        if let Some(view) = &self.todo_view {
-            view.update(cx, |view, cx| {
-                view.mount = view.mount_owner.attach();
-                view.open = true;
-                view.filter.focus_handle(cx).focus(window, cx);
-                cx.notify();
-            });
-        } else {
-            let root = cx.entity().downgrade();
-            let owner = self.todo_owner.clone();
-            let view = cx.new(|cx| TodoView::new(root, owner, window, cx));
-            view.read(cx).filter.focus_handle(cx).focus(window, cx);
-            self.todo_view = Some(view);
+        let Some(native) = self
+            .native_window
+            .filter(|native| current_foreground_identity() == Some(native.identity))
+        else {
+            return;
+        };
+        if self.todo_popup.is_some() {
+            self.reveal_todo_popup(window, cx);
+            return;
         }
-        let id = window.window_handle().window_id();
-        self.root_scroll.scroll_to_top_of_item(self.todo_scroll_item(id, cx));
+        if self
+            .todo_retiring
+            .iter()
+            .any(|window| window.native_window.is_none_or(native_window_is_valid))
+        {
+            self.launcher_search_error = Some(WAIT.into());
+            cx.notify();
+            return;
+        }
+        let view = match self.todo_view.clone() {
+            Some(view) if view.read(cx).open => {
+                if !view.read(cx).rehosting {
+                    self.raise_todo_workspace(window, cx);
+                }
+                return;
+            }
+            Some(view) => {
+                view.update(cx, |view, cx| {
+                    view.reopen(native, window, cx);
+                    cx.notify();
+                });
+                view
+            }
+            None => {
+                let root = cx.entity().downgrade();
+                let owner = self.todo_owner.clone();
+                let visibility = self.root_visibility.clone();
+                let admission = self.restart_admission.clone();
+                let view = cx.new(|cx| {
+                    TodoView::new(root, owner, Some(native), visibility, admission, window, cx)
+                });
+                self.todo_view = Some(view.clone());
+                view
+            }
+        };
+        self.raise_todo_workspace(window, cx);
+        let prefers_popup = multi_launcher::settings::UtilityToolKey::parse("todo-view")
+            .ok()
+            .is_some_and(|key| {
+                self.utility_presentations
+                    .preference(key)
+                    .unwrap_or(multi_launcher::settings::RememberedPresentation::Docked)
+                    == multi_launcher::settings::RememberedPresentation::Popout
+            });
+        if prefers_popup {
+            let origin = utility_host::ColdUtilityOrigin {
+                host: window.window_handle(),
+                native,
+                focus: view.read(cx).filter.focus_handle(cx),
+                revision: self
+                    .root_visibility
+                    .request_revision
+                    .load(Ordering::Acquire),
+            };
+            let source = view.update(cx, |view, _| {
+                view.rehosting = true;
+                view.mount.clone()
+            });
+            self.start_todo_rehost(true, None, source, Some(origin), cx);
+        }
         cx.notify();
     }
 

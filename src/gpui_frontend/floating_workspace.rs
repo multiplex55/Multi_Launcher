@@ -35,6 +35,7 @@ pub(super) enum FloatingWindowKey {
     TempfileCreate,
     TempfileAlias,
     Timer,
+    TodoView,
     MouseGestures,
     MouseGestureSettings,
     DashboardEditor,

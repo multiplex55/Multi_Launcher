@@ -2175,3 +2175,7 @@ The grouped corrected fast-dev Windows candidate SHA-256 `8D4D28723EFC124902D9BA
 ### Compact Note Details controls and source font
 
 The source correction reserves a usable Alias rename field, wraps its input and action together at constrained widths, and gives Details its own scroll area while keeping source, preview, and the footer reachable. Its keyboard focus transfers through checked presentation changes. Edit and Split source use the stock default scaled monospace font. Locked fast-dev launcher Nextest run `2864c2e9-39da-4cc5-9205-6f097980a0b9` passed 15 cases in the grouped snapshot, including Details, the focus target and exact Dock receipt. The compact visual defect was reproduced on the prior candidate. Corrected native capture, scroll, input hitboxes, and font comparison remain queued in the consolidated Notes pass. [Pre-correction observation](evidence/visual/note-editor/README.md#corrected-alias-and-split-replay)
+
+### P0.09 G23 Retained Todo View host
+
+Locked fast-dev launcher Nextest run `d031e278-8f2a-4a8d-8c81-37064588968c` passed all four selected tests for Todo Search routing, stale attached host receipts, the adjacent checked Dock acknowledgment and retained Quick Notes ownership. The final source yields Escape to an active Sort list context and returns Dock focus to the filter only while the interim pane holds focus. Exact entry editing and paired native Todo checks remain open. [Stock route evidence](evidence/visual/note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination)

@@ -3668,3 +3668,7 @@ The retained Alias fields appear between Tags and Links. The stock Alias metadat
 ### P0.09 Shared Note Backlinks projection
 
 The stock Note Editor uses the shared typed Note and Todo backlink projection. It preserves the stock categories, order, reasons, and pagination adapter. Unicode snippet slices that previously fell outside valid UTF-8 boundaries now use authored character boundaries. A valid but shifted snippet after a long Unicode lowercase expansion remains open for the Backlinks integration batch. GPUI Backlinks still requires retained state and exact Note and Todo destinations. The [stock Todo capture](evidence/visual/note-editor/README.md#paired-candidate-details-crash-and-stock-todo-destination) confirms the attached Todo editor dependency. [Evidence](VALIDATION_LOG.md#p009-shared-note-backlinks-projection)
+
+### P0.09 G23 Retained Todo View host
+
+The exact `todo view` Search action mounts a single retained View Todos utility with stock fixed frame size and shared attached, Pop Out and Dock lifecycle. Its filter, sort, scroll and checked completion retain the same owner. Scope covers the G12 Backlinks host dependency. Exact inline edit, checked Note-origin delivery, paired native replay and broader G23 Todo View criteria remain open. [Evidence](VALIDATION_LOG.md#p009-g23-retained-todo-view-host)
