@@ -643,7 +643,9 @@ impl MultiManagerView {
                         _ => return Err("Capture cancelled.".to_string()),
                     }
                     if let (Some(window), Some(identity)) = (event.captured, event.identity) {
-                        if (!ignore_launcher || identity.pid != std::process::id())
+                        if (!ignore_launcher || multi_launcher::multi_manager::capture::launcher_capture_match_reason(
+                            Some(native.identity.hwnd), &window,
+                        ).is_none())
                             && multi_launcher::window_catalog::native_window_identity(window.hwnd)
                                 .as_ref()
                                 == Some(&identity)

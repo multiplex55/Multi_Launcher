@@ -559,19 +559,7 @@ impl LauncherApp {
     }
 
     fn launcher_capture_match_reason(&self, captured: &CapturedWindow) -> Option<&'static str> {
-        if self.launcher_hwnd == Some(captured.hwnd) {
-            return Some("hwnd");
-        }
-
-        if captured.title.contains("Multi Lnchr") {
-            return Some("title contains Multi Lnchr");
-        }
-
-        if captured.title.contains("Multi Launcher") {
-            return Some("title contains Multi Launcher");
-        }
-
-        None
+        capture::launcher_capture_match_reason(self.launcher_hwnd, captured)
     }
 
     fn is_launcher_capture(&self, captured: &CapturedWindow) -> bool {

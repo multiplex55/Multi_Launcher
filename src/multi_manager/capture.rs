@@ -24,6 +24,22 @@ const VK_ENTER: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_S: u32 = 0x53;
 
+/// Stock exclusion criteria for a capture candidate from either frontend.
+pub fn launcher_capture_match_reason(
+    launcher_hwnd: Option<usize>,
+    captured: &CapturedWindow,
+) -> Option<&'static str> {
+    if launcher_hwnd == Some(captured.hwnd) {
+        Some("hwnd")
+    } else if captured.title.contains("Multi Lnchr") {
+        Some("title contains Multi Lnchr")
+    } else if captured.title.contains("Multi Launcher") {
+        Some("title contains Multi Launcher")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureEvent {
     pub action: CaptureKeyAction,
