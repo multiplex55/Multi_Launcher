@@ -67,3 +67,9 @@ After docking, Add alias saved the same Unicode alias and pending body marker us
 - [Checked Alias save after Dock](gpui/corrected-alias-saved.jpg)
 
 Compact alias inputs, stock editor font and sizing controls, and native geometry require further reconciliation. The current GPUI Backlinks destination and full Notes acceptance remain open.
+
+### Stock Todo entry and scroll reference
+
+The same stock candidate `70ADFF13…` opened the exact synthetic task from the Dashboard in a fresh copy of the Notes fixture. The 360 × 260 attached View Todos kept Sort, Filter and the bottom Close / Pop Out row fixed as the Tasks editor scrolled. The top showed Text and Priority. The lower scroll position exposed the stock Link note picker and Save / Cancel. [Stock editor top](egui/todo-exact-editor-top.jpg) · [stock lower controls](egui/todo-exact-editor-bottom.jpg)
+
+Pop Out produced a stock native window named `View Todos — 1`. Two screenshot-only captures showed a blank content area, and the accessibility query exposed only system chrome. This run verifies the attached editor and its scrolling. The content of the native stock editor and Dock remain open for matched replay. The source note and Todo store matched their untouched fixture hashes.
