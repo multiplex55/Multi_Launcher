@@ -731,6 +731,10 @@ The size of the migration determines the size of the verification effort. A migr
 
 # Testing Standard
 
+For native Windows acceptance, use the stable launcher at `target/fast-dev/multi_launcher.exe` for both frontend modes. Launch it with a disposable working directory containing the scenario's settings and data. Check the artifact hash before a paired run. Do not rename or copy the launcher to a scenario-specific executable path when the stable binary can be reused.
+
+Use `target/fast-dev/multi_launcher_test_fixture.exe` for synthetic native windows. Build the fixture with `cargo build --locked --profile fast-dev --bin multi_launcher_test_fixture` when its implementation changes. Supply scenario-specific arguments and keep the executable path stable. Keep process ownership explicit, close only the fixtures started for the replay, and use Computer Use for the actual native interactions and screenshots. Keep existing Computer Use approvals intact and document any additional executable identity the scenario genuinely requires.
+
 For all future app tests and test profiles, disable Paste Sequences' **Enable Next Shortcut** and **Enable Cancel Shortcut** settings (`next_hotkey = None`, `cancel_hotkey = None`) before constructing the application. This avoids shortcut-registration error toasts during testing. Preserve production defaults; do not globally mute error notifications as a substitute.
 
 Cargo Nextest is the preferred Rust test runner for this repository.

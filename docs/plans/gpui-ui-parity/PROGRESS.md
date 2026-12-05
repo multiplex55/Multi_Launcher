@@ -527,3 +527,7 @@ The shared notification backend now supports exact file-pair invalidation throug
 Continue with the remaining Folder facets, columns and tree controls, and the Text input and rule owners. Editable Text conflict and reload decisions, independently hosted children, mutation previews, exports, persistence and native rehosting remain open. [G08](goals/G08-diff.md) · [Priorities](USER_PRIORITIES.md) · [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution strategy](EXECUTION_STRATEGY.md)
 
 Both attached MultiManager panes now use the shared GPUI scrollbar. [Windows verification](evidence/visual/multi-manager-settings/README.md#scrollbar-interaction)
+
+## Stable Windows native test identities
+
+On December 5, 2026, Computer Use reported `process:G:\Repos\rust\Multi_Launcher\target\fast-dev\multi_launcher.exe` and `process:G:\Repos\rust\Multi_Launcher\target\fast-dev\multi_launcher_test_fixture.exe`. The stable GPUI launcher opened a disposable working directory and passed the scrollbar replay. The fixture build SHA-256 was `6A5CFE9E08A03A0747CBB325F5B8818D5D44240BFECDC6ACE5BCDCE2E5FC0C3C`. Two fixture processes presented three distinctly titled native windows with one application ID. Closing Alpha left Beta and Gamma open, and both processes exited after closing the remaining windows. No application approval prompt appeared in this observed session. Persistent approval across a later restart and the first paired egui run on the stable path remain to be observed. [Execution directive](EXECUTION_DIRECTIVE.md#stable-windows-test-applications)

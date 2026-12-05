@@ -30,6 +30,12 @@ Finish the remaining Notes Details, Links, Aliases, Backlinks and applicable edi
 
 Use scoped checks and targeted Nextest, grouped linked builds and native replay, with immediate checks for destructive effects, data integrity and high-risk platform changes. Keep Paste Sequence Next and Cancel hotkeys unset in disposable app fixtures before construction. Preserve responsiveness, cancellation and bounded render ownership. Record separately what is specified, implemented, focused-test verified, native verified, matched against egui and formally accepted.
 
+### Stable Windows test applications
+
+Launch the same `target/fast-dev/multi_launcher.exe` with `--ui=egui` or `--ui=gpui`. Give each run its own disposable working directory with matched settings and synthetic files. Record the SHA-256 and actual Computer Use application ID. Confirm the published application identity through normal Computer Use approval flows and record recurring prompts. Leave global permission settings alone.
+
+Use `target/fast-dev/multi_launcher_test_fixture.exe` for synthetic windows. Build it with `cargo build --locked --profile fast-dev --bin multi_launcher_test_fixture` when its source changes. Repeat `--window "TITLE" X Y WIDTH HEIGHT` for multiple standard windows in one process, or launch additional instances of the same executable. Titles identify owned targets and geometry specifies Windows outer bounds. Add fixture capabilities as concrete replays require them. Check the exact executable identity and target titles before interaction, close the owned windows after the run, and verify fixture files. Preserve actual native interaction and paired captures.
+
 ## Checkpoints and continuation
 
 Maintain one current entry in [Progress](PROGRESS.md#current-resume-point), checkpoint receipts, the maturity and readiness registers, affected goal and matrix rows, validation and blockers. Reconcile aggregate counts from the underlying records. Commit coherent checkpoints and attempt one ordinary non-force push per checkpoint. Continue automatically to the highest-priority eligible work after each checkpoint. Preserve exact continuation instructions when interrupted. Suspend only on user request, an execution environment limit, or a genuine external blocker that prevents all independent progress. Completion requires the full original acceptance and the egui criteria here.

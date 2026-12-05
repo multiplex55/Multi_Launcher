@@ -11,6 +11,12 @@ name = "multi_launcher"
 path = "src/main.rs"
 
 [[bin]]
+name = "multi_launcher_test_fixture"
+path = "src/bin/multi_launcher_test_fixture.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "coordinate_tool_smoke"
 path = "src/bin/coordinate_tool_smoke.rs"
 required-features = ["dev-smoke-binaries"]
