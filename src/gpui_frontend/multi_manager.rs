@@ -165,7 +165,7 @@ const TITLE_HEIGHT: f32 = 42.0;
 
 pub(super) const WAIT: &str = "Save or discard the MultiManager workspace or paths draft before closing.";
 pub(super) const FLOATING_DEFAULT_SIZE: PreferredWindowSize = PreferredWindowSize {
-    width: 430.0,
+    width: 352.0,
     height: 420.0,
 };
 pub(super) const FLOATING_MIN_SIZE: PreferredWindowSize = PreferredWindowSize {
@@ -1260,6 +1260,16 @@ impl MultiManagerView {
             self.focus_content(window, cx);
         }
     }
+    pub(super) fn attached_preferred_size(&self) -> PreferredWindowSize {
+        let expanded = (0..self.rows.len()).any(|index| {
+            self.all_expanded != self.expansion_overrides.contains(&index)
+        });
+        PreferredWindowSize {
+            width: if expanded { 368.0 } else { FLOATING_DEFAULT_SIZE.width },
+            ..FLOATING_DEFAULT_SIZE
+        }
+    }
+
     fn collapse_button(&self, mount: floating_workspace::MountIdentity, cx: &mut Context<Self>) -> Button {
         Button::new("multi-manager-window-collapse")
             .label(if self.collapsed { "▶" } else { "▼" })
@@ -2827,6 +2837,7 @@ impl MultiManagerView {
                 Button::new("mm-add")
                     .label("Add Workspace")
                     .small()
+                    .h(px(28.0))
                     .disabled(self.pending || self.snapshot.is_none())
                     .on_click({
                         let mount = mount.clone();
@@ -2857,6 +2868,7 @@ impl MultiManagerView {
                 Button::new("mm-save")
                     .label("Save")
                     .small()
+                    .h(px(28.0))
                     .disabled(self.pending || !self.dirty())
                     .on_click({
                         let mount = mount.clone();
@@ -2874,6 +2886,7 @@ impl MultiManagerView {
                 Button::new("mm-reload")
                     .label("Reload")
                     .small()
+                    .h(px(28.0))
                     .disabled(self.pending)
                     .on_click({
                         let mount = mount.clone();
@@ -2890,6 +2903,7 @@ impl MultiManagerView {
                 Button::new(SharedString::from(format!("mm-save-hwnd-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
                     .label("Save HWND Snapshot")
                     .small()
+                    .h(px(28.0))
                     .track_focus(&self.snapshot_focus)
                     .tab_stop(true)
                     .disabled(!snapshot_available)
@@ -2923,6 +2937,7 @@ impl MultiManagerView {
                 Button::new("mm-reconnect-windows")
                     .label("Reconnect Windows")
                     .small()
+                    .h(px(28.0))
                     .disabled(self.pending || self.dirty() || self.snapshot.is_none())
                     .on_click({
                         let mount = mount.clone();
@@ -2939,6 +2954,7 @@ impl MultiManagerView {
                 Button::new(SharedString::from(format!("mm-all-home-{:?}-{issued_revision}-{issued_attempt}-{issued_overlay_revision}", cx.entity_id())))
                     .label("Send All Home")
                     .small()
+                    .h(px(28.0))
                     .track_focus(&self.all_home_focus)
                     .tab_stop(true)
                     .disabled(!all_home_available)
@@ -2963,6 +2979,7 @@ impl MultiManagerView {
         Button::new("mm-restore-hwnd")
             .label("Restore HWND Snapshot")
             .small()
+            .h(px(28.0))
             .disabled(!self.toolbar_restore_available())
             .on_click(cx.listener(move |view, _, window, cx| {
                 if attempt_current(&mount, &view.mount, attempt, view.attempt)
@@ -2980,6 +2997,7 @@ impl MultiManagerView {
         Button::new("mm-expand-all")
             .label(if self.all_expanded { "Collapse All" } else { "Expand All" })
             .small()
+            .h(px(28.0))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current()
                     && mount.matches(&view.mount)
@@ -3719,17 +3737,13 @@ impl AttachedFrame {
         if !root.floating_workspace_mount_is_current(*key, *mount, cx) {
             return None;
         }
-        let available = root
-            .root_body_viewport
-            .unwrap_or_else(|| root_scroll_viewport_size(root.root_scroll.bounds()));
-        let fitted = root.floating_workspace.fitted_rect(
+        let state = view.read(cx);
+        let collapsed = state.collapsed;
+        let fitted = root.floating_workspace.fit_client_window(
             *key,
-            root.floating_workspace
-                .preferred_size(*key, FLOATING_DEFAULT_SIZE),
-            available,
+            state.attached_preferred_size(),
+            collapsed.then_some(TITLE_HEIGHT),
         )?;
-        let collapsed = view.read(cx).collapsed;
-        let fitted = if collapsed { fitted.fit_title_only(TITLE_HEIGHT, available) } else { fitted };
         let title_capture = root.floating_workspace.reserve_capture(
             *key,
             *mount,
@@ -3745,6 +3759,7 @@ impl AttachedFrame {
             *key,
             *mount,
             fitted,
+            root.root_scroll.bounds().origin,
             title_capture,
             resize_capture,
             palette,
@@ -3755,11 +3770,12 @@ impl AttachedFrame {
     }
 }
 
-pub(super) fn floating_frame(
+fn floating_frame(
     view: Entity<MultiManagerView>,
     key: floating_workspace::FloatingWindowKey,
     mount: floating_workspace::MountIdentity,
     fitted: floating_workspace::FittedFloatingRect,
+    workspace_origin: gpui::Point<gpui::Pixels>,
     title_capture: floating_workspace::PointerCapturePayload,
     resize_capture: floating_workspace::PointerCapturePayload,
     palette: multi_launcher::gui::theme::SemanticPalette,
@@ -3876,7 +3892,7 @@ pub(super) fn floating_frame(
     floating_workspace::floating_frame(
         SharedString::from("multi-manager-floating-frame"),
         "MultiManager workspace floating window",
-        fitted,
+        fitted.relative_to(workspace_origin),
         appearance::to_hsla(palette.window_surface),
         appearance::to_hsla(if focused {
             palette.focus

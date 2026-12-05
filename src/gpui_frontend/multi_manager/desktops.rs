@@ -25,6 +25,7 @@ impl MultiManagerView {
                 "Refresh Desktops"
             })
             .small()
+            .h(px(28.0))
             .disabled(self.pending || loading)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) {

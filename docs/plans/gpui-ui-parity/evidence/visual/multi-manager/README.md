@@ -20,6 +20,12 @@ The shared workspace display label now supplies both frontends. GPUI shows the s
 
 Opening Edit window 3 in the compact GPUI replay initially aborted with a duplicate accessibility node ID. Locked artifact `C9FB6CA4951C2E039C18FAE5981C2C93BAC5554240F3ABC513F19DED0D1935E3` scoped each field individually. The exact resize, scroll and opening sequence succeeded. Tab moved from Alias to Home X, typing changed 1070 to 10709, and Cancel returned to the saved workspace draft. The workspace and binding hashes matched the stock fixture after shutdown. The corrected runner passed 15 selected MultiManager tests before the field identity fix, run `252040ee-0284-4b0b-8027-08503c45006b`. The final artifact passed the locked build and native regression. [Edited field before Cancel](gpui/gpui-member-edit.jpg)
 
+### Attached placement and toolbar
+
+Locked candidate `C8C597244E723D6AFB57FA3D87B3978F22A10019D23976F58E562E61C5439CC9` used the existing launcher-client placement model. On the matched 1516 × 937 fixture both frontends opened at (17, 47), 352 × 420. Expanding the workspace brought both to approximately 368 × 420. GPUI's 28-pixel toolbar controls now wrap into the same main groups at both widths. In the compact state, stock wraps the last-hotkey value within its status and GPUI wraps the whole status to the next line. That leaves a visible vertical offset below the compact toolbar. The smaller GPUI Close glyph, disabled command appearance and different expanded member form remain visible. [Aligned toolbar](gpui/gpui-aligned-toolbar.jpg) · [Aligned expansion](gpui/gpui-aligned-expanded.jpg)
+
+Dragging the GPUI grip added 55 pixels of width and 43 of height. Right added another 16 pixels without moving the frame, and collapsing the workspace row kept the manual dimensions. The fixture hashes matched after shutdown. The locked build passed and the corrected runner passed both selected MultiManager mount cases, `7df050f2-b22a-44de-9883-75ef4e406017`. [Manual size after collapse](gpui/gpui-aligned-resized.jpg)
+
 ## Empty workspaces
 
 Bare `mm` opens **Open MultiManager** in Search. The disposable profile used isolated, initially absent workspace and binding stores, with automatic reconnect, runtime MultiManager, autosave, save on exit, and both Paste Sequence shortcuts disabled. No real workspace data or window identities were used.

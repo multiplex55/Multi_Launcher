@@ -7181,8 +7181,10 @@ impl RootWindow {
             floating_workspace::FloatingWindowKey::MultiManager => Some((
                 multi_manager::FLOATING_MIN_SIZE,
                 note_editor::FLOATING_MAX_SIZE,
-                self.floating_workspace
-                    .preferred_size(key, multi_manager::FLOATING_DEFAULT_SIZE),
+                self.multi_manager_view.as_ref().map_or(
+                    multi_manager::FLOATING_DEFAULT_SIZE,
+                    |view| view.read(cx).attached_preferred_size(),
+                ),
             )),
             floating_workspace::FloatingWindowKey::MultiManagerPaths => Some((
                 multi_manager_paths::FLOATING_MIN_SIZE,

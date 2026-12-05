@@ -60,6 +60,7 @@ impl MultiManagerView {
         Button::new("mm-refresh-titles")
             .label("Refresh Titles")
             .small()
+            .h(px(28.0))
             .disabled(self.pending || self.titles.refreshing)
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) {

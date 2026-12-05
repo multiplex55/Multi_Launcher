@@ -27,6 +27,7 @@ impl MultiManagerView {
         Button::new("mm-recapture-all")
             .label("Recapture All")
             .small()
+            .h(px(28.0))
             .disabled(self.pending || self.snapshot.is_none() || !self.capture_available(cx))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if mount.is_current() && mount.matches(&view.mount) && revision == view.revision {
