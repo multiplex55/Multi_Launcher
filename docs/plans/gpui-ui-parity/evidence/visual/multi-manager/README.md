@@ -270,3 +270,9 @@ Explicit GPUI Reload now checks saved bindings against the newly loaded workspac
 Corrected Windows Nextest run 2eadeedd-5713-4860-ad5b-f4a3a611e77d passed all 20 selected workspace and Settings cases, including stale binding-byte rejection. Native comparison of automatic and restore-only Reload remains open with the grouped Windows replay.
 
 Corrected Windows Nextest run 5555bdf3-2378-4c61-80c9-c1a9cf20449c passed all 21 selected catalog and GPUI cases. The new regression verifies that an earlier unbound member cannot consume the later member's restored handle and that changed binding bytes invalidate the combined operation.
+
+### Paired Windows Reload replay
+
+Both frontends used the same locked Windows executable (SHA-256 `3452CDD553D3E97BCF6BE11152C303B4DB9CC8F59C9B97740E1E947D4093997A`), dark 1516 × 937 launcher and a saved binding for Beta only. With Auto-reconnect off, [stock Reload](egui/dec05-reload-off.jpg) showed Alpha Missing and Beta retained its exact bound handle. [GPUI Reload](gpui/dec05-reload-off.jpg) reported one of two restored. After enabling the checkbox without pressing Settings Save, [stock Reload](egui/dec05-reload-on.jpg) showed Alpha Reconnected and Beta remained Bound. [GPUI Reload](gpui/dec05-reload-on.jpg) reported two matches and zero missing.
+
+Stock displays an inline confirmation on toolbar Reload even while the workspace reads saved. GPUI executes clean Reload immediately and displays a reconnect summary inside the pane. Stock was switched off again and reloaded before exit, while GPUI exited directly after its enabled reconnect. The parsed Settings and workspace documents agreed after exit. Stock retained only Beta in the binding file, and GPUI wrote both exact fixture handles on exit. Because the final in-memory states differed, the disk result does not establish binding writeback parity.
