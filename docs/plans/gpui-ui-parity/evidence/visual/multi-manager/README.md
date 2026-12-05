@@ -234,3 +234,10 @@ The locked Windows artifact from `62b4730a2` with the restart flush applied had 
 The locked Windows artifact from `6c55308f7` with workspace draft saving applied had SHA-256 `60D58E2206680958F32E87CB7C20A7FEFECDCCF1DC0A51AE123FE7A8FC51DFA9`. With Auto-save disabled and Save on launcher exit enabled, Add Workspace created a draft. Restart confirmation described the save. Cancel left the catalog unchanged. Confirming on the second attempt persisted two workspaces and retained the original three members before opening egui. The disposable profile was restored.
 
 The same artifact verified the combined path. Reconnect matched one owned Alpha window, then Add Workspace staged an unrelated catalog edit. A single restart confirmation saved both workspaces and the exact Alpha HWND before the GPUI process exited and egui opened. The fixture and profile were restored.
+
+## Member binding status and process disclosure
+
+Paired 1516 × 937 Windows captures used matching dark settings and synthetic workspace and binding fixtures. The [egui reference](egui/dec05-member-diagnostics.jpg) and [GPUI replay](gpui/dec05-member-diagnostics.jpg) show the first member's red Missing status and the same expanded PowerShell path. The GPUI locked candidate SHA-256 was `98940B33662098A63E11A7F4359B971ECDC8CE66D5F17399B1D37C4333D3224A`. The GPUI disclosure opened and closed by pointer, and workspace and binding files matched their seeds after exit. Windows logged one clipboard access error during replay.
+
+Egui indents the path and wraps it into two lines. The GPUI candidate wraps it into three lines and displays Home and Target geometry in taller rows. The duplicate HWND warning, metadata spacing, geometry density and remaining member actions stay open under G24.
+The corrected Windows Nextest runner passed all 15 selected MultiManager cases in run 2e3a91ae-e07b-4aa0-947c-004b2bbfba2f.

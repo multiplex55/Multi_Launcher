@@ -36,6 +36,9 @@ impl RestoredWorkspace {
     pub fn member_native_identity(&self, member: usize) -> Option<WindowNativeIdentity> {
         self.overlay.identities.get(&member).map(|identity| identity.native)
     }
+    pub fn member_binding_status(&self, member: usize) -> Option<super::model::MmBindingStatus> {
+        self.overlay.workspace.windows.get(member).map(|window| window.binding_status)
+    }
     pub fn has_identity(&self, identity: WindowNativeIdentity) -> bool {
         self.overlay.identities.values().any(|item| item.native == identity)
     }

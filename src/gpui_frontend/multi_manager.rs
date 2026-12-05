@@ -10,7 +10,7 @@ mod member_geometry;
 mod titles;
 use multi_launcher::multi_manager::checked;
 use multi_launcher::multi_manager::{
-    model::{MmWorkspace, PendingCaptureAction, new_workspace_id},
+    model::{MmBindingStatus, MmWorkspace, PendingCaptureAction, new_workspace_id},
     state,
     store::{self, CheckedWorkspaceSnapshot},
 };
@@ -43,6 +43,18 @@ enum OverlaySource {
     Restore(Arc<checked::RestorePlan>),
 }
 impl PlacementOverlay {
+    fn member_binding_status(&self, member: usize) -> Option<MmBindingStatus> {
+        match &self.source {
+            OverlaySource::Reconnect(plan) => plan.workspace.windows.get(member).map(|window| window.binding_status),
+            OverlaySource::Catalog(plan) | OverlaySource::Startup(plan, _) => plan.rows().iter()
+                .find(|row| row.index == self.index)?
+                .workspace.windows.get(member).map(|window| window.binding_status),
+            OverlaySource::Restore(plan) => plan.rows().iter()
+                .find(|row| row.index() == self.index)?
+                .member_binding_status(member),
+        }
+    }
+
     fn member_native(&self, member: usize) -> Option<multi_launcher::window_catalog::WindowNativeIdentity> {
         match &self.source {
                 OverlaySource::Reconnect(plan) => plan.identities.get(&member).map(|id| id.native),
@@ -3476,6 +3488,9 @@ impl MultiManagerView {
                     row.id, row.home_rect, row.target_rect
                 )));
                 let shared_row = Arc::new(row.clone());
+                let overlay = self.overlays.iter().rev().find(|overlay| {
+                    overlay_current(overlay, index, row, self.revision)
+                });
                 for (window_index, entry) in row.windows.iter().enumerate() {
                     let border = cx.theme().border;
                     let title = self.member_title(index, row, window_index, entry);
@@ -3483,6 +3498,8 @@ impl MultiManagerView {
                         .then(|| Label::new(format!("Captured title: {}", entry.fallback_title())));
                     let hwnd = self.member_native(index, row, window_index)
                         .map_or(entry.hwnd, |native| native.hwnd);
+                    let status = overlay.and_then(|overlay| overlay.member_binding_status(window_index))
+                        .unwrap_or(entry.binding_status);
                     let member = div()
                         .id(SharedString::from(format!("mm-member-{window_index}")))
                         .flex()
@@ -3495,11 +3512,15 @@ impl MultiManagerView {
                         .child(Label::new(format!("Window {}", window_index + 1)).text_size(px(16.0)))
                         .child(self.render_member_fields(index, &shared_row, window_index, 0..1, cx))
                         .child(Label::new(format!("HWND: {hwnd}")))
+                        .child(member_binding_badge(status, cx))
                         .child(Label::new("Window metadata").text_size(px(16.0)))
                         .child(Label::new(format!("Title: {title}")))
                         .children(captured_title)
                         .child(Label::new(format!("Class: {}", entry.class_name)))
                         .child(Label::new(format!("Executable: {}", entry.executable)))
+                        .children((!entry.process_path.trim().is_empty()).then(|| MemberProcessDisclosure {
+                            path: entry.process_path.clone().into(),
+                        }))
                         .child(self.render_member_fields(index, &shared_row, window_index, 1..5, cx))
                         .child(self.render_member_fields(index, &shared_row, window_index, 5..9, cx));
                     if self.member_edit.as_ref().is_some_and(|draft| draft.row == index && draft.member == window_index) {
@@ -3909,6 +3930,43 @@ impl RootWindow {
             self.floating_workspace.unmount(super::multi_manager_paths::FLOATING_KEY);
         }
         ready
+    }
+}
+
+fn member_binding_badge(status: MmBindingStatus, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (label, color) = match status {
+        MmBindingStatus::Bound => ("Bound", theme.success),
+        MmBindingStatus::Reconnected => ("Reconnected", theme.success),
+        MmBindingStatus::Missing => ("Missing", theme.danger),
+        MmBindingStatus::Closed => ("Closed", theme.warning),
+        MmBindingStatus::Ambiguous => ("Ambiguous", theme.warning),
+        MmBindingStatus::MetadataMismatch => ("Metadata mismatch", theme.danger),
+    };
+    div().flex().items_center().gap_1()
+        .child(div().size(px(7.0)).rounded_full().bg(color))
+        .child(Label::new(label).text_color(color))
+}
+
+#[derive(IntoElement)]
+struct MemberProcessDisclosure {
+    path: SharedString,
+}
+
+impl RenderOnce for MemberProcessDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state("mm-member-process-open", cx, |_, _| false);
+        let expanded = *state.read(cx);
+        div().flex().flex_col().gap_1()
+            .child(Button::new("mm-member-process-disclosure")
+                .label(if expanded { "▾ Process" } else { "▸ Process" })
+                .accessibility_label(if expanded { "Collapse Process" } else { "Expand Process" })
+                .small().ghost().self_start()
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |expanded, _| *expanded = !*expanded);
+                    window.refresh();
+                }))
+            .children(expanded.then(|| Label::new(self.path)))
     }
 }
 
