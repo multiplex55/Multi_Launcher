@@ -3744,3 +3744,7 @@ Plain Note source now prefers fitting word boundaries over later ASCII punctuati
 ## P0.09 Quick Notes Browse chrome and native size
 
 Matched Browse and Meta captures verify the centered title, stock window surface and toolbar placement. The existing default native geometry route now restores the stock size before showing a fresh Quick Notes window. Native resize, Dock, second Pop Out and title Close passed. [Paired replay](evidence/visual/quick-notes/README.md#browse-chrome-row-menu-and-native-geometry) · [Windowing](DAILY_DRIVER_WINDOWING.md)
+
+## P0.09 Consolidated Windows reconciliation
+
+The paired Windows pass compared Quick Notes Browse and Meta, Note Details, Links, Aliases, Backlinks, Render, Split and attached/native interactions. The [consolidated evidence](evidence/visual/note-editor/README.md#p009-consolidated-windows-reconciliation) records the verified corrections and open G12 criteria. Continue the prioritized daily-driver pass and keep the Notes visual follow-ups under G12. [Windowing](DAILY_DRIVER_WINDOWING.md) · [Execution directive](EXECUTION_DIRECTIVE.md)
